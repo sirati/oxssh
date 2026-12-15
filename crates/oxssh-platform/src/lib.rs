@@ -45,7 +45,10 @@ pub use privsep::{
 };
 #[cfg(unix)]
 pub use privsep::{verify_peer_uid, verify_peer_uid_or_root};
-pub use pty::{AsyncPty, PtyCommand, PtyControl, RawModeGuard, local_window_size, spawn_pty};
+pub use pty::{
+    AsyncPty, ForegroundProcessInfo, PtyCommand, PtyControl, RawModeGuard, local_window_size,
+    spawn_pty,
+};
 pub use tunnel::{AsyncTunnel, open_tunnel};
 pub use x11::{
     X11_AUTH_PROTOCOL, X11_TCP_BASE_PORT, X11Display, X11Endpoint, X11Stream, connect_local_x11,

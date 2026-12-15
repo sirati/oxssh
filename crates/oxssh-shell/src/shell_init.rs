@@ -339,7 +339,7 @@ pub fn build_trusted_completion_command(
         )));
     }
 
-    let limit = max_results.clamp(1, 200).to_string();
+    let limit = max_results.clamp(1, 4000).to_string();
     let cwd_arg = cwd
         .and_then(|p| p.to_str())
         .unwrap_or("")
@@ -348,10 +348,47 @@ pub fn build_trusted_completion_command(
     match shell {
         ShellKind::Bash => {
             // Static script: $1 = prefix, $2 = max_results, $3 = optional cwd.
+            // Supports:
+            //  1) Multi-word lines (`prog ...`): loads system bash-completion (without
+            //     globbing /nix/store), runs the registered completion function for `prog`,
+            //     and falls back to `compgen -f` when no programmable completion replies.
+            //  2) Filepath prefixes (`./`, `../`, `/`, `~/`, `.foo`): `compgen -f` with `/` on dirs.
+            //  3) Empty or single-word command prefix: `compgen -c` sorted and deduplicated.
             const SCRIPT: &str = concat!(
                 "if [ -n \"$3\" ]; then builtin cd -- \"$3\" 2>/dev/null || exit 0; fi; ",
                 "p=\"$1\"; limit=\"$2\"; ",
-                "if [[ \"$p\" == */* || \"$p\" == .* || \"$p\" == ~* ]]; then ",
+                "if [[ \"$p\" == *' '* ]]; then ",
+                "  shopt -s progcomp 2>/dev/null; unset BASH_COMPLETION_VERSINFO; PS1='$ '; ",
+                "  for bc in /run/current-system/sw/share/bash-completion/bash_completion /usr/share/bash-completion/bash_completion /opt/homebrew/share/bash-completion/bash_completion /etc/profile.d/bash_completion.sh; do ",
+                "    if [ -r \"$bc\" ]; then . \"$bc\" 2>/dev/null; break; fi; ",
+                "  done; ",
+                "  if ! declare -F _comp_load >/dev/null 2>&1 && ! declare -F _completion_loader >/dev/null 2>&1 && [ -r /etc/bashrc ]; then ",
+                "    bc_line=$(grep -m1 -o '/[^[:space:]\"]*bash_completion\\.sh' /etc/bashrc 2>/dev/null); ",
+                "    [ -n \"$bc_line\" ] && [ -r \"$bc_line\" ] && . \"$bc_line\" 2>/dev/null; ",
+                "  fi; ",
+                "  COMP_LINE=\"$p\"; COMP_POINT=${#COMP_LINE}; ",
+                "  read -ra COMP_WORDS <<< \"$p\"; ",
+                "  if [[ \"$p\" == *' ' ]]; then COMP_WORDS+=(\"\"); fi; ",
+                "  COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); ",
+                "  prog=\"${COMP_WORDS[0]}\"; cur=\"${COMP_WORDS[$COMP_CWORD]}\"; ",
+                "  prev=\"\"; if [ \"$COMP_CWORD\" -gt 0 ]; then prev=\"${COMP_WORDS[$((COMP_CWORD-1))]}\"; fi; ",
+                "  COMPREPLY=(); ",
+                "  if declare -F _comp_load >/dev/null 2>&1; then _comp_load \"$prog\" 2>/dev/null; ",
+                "  elif declare -F _completion_loader >/dev/null 2>&1; then _completion_loader \"$prog\" 2>/dev/null; fi; ",
+                "  spec=$(complete -p \"$prog\" 2>/dev/null); ",
+                "  fn=$(printf '%s' \"$spec\" | sed -n 's/.* -F \\([^ ]*\\).*/\\1/p'); ",
+                "  if [ -n \"$fn\" ] && declare -F \"$fn\" >/dev/null 2>&1; then ",
+                "    \"$fn\" \"$prog\" \"$cur\" \"$prev\" 2>/dev/null; ",
+                "  fi; ",
+                "  if [ \"${#COMPREPLY[@]}\" -gt 0 ]; then ",
+                "    printf '%s\\n' \"${COMPREPLY[@]}\" | sed 's/[[:space:]]*$//' | LC_ALL=C sort -u | head -n \"$limit\"; ",
+                "  else ",
+                "    n=0; while IFS= read -r f; do ",
+                "      [ -d \"$f\" ] && printf '%s/\\n' \"$f\" || printf '%s\\n' \"$f\"; ",
+                "      n=$((n+1)); [ \"$n\" -ge \"$limit\" ] && break; ",
+                "    done < <(compgen -f -- \"$cur\" 2>/dev/null); ",
+                "  fi; ",
+                "elif [[ \"$p\" == */* || \"$p\" == .* || \"$p\" == ~* ]]; then ",
                 "  n=0; while IFS= read -r f; do ",
                 "    [ -d \"$f\" ] && printf '%s/\\n' \"$f\" || printf '%s\\n' \"$f\"; ",
                 "    n=$((n+1)); [ \"$n\" -ge \"$limit\" ] && break; ",
@@ -379,7 +416,12 @@ pub fn build_trusted_completion_command(
             const SCRIPT: &str = concat!(
                 "if [ -n \"$3\" ]; then builtin cd -- \"$3\" 2>/dev/null || exit 0; fi; ",
                 "p=\"$1\"; limit=\"$2\"; ",
-                "if [[ \"$p\" == */* || \"$p\" == .* || \"$p\" == ~* ]]; then ",
+                "if [[ \"$p\" == *' '* ]]; then ",
+                "  cur=\"${p##* }\"; ",
+                "  for f in ${~cur}*(N[1,$limit]); do ",
+                "    [ -d \"$f\" ] && print -r -- \"${f}/\" || print -r -- \"$f\"; ",
+                "  done; ",
+                "elif [[ \"$p\" == */* || \"$p\" == .* || \"$p\" == ~* ]]; then ",
                 "  for f in ${~p}*(N[1,$limit]); do ",
                 "    [ -d \"$f\" ] && print -r -- \"${f}/\" || print -r -- \"$f\"; ",
                 "  done; ",
@@ -402,6 +444,16 @@ pub fn build_trusted_completion_command(
         }
         ShellKind::Unknown => unreachable!(),
     }
+}
+
+/// Build a server-side command inventory command (`compgen -c` / Zsh `commands`+`builtins`)
+/// after strictly verifying `binary_path` with [`verify_trusted_shell_binary`].
+pub fn build_trusted_command_inventory_command(
+    shell: ShellKind,
+    binary_path: &Path,
+    max_results: usize,
+) -> Result<TrustedShellCommand> {
+    build_trusted_completion_command(shell, binary_path, None, "", max_results.clamp(1, 4000))
 }
 
 /// Build a server-side history reader command after strictly verifying
@@ -644,6 +696,37 @@ mod tests {
         // ShellKind mismatch (claiming Zsh with bash binary) must be rejected.
         assert!(
             build_trusted_completion_command(ShellKind::Zsh, bash, None, "git", 10).is_err()
+        );
+
+        // Execute real trusted command inventory (`compgen -c`) and multi-word completion!
+        let inv = build_trusted_command_inventory_command(ShellKind::Bash, bash, 500)
+            .expect("verified inventory command");
+        let inv_out = std::process::Command::new(&inv.program)
+            .args(&inv.args)
+            .output()
+            .expect("spawn verified bash inventory");
+        assert!(inv_out.status.success());
+        let inv_cands =
+            parse_hook_completion_output(&String::from_utf8_lossy(&inv_out.stdout), 500);
+        assert!(
+            inv_cands.len() >= 10,
+            "expected >= 10 commands in inventory, got {}",
+            inv_cands.len()
+        );
+
+        // Multi-word completion fallback (`ls `) returns directory/file entries in `/`.
+        let ls_cmd =
+            build_trusted_completion_command(ShellKind::Bash, bash, Some(Path::new("/")), "ls ", 50)
+                .expect("verified multi-word command");
+        let ls_out = std::process::Command::new(&ls_cmd.program)
+            .args(&ls_cmd.args)
+            .output()
+            .expect("spawn verified bash ls completion");
+        assert!(ls_out.status.success());
+        let ls_cands = parse_hook_completion_output(&String::from_utf8_lossy(&ls_out.stdout), 50);
+        assert!(
+            !ls_cands.is_empty(),
+            "expected non-empty completion entries for `ls ` in /"
         );
     }
 

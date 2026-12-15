@@ -291,6 +291,72 @@ impl Default for CursorState {
     }
 }
 
+/// Interactive terminal input, mouse tracking, scroll, and keyboard protocol modes
+/// preserved end-to-end across double-sided [`ScreenDiffEngine`] frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalModes {
+    /// DECCKM (`?1h/l`): application cursor keys (`\x1bOA`..`\x1bOD`).
+    #[serde(default)]
+    pub app_cursor: bool,
+    /// DECNKM (`ESC =` / `ESC >`): application keypad mode.
+    #[serde(default)]
+    pub app_keypad: bool,
+    /// X10/VT200 mouse click & wheel reporting (`?1000h/l`).
+    #[serde(default)]
+    pub mouse_click: bool,
+    /// Button-event mouse drag & wheel reporting (`?1002h/l`).
+    #[serde(default)]
+    pub mouse_drag: bool,
+    /// Any-event mouse motion/hover reporting (`?1003h/l`).
+    #[serde(default)]
+    pub mouse_motion: bool,
+    /// Focus in/out reporting (`?1004h/l`).
+    #[serde(default)]
+    pub focus_in_out: bool,
+    /// UTF-8 extended mouse coordinates (`?1005h/l`).
+    #[serde(default)]
+    pub utf8_mouse: bool,
+    /// SGR extended mouse coordinates (`?1006h/l`).
+    #[serde(default)]
+    pub sgr_mouse: bool,
+    /// Alternate-screen scroll wheel -> Up/Down arrow translation (`?1007h/l`).
+    #[serde(default = "default_true")]
+    pub alternate_scroll: bool,
+    /// Kitty keyboard protocol flags (`CSI = flags ; 1 u`), 5-bit mask.
+    #[serde(default)]
+    pub kitty_keyboard_flags: u8,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for TerminalModes {
+    fn default() -> Self {
+        Self {
+            app_cursor: false,
+            app_keypad: false,
+            mouse_click: false,
+            mouse_drag: false,
+            mouse_motion: false,
+            focus_in_out: false,
+            utf8_mouse: false,
+            sgr_mouse: false,
+            alternate_scroll: true,
+            kitty_keyboard_flags: 0,
+        }
+    }
+}
+
+impl TerminalModes {
+    /// Returns `true` when any mouse tracking mode (`?1000`, `?1002`, `?1003`) is active.
+    #[inline]
+    #[must_use]
+    pub const fn any_mouse(&self) -> bool {
+        self.mouse_click || self.mouse_drag || self.mouse_motion
+    }
+}
+
 /// Complete immutable snapshot of a virtual terminal's visible viewport and key modes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenSnapshot {
@@ -301,6 +367,8 @@ pub struct ScreenSnapshot {
     pub cursor: CursorState,
     pub bracketed_paste: bool,
     pub title: Option<String>,
+    #[serde(default)]
+    pub modes: TerminalModes,
 }
 
 impl ScreenSnapshot {
@@ -316,6 +384,7 @@ impl ScreenSnapshot {
             cursor: CursorState::default(),
             bracketed_paste: false,
             title: None,
+            modes: TerminalModes::default(),
         }
     }
 
@@ -598,6 +667,40 @@ impl TerminalMirror {
         self.title.as_deref()
     }
 
+    /// Current interactive terminal input, mouse, scroll, and keyboard modes.
+    #[must_use]
+    pub fn terminal_modes(&self) -> TerminalModes {
+        let m = *self.term.mode();
+        let mut kitty_keyboard_flags = 0u8;
+        if m.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+            kitty_keyboard_flags |= 1;
+        }
+        if m.contains(TermMode::REPORT_EVENT_TYPES) {
+            kitty_keyboard_flags |= 2;
+        }
+        if m.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+            kitty_keyboard_flags |= 4;
+        }
+        if m.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+            kitty_keyboard_flags |= 8;
+        }
+        if m.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+            kitty_keyboard_flags |= 16;
+        }
+        TerminalModes {
+            app_cursor: m.contains(TermMode::APP_CURSOR),
+            app_keypad: m.contains(TermMode::APP_KEYPAD),
+            mouse_click: m.contains(TermMode::MOUSE_REPORT_CLICK),
+            mouse_drag: m.contains(TermMode::MOUSE_DRAG),
+            mouse_motion: m.contains(TermMode::MOUSE_MOTION),
+            focus_in_out: m.contains(TermMode::FOCUS_IN_OUT),
+            utf8_mouse: m.contains(TermMode::UTF8_MOUSE),
+            sgr_mouse: m.contains(TermMode::SGR_MOUSE),
+            alternate_scroll: m.contains(TermMode::ALTERNATE_SCROLL),
+            kitty_keyboard_flags,
+        }
+    }
+
     /// Current active SGR template style that subsequent printed characters inherit.
     #[must_use]
     pub fn active_style(&self) -> CellStyle {
@@ -647,6 +750,7 @@ impl TerminalMirror {
             cursor: self.cursor(),
             bracketed_paste: self.is_bracketed_paste(),
             title: self.title.clone(),
+            modes: self.terminal_modes(),
         }
     }
 

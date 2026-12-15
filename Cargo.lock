@@ -2187,6 +2187,7 @@ dependencies = [
  "oxssh-core",
  "portable-pty",
  "rand 0.9.5",
+ "serde",
  "tokio",
  "tracing",
  "tun-rs",

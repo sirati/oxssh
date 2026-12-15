@@ -2420,8 +2420,14 @@ async fn dispatch_shell_assist_outputs(
     settle_armed: &mut bool,
     mut settle_sleep: Pin<&mut tokio::time::Sleep>,
 ) -> bool {
+    if out.set_probe_suppression == Some(true) {
+        let _ = att.set_probe_suppression(true).await;
+    }
     for raw in out.pty_writes {
         let _ = att.send_raw_pty_input(raw).await;
+    }
+    if out.set_probe_suppression == Some(false) {
+        let _ = att.set_probe_suppression(false).await;
     }
     for msg in out.upstream_messages {
         match encode_shell_assist_payload(&msg, enable_zstd) {
@@ -2526,6 +2532,29 @@ async fn bridge_ox_session_attachment_shifted(
                         if write_message(&mut send, &msg).await.is_err() {
                             break;
                         }
+                        if assist.should_schedule_idle_probe() && !idle_probe_armed {
+                            idle_probe_armed = true;
+                            idle_probe_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + DEFAULT_IDLE_PROBE_DELAY);
+                        }
+                    }
+                    Some(SessionEvent::ProbePtyBytes(raw)) => {
+                        if assist.is_shell_assist_enabled() {
+                            let out = assist.handle_probe_pty_bytes(&raw);
+                            if !dispatch_shell_assist_outputs(
+                                out,
+                                &att,
+                                &mut send,
+                                enable_zstd,
+                                &mut settle_armed,
+                                settle_sleep.as_mut(),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
                     }
                     Some(SessionEvent::ExitStatus(code)) => {
                         let _ = write_message(&mut send, &OxMessage::ExitStatus { code }).await;
@@ -2556,6 +2585,7 @@ async fn bridge_ox_session_attachment_shifted(
             }
             maybe_async = assist.recv_async_message(), if assist.is_active() => {
                 if let Some(msg) = maybe_async {
+                    assist.observe_async_message(&msg);
                     match encode_shell_assist_payload(&msg, enable_zstd) {
                         Ok(wire) => {
                             if write_message(&mut send, &wire).await.is_err() {

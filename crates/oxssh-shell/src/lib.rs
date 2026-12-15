@@ -38,9 +38,9 @@ pub use readline::{
     ReadlineSuspendReason, SearchDirection, SearchState,
 };
 pub use shell_init::{
-    MAX_TRUSTED_PREFIX_LEN, TrustedShellCommand, build_trusted_completion_command,
-    build_trusted_history_command, generate_bash_init, generate_zsh_init,
-    parse_hook_completion_output, parse_hook_history_output,
+    MAX_TRUSTED_PREFIX_LEN, TrustedShellCommand, build_trusted_command_inventory_command,
+    build_trusted_completion_command, build_trusted_history_command, generate_bash_init,
+    generate_zsh_init, parse_hook_completion_output, parse_hook_history_output,
 };
 pub use trust::{
     TRUSTED_BINARY_ALLOWLIST, is_allowlisted_basename, verify_trusted_shell_binary,

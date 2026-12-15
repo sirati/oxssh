@@ -11,9 +11,24 @@ use std::time::Duration;
 
 use oxssh_core::{OxError, Result, WindowSize, actor};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::privsep::UserIdentity;
+
+/// Live metadata about the PTY's current foreground process group leader.
+///
+/// Used by opt-in server-side `ShellAssist` to verify whether the foreground
+/// process is a trusted, root-owned host shell (`bash` / `zsh`) in the same
+/// mount/PID namespace (allowing zero-PTY-mutation history & completion lookups),
+/// or an interactive subprogram / container / nested SSH session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundProcessInfo {
+    pub pid: u32,
+    pub exe: PathBuf,
+    pub cwd: Option<PathBuf>,
+    pub same_namespace: bool,
+}
 
 /// Command specification executed inside a newly spawned PTY.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +80,9 @@ enum PtyControlCmd {
     Signal {
         signal: String,
         reply: oneshot::Sender<Result<()>>,
+    },
+    ForegroundProcessInfo {
+        reply: oneshot::Sender<Option<ForegroundProcessInfo>>,
     },
     Shutdown {
         reply: oneshot::Sender<Result<()>>,
@@ -124,6 +142,17 @@ impl PtyControl {
             let _ = tx.send(-1);
         });
         rx
+    }
+
+    /// Inspect the PTY's current foreground process group leader (executable path,
+    /// current working directory, and namespace equality with this daemon).
+    pub async fn foreground_process_info(&self) -> Option<ForegroundProcessInfo> {
+        actor::ask(&self.ctrl_tx, |reply| PtyControlCmd::ForegroundProcessInfo {
+            reply,
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Gracefully shut down the PTY child process (`SIGHUP` -> grace period ->
@@ -435,6 +464,10 @@ async fn run_pty_control_actor(
                 let res = send_signal_to_pty(&*master, &mut *killer, pid, &signal);
                 let _ = reply.send(res);
             }
+            PtyControlCmd::ForegroundProcessInfo { reply } => {
+                let info = inspect_pty_foreground_process(&*master, pid);
+                let _ = reply.send(info);
+            }
             PtyControlCmd::Shutdown { reply } => {
                 let res =
                     shutdown_pty_child(&mut *master, &mut *killer, pid, &mut exit_watch_rx).await;
@@ -449,6 +482,81 @@ async fn run_pty_control_actor(
     // child process group if it has not already exited.
     if !shut_down && exit_watch_rx.borrow().is_none() {
         let _ = shutdown_pty_child(&mut *master, &mut *killer, pid, &mut exit_watch_rx).await;
+    }
+}
+
+fn inspect_pty_foreground_process(
+    master: &dyn MasterPty,
+    fallback_pid: Option<u32>,
+) -> Option<ForegroundProcessInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        let fg_pid = master
+            .process_group_leader()
+            .filter(|&p| p > 0)
+            .map(|p| p as u32)
+            .or(fallback_pid)?;
+        let proc_dir = PathBuf::from(format!("/proc/{fg_pid}"));
+        let exe = std::fs::read_link(proc_dir.join("exe")).ok()?;
+        let cwd = std::fs::read_link(proc_dir.join("cwd")).ok();
+        let same_mnt = match (
+            std::fs::read_link("/proc/self/ns/mnt"),
+            std::fs::read_link(proc_dir.join("ns/mnt")),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        let same_pid = match (
+            std::fs::read_link("/proc/self/ns/pid"),
+            std::fs::read_link(proc_dir.join("ns/pid")),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        Some(ForegroundProcessInfo {
+            pid: fg_pid,
+            exe,
+            cwd,
+            same_namespace: same_mnt && same_pid,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let fg_pid = master
+            .process_group_leader()
+            .filter(|&p| p > 0)
+            .map(|p| p as u32)
+            .or(fallback_pid)?;
+        // SAFETY: `proc_pidpath` writes a NUL-terminated path into `buf` up to `buf.len()`.
+        #[allow(unsafe_code)]
+        let exe = {
+            let mut buf = [0u8; 4096];
+            let len = unsafe {
+                libc::proc_pidpath(
+                    fg_pid as libc::c_int,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len() as u32,
+                )
+            };
+            if len <= 0 {
+                return None;
+            }
+            let s = std::str::from_utf8(&buf[..len as usize]).ok()?;
+            PathBuf::from(s)
+        };
+        Some(ForegroundProcessInfo {
+            pid: fg_pid,
+            exe,
+            cwd: None,
+            same_namespace: true,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (master, fallback_pid);
+        None
     }
 }
 

@@ -11,7 +11,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use oxssh_term::{SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END, ScreenSnapshot};
+use oxssh_term::{
+    SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END, ScreenSnapshot, render_snapshot_row_range_ansi,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ansi_proto::AnsiExtMessage;
@@ -178,10 +180,14 @@ impl CompletionCache {
         }
 
         // Exact token lookup (e.g. filepath prefix `./src/` cached directly).
+        // Never match the empty first-word command inventory `""` against non-first-word tokens.
         let token = current_token(line_before_cursor);
         if !token.is_empty() {
             let mut best_tok: Option<&str> = None;
             for key in self.entries.keys() {
+                if key.is_empty() {
+                    continue;
+                }
                 if token.starts_with(key.as_str())
                     && best_tok.is_none_or(|prev| key.len() > prev.len())
                 {
@@ -332,7 +338,24 @@ pub struct LocalReadline {
     alt_screen: bool,
     password_mode: bool,
     non_shell_mode: bool,
+    mouse_mode: bool,
     prompt_display: String,
+    /// Full SGR-styled ANSI reconstruction of cells `[0..prompt_col)` on the prompt row.
+    prompt_ansi: Option<Vec<u8>>,
+    /// Exact visual terminal column where the prompt ends (`None` if set via plain text).
+    prompt_col: Option<u16>,
+    /// Visual display width of the prompt in columns.
+    prompt_display_width: usize,
+    /// `true` when columns `0..prompt_col` on the current terminal row still hold the
+    /// original styled prompt so normal redraws only erase from `prompt_col` onward.
+    prompt_preserved_on_screen: bool,
+    /// Number of wrapped rows below `prompt_row` where the last render left the cursor.
+    last_cursor_row_offset: u16,
+    /// Whether the last rendered edit line wrapped past `term_cols`.
+    last_line_wrapped: bool,
+    /// Deferred Tab completion waiting for an in-flight server prefetch response:
+    /// `(line, cursor, double_tab)`.
+    pending_tab: Option<(String, usize, bool)>,
     history: Vec<String>,
     history_index: Option<usize>,
     saved_draft: String,
@@ -364,7 +387,15 @@ impl LocalReadline {
             alt_screen: false,
             password_mode: false,
             non_shell_mode: false,
+            mouse_mode: false,
             prompt_display: "$ ".to_owned(),
+            prompt_ansi: None,
+            prompt_col: None,
+            prompt_display_width: 2,
+            prompt_preserved_on_screen: false,
+            last_cursor_row_offset: 0,
+            last_line_wrapped: false,
+            pending_tab: None,
             history: Vec::new(),
             history_index: None,
             saved_draft: String::new(),
@@ -394,7 +425,7 @@ impl LocalReadline {
         if self.password_mode {
             return Some(ReadlineSuspendReason::PasswordOrNoEcho);
         }
-        if self.non_shell_mode {
+        if self.non_shell_mode || self.mouse_mode {
             return Some(ReadlineSuspendReason::NonShellProgram);
         }
         None
@@ -430,6 +461,10 @@ impl LocalReadline {
     /// Set the local prompt string rendered before the edit line.
     pub fn set_prompt_display(&mut self, prompt: impl Into<String>) {
         self.prompt_display = prompt.into();
+        self.prompt_ansi = None;
+        self.prompt_col = None;
+        self.prompt_display_width = str_display_width(&self.prompt_display);
+        self.prompt_preserved_on_screen = false;
     }
 
     /// Explicitly toggle alt-screen suspension.
@@ -456,24 +491,51 @@ impl LocalReadline {
         }
     }
 
-    /// Automatically update suspension flags and prompt text from the latest
-    /// confirmed remote [`ScreenSnapshot`].
+    /// Automatically update suspension flags and styled prompt geometry from the
+    /// latest confirmed remote [`ScreenSnapshot`].
     pub fn sync_from_snapshot(&mut self, snap: &ScreenSnapshot) {
         let info = inspect_prompt(snap);
         self.alt_screen = info.is_alt_screen;
         self.password_mode = info.is_password_like;
         self.non_shell_mode = info.is_non_shell_repl;
-        if info.safe_to_probe && !info.prompt_prefix.is_empty() {
-            self.prompt_display = info.prompt_prefix;
-        }
+        self.mouse_mode = snap.modes.any_mouse();
         if !self.is_active() {
             self.reset_edit_buffer();
+            return;
+        }
+        // Only capture/refresh the saved colored prompt when not mid-edit so typing
+        // never corrupts the captured prompt styles or column geometry.
+        if info.safe_to_probe
+            && !info.prompt_prefix.is_empty()
+            && self.line.is_empty()
+            && self.search.is_none()
+        {
+            self.prompt_display = info.prompt_prefix;
+            let styled = render_snapshot_row_range_ansi(
+                snap,
+                info.prompt_row,
+                0,
+                info.prompt_end_col,
+            );
+            self.prompt_ansi = if styled.is_empty() { None } else { Some(styled) };
+            self.prompt_col = Some(info.prompt_end_col);
+            self.prompt_display_width = usize::from(info.prompt_end_col);
+            self.prompt_preserved_on_screen = true;
+            self.last_cursor_row_offset = 0;
+            self.last_line_wrapped = false;
         }
     }
 
     /// Apply a server-sent [`AnsiExtMessage`] (`HistorySync`, `CompletionCacheUpdate`,
     /// or `ShellHookHello`) to update local history and completion caches.
     pub fn apply_server_message(&mut self, msg: &AnsiExtMessage) {
+        let _ = self.apply_server_message_with_render(msg);
+    }
+
+    /// Apply a server-sent [`AnsiExtMessage`] and, if a deferred `Tab` completion was
+    /// waiting on a cache fill for the current edit line, immediately complete and
+    /// return the local ANSI render bytes.
+    pub fn apply_server_message_with_render(&mut self, msg: &AnsiExtMessage) -> Vec<u8> {
         match msg {
             AnsiExtMessage::HistorySync {
                 entries,
@@ -481,16 +543,41 @@ impl LocalReadline {
                 ..
             } => {
                 self.sync_history(entries.clone(), *incremental);
+                Vec::new()
             }
             AnsiExtMessage::ShellHookHello {
                 recent_history, ..
             } => {
                 self.sync_history(recent_history.clone(), true);
+                Vec::new()
             }
             AnsiExtMessage::CompletionCacheUpdate { .. } => {
-                let _ = self.cache.apply_message(msg);
+                let updated = self.cache.apply_message(msg);
+                if updated
+                    && self.is_active()
+                    && self.search.is_none()
+                    && let Some((ref p_line, p_cursor, p_double)) = self.pending_tab
+                    && p_line == &self.line
+                    && p_cursor == self.cursor
+                {
+                    let prev_double = self.last_was_tab;
+                    self.last_was_tab = p_double;
+                    let mut action = ReadlineAction::default();
+                    let mut needs_redraw = false;
+                    if self.try_apply_cached_tab(&mut action, &mut needs_redraw) {
+                        self.pending_tab = None;
+                        if needs_redraw {
+                            let rendered = self.render_line();
+                            action.local_render.extend_from_slice(&rendered);
+                            self.record_after_render();
+                        }
+                        return action.local_render;
+                    }
+                    self.last_was_tab = prev_double;
+                }
+                Vec::new()
             }
-            _ => {}
+            _ => Vec::new(),
         }
     }
 
@@ -588,9 +675,11 @@ impl LocalReadline {
         };
 
         let mut needs_redraw = false;
+        let mut any_handled = false;
 
         for key in keys {
             if self.search.is_some() {
+                any_handled = true;
                 self.handle_search_key(key, &mut action, &mut needs_redraw);
                 continue;
             }
@@ -601,10 +690,12 @@ impl LocalReadline {
             }
             if !matches!(key, DecodedKey::Tab) {
                 self.last_was_tab = false;
+                self.pending_tab = None;
             }
 
             match key {
                 DecodedKey::Char(ch) => {
+                    any_handled = true;
                     self.push_undo();
                     self.insert_char_at_cursor(ch);
                     self.history_index = None;
@@ -612,6 +703,7 @@ impl LocalReadline {
                     action.prefetch_hint = self.compute_prefetch_hint();
                 }
                 DecodedKey::Enter => {
+                    any_handled = true;
                     let committed = self.line.clone();
                     if !committed.trim().is_empty() {
                         self.sync_history(vec![committed.clone()], true);
@@ -629,6 +721,7 @@ impl LocalReadline {
                 }
                 DecodedKey::Ctrl(0x03) => {
                     // Ctrl-C: cancel current line locally and forward SIGINT byte to remote.
+                    any_handled = true;
                     action.wire_bytes.push(0x03);
                     action.local_render.extend_from_slice(b"^C\r\n");
                     self.reset_edit_buffer();
@@ -636,6 +729,7 @@ impl LocalReadline {
                 }
                 DecodedKey::Ctrl(0x04) => {
                     // Ctrl-D: delete char forward if non-empty; forward EOF on empty line.
+                    any_handled = true;
                     if self.line.is_empty() {
                         action.wire_bytes.push(0x04);
                         needs_redraw = false;
@@ -645,50 +739,80 @@ impl LocalReadline {
                     }
                 }
                 DecodedKey::Delete => {
+                    any_handled = true;
                     self.delete_char_forward();
                     needs_redraw = true;
                 }
                 DecodedKey::Backspace | DecodedKey::Ctrl(0x08) => {
+                    any_handled = true;
                     self.backspace_char();
                     needs_redraw = true;
                     action.prefetch_hint = self.compute_prefetch_hint();
                 }
                 DecodedKey::Up | DecodedKey::Ctrl(0x10) => {
-                    self.history_prev();
-                    needs_redraw = true;
+                    if self.history.is_empty() && self.line.is_empty() {
+                        // History has not synced yet (or shell history is empty): forward
+                        // Up-arrow / Ctrl-P to the remote shell so history still works!
+                        if matches!(key, DecodedKey::Up) {
+                            action.wire_bytes.extend_from_slice(b"\x1b[A");
+                        } else {
+                            action.wire_bytes.push(0x10);
+                        }
+                    } else {
+                        any_handled = true;
+                        self.history_prev();
+                        needs_redraw = true;
+                    }
                 }
                 DecodedKey::Down | DecodedKey::Ctrl(0x0E) => {
-                    self.history_next();
-                    needs_redraw = true;
+                    if self.history.is_empty() && self.line.is_empty() {
+                        if matches!(key, DecodedKey::Down) {
+                            action.wire_bytes.extend_from_slice(b"\x1b[B");
+                        } else {
+                            action.wire_bytes.push(0x0E);
+                        }
+                    } else {
+                        any_handled = true;
+                        self.history_next();
+                        needs_redraw = true;
+                    }
                 }
                 DecodedKey::Ctrl(0x12) => {
+                    any_handled = true;
                     self.enter_search(SearchDirection::Reverse);
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x13) => {
+                    any_handled = true;
                     self.enter_search(SearchDirection::Forward);
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x07) => {
                     // Ctrl-G outside search: clear bell/noop.
+                    any_handled = true;
                     needs_redraw = true;
                 }
                 DecodedKey::Tab => {
+                    any_handled = true;
                     self.handle_tab(&mut action, &mut needs_redraw);
                 }
                 DecodedKey::Ctrl(0x01) | DecodedKey::Home => {
+                    any_handled = true;
                     self.cursor = 0;
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x05) | DecodedKey::End => {
+                    any_handled = true;
                     self.cursor = self.char_len();
                     needs_redraw = true;
                 }
                 DecodedKey::Left | DecodedKey::Ctrl(0x02) => {
+                    any_handled = true;
                     self.cursor = self.cursor.saturating_sub(1);
                     needs_redraw = true;
                 }
                 DecodedKey::Right | DecodedKey::Ctrl(0x06) => {
+                    any_handled = true;
                     let len = self.char_len();
                     if self.cursor < len {
                         self.cursor += 1;
@@ -696,69 +820,84 @@ impl LocalReadline {
                     needs_redraw = true;
                 }
                 DecodedKey::Alt('b') | DecodedKey::Alt('B') | DecodedKey::CtrlLeft => {
+                    any_handled = true;
                     self.cursor = backward_word_pos(&self.line, self.cursor);
                     needs_redraw = true;
                 }
                 DecodedKey::Alt('f') | DecodedKey::Alt('F') | DecodedKey::CtrlRight => {
+                    any_handled = true;
                     self.cursor = forward_word_pos(&self.line, self.cursor);
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x17) => {
                     // Ctrl-W: kill backward whitespace-delimited word.
+                    any_handled = true;
                     self.kill_backward_word();
                     needs_redraw = true;
                 }
                 DecodedKey::Alt('d') | DecodedKey::Alt('D') => {
                     // Alt-D: kill forward alphanumeric word.
+                    any_handled = true;
                     self.kill_forward_word();
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x15) => {
                     // Ctrl-U: kill from cursor to BOL.
+                    any_handled = true;
                     self.kill_to_bol();
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x0B) => {
                     // Ctrl-K: kill from cursor to EOL.
+                    any_handled = true;
                     self.kill_to_eol();
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x19) => {
                     // Ctrl-Y: yank from top of kill ring.
+                    any_handled = true;
                     self.yank();
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x14) => {
                     // Ctrl-T: transpose characters.
+                    any_handled = true;
                     self.transpose_chars();
                     needs_redraw = true;
                 }
                 DecodedKey::Alt('t') | DecodedKey::Alt('T') => {
                     // Alt-T: transpose words.
+                    any_handled = true;
                     self.transpose_words();
                     needs_redraw = true;
                 }
                 DecodedKey::Alt('.') | DecodedKey::Alt('_') => {
                     // Alt-. / Alt-_: insert last arg of previous history command.
+                    any_handled = true;
                     self.insert_last_history_arg();
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x1F) => {
                     // Ctrl-_: undo.
+                    any_handled = true;
                     self.undo();
                     needs_redraw = true;
                 }
                 DecodedKey::Ctrl(0x0C) => {
-                    // Ctrl-L: clear screen & redraw locally.
+                    // Ctrl-L: clear screen & redraw locally with full colored prompt.
+                    any_handled = true;
+                    self.prompt_preserved_on_screen = false;
+                    self.last_cursor_row_offset = 0;
+                    self.last_line_wrapped = false;
                     action.local_render.extend_from_slice(b"\x1b[2J\x1b[H");
                     needs_redraw = true;
                 }
                 DecodedKey::Escape => {
                     // Standalone Escape in normal Emacs mode: no-op.
+                    any_handled = true;
                 }
                 DecodedKey::Ctrl(other) => {
                     action.wire_bytes.push(other);
-                    action.handled = false;
                 }
                 DecodedKey::Alt(ch) => {
                     action.wire_bytes.push(0x1b);
@@ -766,31 +905,48 @@ impl LocalReadline {
                     action
                         .wire_bytes
                         .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    action.handled = false;
                 }
                 DecodedKey::Unknown(bytes) => {
                     action.wire_bytes.extend_from_slice(&bytes);
-                    action.handled = false;
                 }
             }
         }
 
+        action.handled = any_handled;
+
         if needs_redraw {
-            action.local_render.extend_from_slice(&self.render_line());
+            let rendered = self.render_line();
+            action.local_render.extend_from_slice(&rendered);
+            self.record_after_render();
         }
 
         action
     }
 
     /// Render the current prompt + edit buffer (or incremental search banner)
-    /// wrapped in Synchronized Output (`?2026h` / `?2026l`).
+    /// wrapped in Synchronized Output (`?2026h` / `?2026l`), preserving all
+    /// shell prompt ANSI colors and styling.
     #[must_use]
     pub fn render_line(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.prompt_display.len() + self.line.len() + 48);
+        let prompt_len = self
+            .prompt_ansi
+            .as_ref()
+            .map_or(self.prompt_display.len(), Vec::len);
+        let mut out = Vec::with_capacity(prompt_len + self.line.len() + 64);
         out.extend_from_slice(SYNC_OUTPUT_BEGIN);
-        out.extend_from_slice(b"\r\x1b[2K");
+
+        // If the previous edit wrapped across multiple lines, move back up to the prompt row first.
+        if self.last_cursor_row_offset > 0 {
+            let mut up = String::with_capacity(8);
+            let _ = write!(up, "\x1b[{}A", self.last_cursor_row_offset);
+            out.extend_from_slice(up.as_bytes());
+        }
 
         if let Some(ref search) = self.search {
+            out.extend_from_slice(b"\r\x1b[m\x1b[2K");
+            if self.last_line_wrapped {
+                out.extend_from_slice(b"\x1b[J");
+            }
             let matched = search
                 .current_history_index()
                 .and_then(|idx| self.history.get(idx))
@@ -805,10 +961,53 @@ impl LocalReadline {
             let banner = format!("{label}'{}': {shown}", search.query);
             out.extend_from_slice(banner.as_bytes());
         } else {
-            out.extend_from_slice(self.prompt_display.as_bytes());
+            if self.prompt_preserved_on_screen
+                && let Some(pcol) = self.prompt_col
+            {
+                // Preserve columns `0..pcol` untouched on screen so all shell prompt
+                // colors/bold/RGB formatting stay 100% intact with zero flicker!
+                let mut goto = String::with_capacity(12);
+                let _ = write!(goto, "\x1b[{}G", usize::from(pcol) + 1);
+                out.extend_from_slice(goto.as_bytes());
+                out.extend_from_slice(b"\x1b[m");
+                if self.last_line_wrapped {
+                    out.extend_from_slice(b"\x1b[J");
+                } else {
+                    out.extend_from_slice(b"\x1b[K");
+                }
+            } else if let Some(ref styled_prompt) = self.prompt_ansi {
+                // Prompt row was overwritten (e.g. by Ctrl-R, Ctrl-L, or double-Tab menu):
+                // repaint the exact original styled prompt with all ANSI SGR colors intact!
+                out.extend_from_slice(b"\r\x1b[m\x1b[2K");
+                if self.last_line_wrapped {
+                    out.extend_from_slice(b"\x1b[J");
+                }
+                out.extend_from_slice(styled_prompt);
+                out.extend_from_slice(b"\x1b[m");
+            } else {
+                out.extend_from_slice(b"\r\x1b[m\x1b[2K");
+                if self.last_line_wrapped {
+                    out.extend_from_slice(b"\x1b[J");
+                }
+                out.extend_from_slice(self.prompt_display.as_bytes());
+            }
+
             out.extend_from_slice(self.line.as_bytes());
-            let target_col = self.prompt_display.chars().count() + self.cursor;
-            let mut pos = String::with_capacity(12);
+
+            let term_cols = usize::from(self.config.term_cols.max(1));
+            let prompt_w = self.prompt_display_width;
+            let cursor_byte = char_to_byte_idx(&self.line, self.cursor);
+            let total_abs = prompt_w + str_display_width(&self.line);
+            let target_abs = prompt_w + str_display_width(&self.line[..cursor_byte]);
+
+            let end_row = total_abs / term_cols;
+            let target_row = target_abs / term_cols;
+            let target_col = target_abs % term_cols;
+
+            let mut pos = String::with_capacity(20);
+            if end_row > target_row {
+                let _ = write!(pos, "\x1b[{}A", end_row - target_row);
+            }
             pos.push('\r');
             if target_col > 0 {
                 let _ = write!(pos, "\x1b[{target_col}C");
@@ -820,6 +1019,23 @@ impl LocalReadline {
         out
     }
 
+    fn record_after_render(&mut self) {
+        if self.search.is_some() {
+            self.prompt_preserved_on_screen = false;
+            self.last_cursor_row_offset = 0;
+            self.last_line_wrapped = false;
+        } else {
+            let term_cols = usize::from(self.config.term_cols.max(1));
+            let prompt_w = self.prompt_display_width;
+            let cursor_byte = char_to_byte_idx(&self.line, self.cursor);
+            let total_abs = prompt_w + str_display_width(&self.line);
+            let target_abs = prompt_w + str_display_width(&self.line[..cursor_byte]);
+            self.last_line_wrapped = total_abs >= term_cols;
+            self.last_cursor_row_offset = (target_abs / term_cols).min(usize::from(u16::MAX)) as u16;
+            self.prompt_preserved_on_screen = self.prompt_col.is_some();
+        }
+    }
+
     fn reset_edit_buffer(&mut self) {
         self.line.clear();
         self.cursor = 0;
@@ -828,7 +1044,11 @@ impl LocalReadline {
         self.undo_stack.clear();
         self.search = None;
         self.last_was_tab = false;
+        self.pending_tab = None;
         self.last_arg_cycle = None;
+        self.prompt_preserved_on_screen = false;
+        self.last_cursor_row_offset = 0;
+        self.last_line_wrapped = false;
     }
 
     fn char_len(&self) -> usize {
@@ -1264,6 +1484,21 @@ impl LocalReadline {
     }
 
     fn handle_tab(&mut self, action: &mut ReadlineAction, needs_redraw: &mut bool) {
+        action.prefetch_hint = self.compute_prefetch_hint();
+        if self.try_apply_cached_tab(action, needs_redraw) {
+            self.pending_tab = None;
+            return;
+        }
+        // Cache miss: record deferred Tab so the moment the server's prefetch reply
+        // arrives it auto-completes (or renders double-Tab columns) with zero PTY desync.
+        self.pending_tab = Some((self.line.clone(), self.cursor, self.last_was_tab));
+        self.last_was_tab = true;
+        *needs_redraw = true;
+    }
+
+    /// Try to satisfy Tab completion strictly from the local cache + synced history.
+    /// Returns `true` if at least one matching candidate was found.
+    fn try_apply_cached_tab(&mut self, action: &mut ReadlineAction, needs_redraw: &mut bool) -> bool {
         let before_byte = char_to_byte_idx(&self.line, self.cursor);
         let before_cursor = self.line[..before_byte].to_owned();
         let token = current_token(&before_cursor).to_owned();
@@ -1283,12 +1518,8 @@ impl LocalReadline {
             }
         }
 
-        action.prefetch_hint = self.compute_prefetch_hint();
-
         if candidates.is_empty() {
-            self.last_was_tab = true;
-            *needs_redraw = true;
-            return;
+            return false;
         }
 
         if candidates.len() == 1 {
@@ -1307,7 +1538,7 @@ impl LocalReadline {
             self.last_was_tab = false;
             action.prefetch_hint = self.compute_prefetch_hint();
             *needs_redraw = true;
-            return;
+            return true;
         }
 
         let lcp = CompletionCache::longest_common_prefix(&candidates);
@@ -1318,23 +1549,28 @@ impl LocalReadline {
                 self.line[..token_start_byte].chars().count() + lcp.chars().count();
             self.last_was_tab = true;
             *needs_redraw = true;
-            return;
+            return true;
         }
 
         if self.last_was_tab {
-            // Double-Tab: render formatted candidate columns locally!
+            // Double-Tab: render formatted candidate columns locally, then repaint
+            // the full colored prompt on the fresh line below!
             let cols = CompletionCache::format_candidate_columns(
                 &candidates,
                 self.config.term_cols,
             );
             action.local_render.extend_from_slice(b"\r\n");
             action.local_render.extend_from_slice(cols.as_bytes());
+            self.prompt_preserved_on_screen = false;
+            self.last_cursor_row_offset = 0;
+            self.last_line_wrapped = false;
             self.last_was_tab = false;
             *needs_redraw = true;
         } else {
             self.last_was_tab = true;
             *needs_redraw = true;
         }
+        true
     }
 
     fn compute_prefetch_hint(&self) -> Option<PrefetchHint> {
@@ -1401,6 +1637,52 @@ impl LocalReadline {
             _ => None,
         }
     }
+}
+
+/// Compute terminal display column width of a UTF-8 string.
+fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if cp < 0x20 || (0x7F..0xA0).contains(&cp) {
+        return 0;
+    }
+    if cp < 0x0300 {
+        return 1;
+    }
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
 }
 
 /// Convert a UTF-8 char index (`0..=s.chars().count()`) to a byte offset in `s`.
@@ -1480,6 +1762,12 @@ fn decode_keys(bytes: &[u8]) -> Vec<DecodedKey> {
                     out.push(DecodedKey::Escape);
                     i += 1;
                 } else if bytes[i + 1] == b'[' {
+                    // X10/normal mouse event (`ESC [ M <cb> <cx> <cy>`, 6 raw bytes).
+                    if bytes[i..].starts_with(b"\x1b[M") && i + 6 <= bytes.len() {
+                        out.push(DecodedKey::Unknown(bytes[i..i + 6].to_vec()));
+                        i += 6;
+                        continue;
+                    }
                     // CSI sequence.
                     let start = i;
                     i += 2;
@@ -1753,5 +2041,145 @@ mod tests {
         // Alt-T on plain whitespace-separated words ("foo" <-> "bar").
         rl.handle_input(b"\x05\x15foo bar\x1bt");
         assert_eq!(rl.line(), "bar foo");
+    }
+
+    #[test]
+    fn colored_prompt_preserved_across_typing_search_clear_and_double_tab() {
+        use oxssh_term::{TermColor, TerminalMirror};
+        use oxssh_core::WindowSize;
+
+        let dims = WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut tty = TerminalMirror::new(dims);
+        // Exact style of user's NixOS prompt.sh: green bold host + blue bold path + `$ `
+        tty.feed(b"@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~/devel\x1b[0m$ ");
+
+        let mut rl = active_readline();
+        rl.set_term_cols(80);
+        rl.sync_from_snapshot(&tty.snapshot());
+        rl.sync_history(vec!["systemctl status".into(), "git status".into()], false);
+        rl.completion_cache_mut().insert(
+            "git ".into(),
+            1,
+            false,
+            vec![
+                CompletionCandidate::new("checkout"),
+                CompletionCandidate::new("cherry-pick"),
+            ],
+            false,
+        );
+
+        // 1. Type characters -> colored prompt cells MUST remain intact (green+bold & blue+bold)!
+        let a1 = rl.handle_input(b"git ch");
+        tty.feed(&a1.local_render);
+        let s1 = tty.snapshot();
+        assert_eq!(s1.cell(1, 0).unwrap().ch, 'p');
+        assert_eq!(s1.cell(1, 0).unwrap().style.fg, TermColor::Named(2));
+        assert!(s1.cell(1, 0).unwrap().style.bold);
+        assert_eq!(s1.cell(6, 0).unwrap().ch, '~');
+        assert_eq!(s1.cell(6, 0).unwrap().style.fg, TermColor::Named(4));
+        assert!(s1.cell(6, 0).unwrap().style.bold);
+        assert!(s1.row_text(0).contains("@papa:~/devel$ git ch"));
+
+        // 2. Ctrl-R search then Ctrl-G cancel -> prompt MUST be repainted WITH ALL COLORS!
+        let a2 = rl.handle_input(b"\x12sys");
+        tty.feed(&a2.local_render);
+        let a3 = rl.handle_input(b"\x07");
+        tty.feed(&a3.local_render);
+        let s3 = tty.snapshot();
+        assert_eq!(s3.cell(1, 0).unwrap().style.fg, TermColor::Named(2));
+        assert!(s3.cell(1, 0).unwrap().style.bold);
+        assert_eq!(s3.cell(6, 0).unwrap().style.fg, TermColor::Named(4));
+        assert!(s3.cell(6, 0).unwrap().style.bold);
+        assert!(s3.row_text(0).contains("@papa:~/devel$ git ch"));
+
+        // 3. Double-Tab menu prints candidates and repaints full colored prompt below!
+        let a4 = rl.handle_input(b"\t\t");
+        tty.feed(&a4.local_render);
+        let s4 = tty.snapshot();
+        let prompt_row = s4.cursor.row;
+        assert!(prompt_row >= 2);
+        assert_eq!(s4.cell(1, prompt_row).unwrap().ch, 'p');
+        assert_eq!(s4.cell(1, prompt_row).unwrap().style.fg, TermColor::Named(2));
+        assert!(s4.cell(1, prompt_row).unwrap().style.bold);
+        assert_eq!(s4.cell(6, prompt_row).unwrap().style.fg, TermColor::Named(4));
+        assert!(s4.cell(6, prompt_row).unwrap().style.bold);
+
+        // 4. Ctrl-L clear screen repaints colored prompt at row 0!
+        let a5 = rl.handle_input(b"\x0C");
+        tty.feed(&a5.local_render);
+        let s5 = tty.snapshot();
+        assert_eq!(s5.cell(1, 0).unwrap().style.fg, TermColor::Named(2));
+        assert!(s5.cell(1, 0).unwrap().style.bold);
+        assert_eq!(s5.cell(6, 0).unwrap().style.fg, TermColor::Named(4));
+        assert!(s5.cell(6, 0).unwrap().style.bold);
+    }
+
+    #[test]
+    fn empty_history_forwards_up_down_and_deferred_tab_auto_completes() {
+        let mut rl = active_readline();
+        // No history synced yet -> Up/Down MUST pass through to remote shell!
+        let up = rl.handle_input(b"\x1b[A");
+        assert!(!up.handled);
+        assert_eq!(up.wire_bytes, b"\x1b[A");
+
+        // Command inventory `""` completes first word, never leaks into 2nd word.
+        rl.completion_cache_mut().insert(
+            String::new(),
+            1,
+            false,
+            vec![
+                CompletionCandidate::new("systemctl"),
+                CompletionCandidate::new("systemd-analyze"),
+            ],
+            false,
+        );
+        assert_eq!(rl.completion_cache().lookup("systemc").len(), 1);
+        assert!(rl.completion_cache().lookup("ls systemc").is_empty());
+
+        // Type `systemctl st` and press Tab before server prefetch returns -> deferred Tab!
+        rl.handle_input(b"systemctl st");
+        let tab = rl.handle_input(b"\t");
+        assert!(tab.prefetch_hint.is_some());
+        assert_eq!(rl.line(), "systemctl st");
+
+        // Server reply arrives -> deferred Tab auto-completes immediately!
+        let render = rl.apply_server_message_with_render(&AnsiExtMessage::CompletionCacheUpdate {
+            prefix: "systemctl ".into(),
+            level: 1,
+            is_filepath: false,
+            candidates: vec![CompletionCandidate::new("status")],
+            exhausted: false,
+        });
+        assert!(!render.is_empty());
+        assert_eq!(rl.line(), "systemctl status ");
+    }
+
+    #[test]
+    fn mouse_mode_suspends_readline_and_x10_mouse_passes_through_intact() {
+        use oxssh_core::WindowSize;
+        use oxssh_term::TerminalMirror;
+
+        let mut rl = active_readline();
+        // Even on primary screen, X10 mouse bytes (`\x1b[M` + 3 raw bytes) pass through intact!
+        let x10 = b"\x1b[M !#";
+        let res = rl.handle_input(x10);
+        assert!(!res.handled);
+        assert_eq!(res.wire_bytes, x10);
+
+        // Enabling `?1003h` mouse tracking auto-suspends local readline cleanly.
+        let mut m = TerminalMirror::new(WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        m.feed(b"user@host:~$ \x1b[?1003h\x1b[?1006h");
+        rl.sync_from_snapshot(&m.snapshot());
+        assert!(!rl.is_active());
     }
 }

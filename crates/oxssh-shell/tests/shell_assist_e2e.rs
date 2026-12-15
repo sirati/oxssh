@@ -482,7 +482,7 @@ impl SimulatedBashPty {
             }
             return;
         }
-        if bytes == b"\x15" {
+        if bytes == b"\x15" || bytes == b"\x1b>\x15" || bytes == b"\x07\x15" || bytes == b"n\x07\x15" {
             self.hist_cursor = None;
             self.mirror
                 .feed(format!("\r\x1b[2K{}", self.prompt).as_bytes());
@@ -742,7 +742,7 @@ async fn e2e_pty_prober_history_slow_abort_2level_git_and_filepath_stop() {
         .unwrap();
 
     let clear = pty_rx.recv().await.expect("prompt restore write");
-    assert_eq!(clear, b"\x15");
+    assert_eq!(clear, b"\x1b>\x15");
     let synced = msg_rx.recv().await.expect("HistorySync message");
     assert!(matches!(
         synced,

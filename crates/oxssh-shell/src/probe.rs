@@ -38,15 +38,19 @@ pub enum ShellKind {
     Zsh,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Single completion candidate returned by probing or shell-hook completion.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CompletionCandidate {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_dir: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_filepath: bool,
 }
 
@@ -91,13 +95,13 @@ impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
             max_history: 1000,
-            max_step_latency_ms: 20,
+            max_step_latency_ms: 40,
             max_history_budget_ms: 1500,
             max_top_candidates: 10,
             max_subcommand_depth: 2,
             allow_history_command_fallback: false,
             probe_command_inventory: true,
-            settle_timeout_ms: 35,
+            settle_timeout_ms: 25,
         }
     }
 }
@@ -546,6 +550,7 @@ pub struct PtyShellProber {
     prompt_prefix: String,
     prompt_row: u16,
     phase: ProbePhase,
+    first_output_ms: Option<u64>,
     first_probe_rtt_ms: Option<u64>,
     latency_ok: bool,
     collected_up_history: Vec<String>,
@@ -572,6 +577,7 @@ impl PtyShellProber {
             prompt_prefix: String::new(),
             prompt_row: 0,
             phase: ProbePhase::Idle,
+            first_output_ms: None,
             first_probe_rtt_ms: None,
             latency_ok: true,
             collected_up_history: Vec::new(),
@@ -657,20 +663,38 @@ impl PtyShellProber {
         }
     }
 
+    /// Record the timestamp of the first PTY output byte arriving after an injected
+    /// probe write so RTT measures actual shell response latency rather than including
+    /// the quiet settle window (`settle_timeout_ms`).
+    pub fn note_pty_output(&mut self, now_ms: u64) {
+        if self.is_probing() && self.first_output_ms.is_none() {
+            self.first_output_ms = Some(now_ms);
+        }
+    }
+
     /// Immediately abort any in-flight PTY probe and yield to real user input.
     ///
-    /// Emits cleanup bytes (`\x15`) if a probe had written temporary characters
-    /// to the shell prompt line.
+    /// Emits cleanup bytes (`\x07\x15` for completion probes to dismiss any
+    /// `Display all N possibilities? (y or n)` pager, or `\x1b>\x15` for history
+    /// walks to return Bash/Zsh to the end of history without mutating entries).
     pub fn on_user_input(&mut self) -> Vec<ProbeAction> {
-        if matches!(self.phase, ProbePhase::Idle) {
+        let prev_phase = std::mem::replace(&mut self.phase, ProbePhase::Idle);
+        self.first_output_ms = None;
+        if matches!(prev_phase, ProbePhase::Idle) {
             return Vec::new();
         }
-        self.phase = ProbePhase::Idle;
         self.collected_up_history.clear();
-        vec![
-            ProbeAction::WritePty(b"\x15".to_vec()),
-            ProbeAction::YieldedToUser,
-        ]
+        let cleanup = match prev_phase {
+            ProbePhase::AwaitingFirstUp { .. } | ProbePhase::WalkingHistory { .. } => {
+                b"\x1b>\x15".to_vec()
+            }
+            ProbePhase::ProbingInventory { .. } | ProbePhase::ProbingCompletion { .. } => {
+                b"\x07\x15".to_vec()
+            }
+            ProbePhase::HistoryFallbackRunning { .. } => b"\x03".to_vec(),
+            ProbePhase::Idle => Vec::new(),
+        };
+        vec![ProbeAction::WritePty(cleanup), ProbeAction::YieldedToUser]
     }
 
     /// Start the initial idle prompt check and Up-arrow latency + history probe.
@@ -689,6 +713,7 @@ impl PtyShellProber {
         self.prompt_prefix = info.prompt_prefix;
         self.prompt_row = info.prompt_row;
         self.collected_up_history.clear();
+        self.first_output_ms = None;
         self.phase = ProbePhase::AwaitingFirstUp { sent_ms: now_ms };
 
         vec![ProbeAction::WritePty(b"\x1b[A".to_vec())]
@@ -851,16 +876,17 @@ impl PtyShellProber {
         }
 
         let phase = std::mem::replace(&mut self.phase, ProbePhase::Idle);
+        let observed_first_ms = self.first_output_ms.take();
         match phase {
             ProbePhase::Idle => self.pump_next_probe_from_snap(&snap),
             ProbePhase::AwaitingFirstUp { sent_ms } => {
-                let rtt_ms = now_ms.saturating_sub(sent_ms);
+                let rtt_ms = observed_first_ms.unwrap_or(now_ms).saturating_sub(sent_ms);
                 self.first_probe_rtt_ms = Some(rtt_ms);
 
                 if rtt_ms > self.config.max_step_latency_ms {
                     self.latency_ok = false;
                     let mut actions = vec![
-                        ProbeAction::WritePty(b"\x15".to_vec()),
+                        ProbeAction::WritePty(b"\x1b>\x15".to_vec()),
                         ProbeAction::ProbeAbortedSlow { rtt_ms },
                     ];
                     if self.config.allow_history_command_fallback {
@@ -881,6 +907,7 @@ impl PtyShellProber {
                     return self.finish_up_history_walk(&snap);
                 }
 
+                self.first_output_ms = None;
                 self.phase = ProbePhase::WalkingHistory {
                     sent_ms: now_ms,
                     started_ms: sent_ms,
@@ -893,7 +920,7 @@ impl PtyShellProber {
                 started_ms,
                 last_line,
             } => {
-                let step_rtt = now_ms.saturating_sub(sent_ms);
+                let step_rtt = observed_first_ms.unwrap_or(now_ms).saturating_sub(sent_ms);
                 let elapsed = now_ms.saturating_sub(started_ms);
                 let recalled = self.extract_current_command_line(&snap);
 
@@ -912,6 +939,7 @@ impl PtyShellProber {
                     return self.finish_up_history_walk(&snap);
                 }
 
+                self.first_output_ms = None;
                 self.phase = ProbePhase::WalkingHistory {
                     sent_ms: now_ms,
                     started_ms,
@@ -965,7 +993,7 @@ impl PtyShellProber {
                     }
                 }
                 let clear_bytes = if pager {
-                    b"n\x15".to_vec()
+                    b"n\x07\x15".to_vec()
                 } else {
                     b"\x15".to_vec()
                 };
@@ -980,7 +1008,7 @@ impl PtyShellProber {
                     &task.prefix,
                 );
                 let clear_bytes = if pager {
-                    b"n\x15".to_vec()
+                    b"n\x07\x15".to_vec()
                 } else {
                     b"\x15".to_vec()
                 };
@@ -1145,7 +1173,7 @@ impl PtyShellProber {
         self.phase = ProbePhase::Idle;
 
         vec![
-            ProbeAction::WritePty(b"\x15".to_vec()),
+            ProbeAction::WritePty(b"\x1b>\x15".to_vec()),
             ProbeAction::EmitMessage(AnsiExtMessage::HistorySync {
                 epoch: self.prompt_epoch,
                 total_available: self.history.len(),
@@ -1270,6 +1298,7 @@ pub async fn drive_pty_probe(
                     ProberDriverCommand::PtyOutput(bytes) => {
                         mirror.feed(&bytes);
                         if prober.is_probing() {
+                            prober.note_pty_output(now_ms);
                             settle_pending = true;
                             settle_sleep.as_mut().reset(tokio::time::Instant::now() + settle_delay);
                         }
@@ -1453,16 +1482,31 @@ mod tests {
             ])
         );
 
-        // Slow PTY (> 20ms) aborts immediately and clears line.
+        // Slow PTY (> 40ms) aborts immediately and restores history pointer + clears line.
         let mut slow_mirror = TerminalMirror::new(win_size(80, 24));
         slow_mirror.feed(b"user@host:~$ ");
         let mut slow_prober = PtyShellProber::new(ProbeConfig::default(), true);
         assert!(!slow_prober.begin_initial_probe(&slow_mirror, 1000).is_empty());
         slow_mirror.feed(b"\r\x1b[2Kuser@host:~$ cargo test");
         let acts = slow_prober.on_pty_settled(&slow_mirror, 1060);
-        assert!(acts.contains(&ProbeAction::WritePty(b"\x15".to_vec())));
+        assert!(acts.contains(&ProbeAction::WritePty(b"\x1b>\x15".to_vec())));
         assert!(acts.contains(&ProbeAction::ProbeAbortedSlow { rtt_ms: 60 }));
         assert!(!slow_prober.is_probing());
+
+        // Fast PTY reply (2ms) followed by 35ms settle window must measure 2ms RTT, NOT 37ms!
+        let mut rtt_mirror = TerminalMirror::new(win_size(80, 24));
+        rtt_mirror.feed(b"user@host:~$ ");
+        let mut rtt_prober = PtyShellProber::new(ProbeConfig::default(), true);
+        assert!(!rtt_prober.begin_initial_probe(&rtt_mirror, 500).is_empty());
+        rtt_prober.note_pty_output(502);
+        rtt_mirror.feed(b"\r\x1b[2Kuser@host:~$ ls");
+        let rtt_acts = rtt_prober.on_pty_settled(&rtt_mirror, 550);
+        assert_eq!(rtt_prober.first_probe_rtt_ms(), Some(2));
+        assert!(
+            !rtt_acts
+                .iter()
+                .any(|a| matches!(a, ProbeAction::ProbeAbortedSlow { .. }))
+        );
     }
 
     #[test]
@@ -1476,6 +1520,6 @@ mod tests {
         let yield_acts = prober.on_user_input();
         assert!(!prober.is_probing());
         assert!(yield_acts.contains(&ProbeAction::YieldedToUser));
-        assert!(yield_acts.contains(&ProbeAction::WritePty(b"\x15".to_vec())));
+        assert!(yield_acts.contains(&ProbeAction::WritePty(b"\x1b>\x15".to_vec())));
     }
 }

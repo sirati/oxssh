@@ -25,8 +25,8 @@ use oxssh_core::{
     ResumeSecret, SessionId, WindowSize, actor, paths,
 };
 use oxssh_platform::{
-    AsyncPty, LocalIpcListener, LocalIpcStream, PtyCommand, PtyControl, UserIdentity,
-    create_private_dir, spawn_pty,
+    AsyncPty, ForegroundProcessInfo, LocalIpcListener, LocalIpcStream, PtyCommand, PtyControl,
+    UserIdentity, create_private_dir, spawn_pty,
 };
 use oxssh_proto::wire::{decode_payload, encode_payload};
 use oxssh_proto::{OxMessage, SessionSummary};
@@ -381,6 +381,9 @@ pub enum SessionEvent {
     Data(SessionDataChunk),
     /// Double-sided 2D motion-compensated screen diff frame (opt-in `screen_diff` mode only).
     ScreenDiff(ScreenDiffChunk),
+    /// Raw PTY bytes tapped for server-side `ShellAssist` while probe output suppression is active.
+    /// Never forwarded directly to the remote user's terminal.
+    ProbePtyBytes(Vec<u8>),
     /// Child process exited cleanly with `code` (delivered strictly after output drains).
     ExitStatus(i32),
     /// Another client took over this session (e.g. `--attach NAME` from another machine).
@@ -439,6 +442,13 @@ impl ProcessControl {
                 let signal = signal.to_owned();
                 actor::ask(tx, |reply| PipedCtrlCmd::Signal { signal, reply }).await?
             }
+        }
+    }
+
+    async fn foreground_process_info(&self) -> Option<ForegroundProcessInfo> {
+        match self {
+            Self::Pty(ctrl) => ctrl.foreground_process_info().await,
+            Self::Piped(_) => None,
         }
     }
 
@@ -694,6 +704,14 @@ enum HolderCmd {
         request_full_resync: bool,
         reply: oneshot::Sender<Result<()>>,
     },
+    SetProbeSuppression {
+        client_id: u64,
+        active: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ForegroundProcessInfo {
+        reply: oneshot::Sender<Option<ForegroundProcessInfo>>,
+    },
     SnapshotTerminal {
         reply: oneshot::Sender<Option<ScreenSnapshot>>,
     },
@@ -735,6 +753,9 @@ struct AttachedClient {
     exit_delivered: bool,
     /// Strictly `false` by default — client must opt in via `set_screen_diff(true, ..)`.
     screen_diff: bool,
+    /// When `true`, suppress forwarding `Data`/`ScreenDiff` while an opt-in server-side
+    /// `PtyShellProber` step is in flight, delivering raw PTY bytes via `ProbePtyBytes`.
+    probe_suppressed: bool,
 }
 
 /// Single-owner persistent detached session actor.
@@ -1114,8 +1135,21 @@ impl SessionHolder {
 
         let screen_diff_active =
             !is_stderr && self.attached.as_ref().is_some_and(|c| c.screen_diff);
+        let probe_suppressed =
+            !is_stderr && self.attached.as_ref().is_some_and(|c| c.probe_suppressed);
         let auto_reply_decrqm =
             !is_stderr && self.attached.as_ref().is_none_or(|c| c.screen_diff);
+
+        if probe_suppressed {
+            // Keep server terminal mirror up-to-date while hiding transient probe bytes
+            // from the user's terminal and delivering raw bytes to ShellAssistController.
+            if let Some(ref mut engine) = self.screen_engine {
+                engine.feed_pty_output(&data);
+            }
+            self.pending_frame_deadline = None;
+            self.push_event_to_attached(SessionEvent::ProbePtyBytes(data));
+            return;
+        }
 
         if !is_stderr && self.screen_engine.is_some() {
             let now = Instant::now();
@@ -1337,6 +1371,7 @@ impl SessionHolder {
                     acked_offset: last_acked_offset,
                     exit_delivered: already_exited.is_some(),
                     screen_diff: false,
+                    probe_suppressed: false,
                 });
                 self.pending_frame_deadline = None;
                 self.detached_since = None;
@@ -1468,6 +1503,39 @@ impl SessionHolder {
                     }
                 }
                 let _ = reply.send(Ok(()));
+                true
+            }
+            HolderCmd::SetProbeSuppression {
+                client_id,
+                active,
+                reply,
+            } => {
+                if self.attached.as_ref().is_none_or(|c| c.client_id != client_id) {
+                    let _ = reply.send(Err(OxError::SessionNotFound(
+                        "client is no longer attached to session".to_owned(),
+                    )));
+                    return true;
+                }
+                let was_suppressed = self
+                    .attached
+                    .as_ref()
+                    .is_some_and(|c| c.probe_suppressed);
+                if let Some(ref mut client) = self.attached {
+                    client.probe_suppressed = active;
+                }
+                if was_suppressed
+                    && !active
+                    && self.attached.as_ref().is_some_and(|c| c.screen_diff)
+                {
+                    self.pending_frame_deadline = None;
+                    self.flush_pending_screen_diff(Instant::now());
+                }
+                let _ = reply.send(Ok(()));
+                true
+            }
+            HolderCmd::ForegroundProcessInfo { reply } => {
+                let info = control.foreground_process_info().await;
+                let _ = reply.send(info);
                 true
             }
             HolderCmd::SnapshotTerminal { reply } => {
@@ -1780,6 +1848,43 @@ impl SessionAttachment {
         }
     }
 
+    /// Enable or disable transient PTY output suppression while an opt-in server-side
+    /// `PtyShellProber` step is executing.
+    pub async fn set_probe_suppression(&self, active: bool) -> Result<()> {
+        match &self.backend {
+            AttachmentBackend::Local { client_id, tx } => {
+                actor::ask(tx, |reply| HolderCmd::SetProbeSuppression {
+                    client_id: *client_id,
+                    active,
+                    reply,
+                })
+                .await?
+            }
+            AttachmentBackend::Ipc { cmd_tx } => {
+                actor::ask(cmd_tx, |reply| IpcAttachmentCmd::SetProbeSuppression {
+                    active,
+                    reply,
+                })
+                .await?
+            }
+        }
+    }
+
+    /// Inspect live metadata about the PTY's foreground process group leader.
+    pub async fn foreground_process_info(&self) -> Result<Option<ForegroundProcessInfo>> {
+        match &self.backend {
+            AttachmentBackend::Local { tx, .. } => {
+                actor::ask(tx, |reply| HolderCmd::ForegroundProcessInfo { reply }).await
+            }
+            AttachmentBackend::Ipc { cmd_tx } => {
+                actor::ask(cmd_tx, |reply| IpcAttachmentCmd::ForegroundProcessInfo {
+                    reply,
+                })
+                .await?
+            }
+        }
+    }
+
     /// Inspect a live immutable [`ScreenSnapshot`] of the session's server-side
     /// terminal mirror (`None` for non-PTY piped sessions).
     pub async fn snapshot_terminal(&self) -> Result<Option<ScreenSnapshot>> {
@@ -1930,6 +2035,13 @@ enum IpcClientMsg {
         enabled: bool,
         request_full_resync: bool,
     },
+    SetProbeSuppression {
+        request_id: u64,
+        active: bool,
+    },
+    ForegroundProcessInfo {
+        request_id: u64,
+    },
     SnapshotTerminal {
         request_id: u64,
     },
@@ -1968,6 +2080,7 @@ enum IpcReplyPayload {
     Ok,
     InputAccepted(bool),
     Snapshot(Option<ScreenSnapshot>),
+    ForegroundProcess(Option<ForegroundProcessInfo>),
     Err { kind: IpcErrorKind, message: String },
 }
 
@@ -2257,6 +2370,26 @@ async fn handle_ipc_connection(
                     };
                     write_ipc_msg(&mut stream, &IpcServerMsg::Reply { request_id, result }).await?;
                 }
+                IpcClientMsg::SetProbeSuppression { request_id, active } => {
+                    let result = match attachment.set_probe_suppression(active).await {
+                        Ok(()) => IpcReplyPayload::Ok,
+                        Err(err) => {
+                            let (kind, message) = ox_error_to_ipc(err);
+                            IpcReplyPayload::Err { kind, message }
+                        }
+                    };
+                    write_ipc_msg(&mut stream, &IpcServerMsg::Reply { request_id, result }).await?;
+                }
+                IpcClientMsg::ForegroundProcessInfo { request_id } => {
+                    let result = match attachment.foreground_process_info().await {
+                        Ok(info) => IpcReplyPayload::ForegroundProcess(info),
+                        Err(err) => {
+                            let (kind, message) = ox_error_to_ipc(err);
+                            IpcReplyPayload::Err { kind, message }
+                        }
+                    };
+                    write_ipc_msg(&mut stream, &IpcServerMsg::Reply { request_id, result }).await?;
+                }
                 IpcClientMsg::SnapshotTerminal { request_id } => {
                     let result = match attachment.snapshot_terminal().await {
                         Ok(snap) => IpcReplyPayload::Snapshot(snap),
@@ -2398,6 +2531,13 @@ enum IpcAttachmentCmd {
         request_full_resync: bool,
         reply: oneshot::Sender<Result<()>>,
     },
+    SetProbeSuppression {
+        active: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ForegroundProcessInfo {
+        reply: oneshot::Sender<Result<Option<ForegroundProcessInfo>>>,
+    },
     SnapshotTerminal {
         reply: oneshot::Sender<Result<Option<ScreenSnapshot>>>,
     },
@@ -2426,6 +2566,7 @@ enum PendingIpcReply {
     Unit(oneshot::Sender<Result<()>>),
     Bool(oneshot::Sender<Result<bool>>),
     Snapshot(oneshot::Sender<Result<Option<ScreenSnapshot>>>),
+    ForegroundProcess(oneshot::Sender<Result<Option<ForegroundProcessInfo>>>),
 }
 
 async fn query_ipc_summary(sock_path: &Path) -> Result<SessionInfo> {
@@ -2583,6 +2724,12 @@ async fn run_ipc_client_bridge(
                                 let _ = tx.send(Ok(snap));
                             }
                             (
+                                PendingIpcReply::ForegroundProcess(tx),
+                                IpcReplyPayload::ForegroundProcess(info),
+                            ) => {
+                                let _ = tx.send(Ok(info));
+                            }
+                            (
                                 PendingIpcReply::Unit(tx),
                                 IpcReplyPayload::Err { kind, message },
                             ) => {
@@ -2600,6 +2747,12 @@ async fn run_ipc_client_bridge(
                             ) => {
                                 let _ = tx.send(Err(ipc_to_ox_error(kind, message)));
                             }
+                            (
+                                PendingIpcReply::ForegroundProcess(tx),
+                                IpcReplyPayload::Err { kind, message },
+                            ) => {
+                                let _ = tx.send(Err(ipc_to_ox_error(kind, message)));
+                            }
                             (PendingIpcReply::Unit(tx), _) => {
                                 let _ = tx.send(Err(OxError::Protocol(
                                     "mismatched IPC reply type".to_owned(),
@@ -2611,6 +2764,11 @@ async fn run_ipc_client_bridge(
                                 )));
                             }
                             (PendingIpcReply::Snapshot(tx), _) => {
+                                let _ = tx.send(Err(OxError::Protocol(
+                                    "mismatched IPC reply type".to_owned(),
+                                )));
+                            }
+                            (PendingIpcReply::ForegroundProcess(tx), _) => {
                                 let _ = tx.send(Err(OxError::Protocol(
                                     "mismatched IPC reply type".to_owned(),
                                 )));
@@ -2686,6 +2844,37 @@ async fn run_ipc_client_bridge(
                             break;
                         }
                     }
+                    IpcAttachmentCmd::SetProbeSuppression { active, reply } => {
+                        let id = next_req_id;
+                        next_req_id = next_req_id.wrapping_add(1);
+                        pending.insert(id, PendingIpcReply::Unit(reply));
+                        if write_ipc_msg(
+                            &mut stream,
+                            &IpcClientMsg::SetProbeSuppression {
+                                request_id: id,
+                                active,
+                            },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    IpcAttachmentCmd::ForegroundProcessInfo { reply } => {
+                        let id = next_req_id;
+                        next_req_id = next_req_id.wrapping_add(1);
+                        pending.insert(id, PendingIpcReply::ForegroundProcess(reply));
+                        if write_ipc_msg(
+                            &mut stream,
+                            &IpcClientMsg::ForegroundProcessInfo { request_id: id },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
                     IpcAttachmentCmd::SnapshotTerminal { reply } => {
                         let id = next_req_id;
                         next_req_id = next_req_id.wrapping_add(1);
@@ -2746,6 +2935,9 @@ async fn run_ipc_client_bridge(
                 let _ = tx.send(Err(err));
             }
             PendingIpcReply::Snapshot(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            PendingIpcReply::ForegroundProcess(tx) => {
                 let _ = tx.send(Err(err));
             }
         }

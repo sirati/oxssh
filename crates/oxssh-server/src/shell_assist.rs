@@ -19,6 +19,7 @@
 //! - **Instant yield on user input**: any inbound `SessionInput` immediately aborts any
 //!   in-flight `PtyShellProber` step and emits cleanup bytes before forwarding the keystroke.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,10 +32,10 @@ use oxssh_shell::{
     AnsiExtMessage, AnsiExtStreamParser, BandwidthTier, CompletionCandidate,
     DEFAULT_HOOK_RECENT_HISTORY, MAX_ANSI_FRAME_BYTES, NestedRelayAction, NestedRelayState,
     PrefetchHint, ProbeAction, ProbeConfig, PtyShellProber, ShellKind, TrustedShellCommand,
-    build_trusted_completion_command, build_trusted_history_command, detect_viewport_in_snapshot,
-    effective_history_limit, encode_apc_frame, inspect_prompt, looks_like_filepath_list,
-    looks_like_filepath_token, parse_hook_completion_output, parse_hook_history_output,
-    verify_trusted_shell_binary,
+    build_trusted_command_inventory_command, build_trusted_completion_command,
+    build_trusted_history_command, detect_viewport_in_snapshot, effective_history_limit,
+    encode_apc_frame, inspect_prompt, looks_like_filepath_list, looks_like_filepath_token,
+    parse_hook_completion_output, parse_hook_history_output, verify_trusted_shell_binary,
 };
 use oxssh_term::{ScreenSnapshot, TerminalMirror};
 use tokio::io::AsyncReadExt;
@@ -51,8 +52,17 @@ const TRUSTED_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum stdout bytes read from a root-verified shell helper subprocess.
 const TRUSTED_HELPER_MAX_STDOUT: usize = 256 * 1024;
 
-/// Maximum top completion candidates returned per prefetch request (spec hard cap).
-const MAX_PREFETCH_CANDIDATES: usize = 10;
+/// Maximum top completion candidates returned per prefetch request.
+const MAX_PREFETCH_CANDIDATES: usize = 200;
+
+/// Maximum top likely commands proactively prefetched while typing the first word.
+const MAX_PROACTIVE_PREFIX_COMMANDS: usize = 10;
+
+/// Maximum trusted command inventory size synced once on session start.
+const MAX_COMMAND_INVENTORY: usize = 4000;
+
+/// Maximum cached `(cwd, prefix)` prefetch dedup keys retained per session.
+const MAX_PREFETCH_DEDUP_KEYS: usize = 512;
 
 /// Maximum subcommand completion recursion depth (spec hard cap).
 const MAX_SUBCOMMAND_DEPTH: u8 = 2;
@@ -158,6 +168,8 @@ pub struct ShellAssistOutputs {
     pub arm_settle_timer: Option<Duration>,
     /// If `true`, cancel any armed probe settle timer.
     pub cancel_settle_timer: bool,
+    /// If `Some(active)`, toggle `SessionAttachment::set_probe_suppression(active)`.
+    pub set_probe_suppression: Option<bool>,
 }
 
 /// Single-owner, zero-lock controller orchestrating opt-in Bash/Zsh `ShellAssist`
@@ -186,6 +198,9 @@ pub struct ShellAssistController {
     verified_hook_binary: Option<(ShellKind, PathBuf)>,
     hook_cwd: Option<PathBuf>,
     full_hook_history_fetched: bool,
+    prefetched_keys: HashSet<(Option<PathBuf>, String)>,
+    history_commands: Vec<String>,
+    known_commands: Vec<String>,
     async_msg_tx: mpsc::Sender<AnsiExtMessage>,
     async_msg_rx: mpsc::Receiver<AnsiExtMessage>,
 }
@@ -248,6 +263,9 @@ impl ShellAssistController {
             verified_hook_binary: None,
             hook_cwd: None,
             full_hook_history_fetched: false,
+            prefetched_keys: HashSet::new(),
+            history_commands: Vec::new(),
+            known_commands: Vec::new(),
             async_msg_tx,
             async_msg_rx,
         }
@@ -367,6 +385,115 @@ impl ShellAssistController {
             .update_outer_size(clamp_u16(size.cols), clamp_u16(size.rows));
     }
 
+    /// Observe an asynchronously produced message before sending it to the client so
+    /// the controller can rank likely commands from real synced history and inventory.
+    pub fn observe_async_message(&mut self, msg: &AnsiExtMessage) {
+        match msg {
+            AnsiExtMessage::HistorySync {
+                entries,
+                incremental,
+                ..
+            } => {
+                if !incremental {
+                    self.history_commands.clear();
+                }
+                for entry in entries {
+                    if let Some(cmd) = entry.split_whitespace().next()
+                        && !cmd.is_empty()
+                    {
+                        self.history_commands.push(cmd.to_owned());
+                    }
+                }
+                if self.history_commands.len() > self.max_history {
+                    let excess = self.history_commands.len() - self.max_history;
+                    self.history_commands.drain(0..excess);
+                }
+            }
+            AnsiExtMessage::CompletionCacheUpdate {
+                prefix, candidates, ..
+            } if prefix.is_empty() => {
+                self.known_commands = candidates.iter().map(|c| c.text.clone()).collect();
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolve a root-verified host shell binary (`bash` or `zsh`) and its live working
+    /// directory either from an explicit `.bashrc`/`.zshrc` hook or by inspecting the
+    /// PTY's live foreground process group in the same mount/PID namespace.
+    ///
+    /// Returns `None` whenever the foreground process is NOT a trusted host shell
+    /// (e.g. `vim`, `htop`, `ssh`, `docker`, or a shell inside a container/namespace).
+    async fn resolve_trusted_host_shell(
+        &self,
+        att: &SessionAttachment,
+    ) -> Option<(ShellKind, PathBuf, Option<PathBuf>)> {
+        if let Some((shell, ref bin_path)) = self.verified_hook_binary {
+            let cwd = self.hook_cwd.clone().or_else(|| self.default_cwd.clone());
+            return Some((shell, bin_path.clone(), cwd));
+        }
+
+        let fg = att.foreground_process_info().await.ok().flatten()?;
+        if !fg.same_namespace {
+            return None;
+        }
+        let fname = fg.exe.file_name().and_then(|s| s.to_str())?;
+        let shell = if fname.eq_ignore_ascii_case("bash") {
+            ShellKind::Bash
+        } else if fname.eq_ignore_ascii_case("zsh") {
+            ShellKind::Zsh
+        } else {
+            return None;
+        };
+        let canonical = verify_trusted_shell_binary(&fg.exe).ok()?;
+        let cwd = fg.cwd.or_else(|| self.default_cwd.clone());
+        Some((shell, canonical, cwd))
+    }
+
+    /// Rank up to `limit` most likely commands matching `prefix` using synced host
+    /// history frequency/recency plus the system command inventory.
+    fn rank_host_likely_commands(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let mut scores: BTreeMap<&str, usize> = BTreeMap::new();
+        for (idx, cmd) in self.history_commands.iter().enumerate() {
+            if cmd.starts_with(prefix) {
+                let entry = scores.entry(cmd.as_str()).or_insert(0);
+                *entry = entry.saturating_add(100 + idx);
+            }
+        }
+        for cmd in &self.known_commands {
+            if cmd.starts_with(prefix) {
+                scores.entry(cmd.as_str()).or_insert(1);
+            }
+        }
+        let mut ranked: Vec<(&str, usize)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        ranked.truncate(limit);
+        ranked.into_iter().map(|(c, _)| c.to_owned()).collect()
+    }
+
+    fn record_prefetched_key(&mut self, cwd: Option<PathBuf>, prefix: String) -> bool {
+        if self.prefetched_keys.len() >= MAX_PREFETCH_DEDUP_KEYS {
+            self.prefetched_keys.clear();
+        }
+        self.prefetched_keys.insert((cwd, prefix))
+    }
+
+    /// Handle raw PTY bytes captured while probe suppression is active so `PtyShellProber`
+    /// receives live output even when the session runs in `--screen-diff` mode.
+    pub fn handle_probe_pty_bytes(&mut self, raw_bytes: &[u8]) -> ShellAssistOutputs {
+        let mut out = ShellAssistOutputs::default();
+        if !self.is_shell_assist_enabled() || raw_bytes.is_empty() {
+            return out;
+        }
+        self.mirror.feed(raw_bytes);
+        self.mirror_has_output = true;
+        if self.prober.is_probing() {
+            self.prober.note_pty_output(self.now_ms());
+            out.arm_settle_timer = Some(self.settle_timeout);
+        }
+        out
+    }
+
     /// Handle inbound `OxMessage::SessionInput` from the user: immediately abort any
     /// active PTY probe and emit cleanup bytes before forwarding the real keystroke.
     pub fn handle_user_input(&mut self) -> ShellAssistOutputs {
@@ -377,6 +504,7 @@ impl ShellAssistController {
         let actions = self.prober.on_user_input();
         self.apply_probe_actions(actions, &mut out);
         out.cancel_settle_timer = true;
+        out.set_probe_suppression = Some(false);
         out
     }
 
@@ -413,6 +541,7 @@ impl ShellAssistController {
             self.mirror.feed(&clean);
             self.mirror_has_output = true;
             if self.prober.is_probing() {
+                self.prober.note_pty_output(self.now_ms());
                 out.arm_settle_timer = Some(self.settle_timeout);
             }
         }
@@ -425,8 +554,13 @@ impl ShellAssistController {
         out
     }
 
-    /// Run an idle prompt inspection against `att.snapshot_terminal()` and start initial
-    /// `PtyShellProber` history discovery when safe (non-hook mode only).
+    /// Run an idle prompt inspection against `att.snapshot_terminal()` and initialize
+    /// history + command inventory discovery.
+    ///
+    /// When the PTY's foreground process is a root-verified host `bash` or `zsh` in the
+    /// same namespace, runs out-of-band trusted read-only helpers with ZERO bytes written
+    /// to the live PTY. Falls back to output-suppressed `PtyShellProber` only for shells
+    /// running inside containers, VMs, or nested plain SSH sessions.
     pub async fn handle_idle_probe_tick(&mut self, att: &SessionAttachment) -> ShellAssistOutputs {
         let mut out = ShellAssistOutputs::default();
         if !self.should_schedule_idle_probe() {
@@ -449,13 +583,48 @@ impl ShellAssistController {
         }
 
         self.initial_probe_started = true;
-        if !self.mirror_has_output {
-            seed_mirror_from_snapshot(&mut self.mirror, &snap);
-            self.mirror_has_output = true;
+
+        // Fast zero-PTY-pollution path for trusted host bash/zsh!
+        if let Some((shell, canonical, _cwd)) = self.resolve_trusted_host_shell(att).await {
+            let limit = effective_history_limit(self.bandwidth_tier, self.max_history);
+            if let Ok(hist_cmd) = build_trusted_history_command(shell, &canonical, None, limit) {
+                spawn_trusted_history_task(
+                    hist_cmd,
+                    self.user_home_dir.clone(),
+                    self.user_uid,
+                    self.user_gid,
+                    1,
+                    limit,
+                    self.async_msg_tx.clone(),
+                );
+            }
+            if let Ok(inv_cmd) =
+                build_trusted_command_inventory_command(shell, &canonical, MAX_COMMAND_INVENTORY)
+            {
+                spawn_trusted_completion_task(
+                    inv_cmd,
+                    self.user_home_dir.clone(),
+                    self.user_uid,
+                    self.user_gid,
+                    String::new(),
+                    1,
+                    false,
+                    MAX_COMMAND_INVENTORY,
+                    self.async_msg_tx.clone(),
+                );
+            }
+            return out;
         }
+
+        // Fallback for containers / VMs / nested SSH: output-suppressed PTY prober.
+        seed_mirror_from_snapshot(&mut self.mirror, &snap);
+        self.mirror_has_output = true;
 
         let actions = self.prober.begin_initial_probe(&self.mirror, self.now_ms());
         self.apply_probe_actions(actions, &mut out);
+        if self.prober.is_probing() {
+            out.set_probe_suppression = Some(true);
+        }
         out
     }
 
@@ -479,14 +648,18 @@ impl ShellAssistController {
             let next_actions = self.prober.pump_next_probe(&self.mirror);
             self.apply_probe_actions(next_actions, &mut out);
         }
+        if !self.prober.is_probing() {
+            out.set_probe_suppression = Some(false);
+        }
         out
     }
 
     /// Handle `OxMessage::ShellAssistPrefetch` from the client.
     ///
-    /// Enforces hard caps: top-10 candidates, max depth 2 for subcommands, strict level-1
-    /// stop rule for file paths. Uses the root-verified shell helper when available,
-    /// falling back to `PtyShellProber`.
+    /// Enforces hard caps: top-10 likely commands for prefix prefetch, max depth 2 for
+    /// subcommands, strict level-1 stop rule for file paths. Uses root-verified out-of-band
+    /// host shell helpers whenever available (zero PTY writes!), falling back to
+    /// output-suppressed `PtyShellProber` only inside containers/nested SSH.
     pub async fn handle_prefetch(
         &mut self,
         prefix: String,
@@ -508,13 +681,76 @@ impl ShellAssistController {
             max_depth.clamp(1, MAX_SUBCOMMAND_DEPTH)
         };
 
-        // Prefer root-verified shell helper when a ShellHookHello verified binary is active.
-        if let Some((shell, ref bin_path)) = self.verified_hook_binary {
-            let cwd = self
-                .hook_cwd
-                .as_deref()
-                .or(self.default_cwd.as_deref());
-            match build_trusted_completion_command(shell, bin_path, cwd, &prefix, max_cands) {
+        // Prefer root-verified out-of-band shell helper (hook OR live host foreground shell)
+        // so typing NEVER injects probe characters into the user's live PTY!
+        if let Some((shell, bin_path, cwd)) = self.resolve_trusted_host_shell(att).await {
+            if !prefix.contains(' ') && !is_path_query {
+                // First-word typing: proactively prefetch level-1 subcommand completions for
+                // the top likely commands matching `prefix` so pressing Space+Tab is instant!
+                if prefix.len() >= 2 {
+                    let top_cmds =
+                        self.rank_host_likely_commands(&prefix, MAX_PROACTIVE_PREFIX_COMMANDS);
+                    for cmd in top_cmds.into_iter().take(4) {
+                        let sub_prefix = format!("{cmd} ");
+                        if !self.record_prefetched_key(cwd.clone(), sub_prefix.clone()) {
+                            continue;
+                        }
+                        if let Ok(cmd_spec) = build_trusted_completion_command(
+                            shell,
+                            &bin_path,
+                            cwd.as_deref(),
+                            &sub_prefix,
+                            MAX_PREFETCH_CANDIDATES,
+                        ) {
+                            spawn_trusted_completion_task(
+                                cmd_spec,
+                                self.user_home_dir.clone(),
+                                self.user_uid,
+                                self.user_gid,
+                                sub_prefix,
+                                1,
+                                false,
+                                MAX_PREFETCH_CANDIDATES,
+                                self.async_msg_tx.clone(),
+                            );
+                        }
+                    }
+                }
+                if self.known_commands.is_empty()
+                    && self.record_prefetched_key(cwd.clone(), prefix.clone())
+                    && let Ok(cmd_spec) = build_trusted_completion_command(
+                        shell,
+                        &bin_path,
+                        cwd.as_deref(),
+                        &prefix,
+                        max_cands,
+                    )
+                {
+                    spawn_trusted_completion_task(
+                        cmd_spec,
+                        self.user_home_dir.clone(),
+                        self.user_uid,
+                        self.user_gid,
+                        prefix,
+                        1,
+                        false,
+                        max_cands,
+                        self.async_msg_tx.clone(),
+                    );
+                }
+                return out;
+            }
+
+            if !self.record_prefetched_key(cwd.clone(), prefix.clone()) {
+                return out;
+            }
+            match build_trusted_completion_command(
+                shell,
+                &bin_path,
+                cwd.as_deref(),
+                &prefix,
+                max_cands,
+            ) {
                 Ok(cmd) => {
                     spawn_trusted_completion_task(
                         cmd,
@@ -539,7 +775,7 @@ impl ShellAssistController {
             }
         }
 
-        // Fallback: queue bounded prefetch in PtyShellProber.
+        // Fallback (containers / VMs / nested SSH): queue bounded output-suppressed PTY probe.
         let hint = build_prefetch_hint(prefix, is_path_query, clamped_level);
         self.prober.enqueue_prefetch(hint);
 
@@ -547,12 +783,13 @@ impl ShellAssistController {
             && let Ok(Some(snap)) = att.snapshot_terminal().await
             && inspect_prompt(&snap).safe_to_probe
         {
-            if !self.mirror_has_output {
-                seed_mirror_from_snapshot(&mut self.mirror, &snap);
-                self.mirror_has_output = true;
-            }
+            seed_mirror_from_snapshot(&mut self.mirror, &snap);
+            self.mirror_has_output = true;
             let actions = self.prober.pump_next_probe(&self.mirror);
             self.apply_probe_actions(actions, &mut out);
+            if self.prober.is_probing() {
+                out.set_probe_suppression = Some(true);
+            }
         }
         out
     }
@@ -853,7 +1090,8 @@ fn spawn_trusted_completion_task(
             .unwrap_or_default();
         let mut candidates: Vec<CompletionCandidate> =
             parse_hook_completion_output(&output, max_candidates);
-        let is_filepath = is_path_query || looks_like_filepath_list(&candidates);
+        let is_filepath = !prefix.is_empty()
+            && (is_path_query || looks_like_filepath_list(&candidates));
         if is_filepath {
             for c in &mut candidates {
                 c.is_filepath = true;

@@ -21,13 +21,13 @@
 use std::fmt;
 
 use alacritty_terminal::vte::ansi::{
-    Attr, ClearMode, CursorShape as AnsiCursorShape, CursorStyle, Handler, LineClearMode,
-    NamedPrivateMode, PrivateMode, Processor,
+    Attr, ClearMode, CursorShape as AnsiCursorShape, CursorStyle, Handler, KeyboardModes,
+    KeyboardModesApplyBehavior, LineClearMode, NamedPrivateMode, PrivateMode, Processor,
 };
 use oxssh_core::{MAX_FRAME_BYTES, WindowSize};
 use serde::{Deserialize, Serialize};
 
-use crate::diff::{render_ansi_diff_between, render_full_clear_and_paint};
+use crate::diff::{render_ansi_diff_between_opts, render_full_clear_and_paint};
 use crate::snapshot::{CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor};
 
 /// Wire format version byte for [`MotionDiffFrame::encode`] / [`MotionDiffFrame::decode`].
@@ -1503,6 +1503,14 @@ pub struct ClientScreenDecoder {
     shadow: ScreenSnapshot,
     saved_primary: Option<ScreenSnapshot>,
     parser: Processor,
+    /// Optional mirror of what is actually displayed on the user's local terminal when
+    /// out-of-band local rendering (`LocalReadline`) temporarily diverges from `shadow`.
+    /// `self.shadow` always remains bit-exact with the server's last emitted frame so
+    /// incoming `BlockCopyOp`s and `residual_ansi` stay 100% consistent.
+    local_display: Option<ScreenSnapshot>,
+    local_saved_primary: Option<ScreenSnapshot>,
+    local_parser: Processor,
+    local_style_dirty: bool,
     synchronized_output: bool,
     initialized: bool,
 }
@@ -1517,6 +1525,10 @@ impl ClientScreenDecoder {
             shadow: ScreenSnapshot::blank(cols, rows),
             saved_primary: None,
             parser: Processor::new(),
+            local_display: None,
+            local_saved_primary: None,
+            local_parser: Processor::new(),
+            local_style_dirty: false,
             synchronized_output: true,
             initialized: false,
         }
@@ -1540,6 +1552,24 @@ impl ClientScreenDecoder {
         &self.shadow
     }
 
+    /// Record ANSI bytes written directly to the user's local terminal (e.g. by
+    /// `LocalReadline`) without mutating the server-authoritative `self.shadow`.
+    ///
+    /// The next [`Self::decode`] diffs from this tracked local display state to the
+    /// new authoritative `self.shadow`, preventing cursor drift, stale characters,
+    /// and lost prompt colors.
+    pub fn note_local_output(&mut self, ansi_bytes: &[u8]) {
+        if ansi_bytes.is_empty() || !self.initialized {
+            return;
+        }
+        let display = self
+            .local_display
+            .get_or_insert_with(|| self.shadow.clone());
+        let mut applier = SnapshotAnsiApplier::new(display, &mut self.local_saved_primary);
+        self.local_parser.advance(&mut applier, ansi_bytes);
+        self.local_style_dirty = true;
+    }
+
     /// Resize the client shadow buffer (forces next frame to clear/repaint cleanly).
     pub fn resize(&mut self, size: WindowSize) {
         let cols = (size.cols as usize).clamp(2, usize::from(u16::MAX)) as u16;
@@ -1547,6 +1577,9 @@ impl ClientScreenDecoder {
         if self.shadow.cols != cols || self.shadow.rows != rows {
             self.shadow = ScreenSnapshot::blank(cols, rows);
             self.saved_primary = None;
+            self.local_display = None;
+            self.local_saved_primary = None;
+            self.local_style_dirty = false;
             self.initialized = false;
         }
     }
@@ -1567,6 +1600,9 @@ impl ClientScreenDecoder {
         if frame.full_resync || dims_changed {
             self.shadow = ScreenSnapshot::blank(frame.cols, frame.rows);
             self.saved_primary = None;
+            self.local_display = None;
+            self.local_saved_primary = None;
+            self.local_style_dirty = false;
         }
 
         // Step 1: Execute 2D block copies locally against our shadow buffer.
@@ -1583,28 +1619,26 @@ impl ClientScreenDecoder {
         self.initialized = true;
 
         // Step 3: Render universal standard ANSI for the user's real local terminal.
-        if frame.full_resync || dims_changed {
-            if !was_initialized && !dims_changed && !frame.is_alt_screen {
-                let blank = ScreenSnapshot::blank(self.shadow.cols, self.shadow.rows);
-                render_ansi_diff_between(
-                    &blank,
-                    &self.shadow,
-                    None,
-                    self.synchronized_output,
-                    true,
-                    true,
-                )
-            } else {
-                render_full_clear_and_paint(&self.shadow, self.synchronized_output)
-            }
+        // Always emit a clean clear-and-home on initial sync, resync, or resize so
+        // pre-existing local terminal rows/cursor position never cause a row offset.
+        if frame.full_resync || dims_changed || !was_initialized {
+            self.local_display = None;
+            self.local_saved_primary = None;
+            self.local_style_dirty = false;
+            render_full_clear_and_paint(&self.shadow, self.synchronized_output)
         } else {
-            render_ansi_diff_between(
-                &before,
+            let had_local = self.local_display.is_some();
+            let rendered_from = self.local_display.take().unwrap_or(before);
+            self.local_saved_primary = None;
+            let force_unknown_style = std::mem::take(&mut self.local_style_dirty) || had_local;
+            render_ansi_diff_between_opts(
+                &rendered_from,
                 &self.shadow,
                 self.saved_primary.as_ref(),
                 self.synchronized_output,
                 true,
                 true,
+                force_unknown_style,
             )
         }
     }
@@ -1893,17 +1927,31 @@ impl Handler for SnapshotAnsiApplier<'_> {
         self.snap.cells[base + start..base + start + n].fill(blank);
     }
 
+    fn insert_blank_lines(&mut self, lines: usize) {
+        let row = usize::from(self.snap.cursor.row);
+        if row >= self.scroll_start && row < self.scroll_end {
+            self.scroll_down_region(row, self.scroll_end, lines);
+        }
+    }
+
+    fn delete_lines(&mut self, lines: usize) {
+        let row = usize::from(self.snap.cursor.row);
+        if row >= self.scroll_start && row < self.scroll_end {
+            self.scroll_up_region(row, self.scroll_end, lines);
+        }
+    }
+
     fn delete_chars(&mut self, count: usize) {
         let cols = self.cols();
         let row = usize::from(self.snap.cursor.row);
         let start = usize::from(self.snap.cursor.col);
-        let n = count.min(cols);
+        let n = count.min(cols.saturating_sub(start));
         if n == 0 {
             return;
         }
         let base = row * cols;
         let blank = self.blank_with_bg();
-        let end = (start + n).min(cols.saturating_sub(1));
+        let end = start + n;
         let num_cells = cols - end;
         for offset in 0..num_cells {
             self.snap.cells[base + start + offset] = self.snap.cells[base + end + offset];
@@ -2014,6 +2062,23 @@ impl Handler for SnapshotAnsiApplier<'_> {
         }
     }
 
+    fn set_keypad_application_mode(&mut self) {
+        self.snap.modes.app_keypad = true;
+    }
+
+    fn unset_keypad_application_mode(&mut self) {
+        self.snap.modes.app_keypad = false;
+    }
+
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
+        let bits = mode.bits() & 0x1F;
+        match behavior {
+            KeyboardModesApplyBehavior::Replace => self.snap.modes.kitty_keyboard_flags = bits,
+            KeyboardModesApplyBehavior::Union => self.snap.modes.kitty_keyboard_flags |= bits,
+            KeyboardModesApplyBehavior::Difference => self.snap.modes.kitty_keyboard_flags &= !bits,
+        }
+    }
+
     fn set_private_mode(&mut self, mode: PrivateMode) {
         let PrivateMode::Named(named) = mode else {
             return;
@@ -2021,10 +2086,37 @@ impl Handler for SnapshotAnsiApplier<'_> {
         match named {
             NamedPrivateMode::ShowCursor => self.snap.cursor.visible = true,
             NamedPrivateMode::BracketedPaste => self.snap.bracketed_paste = true,
+            NamedPrivateMode::CursorKeys => self.snap.modes.app_cursor = true,
+            NamedPrivateMode::ReportMouseClicks => {
+                self.snap.modes.mouse_click = true;
+                self.snap.modes.mouse_drag = false;
+                self.snap.modes.mouse_motion = false;
+            }
+            NamedPrivateMode::ReportCellMouseMotion => {
+                self.snap.modes.mouse_click = false;
+                self.snap.modes.mouse_drag = true;
+                self.snap.modes.mouse_motion = false;
+            }
+            NamedPrivateMode::ReportAllMouseMotion => {
+                self.snap.modes.mouse_click = false;
+                self.snap.modes.mouse_drag = false;
+                self.snap.modes.mouse_motion = true;
+            }
+            NamedPrivateMode::ReportFocusInOut => self.snap.modes.focus_in_out = true,
+            NamedPrivateMode::SgrMouse => {
+                self.snap.modes.sgr_mouse = true;
+                self.snap.modes.utf8_mouse = false;
+            }
+            NamedPrivateMode::Utf8Mouse => {
+                self.snap.modes.utf8_mouse = true;
+                self.snap.modes.sgr_mouse = false;
+            }
+            NamedPrivateMode::AlternateScroll => self.snap.modes.alternate_scroll = true,
             NamedPrivateMode::SwapScreenAndSetRestoreCursor if !self.snap.alt_screen => {
                 *self.saved_primary = Some(self.snap.clone());
                 self.snap.cells.fill(SnapshotCell::default());
                 self.snap.alt_screen = true;
+                self.snap.modes.kitty_keyboard_flags = 0;
                 self.scroll_start = 0;
                 self.scroll_end = self.rows();
             }
@@ -2039,6 +2131,14 @@ impl Handler for SnapshotAnsiApplier<'_> {
         match named {
             NamedPrivateMode::ShowCursor => self.snap.cursor.visible = false,
             NamedPrivateMode::BracketedPaste => self.snap.bracketed_paste = false,
+            NamedPrivateMode::CursorKeys => self.snap.modes.app_cursor = false,
+            NamedPrivateMode::ReportMouseClicks => self.snap.modes.mouse_click = false,
+            NamedPrivateMode::ReportCellMouseMotion => self.snap.modes.mouse_drag = false,
+            NamedPrivateMode::ReportAllMouseMotion => self.snap.modes.mouse_motion = false,
+            NamedPrivateMode::ReportFocusInOut => self.snap.modes.focus_in_out = false,
+            NamedPrivateMode::SgrMouse => self.snap.modes.sgr_mouse = false,
+            NamedPrivateMode::Utf8Mouse => self.snap.modes.utf8_mouse = false,
+            NamedPrivateMode::AlternateScroll => self.snap.modes.alternate_scroll = false,
             NamedPrivateMode::SwapScreenAndSetRestoreCursor if self.snap.alt_screen => {
                 if let Some(saved) = self.saved_primary.take()
                     && saved.cols == self.snap.cols
@@ -2049,6 +2149,7 @@ impl Handler for SnapshotAnsiApplier<'_> {
                     self.snap.cursor.row = saved.cursor.row;
                 }
                 self.snap.alt_screen = false;
+                self.snap.modes.kitty_keyboard_flags = 0;
                 self.scroll_start = 0;
                 self.scroll_end = self.rows();
             }

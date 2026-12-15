@@ -436,8 +436,11 @@ impl LocalEchoPredictor {
         let active = self.is_active(srtt_ms, loss_rate);
         self.last_active = active;
 
-        // Never predict on alternate screen (vim, htop, less, tmux) or hidden cursor.
-        if self.confirmed.is_alt_screen() || !self.confirmed.cursor().visible {
+        // Never predict on alternate screen (vim, htop, less, tmux), hidden cursor, or mouse mode.
+        if self.confirmed.is_alt_screen()
+            || !self.confirmed.cursor().visible
+            || self.confirmed.terminal_modes().any_mouse()
+        {
             self.bump_epoch_unconfirmed();
             return Vec::new();
         }
@@ -637,6 +640,28 @@ impl LocalEchoPredictor {
             }
         }
 
+        out
+    }
+
+    /// Advance the confirmed mirror for local passthrough output (e.g. from
+    /// `LocalReadline`), first restoring any active speculative overlay so the
+    /// predictor never drifts out of sync with the local terminal.
+    pub fn on_local_passthrough(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(bytes.len() + self.rendered_cells.len() * 8 + 16);
+        if !self.rendered_cells.is_empty() || self.predicted_cursor.is_some() {
+            let pre_snap = self.confirmed.snapshot();
+            let pre_active_style = self.confirmed.active_style();
+            self.emit_restore_to_confirmed(&mut out, &pre_snap, pre_active_style);
+        }
+        out.extend_from_slice(bytes);
+        self.confirmed.feed(bytes);
+        self.pending.clear();
+        self.unconfirmed_probes.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch_confirmed = false;
         out
     }
 
@@ -857,9 +882,9 @@ impl LocalEchoPredictor {
             }
         }
 
-        // Leave terminal SGR clean after speculative draw.
-        if cur_style.is_some() && cur_style != Some(CellStyle::default()) {
-            out.extend_from_slice(b"\x1b[m");
+        // Restore the confirmed active SGR style after speculative draw.
+        if cur_style.is_some() && cur_style != Some(active_style) {
+            emit_sgr_diff(&mut out, &mut cur_style, active_style);
         }
 
         emit_cursor_move(

@@ -1408,8 +1408,24 @@ impl InteractiveEnhanceState {
         Ok(true)
     }
 
-    fn on_shell_assist_message(&mut self, msg: &AnsiExtMessage) {
-        if let Some(ref mut rl) = self.local_readline {
+    fn write_local_readline_render(&mut self, render: &[u8]) -> Result<()> {
+        if render.is_empty() {
+            return Ok(());
+        }
+        let to_write = if let Some(ref mut pred) = self.predictor {
+            pred.on_local_passthrough(render)
+        } else {
+            render.to_vec()
+        };
+        if let Some(ref mut dec) = self.screen_decoder {
+            dec.note_local_output(&to_write);
+        }
+        write_local_stdout(&to_write)?;
+        Ok(())
+    }
+
+    fn on_shell_assist_message(&mut self, msg: &AnsiExtMessage) -> Result<()> {
+        let pending_render = if let Some(ref mut rl) = self.local_readline {
             if matches!(
                 msg,
                 AnsiExtMessage::HistorySync { .. }
@@ -1418,8 +1434,14 @@ impl InteractiveEnhanceState {
             ) {
                 rl.set_server_confirmed(true);
             }
-            rl.apply_server_message(msg);
+            rl.apply_server_message_with_render(msg)
+        } else {
+            Vec::new()
+        };
+        if !pending_render.is_empty() {
+            self.write_local_readline_render(&pending_render)?;
         }
+        Ok(())
     }
 
     async fn handle_nested_server_ack(&mut self, msg: AnsiExtMessage) {
@@ -1507,8 +1529,8 @@ async fn send_prefetch_hint(
 ) {
     let (prefix, is_filepath, max_candidates, max_depth) = match hint {
         PrefetchHint::PrefixCommands { prefix, .. } => (prefix, false, 10u16, 1u8),
-        PrefetchHint::Subcommands { prefix, level, .. } => (prefix, false, 10u16, level.clamp(1, 2)),
-        PrefetchHint::FilePath { prefix, .. } => (prefix, true, 10u16, 1u8),
+        PrefetchHint::Subcommands { prefix, level, .. } => (prefix, false, 200u16, level.clamp(1, 2)),
+        PrefetchHint::FilePath { prefix, .. } => (prefix, true, 200u16, 1u8),
     };
     let _ = writer
         .send_shell_assist_prefetch(prefix, is_filepath, max_candidates, max_depth)
@@ -1995,7 +2017,7 @@ async fn drive_ox_session_once(
                                 payload
                             };
                             if let Some(ext_msg) = decode_shell_assist_payload(&raw) {
-                                enhance.on_shell_assist_message(&ext_msg);
+                                enhance.on_shell_assist_message(&ext_msg)?;
                             }
                         }
                     }
@@ -2090,15 +2112,17 @@ async fn drive_ox_session_once(
                                             && rl.is_active()
                                         {
                                             let action = rl.handle_input(&wire_data);
-                                            if !action.local_render.is_empty() {
-                                                write_local_stdout(&action.local_render)?;
-                                            }
-                                            if let Some(hint) = action.prefetch_hint {
-                                                send_prefetch_hint(&mut writer, hint).await;
-                                            }
+                                            let local_render = action.local_render;
+                                            let prefetch_hint = action.prefetch_hint;
                                             if action.handled {
                                                 handled_by_readline = true;
                                                 wire_data = action.wire_bytes;
+                                            }
+                                            if !local_render.is_empty() {
+                                                enhance.write_local_readline_render(&local_render)?;
+                                            }
+                                            if let Some(hint) = prefetch_hint {
+                                                send_prefetch_hint(&mut writer, hint).await;
                                             }
                                         }
 

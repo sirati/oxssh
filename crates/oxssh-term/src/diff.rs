@@ -19,7 +19,9 @@ use crate::motion::{
     MotionDiffFrame, MotionWorkspace, apply_block_copies, detect_block_copies_with_workspace,
     tier1_heckel_vertical_scroll_bands,
 };
-use crate::snapshot::{CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor, TerminalMirror};
+use crate::snapshot::{
+    CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor, TerminalMirror, TerminalModes,
+};
 
 /// Synchronized Output begin sequence (DEC Private Mode 2026).
 pub const SYNC_OUTPUT_BEGIN: &[u8] = b"\x1b[?2026h";
@@ -450,6 +452,7 @@ impl ScreenDiffEngine {
         } else {
             out.extend_from_slice(b"\x1b[?2004l");
         }
+        emit_terminal_modes_full(&mut out, current.modes);
 
         if let Some(title) = &current.title {
             emit_osc_title(&mut out, title);
@@ -525,6 +528,7 @@ pub(crate) fn render_full_clear_and_paint(
     } else {
         out.extend_from_slice(b"\x1b[?2004l");
     }
+    emit_terminal_modes_full(&mut out, current.modes);
     if let Some(title) = &current.title {
         emit_osc_title(&mut out, title);
     }
@@ -550,7 +554,7 @@ pub(crate) fn render_full_clear_and_paint(
 
 /// Core ANSI diff generator transforming same-sized `prev` into `current`.
 ///
-/// When `enable_motion` is `true`, detects fuzzy vertical scroll regions (`DECSTBM`+`SU`/`SD`)
+/// When `enable_motion` is `true`, detects fuzzy vertical scroll regions (`DECSTBM`+`DL`/`IL`)
 /// and horizontal shifts (`ICH`/`DCH`) and strictly chooses the shorter complete byte stream
 /// between motion-compensated and plain cell-by-cell diffing.
 pub(crate) fn render_ansi_diff_between(
@@ -561,7 +565,27 @@ pub(crate) fn render_ansi_diff_between(
     enable_motion: bool,
     wrap_cursor_hide: bool,
 ) -> Vec<u8> {
-    if prev == current {
+    render_ansi_diff_between_opts(
+        prev,
+        current,
+        saved_primary,
+        synchronized_output,
+        enable_motion,
+        wrap_cursor_hide,
+        false,
+    )
+}
+
+pub(crate) fn render_ansi_diff_between_opts(
+    prev: &ScreenSnapshot,
+    current: &ScreenSnapshot,
+    saved_primary: Option<&ScreenSnapshot>,
+    synchronized_output: bool,
+    enable_motion: bool,
+    wrap_cursor_hide: bool,
+    force_unknown_style: bool,
+) -> Vec<u8> {
+    if prev == current && !force_unknown_style {
         return Vec::new();
     }
     let cols = current.cols;
@@ -570,10 +594,15 @@ pub(crate) fn render_ansi_diff_between(
     let prev_cursor_visible = prev.cursor.visible;
     let prev_cursor_shape = prev.cursor.shape;
     let prev_bracketed_paste = prev.bracketed_paste;
+    let prev_modes = prev.modes;
     let prev_title = prev.title.as_deref();
 
     let mut base_cur_pos: Option<(u16, u16)> = Some((prev.cursor.row, prev.cursor.col));
-    let mut base_cur_style: Option<CellStyle> = Some(CellStyle::default());
+    let mut base_cur_style: Option<CellStyle> = if force_unknown_style {
+        None
+    } else {
+        Some(CellStyle::default())
+    };
     let mut prefix = Vec::with_capacity(32);
     let mut force_sync = false;
 
@@ -627,6 +656,7 @@ pub(crate) fn render_ansi_diff_between(
                 body.extend_from_slice(b"\x1b[?2004l");
             }
         }
+        emit_terminal_modes_diff(body, prev_modes, current.modes);
         if prev_title != current.title.as_deref()
             && let Some(title) = &current.title
         {
@@ -1113,8 +1143,14 @@ fn find_best_scroll_down_band(
     ))
 }
 
-/// Emit universal ECMA-48 `DECSTBM` + `SU`/`SD` (+ single `\x1b[r` margin reset) for `bands`
-/// and apply the exact matching scroll transform to `shadow`.
+/// Emit universal VT102 `DECSTBM` + `CUP(top, 0)` + `DL`/`IL` (`\x1b[{k}M`/`\x1b[{k}L`)
+/// (+ explicit 1-based `\x1b[1;{rows}r` reset) for `bands` and apply the exact matching
+/// scroll transform to `shadow`.
+///
+/// Uses `DL`/`IL` instead of `CSI Ps S`/`CSI Ps T` (`SU`/`SD`) because macOS `Apple_Terminal`
+/// (`nsterm`) has well-known quirks with `SU`/`SD` inside `DECSTBM` scrolling regions, whereas
+/// `DECSTBM` + `DL`/`IL` is universally supported by VT102, xterm, `Apple_Terminal`, Ghostty,
+/// iTerm2, Alacritty, Kitty, WezTerm, Windows Terminal, tmux, and screen.
 fn emit_vertical_scroll_bands(
     out: &mut Vec<u8>,
     shadow: &mut ScreenSnapshot,
@@ -1145,24 +1181,34 @@ fn emit_vertical_scroll_bands(
             *cur_pos = Some((0, 0));
             *wrap_pending = false;
             changed_margins = true;
+        } else if changed_margins {
+            let mut reset = String::with_capacity(12);
+            let _ = write!(reset, "\x1b[1;{rows}r");
+            out.extend_from_slice(reset.as_bytes());
+            *cur_pos = Some((0, 0));
+            *wrap_pending = false;
+            changed_margins = false;
         }
+
+        // Position cursor at `(band.top, 0)` so `DL`/`IL` operates strictly inside `[top..=bottom]`.
+        emit_cursor_move(out, cur_pos, wrap_pending, band.top, 0);
 
         let k = band.delta.unsigned_abs() as usize;
         if band.delta < 0 {
             if k == 1 {
-                out.extend_from_slice(b"\x1b[S");
+                out.extend_from_slice(b"\x1b[M");
             } else {
                 let mut seq = String::with_capacity(8);
-                let _ = write!(seq, "\x1b[{k}S");
+                let _ = write!(seq, "\x1b[{k}M");
                 out.extend_from_slice(seq.as_bytes());
             }
             apply_scroll_up_shadow(shadow, cols, usize::from(band.top), usize::from(band.bottom), k);
         } else {
             if k == 1 {
-                out.extend_from_slice(b"\x1b[T");
+                out.extend_from_slice(b"\x1b[L");
             } else {
                 let mut seq = String::with_capacity(8);
-                let _ = write!(seq, "\x1b[{k}T");
+                let _ = write!(seq, "\x1b[{k}L");
                 out.extend_from_slice(seq.as_bytes());
             }
             apply_scroll_down_shadow(shadow, cols, usize::from(band.top), usize::from(band.bottom), k);
@@ -1616,7 +1662,7 @@ pub(crate) fn emit_cursor_move(
             let _ = write!(best, "\x1b[{}H", r + 1);
         }
         (0, c) => {
-            let _ = write!(best, "\x1b[;{}H", c + 1);
+            let _ = write!(best, "\x1b[1;{}H", c + 1);
         }
         (r, c) => {
             let _ = write!(best, "\x1b[{};{}H", r + 1, c + 1);
@@ -1727,6 +1773,154 @@ pub(crate) fn emit_cursor_move(
     out.extend_from_slice(best.as_bytes());
     *cur_pos = Some((target_row, target_col));
     *wrap_pending = false;
+}
+
+/// Emit explicit full terminal input/mouse/scroll/keyboard mode state for full resyncs.
+fn emit_terminal_modes_full(out: &mut Vec<u8>, modes: TerminalModes) {
+    out.extend_from_slice(if modes.app_cursor { b"\x1b[?1h" } else { b"\x1b[?1l" });
+    out.extend_from_slice(if modes.app_keypad { b"\x1b=" } else { b"\x1b>" });
+
+    if modes.mouse_motion {
+        out.extend_from_slice(b"\x1b[?1003h");
+    } else if modes.mouse_drag {
+        out.extend_from_slice(b"\x1b[?1002h");
+    } else if modes.mouse_click {
+        out.extend_from_slice(b"\x1b[?1000h");
+    } else {
+        out.extend_from_slice(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l");
+    }
+
+    if modes.sgr_mouse {
+        out.extend_from_slice(b"\x1b[?1006h");
+    } else if modes.utf8_mouse {
+        out.extend_from_slice(b"\x1b[?1005h");
+    } else {
+        out.extend_from_slice(b"\x1b[?1006l\x1b[?1005l");
+    }
+
+    out.extend_from_slice(if modes.focus_in_out {
+        b"\x1b[?1004h"
+    } else {
+        b"\x1b[?1004l"
+    });
+    out.extend_from_slice(if modes.alternate_scroll {
+        b"\x1b[?1007h"
+    } else {
+        b"\x1b[?1007l"
+    });
+    if modes.kitty_keyboard_flags != 0 {
+        let mut seq = String::with_capacity(12);
+        let _ = write!(seq, "\x1b[={};1u", modes.kitty_keyboard_flags);
+        out.extend_from_slice(seq.as_bytes());
+    }
+}
+
+/// Emit minimal incremental terminal input/mouse/scroll/keyboard mode deltas.
+fn emit_terminal_modes_diff(out: &mut Vec<u8>, prev: TerminalModes, curr: TerminalModes) {
+    if prev == curr {
+        return;
+    }
+    if prev.app_cursor != curr.app_cursor {
+        out.extend_from_slice(if curr.app_cursor { b"\x1b[?1h" } else { b"\x1b[?1l" });
+    }
+    if prev.app_keypad != curr.app_keypad {
+        out.extend_from_slice(if curr.app_keypad { b"\x1b=" } else { b"\x1b>" });
+    }
+
+    if (prev.mouse_click, prev.mouse_drag, prev.mouse_motion)
+        != (curr.mouse_click, curr.mouse_drag, curr.mouse_motion)
+    {
+        if prev.mouse_click && !curr.mouse_click {
+            out.extend_from_slice(b"\x1b[?1000l");
+        }
+        if prev.mouse_drag && !curr.mouse_drag {
+            out.extend_from_slice(b"\x1b[?1002l");
+        }
+        if prev.mouse_motion && !curr.mouse_motion {
+            out.extend_from_slice(b"\x1b[?1003l");
+        }
+        if curr.mouse_motion {
+            out.extend_from_slice(b"\x1b[?1003h");
+        } else if curr.mouse_drag {
+            out.extend_from_slice(b"\x1b[?1002h");
+        } else if curr.mouse_click {
+            out.extend_from_slice(b"\x1b[?1000h");
+        }
+    }
+
+    if (prev.sgr_mouse, prev.utf8_mouse) != (curr.sgr_mouse, curr.utf8_mouse) {
+        if prev.sgr_mouse && !curr.sgr_mouse {
+            out.extend_from_slice(b"\x1b[?1006l");
+        }
+        if prev.utf8_mouse && !curr.utf8_mouse {
+            out.extend_from_slice(b"\x1b[?1005l");
+        }
+        if curr.sgr_mouse {
+            out.extend_from_slice(b"\x1b[?1006h");
+        } else if curr.utf8_mouse {
+            out.extend_from_slice(b"\x1b[?1005h");
+        }
+    }
+
+    if prev.focus_in_out != curr.focus_in_out {
+        out.extend_from_slice(if curr.focus_in_out {
+            b"\x1b[?1004h"
+        } else {
+            b"\x1b[?1004l"
+        });
+    }
+    if prev.alternate_scroll != curr.alternate_scroll {
+        out.extend_from_slice(if curr.alternate_scroll {
+            b"\x1b[?1007h"
+        } else {
+            b"\x1b[?1007l"
+        });
+    }
+    if prev.kitty_keyboard_flags != curr.kitty_keyboard_flags {
+        let mut seq = String::with_capacity(12);
+        let _ = write!(seq, "\x1b[={};1u", curr.kitty_keyboard_flags);
+        out.extend_from_slice(seq.as_bytes());
+    }
+}
+
+/// Render a standalone SGR escape sequence establishing `style` from reset.
+#[must_use]
+pub fn render_cell_style_sgr(style: CellStyle) -> Vec<u8> {
+    build_sgr_from_reset(style).into_bytes()
+}
+
+/// Render cells `[start_col..end_col)` on `row` of `snap` into a self-contained ANSI
+/// byte sequence preserving every cell's exact foreground/background color and SGR
+/// attributes, followed by `\x1b[m` if any non-default style was active.
+#[must_use]
+pub fn render_snapshot_row_range_ansi(
+    snap: &ScreenSnapshot,
+    row: u16,
+    start_col: u16,
+    end_col: u16,
+) -> Vec<u8> {
+    let Some(cells) = snap.row_cells(row) else {
+        return Vec::new();
+    };
+    let start = usize::from(start_col).min(cells.len());
+    let end = usize::from(end_col).min(cells.len());
+    if start >= end {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity((end - start) * 2 + 16);
+    let mut cur_style: Option<CellStyle> = Some(CellStyle::default());
+    for cell in &cells[start..end] {
+        if cell.wide_spacer {
+            continue;
+        }
+        emit_sgr_diff(&mut out, &mut cur_style, cell.style);
+        emit_safe_char(&mut out, cell.ch);
+    }
+    if cur_style != Some(CellStyle::default()) {
+        out.extend_from_slice(b"\x1b[m");
+    }
+    out
 }
 
 /// Emit the minimal SGR escape sequence transforming `cur_style` into `target`.
@@ -1910,6 +2104,7 @@ pub(crate) fn assert_snapshots_equal(server: &ScreenSnapshot, client: &ScreenSna
         server.bracketed_paste, client.bracketed_paste,
         "bracketed_paste mismatch"
     );
+    assert_eq!(server.modes, client.modes, "terminal modes mismatch");
     assert_eq!(server.title, client.title, "title mismatch");
     assert_eq!(server.cursor, client.cursor, "cursor mismatch");
 
@@ -2081,14 +2276,14 @@ mod tests {
         let plain_bytes = render_ansi_diff_between(&snap1, &snap2, None, true, false, true);
         let motion_bytes = engine.render_diff().unwrap();
 
-        // Must emit DECSTBM (`\x1b[6;25r`), SU (`\x1b[3S`), and explicit 1-based reset (`\x1b[1;26r`).
+        // Must emit DECSTBM (`\x1b[6;25r`), DL (`\x1b[3M`), and explicit 1-based reset (`\x1b[1;26r`).
         assert!(
             motion_bytes.windows(7).any(|w| w == b"\x1b[6;25r"),
             "expected DECSTBM \\x1b[6;25r in motion diff"
         );
         assert!(
-            motion_bytes.windows(4).any(|w| w == b"\x1b[3S"),
-            "expected SU \\x1b[3S in motion diff"
+            motion_bytes.windows(4).any(|w| w == b"\x1b[3M"),
+            "expected DL \\x1b[3M in motion diff"
         );
         assert!(
             motion_bytes.windows(7).any(|w| w == b"\x1b[1;26r"),
@@ -2152,8 +2347,8 @@ mod tests {
         let plain_down = render_ansi_diff_between(&before_down, &after_down, None, true, false, true);
         let motion_down = engine.render_diff().unwrap();
         assert!(
-            motion_down.windows(4).any(|w| w == b"\x1b[2T"),
-            "expected SD \\x1b[2T for scroll-down band"
+            motion_down.windows(4).any(|w| w == b"\x1b[2L"),
+            "expected IL \\x1b[2L for scroll-down band"
         );
         assert!(motion_down.len() < plain_down.len());
         client.feed(&motion_down);
@@ -2483,5 +2678,107 @@ mod tests {
             }
             assert_snapshots_equal(&engine.mirror().snapshot(), &client.snapshot());
         }
+    }
+
+    #[test]
+    fn mouse_scroll_focus_keypad_and_kitty_modes_roundtrip_via_motion_codec() {
+        use crate::motion::ClientScreenDecoder;
+
+        let dims = size(100, 30);
+        let mut engine = ScreenDiffEngine::new(dims);
+        let mut decoder = ClientScreenDecoder::new(dims);
+        let mut local_tty = TerminalMirror::new(dims);
+
+        // Simulate a real local terminal that ALREADY had 15 lines of pre-existing output
+        // before `oxssh --screen-diff yes` started!
+        for i in 0..15 {
+            local_tty.feed(format!("pre-existing local line {i}\r\n").as_bytes());
+        }
+
+        // Frame 1: Colored prompt on server (must clear pre-existing local terminal!).
+        engine.feed_pty_output(b"@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+        let mf1 = engine.render_motion_frame().unwrap();
+        let out1 = decoder.decode_bytes(&mf1.encode()).unwrap();
+        local_tty.feed(&out1);
+        assert_snapshots_equal(&engine.mirror().snapshot(), &local_tty.snapshot());
+
+        // Frame 2: TUI (btop/nvim/tmux) enters alt-screen + enables SGR mouse + hover motion
+        // + focus events + app cursor + app keypad + alternate scroll off!
+        engine.feed_pty_output(
+            b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?1h\x1b=\x1b[?1007l\x1b[1;1HTUI Ready",
+        );
+        let mf2 = engine.render_motion_frame().unwrap();
+        let out2 = decoder.decode_bytes(&mf2.encode()).unwrap();
+        local_tty.feed(&out2);
+        let snap2 = local_tty.snapshot();
+        assert_snapshots_equal(&engine.mirror().snapshot(), &snap2);
+        assert!(snap2.alt_screen);
+        assert!(snap2.modes.mouse_motion);
+        assert!(snap2.modes.sgr_mouse);
+        assert!(snap2.modes.focus_in_out);
+        assert!(snap2.modes.app_cursor);
+        assert!(snap2.modes.app_keypad);
+        assert!(!snap2.modes.alternate_scroll);
+
+        // Frame 3: Switch from any-motion (?1003) to click-only (?1000) + disable focus.
+        engine.feed_pty_output(b"\x1b[?1003l\x1b[?1000h\x1b[?1004l");
+        let mf3 = engine.render_motion_frame().unwrap();
+        let out3 = decoder.decode_bytes(&mf3.encode()).unwrap();
+        local_tty.feed(&out3);
+        let snap3 = local_tty.snapshot();
+        assert_snapshots_equal(&engine.mirror().snapshot(), &snap3);
+        assert!(snap3.modes.mouse_click);
+        assert!(!snap3.modes.mouse_motion);
+        assert!(snap3.modes.sgr_mouse);
+        assert!(!snap3.modes.focus_in_out);
+
+        // Frame 4: TUI exits back to primary shell and disables mouse modes.
+        engine.feed_pty_output(b"\x1b[?1000l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1007h\x1b[?1049l");
+        let mf4 = engine.render_motion_frame().unwrap();
+        let out4 = decoder.decode_bytes(&mf4.encode()).unwrap();
+        local_tty.feed(&out4);
+        let snap4 = local_tty.snapshot();
+        assert_snapshots_equal(&engine.mirror().snapshot(), &snap4);
+        assert!(!snap4.alt_screen);
+        assert!(!snap4.modes.any_mouse());
+        assert!(!snap4.modes.sgr_mouse);
+        assert!(snap4.modes.alternate_scroll);
+        // Verify original colored prompt is STILL green+bold and blue+bold!
+        assert_eq!(snap4.cell(1, 0).unwrap().style.fg, TermColor::Named(2));
+        assert!(snap4.cell(1, 0).unwrap().style.bold);
+        assert_eq!(snap4.cell(6, 0).unwrap().style.fg, TermColor::Named(4));
+        assert!(snap4.cell(6, 0).unwrap().style.bold);
+    }
+
+    #[test]
+    fn client_screen_decoder_stays_synced_across_local_readline_output() {
+        use crate::motion::ClientScreenDecoder;
+
+        let dims = size(80, 12);
+        let mut engine = ScreenDiffEngine::new(dims);
+        let mut decoder = ClientScreenDecoder::new(dims);
+        let mut local_tty = TerminalMirror::new(dims);
+
+        engine.feed_pty_output(b"@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+        let mf1 = engine.render_motion_frame().unwrap();
+        local_tty.feed(&decoder.decode_bytes(&mf1.encode()).unwrap());
+        assert_snapshots_equal(&engine.mirror().snapshot(), &local_tty.snapshot());
+
+        // Simulate LocalReadline drawing locally (typing `ls` and hitting Enter -> `\r\n`)
+        // WITHOUT mutating `decoder.shadow`, only notifying `note_local_output`.
+        let local_draw = b"\x1b[10G\x1b[Kls\r\n";
+        local_tty.feed(local_draw);
+        decoder.note_local_output(local_draw);
+
+        // Now server echoes `ls\r\nfile1  file2\r\n@papa:~$ ` and sends incremental MotionDiffFrame.
+        engine.feed_pty_output(b"ls\r\nfile1  file2\r\n@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+        let mf2 = engine.render_motion_frame().unwrap();
+        let out2 = decoder.decode_bytes(&mf2.encode()).unwrap();
+        local_tty.feed(&out2);
+
+        // Real local terminal must converge 100% bit-exact (colors + cursor + text)!
+        assert_snapshots_equal(&engine.mirror().snapshot(), &local_tty.snapshot());
+        assert_eq!(local_tty.snapshot().cell(1, 0).unwrap().style.fg, TermColor::Named(2));
+        assert_eq!(local_tty.snapshot().cell(1, 2).unwrap().style.fg, TermColor::Named(2));
     }
 }

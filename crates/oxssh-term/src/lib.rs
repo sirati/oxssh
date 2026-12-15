@@ -11,7 +11,10 @@ pub mod motion;
 pub mod predict;
 pub mod snapshot;
 
-pub use diff::{SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END, ScreenDiffEngine};
+pub use diff::{
+    SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END, ScreenDiffEngine, render_cell_style_sgr,
+    render_snapshot_row_range_ansi,
+};
 pub use frame::{
     ChunkSignals, DECRQM_2026_ACTIVE_REPLY, DECRQM_2026_IDLE_REPLY, DECTCEM_BRACKET_TIMEOUT,
     DEFAULT_T_MAX_US, FLOOD_T_MAX_US, FrameCoalescer, FrameDecision, INTERACTIVE_BYPASS_MAX_BYTES,
@@ -28,5 +31,5 @@ pub use predict::{
 };
 pub use snapshot::{
     CellStyle, CursorShape, CursorState, DEFAULT_SCROLLBACK_HISTORY, ScreenSnapshot, SnapshotCell,
-    TermColor, TerminalMirror,
+    TermColor, TerminalMirror, TerminalModes,
 };
