@@ -421,23 +421,6 @@ pub enum OxMessage {
     GracefulRestartNotice {
         retry_after_ms: u32,
     },
-    /// Server-originated system broadcast notice (shutdown, reboot, sleep, hibernate,
-    /// resume, scheduled shutdown, wall, or `/run/nologin`).
-    SystemNotice {
-        kind: SystemNoticeKind,
-        message: String,
-        scheduled_unix_secs: Option<u64>,
-    },
-    /// Direct survival endpoint advertised by `oxsshd` for an attached persistent session so
-    /// the client can stay seamlessly connected directly to the detached `--session-holder`
-    /// (verified against pinned `holder_cert_sha256` and authenticated with `resume_secret`)
-    /// even if `oxsshd` stops completely.
-    SessionHandoff {
-        session_id: SessionId,
-        direct_udp_port: u16,
-        direct_tcp_port: u16,
-        holder_cert_sha256: [u8; 32],
-    },
     ErrorNotice {
         code: u32,
         message: String,
@@ -529,5 +512,24 @@ pub enum OxMessage {
         version: u16,
         capabilities: Capabilities,
         envelope: Vec<u8>,
+    },
+
+    // ---- Append-only protocol extensions (NEVER insert above this line; postcard uses positional tags) ----
+    /// Server-originated system broadcast notice (shutdown, reboot, sleep, hibernate,
+    /// resume, scheduled shutdown, wall, or `/run/nologin`).
+    SystemNotice {
+        kind: SystemNoticeKind,
+        message: String,
+        scheduled_unix_secs: Option<u64>,
+    },
+    /// Direct survival endpoint advertised by `oxsshd` for an attached persistent session so
+    /// the client can stay seamlessly connected directly to the detached `--session-holder`
+    /// (verified against pinned `holder_cert_sha256` and authenticated with `resume_secret`)
+    /// even if `oxsshd` stops completely.
+    SessionHandoff {
+        session_id: SessionId,
+        direct_udp_port: u16,
+        direct_tcp_port: u16,
+        holder_cert_sha256: [u8; 32],
     },
 }

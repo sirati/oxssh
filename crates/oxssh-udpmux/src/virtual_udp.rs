@@ -178,9 +178,11 @@ impl VirtualUdpSocket {
             Bytes::copy_from_slice(payload),
             self.remote_peer.is_ipv6(),
         );
-        self.pool.try_send_frame(frame).map(|_| ()).map_err(|_| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "oxssh-udpmux pool is closed")
-        })
+        // Best-effort UDP semantics: if the underlying mux pool has already shut down
+        // during teardown, drop the trailing datagram silently rather than returning an
+        // I/O error that causes quinn's endpoint driver to log spurious ERROR lines to stderr.
+        let _ = self.pool.try_send_frame(frame);
+        Ok(())
     }
 }
 
@@ -193,31 +195,20 @@ impl Drop for VirtualUdpSocket {
 /// Lock-free [`quinn::UdpPoller`] for [`VirtualUdpSocket`].
 ///
 /// Because [`VirtualUdpSocket::try_send`] uses non-blocking UDP drop semantics on
-/// channel saturation (never returning `WouldBlock`), the socket is always writable
-/// while the underlying pool actor remains open.
+/// channel saturation or teardown (never returning `WouldBlock` or fatal socket errors),
+/// the socket is always writable.
 #[derive(Debug)]
-struct PoolWritablePoller {
-    pool: MuxPoolHandle,
-}
+struct PoolWritablePoller;
 
 impl UdpPoller for PoolWritablePoller {
     fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.pool.is_closed() {
-            Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "oxssh-udpmux pool is closed",
-            )))
-        } else {
-            Poll::Ready(Ok(()))
-        }
+        Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncUdpSocket for VirtualUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(PoolWritablePoller {
-            pool: self.pool.clone(),
-        })
+        Box::pin(PoolWritablePoller)
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
