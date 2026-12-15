@@ -896,6 +896,25 @@ impl OxHandshakeOptions {
 // OxQuicClient Session, Forwarding, and Tunnel Handles
 // ============================================================================
 
+/// Underlying transport carrying an [`OxQuicClient`] QUIC connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OxTransportKind {
+    /// Direct UDP QUIC datagrams.
+    #[default]
+    DirectUdp,
+    /// QUIC tunneled over parallel TCP `"QMUX"` links (`oxssh-udpmux`).
+    TcpQmux,
+}
+
+/// Direct survival endpoint advertised by `oxsshd` for an attached persistent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionHandoffInfo {
+    pub session_id: SessionId,
+    pub direct_udp_port: u16,
+    pub direct_tcp_port: u16,
+    pub holder_cert_sha256: [u8; 32],
+}
+
 /// Metadata returned when resuming a persistent server-side session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionResumedInfo {
@@ -1376,6 +1395,7 @@ enum ClientControlCmd {
         metrics: PathMetrics,
         out_tx: mpsc::Sender<StripeFrame>,
         keep_alive: Arc<dyn Any + Send + Sync>,
+        is_tcp_companion: bool,
         reply: oneshot::Sender<SiblingBondAttachResult>,
     },
     SiblingClosed {
@@ -1447,7 +1467,7 @@ struct ClientMultipathState {
     delivered_rx: Option<mpsc::Receiver<DeliveredFrame>>,
     primary_out_rx: mpsc::Receiver<StripeFrame>,
     primary_metrics_task: JoinHandle<()>,
-    active_siblings: HashMap<PathId, Arc<dyn Any + Send + Sync>>,
+    active_siblings: HashMap<PathId, (Arc<dyn Any + Send + Sync>, bool)>,
 }
 
 fn normalize_host_key(host: &str) -> String {
@@ -1613,9 +1633,12 @@ fn spawn_client_control_actor(
     mut cmd_rx: mpsc::Receiver<ClientControlCmd>,
     restart_tx: watch::Sender<Option<u32>>,
     system_notice_tx: broadcast::Sender<SystemNoticeEvent>,
+    handoff_tx: watch::Sender<Option<SessionHandoffInfo>>,
+    handoffs_tx: watch::Sender<Arc<HashMap<SessionId, SessionHandoffInfo>>>,
     metrics_tx: watch::Sender<FlakyMetrics>,
     socket_watch_tx: watch::Sender<Option<Arc<AdaptiveRedundancySocket>>>,
     bonded_paths_tx: watch::Sender<usize>,
+    tcp_companion_tx: watch::Sender<bool>,
     policy_tx: watch::Sender<SplitPolicy>,
     group_id_tx: watch::Sender<Option<MultipathGroupId>>,
     shutdown_tx: watch::Sender<bool>,
@@ -1626,6 +1649,7 @@ fn spawn_client_control_actor(
             HashMap::new();
         let mut pending_rpcs: VecDeque<PendingControlRpc> = VecDeque::new();
         let mut keep_alives: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
+        let mut handoffs_map: HashMap<SessionId, SessionHandoffInfo> = HashMap::new();
         let mut sock_metrics_rx = adaptive_socket.as_ref().map(|s| s.subscribe_metrics());
         let mut multipath: Option<ClientMultipathState> = None;
 
@@ -1749,13 +1773,20 @@ fn spawn_client_control_actor(
                             metrics,
                             out_tx,
                             keep_alive,
+                            is_tcp_companion,
                             reply,
                         } => {
                             if let Some(ref mut mp) = multipath {
                                 match mp.bond.add_path(path_id, metrics, out_tx).await {
                                     Ok(()) => {
-                                        mp.active_siblings.insert(path_id, keep_alive);
+                                        mp.active_siblings
+                                            .insert(path_id, (keep_alive, is_tcp_companion));
                                         bonded_paths_tx.send_replace(1 + mp.active_siblings.len());
+                                        let has_tcp = mp
+                                            .active_siblings
+                                            .values()
+                                            .any(|(_, is_tcp)| *is_tcp);
+                                        tcp_companion_tx.send_replace(has_tcp);
                                         let _ = reply.send(Ok((
                                             mp.bond.clone(),
                                             mp.inbound_tx.clone(),
@@ -1776,6 +1807,11 @@ fn spawn_client_control_actor(
                             if let Some(ref mut mp) = multipath {
                                 mp.active_siblings.remove(&path_id);
                                 bonded_paths_tx.send_replace(1 + mp.active_siblings.len());
+                                let has_tcp = mp
+                                    .active_siblings
+                                    .values()
+                                    .any(|(_, is_tcp)| *is_tcp);
+                                tcp_companion_tx.send_replace(has_tcp);
                                 let _ = mp.bond.mark_path_dead(path_id).await;
                             }
                         }
@@ -1896,6 +1932,22 @@ fn spawn_client_control_actor(
                                 message,
                                 scheduled_unix_secs,
                             });
+                        }
+                        Ok(OxMessage::SessionHandoff {
+                            session_id,
+                            direct_udp_port,
+                            direct_tcp_port,
+                            holder_cert_sha256,
+                        }) => {
+                            let info = SessionHandoffInfo {
+                                session_id,
+                                direct_udp_port,
+                                direct_tcp_port,
+                                holder_cert_sha256,
+                            };
+                            handoffs_map.insert(session_id, info);
+                            handoffs_tx.send_replace(Arc::new(handoffs_map.clone()));
+                            handoff_tx.send_replace(Some(info));
                         }
                         Ok(OxMessage::KeystrokeChaff { .. }) => {}
                         Ok(OxMessage::SessionListResponse { sessions }) => {
@@ -2071,6 +2123,7 @@ fn spawn_client_control_actor(
             drop(mp.active_siblings);
         }
         bonded_paths_tx.send_replace(0);
+        tcp_companion_tx.send_replace(false);
         if let Some(feeder) = loss_feeder.take() {
             feeder.abort();
         }
@@ -2089,6 +2142,7 @@ fn spawn_client_control_actor(
 #[derive(Clone)]
 pub struct OxQuicClient {
     conn: quinn::Connection,
+    transport_kind: OxTransportKind,
     capabilities: Capabilities,
     server_x25519_pub: Option<[u8; 32]>,
     username: String,
@@ -2100,11 +2154,15 @@ pub struct OxQuicClient {
     inbound_tx: mpsc::Sender<ClientInboundCmd>,
     demux: DatagramDemuxHandle,
     next_udp_channel_id: Arc<AtomicU32>,
+    next_sibling_path_id: Arc<AtomicU32>,
     restart_rx: watch::Receiver<Option<u32>>,
     system_notice_tx: broadcast::Sender<SystemNoticeEvent>,
+    handoff_rx: watch::Receiver<Option<SessionHandoffInfo>>,
+    handoffs_rx: watch::Receiver<Arc<HashMap<SessionId, SessionHandoffInfo>>>,
     metrics_rx: watch::Receiver<FlakyMetrics>,
     socket_rx: watch::Receiver<Option<Arc<AdaptiveRedundancySocket>>>,
     bonded_paths_rx: watch::Receiver<usize>,
+    tcp_companion_rx: watch::Receiver<bool>,
     multipath_policy_rx: watch::Receiver<SplitPolicy>,
     multipath_group_rx: watch::Receiver<Option<MultipathGroupId>>,
     shutdown_tx: watch::Sender<bool>,
@@ -2384,12 +2442,21 @@ impl OxQuicClient {
             None => (None, FlakyMetrics::default()),
         };
 
+        let transport_kind = if adaptive_socket.is_some() {
+            OxTransportKind::DirectUdp
+        } else {
+            OxTransportKind::TcpQmux
+        };
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (restart_tx, restart_rx) = watch::channel(None);
         let (system_notice_tx, _initial_notice_rx) = broadcast::channel(64);
+        let (handoff_tx, handoff_rx) = watch::channel(None);
+        let (handoffs_tx, handoffs_rx) = watch::channel(Arc::new(HashMap::new()));
         let (metrics_tx, metrics_rx) = watch::channel(initial_metrics);
         let (socket_watch_tx, socket_rx) = watch::channel(adaptive_socket.clone());
         let (bonded_paths_tx, bonded_paths_rx) = watch::channel(1usize);
+        let (tcp_companion_tx, tcp_companion_rx) = watch::channel(false);
         let (policy_tx, multipath_policy_rx) = watch::channel(options.multipath_policy.clone());
         let (group_id_tx, multipath_group_rx) = watch::channel(None);
         let (ctrl_tx, ctrl_cmd_rx) = mpsc::channel(128);
@@ -2409,9 +2476,12 @@ impl OxQuicClient {
             ctrl_cmd_rx,
             restart_tx,
             system_notice_tx.clone(),
+            handoff_tx,
+            handoffs_tx,
             metrics_tx,
             socket_watch_tx,
             bonded_paths_tx,
+            tcp_companion_tx,
             policy_tx,
             group_id_tx,
             shutdown_tx.clone(),
@@ -2419,6 +2489,7 @@ impl OxQuicClient {
 
         Ok(Self {
             conn,
+            transport_kind,
             capabilities: negotiated_caps,
             server_x25519_pub,
             username: options.auth.username,
@@ -2430,11 +2501,15 @@ impl OxQuicClient {
             inbound_tx,
             demux,
             next_udp_channel_id: Arc::new(AtomicU32::new(1)),
+            next_sibling_path_id: Arc::new(AtomicU32::new(2)),
             restart_rx,
             system_notice_tx,
+            handoff_rx,
+            handoffs_rx,
             metrics_rx,
             socket_rx,
             bonded_paths_rx,
+            tcp_companion_rx,
             multipath_policy_rx,
             multipath_group_rx,
             shutdown_tx,
@@ -2443,6 +2518,19 @@ impl OxQuicClient {
 
     pub fn connection(&self) -> &quinn::Connection {
         &self.conn
+    }
+
+    pub fn transport_kind(&self) -> OxTransportKind {
+        self.transport_kind
+    }
+
+    pub fn is_tcp_qmux(&self) -> bool {
+        self.transport_kind == OxTransportKind::TcpQmux
+    }
+
+    pub fn with_transport_kind(mut self, kind: OxTransportKind) -> Self {
+        self.transport_kind = kind;
+        self
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -2490,6 +2578,36 @@ impl OxQuicClient {
     /// Subscribe to server-broadcast `OxMessage::SystemNotice` events arriving on the control stream.
     pub fn system_notice_rx(&self) -> broadcast::Receiver<SystemNoticeEvent> {
         self.system_notice_tx.subscribe()
+    }
+
+    /// Latest `SessionHandoffInfo` advertised by `oxsshd` for `session_id`, if any.
+    pub fn session_handoff(&self, session_id: SessionId) -> Option<SessionHandoffInfo> {
+        self.handoffs_rx.borrow().get(&session_id).copied()
+    }
+
+    /// Most recently advertised `SessionHandoffInfo` across any session on this connection.
+    pub fn latest_session_handoff(&self) -> Option<SessionHandoffInfo> {
+        *self.handoff_rx.borrow()
+    }
+
+    /// Watch receiver notified whenever `oxsshd` advertises a `SessionHandoff` survival endpoint.
+    pub fn session_handoff_rx(&self) -> watch::Receiver<Option<SessionHandoffInfo>> {
+        self.handoff_rx.clone()
+    }
+
+    /// `true` when a warm companion TCP `QMUX` path is currently bonded into this connection.
+    pub fn has_tcp_companion(&self) -> bool {
+        *self.tcp_companion_rx.borrow()
+    }
+
+    /// Lock-free watch receiver notified when the warm companion TCP `QMUX` path connects or drops.
+    pub fn tcp_companion_rx(&self) -> watch::Receiver<bool> {
+        self.tcp_companion_rx.clone()
+    }
+
+    /// Allocate a unique non-colliding sibling [`PathId`] for multipath / TCP companion bonding.
+    pub fn allocate_sibling_path_id(&self) -> PathId {
+        PathId(self.next_sibling_path_id.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Subscribe to this client's shutdown notification (`true` once closed).
@@ -2559,6 +2677,35 @@ impl OxQuicClient {
         group_id: MultipathGroupId,
         group_secret: [u8; 32],
         attempt_idx: u8,
+    ) -> Result<u16> {
+        self.attach_sibling_path_with_guard(
+            conn,
+            endpoint,
+            adaptive_socket,
+            path_id,
+            group_id,
+            group_secret,
+            attempt_idx,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Authenticate and bond an already-established sibling QUIC connection (UDP or TCP `QMUX`)
+    /// onto this client's multipath group, keeping `extra_guard` alive until the sibling closes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_sibling_path_with_guard(
+        &self,
+        conn: quinn::Connection,
+        endpoint: Option<quinn::Endpoint>,
+        adaptive_socket: Option<Arc<AdaptiveRedundancySocket>>,
+        path_id: PathId,
+        group_id: MultipathGroupId,
+        group_secret: [u8; 32],
+        attempt_idx: u8,
+        extra_guard: Option<Arc<dyn Any + Send + Sync>>,
+        is_tcp_companion: bool,
     ) -> Result<u16> {
         let (mut send, mut recv) =
             tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, conn.open_bi())
@@ -2646,7 +2793,8 @@ impl OxQuicClient {
             .as_ref()
             .map(|sock| spawn_quinn_loss_feeder(conn.clone(), Arc::clone(sock)));
         let (path_out_tx, mut path_out_rx) = mpsc::channel::<StripeFrame>(256);
-        let keep_alive: Arc<dyn Any + Send + Sync> = Arc::new((endpoint, adaptive_socket));
+        let keep_alive: Arc<dyn Any + Send + Sync> =
+            Arc::new((endpoint, adaptive_socket, extra_guard));
         let metrics = quinn_path_metrics(&conn);
 
         let (bond, inbound_tx) = ask(&self.ctrl_tx, |reply| {
@@ -2655,6 +2803,7 @@ impl OxQuicClient {
                 metrics,
                 out_tx: path_out_tx,
                 keep_alive,
+                is_tcp_companion,
                 reply,
             }
         })
@@ -4890,6 +5039,25 @@ impl OxServerConnectionHandle {
             .map_err(|_| OxError::ActorClosed("server control writer closed".into()))
     }
 
+    /// Advertise a detached `--session-holder`'s direct survival endpoint over the control stream.
+    pub async fn send_session_handoff(
+        &self,
+        session_id: SessionId,
+        direct_udp_port: u16,
+        direct_tcp_port: u16,
+        holder_cert_sha256: [u8; 32],
+    ) -> Result<()> {
+        self.ctrl_out_tx
+            .send(OxMessage::SessionHandoff {
+                session_id,
+                direct_udp_port,
+                direct_tcp_port,
+                holder_cert_sha256,
+            })
+            .await
+            .map_err(|_| OxError::ActorClosed("server control writer closed".into()))
+    }
+
     /// Send a `RedundancyFeedback` hint on the control stream.
     pub async fn send_redundancy_feedback(
         &self,
@@ -4934,12 +5102,17 @@ impl OxServerConnectionHandle {
 pub enum OxServerEvent {
     /// Pre-auth verification hook for `ZeroRttIntent::ResumeSession` / `AuthMethodPayload::SessionResume`
     /// when no synchronous/callback `OxResumeVerifier` is configured on [`OxServerAuth`].
+    ///
+    /// When `last_acked_offset` is `Some(offset)` (0-RTT resume), the backend may pre-attach and
+    /// stash the attachment at `offset`. When `None` (1-RTT `AuthMethodPayload::SessionResume`),
+    /// the backend verifies the 256-bit `resume_secret` non-destructively without displacing any
+    /// currently attached client stream.
     ZeroRttResumeCheck {
         username: String,
         peer_addr: SocketAddr,
         session_id: SessionId,
         resume_secret: ResumeSecret,
-        last_acked_offset: u64,
+        last_acked_offset: Option<u64>,
         reply: oneshot::Sender<Option<AuthorizedPermissions>>,
     },
     /// Client authenticated (via 0-RTT or 1-RTT auth loop).
@@ -5888,7 +6061,7 @@ impl OxQuicServer {
                             &username,
                             session_id,
                             resume_secret,
-                            last_acked_offset,
+                            Some(last_acked_offset),
                             peer_addr,
                             event_tx,
                         )
@@ -6331,7 +6504,7 @@ impl OxQuicServer {
                                 &username,
                                 session_id,
                                 resume_secret,
-                                last_acked_offset,
+                                Some(last_acked_offset),
                                 peer_addr,
                                 event_tx,
                             )
@@ -6835,7 +7008,7 @@ impl OxQuicServer {
                             &effective_user,
                             session_id,
                             resume_secret,
-                            0,
+                            None,
                             peer_addr,
                             event_tx,
                         )
@@ -7003,7 +7176,7 @@ impl OxQuicServer {
         username: &str,
         session_id: SessionId,
         resume_secret: ResumeSecret,
-        last_acked_offset: u64,
+        last_acked_offset: Option<u64>,
         peer_addr: SocketAddr,
         event_tx: &mpsc::Sender<OxServerEvent>,
     ) -> Result<Option<AuthorizedPermissions>> {
@@ -7012,7 +7185,7 @@ impl OxQuicServer {
                 username.to_owned(),
                 session_id,
                 resume_secret,
-                last_acked_offset,
+                last_acked_offset.unwrap_or(0),
                 peer_addr.ip(),
             )
             .await;

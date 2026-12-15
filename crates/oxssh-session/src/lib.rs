@@ -30,10 +30,11 @@ pub use forward_buf::{
     StreamChunk, StreamFrame, StreamResumeState,
 };
 pub use holder::{
-    AttachAuth, MAX_SESSION_DATA_CHUNK, ScreenDiffChunk, SessionAttachment, SessionCommand,
-    SessionConfig, SessionDataChunk, SessionEvent, SessionHolder, SessionHolderHandle, SessionInfo,
-    SessionProcess, SessionRegistryActor, SessionRegistryHandle, default_sessions_dir,
-    generate_resume_secret, generate_session_id, parse_session_id_hex, session_ipc_path,
+    AttachAuth, DirectSurvivalEndpoint, MAX_SESSION_DATA_CHUNK, ScreenDiffChunk, SessionAttachment,
+    SessionCommand, SessionConfig, SessionDataChunk, SessionEvent, SessionHolder,
+    SessionHolderHandle, SessionInfo, SessionProcess, SessionRegistryActor, SessionRegistryHandle,
+    default_sessions_dir, generate_resume_secret, generate_session_id, parse_session_id_hex,
+    session_ipc_path,
 };
 pub use oxssh_platform::ForegroundProcessInfo;
 pub use oxssh_term::ScreenSnapshot;

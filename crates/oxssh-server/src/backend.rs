@@ -37,8 +37,8 @@ use oxssh_proto::{
     ZeroRttIntent, read_message, write_message,
 };
 use oxssh_session::{
-    InternalSftpServer, SessionAttachment, SessionEvent, SessionRegistryHandle, SftpConfig,
-    generate_resume_secret, generate_session_id,
+    DirectSurvivalEndpoint, InternalSftpServer, SessionAttachment, SessionEvent,
+    SessionRegistryHandle, SftpConfig, generate_resume_secret, generate_session_id,
 };
 use oxssh_shell::BandwidthTier;
 use oxssh_ssh2::{
@@ -141,6 +141,11 @@ enum RuntimeControlCmd {
     BroadcastSystemNotice {
         notice: SystemNoticeEvent,
         reply: oneshot::Sender<usize>,
+    },
+    RegisterSessionHandoff {
+        conn_id: OxConnectionId,
+        session_id: SessionId,
+        endpoint: DirectSurvivalEndpoint,
     },
     ActiveOxConnCount {
         reply: oneshot::Sender<usize>,
@@ -322,6 +327,7 @@ impl RunningServer {
             bound_addrs.clone(),
             options.single_user,
             nologin_paths,
+            runtime_ctrl_tx.clone(),
         );
         let runtime_task = tokio::spawn(runtime.run(
             ox_quic_rx,
@@ -474,12 +480,47 @@ impl RunningServer {
         .await
     }
 
+    /// Count currently active legacy TCP SSHv2 sessions across all bound listeners.
+    pub fn active_ssh2_connections(&self) -> usize {
+        self.dual_servers
+            .iter()
+            .map(DualServer::active_ssh2_connections)
+            .sum()
+    }
+
+    /// Immediately stop accepting new TCP and UDP connections and release listening sockets so a
+    /// successor `oxsshd` can bind the exact same port immediately, while existing SSHv2 sessions
+    /// remain uninterrupted until drained or shut down.
+    pub async fn stop_accepting(&mut self) {
+        for srv in &mut self.dual_servers {
+            srv.stop_accepting().await;
+        }
+    }
+
     /// Perform a graceful restart shutdown:
-    /// 1. Broadcast `GracefulRestartNotice { retry_after_ms }` to every connected QUIC client.
+    /// 1. Re-send `SessionHandoff` (direct `--session-holder` endpoints) + broadcast
+    ///    `GracefulRestartNotice { retry_after_ms }` to every connected QUIC client.
     /// 2. Allow a brief flush window so clients receive the notice before transport close.
     /// 3. Shut down all `DualServer` listeners and the backend actor WITHOUT killing detached
     ///    persistent `SessionHolder` sessions so a successor `oxsshd` rediscovers and resumes them!
     pub async fn graceful_restart(self, retry_after_ms: u32) -> Result<()> {
+        self.graceful_restart_with_drain(retry_after_ms, Duration::ZERO)
+            .await
+    }
+
+    /// Perform a graceful restart shutdown with non-disruptive SSHv2 drain:
+    /// 1. Broadcast `SessionHandoff` + `GracefulRestartNotice { retry_after_ms }` to QUIC clients.
+    /// 2. Immediately drop listening TCP/UDP sockets (`stop_accepting`) so a new `oxsshd` can
+    ///    bind the same port right away.
+    /// 3. Keep the backend runtime serving already-active TCP SSHv2 sessions for up to
+    ///    `ssh2_drain_timeout` (returning immediately once all SSHv2 connections close).
+    /// 4. Cleanly shut down remaining listeners and backend actor while detached persistent
+    ///    `--session-holder` processes keep running!
+    pub async fn graceful_restart_with_drain(
+        mut self,
+        retry_after_ms: u32,
+        ssh2_drain_timeout: Duration,
+    ) -> Result<()> {
         let notified = self
             .broadcast_graceful_restart(retry_after_ms)
             .await
@@ -487,10 +528,42 @@ impl RunningServer {
         if notified > 0 {
             info!(
                 notified,
-                retry_after_ms, "broadcasted GracefulRestartNotice to active QUIC clients"
+                retry_after_ms,
+                "broadcasted SessionHandoff + GracefulRestartNotice to active QUIC clients"
             );
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+
+        self.stop_accepting().await;
+
+        if !ssh2_drain_timeout.is_zero() && self.active_ssh2_connections() > 0 {
+            let active = self.active_ssh2_connections();
+            info!(
+                active_ssh2 = active,
+                drain_secs = ssh2_drain_timeout.as_secs(),
+                "listening sockets released; draining active SSHv2 connections"
+            );
+            let deadline = tokio::time::Instant::now() + ssh2_drain_timeout;
+            let mut watchers: Vec<watch::Receiver<usize>> = self
+                .dual_servers
+                .iter()
+                .map(DualServer::active_ssh2_rx)
+                .collect();
+            while self.active_ssh2_connections() > 0 {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let step = remaining.min(Duration::from_millis(100));
+                if let Some(first) = watchers.first_mut() {
+                    let _ = tokio::time::timeout(step, first.changed()).await;
+                } else {
+                    tokio::time::sleep(step).await;
+                }
+            }
+        }
+
         self.shutdown().await;
         Ok(())
     }
@@ -517,6 +590,7 @@ struct OxConnEntry {
     effective: EffectiveServerConfig,
     account: UserAccountSummary,
     forwards: ConnectionForwardState,
+    attached_sessions: HashMap<SessionId, DirectSurvivalEndpoint>,
 }
 
 enum Ssh2ChannelCtrl {
@@ -573,6 +647,7 @@ pub struct OxServerRuntime {
     single_user: bool,
     nologin_paths: Vec<PathBuf>,
     host_label: String,
+    runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
     ox_conns: HashMap<OxConnectionId, OxConnEntry>,
     ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
     ssh3_conns: HashMap<u64, Ssh3ConnEntry>,
@@ -581,7 +656,7 @@ pub struct OxServerRuntime {
 }
 
 impl OxServerRuntime {
-    pub fn new(
+    fn new(
         config_rx: watch::Receiver<Arc<ServerConfig>>,
         privsep: PrivsepAuthHandle,
         sessions: SessionRegistryHandle,
@@ -589,6 +664,7 @@ impl OxServerRuntime {
         server_addrs: Vec<SocketAddr>,
         single_user: bool,
         nologin_paths: Vec<PathBuf>,
+        runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
     ) -> Self {
         let host_label = hostname::get()
             .ok()
@@ -604,6 +680,7 @@ impl OxServerRuntime {
             single_user,
             nologin_paths,
             host_label,
+            runtime_ctrl_tx,
             ox_conns: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
@@ -641,6 +718,17 @@ impl OxServerRuntime {
                         Some(RuntimeControlCmd::BroadcastGracefulRestart { retry_after_ms, reply }) => {
                             let mut sent = 0usize;
                             for entry in self.ox_conns.values() {
+                                for (&sid, ep) in &entry.attached_sessions {
+                                    let _ = entry
+                                        .conn
+                                        .send_session_handoff(
+                                            sid,
+                                            ep.direct_udp_port,
+                                            ep.direct_tcp_port,
+                                            ep.holder_cert_sha256,
+                                        )
+                                        .await;
+                                }
                                 if entry.conn.send_graceful_restart(retry_after_ms).await.is_ok() {
                                     sent += 1;
                                 }
@@ -650,6 +738,15 @@ impl OxServerRuntime {
                         Some(RuntimeControlCmd::BroadcastSystemNotice { notice, reply }) => {
                             let delivered = self.broadcast_notice(&notice).await;
                             let _ = reply.send(delivered);
+                        }
+                        Some(RuntimeControlCmd::RegisterSessionHandoff {
+                            conn_id,
+                            session_id,
+                            endpoint,
+                        }) => {
+                            if let Some(entry) = self.ox_conns.get_mut(&conn_id) {
+                                entry.attached_sessions.insert(session_id, endpoint);
+                            }
                         }
                         Some(RuntimeControlCmd::ActiveOxConnCount { reply }) => {
                             let _ = reply.send(self.ox_conns.len());
@@ -837,6 +934,7 @@ impl OxServerRuntime {
                         effective,
                         account,
                         forwards: ConnectionForwardState::default(),
+                        attached_sessions: HashMap::new(),
                     },
                 );
             }
@@ -874,6 +972,7 @@ impl OxServerRuntime {
                         .insert(session_id, conn.username.clone());
                 }
 
+                let require_post_quantum = self.config_rx.borrow().require_post_quantum;
                 let ctx = OxSessionLaunchContext {
                     conn,
                     effective: entry.effective.clone(),
@@ -881,9 +980,11 @@ impl OxServerRuntime {
                     agent_sock: entry.forwards.agent_socket_path().map(Path::to_path_buf),
                     x11_display: entry.forwards.x11_display().map(ToOwned::to_owned),
                     server_addr: self.primary_server_addr(),
+                    require_post_quantum,
                     privsep: self.privsep.clone(),
                     sessions: self.sessions.clone(),
                     sessions_dir: self.sessions_dir.clone(),
+                    runtime_ctrl_tx: self.runtime_ctrl_tx.clone(),
                     session_id,
                     resume_secret,
                     name,
@@ -926,16 +1027,23 @@ impl OxServerRuntime {
                 let stashed = match self.pending_resumes.get(&session_id) {
                     Some(p)
                         if p.username == conn.username
-                            && p.last_acked_offset == last_acked_offset
                             && ct_eq_32(&p.secret_digest, &secret_digest) =>
                     {
-                        self.pending_resumes.remove(&session_id).map(|p| p.attachment)
+                        let removed = self.pending_resumes.remove(&session_id);
+                        removed.and_then(|p| {
+                            if p.last_acked_offset == last_acked_offset {
+                                Some(p.attachment)
+                            } else {
+                                None
+                            }
+                        })
                     }
                     _ => None,
                 };
 
                 let sessions = self.sessions.clone();
                 let sessions_dir = self.sessions_dir.clone();
+                let runtime_ctrl_tx = self.runtime_ctrl_tx.clone();
                 let account_opt = self.ox_conns.get(&conn.conn_id).map(|e| e.account.clone());
                 let bw_tier = connection_bandwidth_tier(&conn);
                 let caps = conn.capabilities;
@@ -993,6 +1101,26 @@ impl OxServerRuntime {
                     .is_err()
                     {
                         return;
+                    }
+
+                    // Advertise the detached `--session-holder`'s direct survival endpoint over the
+                    // authenticated `oxssh/1` control stream right after reattaching!
+                    if let Ok(info) = sessions.get_info(session_id).await
+                        && let Some(ep) = info.direct_endpoint
+                    {
+                        let _ = conn
+                            .send_session_handoff(
+                                session_id,
+                                ep.direct_udp_port,
+                                ep.direct_tcp_port,
+                                ep.holder_cert_sha256,
+                            )
+                            .await;
+                        let _ = runtime_ctrl_tx.try_send(RuntimeControlCmd::RegisterSessionHandoff {
+                            conn_id: conn.conn_id,
+                            session_id,
+                            endpoint: ep,
+                        });
                     }
 
                     // Opt-in double-sided ScreenDiff on PTY session resume: skip raw ring replay
@@ -1307,7 +1435,7 @@ impl OxServerRuntime {
         peer_ip: IpAddr,
         session_id: SessionId,
         resume_secret: ResumeSecret,
-        last_acked_offset: u64,
+        last_acked_offset: Option<u64>,
     ) -> Option<AuthorizedPermissions> {
         let policy = self.privsep.get_effective_policy(username, peer_ip).await.ok()?;
         if !policy.effective.login_allowed {
@@ -1320,9 +1448,39 @@ impl OxServerRuntime {
             return None;
         }
 
+        let Some(preattach_offset) = last_acked_offset else {
+            // 1-RTT `AuthMethodPayload::SessionResume`: verify 256-bit secret without displacing
+            // any live attached stream (crucial for background UDP upgrade probes & failover!).
+            let valid = match self
+                .sessions
+                .verify_resume_secret(session_id, resume_secret.clone())
+                .await
+            {
+                Ok(v) => v,
+                Err(OxError::SessionNotFound(_)) => {
+                    let _ = self
+                        .sessions
+                        .discover_surviving_sessions(&self.sessions_dir)
+                        .await;
+                    self.sessions
+                        .verify_resume_secret(session_id, resume_secret)
+                        .await
+                        .ok()?
+                }
+                Err(_) => return None,
+            };
+            if !valid {
+                return None;
+            }
+            self.session_owners
+                .entry(session_id)
+                .or_insert_with(|| username.to_owned());
+            return Some(default_authorized_permissions());
+        };
+
         let att = match self
             .sessions
-            .resume(session_id, resume_secret.clone(), last_acked_offset)
+            .resume(session_id, resume_secret.clone(), preattach_offset)
             .await
         {
             Ok(a) => a,
@@ -1332,7 +1490,7 @@ impl OxServerRuntime {
                     .discover_surviving_sessions(&self.sessions_dir)
                     .await;
                 self.sessions
-                    .resume(session_id, resume_secret.clone(), last_acked_offset)
+                    .resume(session_id, resume_secret.clone(), preattach_offset)
                     .await
                     .ok()?
             }
@@ -1345,7 +1503,7 @@ impl OxServerRuntime {
             PendingResumeEntry {
                 username: username.to_owned(),
                 secret_digest: digest,
-                last_acked_offset,
+                last_acked_offset: preattach_offset,
                 attachment: att,
                 created_at: Instant::now(),
             },
@@ -2195,9 +2353,11 @@ struct OxSessionLaunchContext {
     agent_sock: Option<PathBuf>,
     x11_display: Option<String>,
     server_addr: SocketAddr,
+    require_post_quantum: bool,
     privsep: PrivsepAuthHandle,
     sessions: SessionRegistryHandle,
     sessions_dir: PathBuf,
+    runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
     session_id: SessionId,
     resume_secret: ResumeSecret,
     name: Option<String>,
@@ -2439,6 +2599,8 @@ async fn drive_ox_session_open(
             resume_secret: Some(ctx.resume_secret.clone()),
             idle_timeout_secs: ctx.effective.session_timeout_secs,
             ring_capacity: DEFAULT_SESSION_RING_BYTES,
+            survival_bind_ip: Some(ctx.server_addr.ip()),
+            require_post_quantum: ctx.require_post_quantum,
         })
         .await
     {
@@ -2497,6 +2659,37 @@ async fn drive_ox_session_open(
             return;
         }
     };
+
+    // Deliver the detached `--session-holder`'s direct survival endpoint over the authenticated
+    // primary `oxssh/1` control stream right after attaching!
+    let direct_ep = match spawned.direct_endpoint {
+        Some(ep) => Some(ep),
+        None if ctx.persist => ctx
+            .sessions
+            .get_info(spawned.session_id)
+            .await
+            .ok()
+            .and_then(|i| i.direct_endpoint),
+        None => None,
+    };
+    if let Some(ep) = direct_ep {
+        let _ = ctx
+            .conn
+            .send_session_handoff(
+                spawned.session_id,
+                ep.direct_udp_port,
+                ep.direct_tcp_port,
+                ep.holder_cert_sha256,
+            )
+            .await;
+        let _ = ctx
+            .runtime_ctrl_tx
+            .try_send(RuntimeControlCmd::RegisterSessionHandoff {
+                conn_id: ctx.conn.conn_id,
+                session_id: spawned.session_id,
+                endpoint: ep,
+            });
+    }
 
     // Opt-in double-sided ScreenDiff: strictly dormant when client leaves `screen_diff == false`.
     let mut screen_diff_enabled = false;
@@ -2628,7 +2821,7 @@ async fn dispatch_shell_assist_outputs(
     true
 }
 
-async fn bridge_ox_session_attachment_shifted(
+pub(crate) async fn bridge_ox_session_attachment_shifted(
     mut att: SessionAttachment,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -3529,7 +3722,7 @@ pub async fn run_privsep_net_child(
     let (ox_tx, ox_rx) = mpsc::channel::<OxServerEvent>(512);
     let (ssh3_tx, ssh3_rx) = mpsc::channel::<Ssh3ServerEvent>(512);
     let (_ssh2_tx, ssh2_rx) = mpsc::channel::<Ssh2ServerEvent>(16);
-    let (_ctrl_tx, ctrl_rx) = mpsc::channel::<RuntimeControlCmd>(32);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<RuntimeControlCmd>(32);
 
     let mut bound_addrs = Vec::new();
     let mut endpoints = Vec::new();
@@ -3563,6 +3756,7 @@ pub async fn run_privsep_net_child(
         bound_addrs.clone(),
         false,
         nologin_paths,
+        ctrl_tx,
     );
     let runtime_task = tokio::spawn(runtime.run(
         ox_rx,
@@ -4049,7 +4243,40 @@ async fn handle_privsep_ox_connection(
                 AuthMethodPayload::KeyboardInteractiveResponse { responses } => {
                     PrivsepAuthMethod::KeyboardInteractive { responses }
                 }
-                AuthMethodPayload::SessionResume { .. } => {
+                AuthMethodPayload::SessionResume {
+                    session_id,
+                    resume_secret,
+                } => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let verified = if event_tx
+                        .send(OxServerEvent::ZeroRttResumeCheck {
+                            username: user.clone(),
+                            peer_addr,
+                            session_id,
+                            resume_secret,
+                            last_acked_offset: None,
+                            reply: reply_tx,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        reply_rx.await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(perms) = verified {
+                        write_message(
+                            &mut ctrl_send,
+                            &OxMessage::AuthResult {
+                                ok: true,
+                                key_accepted_probe: false,
+                                message: "session resume authenticated".into(),
+                                server_x25519_pub: Some(host_info.x25519_public_bytes),
+                            },
+                        )
+                        .await?;
+                        return Ok((user, perms, ctrl_send, ctrl_recv));
+                    }
                     debug!(%peer_addr, %user, "privsep SessionResume auth method rejected");
                     failed += 1;
                     let _ = ddos.record_auth_fail(peer_ip).await;
@@ -4208,6 +4435,8 @@ async fn handle_privsep_ox_connection(
                                     resume_secret: Some(secret.clone()),
                                     idle_timeout_secs: oxssh_core::limits::DEFAULT_SESSION_TIMEOUT_SECS,
                                     ring_capacity: DEFAULT_SESSION_RING_BYTES,
+                                    survival_bind_ip: None,
+                                    require_post_quantum: false,
                                 })
                                 .await;
                             if let Ok(spawned) = res {

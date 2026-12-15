@@ -12,6 +12,7 @@ pub mod auth;
 pub mod backend;
 pub mod cli;
 pub mod forwarding;
+pub mod holder_direct;
 pub mod privsep_ipc;
 pub mod shell_assist;
 

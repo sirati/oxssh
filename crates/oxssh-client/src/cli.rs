@@ -17,10 +17,11 @@ use std::str::FromStr;
 use oxssh_config::{
     AddressFamily, CliOverrides, ClientConfigLoader, ControlMaster, EscapeChar, ForwardAgent,
     JumpHost, LogLevel, MultipathMode, PredictiveEchoConfigMode, RedundancyMode, RequestTty,
-    ResolvedHostConfig, ScreenDiffMode, SessionType, TunnelDeviceSpec, TunnelOption,
-    parse_dynamic_forward, parse_forward_spec, parse_jump_hosts, parse_multipath_mode,
-    parse_predictive_echo_mode, parse_redundancy_mode, parse_screen_diff_mode, parse_stdio_forward,
-    parse_transport_mode, parse_tunnel_device,
+    ResolvedHostConfig, ScreenDiffMode, SessionType, TcpCompanionMode, TunnelDeviceSpec,
+    TunnelOption, parse_dynamic_forward, parse_forward_spec, parse_jump_hosts,
+    parse_multipath_mode, parse_predictive_echo_mode, parse_redundancy_mode,
+    parse_screen_diff_mode, parse_stdio_forward, parse_tcp_companion_mode, parse_transport_mode,
+    parse_tunnel_device,
 };
 use oxssh_core::{ForwardEndpoint, ForwardSpec, OxError, Result, TransportMode};
 
@@ -240,6 +241,8 @@ pub struct CliArgs {
     pub nested_terminal_passthrough: Option<bool>,
     /// `--multipath <auto|no|fastest|split>`
     pub multipath: Option<MultipathMode>,
+    /// `--tcp-companion <auto|yes|no>` (default `auto`)
+    pub tcp_companion: Option<TcpCompanionMode>,
     /// `--alt-host <TARGET>` (repeatable additional endpoints dialed in parallel)
     pub alt_hostnames: Vec<String>,
     /// `oxssh shell-init <bash|zsh>` or `--shell-init <bash|zsh>`
@@ -602,6 +605,23 @@ impl CliArgs {
             "multipath" => {
                 let v = take_value(inline_val, idx)?;
                 self.multipath = Some(parse_multipath_mode(&v)?);
+            }
+            "tcp-companion" => {
+                let mode = if let Some(v) = inline_val {
+                    parse_tcp_companion_mode(v)?
+                } else if *idx < argv.len()
+                    && let Ok(parsed) = parse_tcp_companion_mode(&argv[*idx])
+                {
+                    *idx += 1;
+                    parsed
+                } else {
+                    TcpCompanionMode::Yes
+                };
+                self.tcp_companion = Some(mode);
+            }
+            "no-tcp-companion" => {
+                reject_inline(inline_val)?;
+                self.tcp_companion = Some(TcpCompanionMode::No);
             }
             "alt-host" => {
                 let v = take_value(inline_val, idx)?;
@@ -990,6 +1010,7 @@ impl CliArgs {
             alt_hostnames: self.alt_hostnames.clone(),
             multipath: self.multipath,
             require_post_quantum: None,
+            tcp_companion: self.tcp_companion,
         }
     }
 
@@ -1224,7 +1245,7 @@ usage: oxssh [-46AaCfGgMNnqsTtVvXxY] [-B bind_interface] [-b bind_address]
              [--[no-]predict-underline] [--predict-threshold-ms MS]
              [--[no-]shell-assist] [--shell-assist-max-history N]
              [--[no-]nested-passthrough] [--multipath auto|no|fastest|split]
-             [--alt-host TARGET ...] [--shell-init bash|zsh]
+             [--tcp-companion auto|yes|no] [--alt-host TARGET ...] [--shell-init bash|zsh]
              [--[no-]persist] [--wait-for-network] [--restore-terminal-session]
              [--install-macos-reconnect] [--uninstall-macos-reconnect]
              [user@]hostname [command [argument ...]]

@@ -390,6 +390,169 @@ pub fn build_client_tls_config_with_pq(
     Ok((config, rx))
 }
 
+/// Generate a fresh ephemeral Ed25519 self-signed X.509 certificate for a detached
+/// `--session-holder` direct survival listener (zero SSH host private key access)
+/// and return `(cert_der, key_der, sha256(cert_der))`.
+pub fn generate_pinned_ephemeral_tls_cert(
+    server_names: &[String],
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, [u8; 32])> {
+    let tls_key = KeyPair::generate_for(&PKCS_ED25519).map_err(|e| {
+        OxError::Crypto(format!(
+            "failed to generate session-holder ephemeral Ed25519 keypair: {e}"
+        ))
+    })?;
+
+    let sans: Vec<String> = if server_names.is_empty() {
+        vec!["localhost".to_owned()]
+    } else {
+        server_names.to_vec()
+    };
+
+    let mut params = CertificateParams::new(sans)
+        .map_err(|e| OxError::Crypto(format!("invalid session-holder TLS SANs: {e}")))?;
+
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "oxssh-session-holder");
+    params.distinguished_name = dn;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+
+    let cert = params
+        .self_signed(&tls_key)
+        .map_err(|e| OxError::Crypto(format!("failed to self-sign session-holder cert: {e}")))?;
+    let cert_der = cert.der().clone();
+    let cert_sha256: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(tls_key.serialize_der()));
+    Ok((cert_der, key_der, cert_sha256))
+}
+
+/// Build a TLS 1.3-only [`rustls::ServerConfig`] for a detached `--session-holder` direct
+/// survival endpoint using a fresh self-signed ephemeral Ed25519 certificate, returning
+/// `(server_config, cert_sha256)`.
+pub fn build_pinned_server_tls_config_with_pq(
+    alpn_protocols: Vec<Vec<u8>>,
+    server_names: &[String],
+    require_post_quantum: bool,
+) -> Result<(ServerConfig, [u8; 32])> {
+    let (cert_der, key_der, cert_sha256) = generate_pinned_ephemeral_tls_cert(server_names)?;
+    let provider = if require_post_quantum {
+        pq_only_crypto_provider()
+    } else {
+        pq_crypto_provider()
+    };
+
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| OxError::Crypto(format!("failed to configure pinned TLS 1.3 server: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| OxError::Crypto(format!("failed to install pinned server TLS cert: {e}")))?;
+
+    config.alpn_protocols = alpn_protocols;
+    config.max_early_data_size = 0;
+    Ok((config, cert_sha256))
+}
+
+/// Build a TLS 1.3-only [`rustls::ClientConfig`] that pins the server's leaf X.509 DER
+/// certificate strictly to `expected_cert_sha256` (verified in constant time) before
+/// revealing any `resume_secret`.
+pub fn build_pinned_client_tls_config_with_pq(
+    expected_cert_sha256: [u8; 32],
+    alpn_protocols: Vec<Vec<u8>>,
+    require_post_quantum: bool,
+) -> Result<ClientConfig> {
+    let provider = if require_post_quantum {
+        pq_only_crypto_provider()
+    } else {
+        pq_crypto_provider()
+    };
+
+    let verifier = Arc::new(PinnedCertSha256Verifier {
+        expected_sha256: expected_cert_sha256,
+        supported_algs: provider.signature_verification_algorithms,
+    });
+
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| OxError::Crypto(format!("failed to configure pinned TLS 1.3 client: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    config.alpn_protocols = alpn_protocols;
+    config.enable_early_data = false;
+    Ok(config)
+}
+
+/// Constant-time SHA-256 leaf-certificate pinner used for direct `--session-holder` survival
+/// endpoints whose certificate hash was delivered over an authenticated `oxssh/1` session.
+pub struct PinnedCertSha256Verifier {
+    expected_sha256: [u8; 32],
+    supported_algs: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for PinnedCertSha256Verifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedCertSha256Verifier")
+            .field("expected_sha256", &hex::encode(self.expected_sha256))
+            .finish()
+    }
+}
+
+fn ct_eq_bytes_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+impl ServerCertVerifier for PinnedCertSha256Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let actual: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        if ct_eq_bytes_32(&actual, &self.expected_sha256) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+                OtherError(Arc::new(HostKeyCertError(format!(
+                    "session-holder certificate SHA-256 mismatch: expected {}, got {}",
+                    hex::encode(self.expected_sha256),
+                    hex::encode(actual)
+                )))),
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
 /// Custom `rustls::client::danger::ServerCertVerifier` that cryptographically verifies the
 /// server's SSH host key embedded in the TLS certificate against `known_hosts` BEFORE the TLS
 /// handshake completes (so the client never reveals its username or SSH key to an untrusted host).
@@ -1245,5 +1408,52 @@ mod tests {
         assert_eq!(kx.name(), rustls::NamedGroup::X25519MLKEM768);
         let verified = rx_pq.try_recv().unwrap();
         assert_eq!(verified.fingerprint_sha256, host.fingerprint_sha256());
+    }
+
+    #[test]
+    fn pinned_holder_cert_sha256_accepts_exact_and_rejects_one_bit_flip() {
+        let (server_cfg, pin) = build_pinned_server_tls_config_with_pq(
+            vec![ALPN_OXSSH_V1.to_vec()],
+            &["localhost".to_owned()],
+            false,
+        )
+        .expect("build pinned server tls");
+        let server_cfg = Arc::new(server_cfg);
+
+        // 1. Exact SHA-256 pin succeeds with ALPN `oxssh/1`.
+        let client_ok = build_pinned_client_tls_config_with_pq(
+            pin,
+            vec![ALPN_OXSSH_V1.to_vec()],
+            false,
+        )
+        .expect("build pinned client tls");
+        let mut c = ClientConnection::new(
+            Arc::new(client_ok),
+            ServerName::try_from("localhost".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut s = ServerConnection::new(server_cfg.clone()).unwrap();
+        drive_tls_handshake(&mut c, &mut s).expect("exact pin handshake must succeed");
+        assert_eq!(c.alpn_protocol(), Some(ALPN_OXSSH_V1));
+
+        // 2. Flipping a single bit in expected SHA-256 strictly rejects handshake!
+        let mut wrong_pin = pin;
+        wrong_pin[17] ^= 0x01;
+        let client_bad = build_pinned_client_tls_config_with_pq(
+            wrong_pin,
+            vec![ALPN_OXSSH_V1.to_vec()],
+            false,
+        )
+        .expect("build wrong pinned client tls");
+        let mut c = ClientConnection::new(
+            Arc::new(client_bad),
+            ServerName::try_from("localhost".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut s = ServerConnection::new(server_cfg).unwrap();
+        assert!(
+            drive_tls_handshake(&mut c, &mut s).is_err(),
+            "1-bit flipped SHA-256 pin must be rejected"
+        );
     }
 }
