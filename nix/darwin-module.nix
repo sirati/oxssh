@@ -231,8 +231,16 @@ in
             ];
           RunAtLoad = true;
           KeepAlive = true;
-          StandardOutPath = "/var/log/oxsshd.log";
-          StandardErrorPath = "/var/log/oxsshd.err.log";
+          StandardOutPath =
+            if cfg.user != null then
+              "/Users/${cfg.user}/Library/Logs/oxsshd.log"
+            else
+              "/var/log/oxsshd.log";
+          StandardErrorPath =
+            if cfg.user != null then
+              "/Users/${cfg.user}/Library/Logs/oxsshd.err.log"
+            else
+              "/var/log/oxsshd.err.log";
           EnvironmentVariables = {
             PATH = "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
             RUST_LOG = "info";
