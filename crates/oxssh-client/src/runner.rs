@@ -1848,6 +1848,20 @@ async fn run_ox_quic_session_with_reconnect(
         let _ = session_stream.window_change(initial_size).await;
     }
 
+    // Subsystems on `oxssh/1` (e.g. `scp`/`sftp` invoking `oxssh -s -- host sftp`) switch the
+    // QUIC stream directly to raw bidirectional bytes after `SubsystemRequest`.
+    if opts.is_subsystem {
+        let (send, recv) = session_stream.into_raw_streams();
+        let raw = oxssh_transport::OxByteStream::new(send, recv);
+        crate::forwards::pump_stdio(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            crate::forwards::ForwardedStream::OxQuic(raw),
+        )
+        .await?;
+        return Ok(0);
+    }
+
     // Enter terminal raw mode for the lifetime of an interactive PTY session (RAII restored on exit!).
     let _raw_guard = if opts.allocate_pty {
         RawModeGuard::enter().ok()

@@ -1,6 +1,9 @@
 /target
 /target-*
 /dist
+/result
+/result-*
+/.kache-store
 **/*.rs.bk
 *.swp
 .DS_Store
