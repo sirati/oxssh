@@ -12,6 +12,7 @@ all = { level = "warn", priority = -1 }
 
 [dependencies]
 oxssh-core.workspace = true
+oxssh-proto.workspace = true
 tokio.workspace = true
 portable-pty.workspace = true
 tun-rs.workspace = true

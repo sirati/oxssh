@@ -1638,4 +1638,30 @@ fn cli_parses_persist_and_macos_terminal_reconnect_flags() {
     assert!(restore.restore_terminal_session);
 }
 
+#[test]
+fn format_system_notice_sanitizes_control_bytes_and_uses_crlf() {
+    use oxssh_client::format_system_notice;
+    use oxssh_proto::{SystemNoticeEvent, SystemNoticeKind};
+
+    let ev = SystemNoticeEvent::new(
+        SystemNoticeKind::Shutdown,
+        "The system is going down!\nSave work\x1b[31m now",
+    );
+    let rendered = format_system_notice("prod-box", &ev);
+    assert_eq!(
+        rendered,
+        "\r\nBroadcast message from prod-box (shutdown): The system is going down!\r\nSave work[31m now\r\n"
+    );
+
+    let resume = SystemNoticeEvent::new(
+        SystemNoticeKind::Resume,
+        "The system has resumed from sleep / hibernate.",
+    );
+    assert_eq!(
+        format_system_notice("laptop", &resume),
+        "\r\nBroadcast message from laptop (resume): The system has resumed from sleep / hibernate.\r\n"
+    );
+}
+
+
 

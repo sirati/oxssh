@@ -14,12 +14,178 @@
 //! Zero locks are used anywhere in this module.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 
 /// Default polling interval for the network change watcher.
 pub const DEFAULT_NETMON_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Default wall-clock vs monotonic drift threshold indicating OS suspend/hibernate wake.
+pub const DEFAULT_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// Local network or host power-state transition detected by [`netmon`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkChangeEvent {
+    /// Initial baseline state before any change has been observed.
+    Initial,
+    /// Local network interface, IP address, or routing table changed.
+    InterfaceChanged { generation: u64 },
+    /// Host resumed from sleep/hibernate (wall clock jumped ahead of monotonic clock).
+    WakeFromSleep {
+        generation: u64,
+        sleep_duration: Duration,
+    },
+}
+
+impl NetworkChangeEvent {
+    /// Monotonically increasing change generation (`0` for [`Self::Initial`]).
+    pub fn generation(self) -> u64 {
+        match self {
+            Self::Initial => 0,
+            Self::InterfaceChanged { generation }
+            | Self::WakeFromSleep { generation, .. } => generation,
+        }
+    }
+}
+
+/// Cross-platform OS suspend/wake detector comparing monotonic `Instant` against
+/// wall-clock `SystemTime`.
+///
+/// On Linux and macOS, monotonic clocks pause during system sleep/hibernate while
+/// wall-clock time keeps advancing. When `wall_delta - mono_delta >= threshold`,
+/// the host has resumed from sleep. Normal CPU load delays advance both clocks
+/// equally (`drift == 0`), and backward NTP steps are ignored.
+#[derive(Debug, Clone)]
+pub struct ClockJumpDetector {
+    last_mono: Instant,
+    last_wall: SystemTime,
+    threshold: Duration,
+}
+
+impl ClockJumpDetector {
+    /// Create a new detector firing when wall-clock time jumps ahead of monotonic
+    /// time by at least `threshold`.
+    pub fn new(threshold: Duration) -> Self {
+        Self::with_baseline(Instant::now(), SystemTime::now(), threshold)
+    }
+
+    /// Create a detector anchored at explicit `(mono, wall)` timestamps (useful in tests).
+    pub fn with_baseline(mono: Instant, wall: SystemTime, threshold: Duration) -> Self {
+        Self {
+            last_mono: mono,
+            last_wall: wall,
+            threshold,
+        }
+    }
+
+    /// Sample current system clocks and return `Some(drift)` if a suspend/wake jump occurred.
+    pub fn check(&mut self) -> Option<Duration> {
+        self.check_at(Instant::now(), SystemTime::now())
+    }
+
+    /// Evaluate explicit `(now_mono, now_wall)` timestamps and advance the baseline.
+    pub fn check_at(&mut self, now_mono: Instant, now_wall: SystemTime) -> Option<Duration> {
+        let mono_delta = now_mono.saturating_duration_since(self.last_mono);
+        let jump = match now_wall.duration_since(self.last_wall) {
+            Ok(wall_delta) => {
+                let drift = wall_delta.saturating_sub(mono_delta);
+                if drift >= self.threshold {
+                    Some(drift)
+                } else {
+                    None
+                }
+            }
+            // Backward wall-clock adjustment (NTP step) is not a wake-from-sleep event.
+            Err(_) => None,
+        };
+        self.last_mono = now_mono;
+        self.last_wall = now_wall;
+        jump
+    }
+}
+
+/// Spawn the lightweight background network & wake event watcher with default
+/// intervals ([`DEFAULT_NETMON_POLL_INTERVAL`] and [`DEFAULT_WAKE_JUMP_THRESHOLD`]).
+pub fn spawn_network_event_watcher() -> watch::Receiver<NetworkChangeEvent> {
+    spawn_network_event_watcher_with_config(
+        DEFAULT_NETMON_POLL_INTERVAL,
+        DEFAULT_WAKE_JUMP_THRESHOLD,
+    )
+}
+
+/// Spawn the background network & wake event watcher with custom polling interval
+/// and clock-jump wake threshold.
+pub fn spawn_network_event_watcher_with_config(
+    poll_interval: Duration,
+    wake_threshold: Duration,
+) -> watch::Receiver<NetworkChangeEvent> {
+    let (tx, rx) = watch::channel(NetworkChangeEvent::Initial);
+    let interval_dur = poll_interval.max(Duration::from_millis(100));
+
+    tokio::spawn(async move {
+        let mut last_fp = tokio::task::spawn_blocking(current_network_fingerprint)
+            .await
+            .unwrap_or([0u8; 32]);
+        let mut generation: u64 = 0;
+        let mut wake_detector = ClockJumpDetector::new(wake_threshold);
+
+        let mut ticker = tokio::time::interval(interval_dur);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate initial tick so we wait one full interval.
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    tracing::debug!("network event watcher stopping (no receivers)");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    let wake_jump = wake_detector.check();
+                    let next_fp = match tokio::task::spawn_blocking(current_network_fingerprint).await {
+                        Ok(fp) => fp,
+                        Err(_) => last_fp,
+                    };
+                    if let Some(sleep_duration) = wake_jump {
+                        last_fp = next_fp;
+                        generation = generation.saturating_add(1);
+                        tracing::info!(
+                            generation,
+                            sleep_secs = sleep_duration.as_secs(),
+                            "host wake-from-sleep detected via clock jump"
+                        );
+                        if tx
+                            .send(NetworkChangeEvent::WakeFromSleep {
+                                generation,
+                                sleep_duration,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if next_fp != last_fp {
+                        last_fp = next_fp;
+                        generation = generation.saturating_add(1);
+                        tracing::info!(
+                            generation,
+                            "local network interface/route fingerprint changed"
+                        );
+                        if tx
+                            .send(NetworkChangeEvent::InterfaceChanged { generation })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    rx
+}
 
 /// Spawn the lightweight background network change watcher with the default
 /// polling interval ([`DEFAULT_NETMON_POLL_INTERVAL`]).
@@ -34,48 +200,26 @@ pub fn spawn_network_change_watcher() -> watch::Receiver<u64> {
 pub fn spawn_network_change_watcher_with_interval(
     poll_interval: Duration,
 ) -> watch::Receiver<u64> {
+    let mut ev_rx =
+        spawn_network_event_watcher_with_config(poll_interval, DEFAULT_WAKE_JUMP_THRESHOLD);
     let (tx, rx) = watch::channel(0u64);
-    let interval_dur = poll_interval.max(Duration::from_millis(100));
-
     tokio::spawn(async move {
-        let mut last_fp = tokio::task::spawn_blocking(current_network_fingerprint)
-            .await
-            .unwrap_or([0u8; 32]);
-        let mut generation: u64 = 0;
-
-        let mut ticker = tokio::time::interval(interval_dur);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate initial tick so we wait one full interval.
-        ticker.tick().await;
-
         loop {
             tokio::select! {
                 biased;
-                _ = tx.closed() => {
-                    tracing::debug!("network change watcher stopping (no receivers)");
-                    break;
-                }
-                _ = ticker.tick() => {
-                    let next_fp = match tokio::task::spawn_blocking(current_network_fingerprint).await {
-                        Ok(fp) => fp,
-                        Err(_) => continue,
-                    };
-                    if next_fp != last_fp {
-                        last_fp = next_fp;
-                        generation = generation.saturating_add(1);
-                        tracing::info!(
-                            generation,
-                            "local network interface/route fingerprint changed"
-                        );
-                        if tx.send(generation).is_err() {
-                            break;
-                        }
+                _ = tx.closed() => break,
+                changed = ev_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let gen_val = ev_rx.borrow().generation();
+                    if tx.send(gen_val).is_err() {
+                        break;
                     }
                 }
             }
         }
     });
-
     rx
 }
 
@@ -385,5 +529,80 @@ wlan0\t00000000\t0200A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         assert!(!unix_ifaddrs::is_volatile_link_local(IpAddr::V4(
             Ipv4Addr::new(100, 110, 132, 92)
         )));
+    }
+
+    #[test]
+    fn clock_jump_wake_detector_distinguishes_sleep_from_cpu_load_and_ntp() {
+        let base_mono = Instant::now();
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut det = ClockJumpDetector::with_baseline(
+            base_mono,
+            base_wall,
+            DEFAULT_WAKE_JUMP_THRESHOLD,
+        );
+
+        // Normal 2s tick -> no jump.
+        assert_eq!(
+            det.check_at(
+                base_mono + Duration::from_secs(2),
+                base_wall + Duration::from_secs(2),
+            ),
+            None
+        );
+
+        // Heavy CPU stall (12s elapsed on BOTH monotonic and wall clocks) -> no false positive!
+        assert_eq!(
+            det.check_at(
+                base_mono + Duration::from_secs(14),
+                base_wall + Duration::from_secs(14),
+            ),
+            None
+        );
+
+        // Backward NTP adjustment -> ignored.
+        assert_eq!(
+            det.check_at(
+                base_mono + Duration::from_secs(16),
+                base_wall + Duration::from_secs(4),
+            ),
+            None
+        );
+
+        // Small forward NTP slew (3s drift < 5s threshold) -> ignored.
+        assert_eq!(
+            det.check_at(
+                base_mono + Duration::from_secs(18),
+                base_wall + Duration::from_secs(9),
+            ),
+            None
+        );
+
+        // True sleep/wake: monotonic +2s while wall clock jumped +32s (drift = 30s >= 5s)!
+        let jump = det.check_at(
+            base_mono + Duration::from_secs(20),
+            base_wall + Duration::from_secs(41),
+        );
+        assert_eq!(jump, Some(Duration::from_secs(30)));
+
+        // Subsequent normal tick after wake -> baseline advanced, returns None.
+        assert_eq!(
+            det.check_at(
+                base_mono + Duration::from_secs(22),
+                base_wall + Duration::from_secs(43),
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn network_event_watcher_starts_and_stops_cleanly() {
+        let rx = spawn_network_event_watcher_with_config(
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        );
+        assert_eq!(*rx.borrow(), NetworkChangeEvent::Initial);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ev = *rx.borrow();
+        drop(rx);
     }
 }

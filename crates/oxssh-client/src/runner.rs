@@ -47,10 +47,12 @@ use oxssh_mux::{
     PtySpec, SessionInputEvent, SessionOutputEvent,
 };
 use oxssh_platform::agent::connect_local_agent;
-use oxssh_platform::netmon::{probe_route_local_ip, spawn_network_change_watcher};
+use oxssh_platform::netmon::{
+    NetworkChangeEvent, probe_route_local_ip, spawn_network_event_watcher,
+};
 use oxssh_platform::privsep::{check_private_key_modes, detach_daemon_session};
 use oxssh_platform::pty::{RawModeGuard, local_window_size};
-use oxssh_proto::{OxMessage, SessionSummary, ZeroRttIntent};
+use oxssh_proto::{OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind, ZeroRttIntent};
 use oxssh_session::{decompress_output, parse_session_id_hex};
 use oxssh_shell::{
     ANSI_EXT_PROTOCOL_VERSION, AnsiExtMessage, AnsiExtStreamParser, LocalReadline,
@@ -75,7 +77,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
@@ -1216,7 +1218,7 @@ fn spawn_netmon_migration_task(
     local_bind_addr: Option<SocketAddr>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut net_rx = spawn_network_change_watcher();
+    let mut net_rx = spawn_network_event_watcher();
     tokio::spawn(async move {
         let initial_remote = match transport_rx.borrow().clone() {
             ClientTransport::OxQuic(ox) => Some(ox.connection().remote_address()),
@@ -1235,48 +1237,102 @@ fn spawn_netmon_migration_task(
                     if changed.is_err() {
                         break;
                     }
-                    let generation = *net_rx.borrow();
+                    let event = *net_rx.borrow();
                     let current = transport_rx.borrow().clone();
-                    if let ClientTransport::OxQuic(ox) = current {
-                        let remote_addr = ox.connection().remote_address();
-                        let next_route_ip = probe_route_local_ip(remote_addr);
-                        // Avoid unnecessary UDP port rebinds when unrelated interfaces
-                        // (e.g. macOS AirDrop/awdl0 or secondary tunnels) change while
-                        // the active route to our peer is unchanged!
-                        if next_route_ip == last_route_ip && next_route_ip.is_some() {
-                            debug!(
-                                generation,
-                                %remote_addr,
-                                route_ip = ?next_route_ip,
-                                "ignoring unrelated network change; route to peer unchanged"
-                            );
-                            continue;
-                        }
-                        last_route_ip = next_route_ip;
-                        let target_is_v6 = remote_addr.is_ipv6();
-                        let new_bind = local_bind_addr.unwrap_or_else(|| {
-                            if target_is_v6 {
-                                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-                            } else {
-                                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-                            }
-                        });
-                        match ox.migrate_local_socket(new_bind).await {
-                            Ok(new_local) => {
-                                info!(
+                    let ClientTransport::OxQuic(ox) = current else {
+                        continue;
+                    };
+                    let remote_addr = ox.connection().remote_address();
+                    let next_route_ip = probe_route_local_ip(remote_addr);
+
+                    match event {
+                        NetworkChangeEvent::Initial => continue,
+                        NetworkChangeEvent::InterfaceChanged { generation } => {
+                            // Avoid unnecessary UDP port rebinds when unrelated interfaces
+                            // (e.g. macOS AirDrop/awdl0 or secondary tunnels) change while
+                            // the active route to our peer is unchanged!
+                            if next_route_ip == last_route_ip && next_route_ip.is_some() {
+                                debug!(
                                     generation,
-                                    new_local_addr = %new_local,
+                                    %remote_addr,
                                     route_ip = ?next_route_ip,
-                                    "migrated QUIC socket after route change to peer"
+                                    "ignoring unrelated network change; route to peer unchanged"
                                 );
+                                continue;
                             }
-                            Err(e) => {
-                                warn!(
-                                    generation,
-                                    error = %e,
-                                    "QUIC local socket migration failed"
-                                );
+                            last_route_ip = next_route_ip;
+                            let new_bind = local_bind_addr.unwrap_or_else(|| {
+                                if remote_addr.is_ipv6() {
+                                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                                } else {
+                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                                }
+                            });
+                            match ox.migrate_local_socket(new_bind).await {
+                                Ok(new_local) => {
+                                    info!(
+                                        generation,
+                                        new_local_addr = %new_local,
+                                        route_ip = ?next_route_ip,
+                                        "migrated QUIC socket after route change to peer"
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        generation,
+                                        error = %e,
+                                        "QUIC local socket migration failed"
+                                    );
+                                }
                             }
+                        }
+                        NetworkChangeEvent::WakeFromSleep {
+                            generation,
+                            sleep_duration,
+                        } => {
+                            last_route_ip = next_route_ip;
+                            let new_bind = local_bind_addr.unwrap_or_else(|| {
+                                if remote_addr.is_ipv6() {
+                                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                                } else {
+                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                                }
+                            });
+                            info!(
+                                generation,
+                                sleep_secs = sleep_duration.as_secs(),
+                                %remote_addr,
+                                "local wake-from-sleep detected; migrating QUIC socket and probing path"
+                            );
+                            if let Err(e) = ox.migrate_local_socket(new_bind).await {
+                                debug!(generation, error = %e, "post-wake QUIC socket migration failed");
+                            }
+                            let ox_probe = ox.clone();
+                            tokio::spawn(async move {
+                                match tokio::time::timeout(Duration::from_secs(4), ox_probe.ping())
+                                    .await
+                                {
+                                    Ok(Ok(rtt)) => {
+                                        info!(
+                                            rtt_ms = rtt.as_millis() as u64,
+                                            "post-wake QUIC path probe succeeded"
+                                        );
+                                    }
+                                    Ok(Err(e)) => {
+                                        warn!(
+                                            error = %e,
+                                            "post-wake QUIC path probe failed; closing stale connection for instant 0-RTT reconnect"
+                                        );
+                                        ox_probe.close();
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            "post-wake QUIC path probe timed out; closing stale connection for instant 0-RTT reconnect"
+                                        );
+                                        ox_probe.close();
+                                    }
+                                }
+                            });
                         }
                     }
                 }
@@ -1584,6 +1640,31 @@ impl InteractiveEnhanceState {
             dec.note_local_output(&to_write);
         }
         write_local_stdout(&to_write)?;
+        Ok(())
+    }
+
+    /// Write a formatted broadcast system notice to stderr without corrupting cursor state
+    /// when `--screen-diff`, `--predict`, or `--shell-assist` is active on a shared TTY.
+    fn write_system_notice_stderr(&mut self, notice_bytes: &[u8]) -> Result<()> {
+        if notice_bytes.is_empty() {
+            return Ok(());
+        }
+        if io::stderr().is_terminal() {
+            let to_write = if let Some(ref mut pred) = self.predictor {
+                pred.on_local_passthrough(notice_bytes)
+            } else {
+                notice_bytes.to_vec()
+            };
+            if let Some(ref mut dec) = self.screen_decoder {
+                dec.note_local_output(&to_write);
+            }
+            if let Some(ref mut mirror) = self.shell_mirror {
+                mirror.feed(&to_write);
+            }
+            write_local_stderr(&to_write)?;
+        } else {
+            write_local_stderr(notice_bytes)?;
+        }
         Ok(())
     }
 
@@ -2157,6 +2238,8 @@ async fn drive_ox_session_once(
     };
 
     let mut restart_rx = client.graceful_restart_rx();
+    let mut system_notice_rx = client.system_notice_rx();
+    let mut notice_rx_open = true;
     let mut flaky_rx = client.flaky_metrics();
     let watch_auto_screen_diff = opts.allocate_pty
         && opts.screen_diff == ScreenDiffMode::Auto
@@ -2232,6 +2315,61 @@ async fn drive_ox_session_once(
                         retry_after: Some(Duration::from_millis(u64::from(retry_ms))),
                         reason: Some("server requested graceful restart".into()),
                     });
+                }
+            }
+
+            // Server SystemNotice (shutdown, reboot, sleep, hibernate, resume, wall, nologin).
+            res = system_notice_rx.recv(), if notice_rx_open => {
+                match res {
+                    Ok(notice) => {
+                        let formatted = format_system_notice(&opts.host, &notice);
+                        let _ = enhance.write_system_notice_stderr(formatted.as_bytes());
+                        if notice.kind == SystemNoticeKind::Resume {
+                            info!(
+                                host = %opts.host,
+                                message = %notice.message,
+                                "remote host resumed from sleep/hibernate; triggering QUIC keepalive check"
+                            );
+                            let ping_client = client.clone();
+                            let persist = opts.persist_session;
+                            tokio::spawn(async move {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    ping_client.ping(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(rtt)) => {
+                                        info!(
+                                            rtt_ms = rtt.as_millis() as u64,
+                                            "post-resume QUIC keepalive check succeeded"
+                                        );
+                                    }
+                                    Ok(Err(err)) => {
+                                        warn!(
+                                            error = %err,
+                                            "post-resume QUIC keepalive check failed"
+                                        );
+                                        if persist {
+                                            ping_client.close();
+                                        }
+                                    }
+                                    Err(_) => {
+                                        warn!("post-resume QUIC keepalive check timed out");
+                                        if persist {
+                                            ping_client.close();
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!(skipped, "system notice receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        notice_rx_open = false;
+                    }
                 }
             }
 
@@ -3152,26 +3290,62 @@ async fn run_no_command_loop(
         match current {
             ClientTransport::OxQuic(ox) => {
                 let mut restart_rx = ox.graceful_restart_rx();
+                let mut system_notice_rx = ox.system_notice_rx();
+                let mut notice_open = true;
                 let conn_closed = ox.connection().closed();
                 tokio::pin!(conn_closed);
 
-                let reconnect_delay = tokio::select! {
-                    biased;
-                    _ = &mut ctrl_c => return Ok(0),
-                    _ = async {
-                        match master_handle.as_mut() {
-                            Some(h) => { let _ = h.wait_exit().await; }
-                            None => std::future::pending::<()>().await,
+                let reconnect_delay = loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut ctrl_c => return Ok(0),
+                        _ = async {
+                            match master_handle.as_mut() {
+                                Some(h) => { let _ = h.wait_exit().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => return Ok(0),
+                        res = system_notice_rx.recv(), if notice_open => {
+                            match res {
+                                Ok(notice) => {
+                                    let formatted = format_system_notice(&resolved.hostname, &notice);
+                                    let _ = write_local_stderr(formatted.as_bytes());
+                                    if notice.kind == SystemNoticeKind::Resume {
+                                        info!(
+                                            host = %resolved.hostname,
+                                            message = %notice.message,
+                                            "remote host resumed from sleep/hibernate; triggering QUIC keepalive check"
+                                        );
+                                        let ping_ox = ox.clone();
+                                        tokio::spawn(async move {
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(4),
+                                                ping_ox.ping(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(_)) => {}
+                                                Ok(Err(err)) => {
+                                                    warn!(error = %err, "post-resume QUIC keepalive failed");
+                                                }
+                                                Err(_) => {
+                                                    warn!("post-resume QUIC keepalive timed out");
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => notice_open = false,
+                            }
                         }
-                    } => return Ok(0),
-                    res = restart_rx.changed() => {
-                        if res.is_ok() && let Some(ms) = *restart_rx.borrow() {
-                            Some(Duration::from_millis(u64::from(ms)))
-                        } else {
-                            None
+                        res = restart_rx.changed() => {
+                            if res.is_ok() && let Some(ms) = *restart_rx.borrow() {
+                                break Some(Duration::from_millis(u64::from(ms)));
+                            }
                         }
+                        _ = &mut conn_closed => break Some(Duration::from_millis(250)),
                     }
-                    _ = &mut conn_closed => Some(Duration::from_millis(250)),
                 };
 
                 let Some(mut backoff) = reconnect_delay else {
@@ -4506,6 +4680,25 @@ fn write_local_stderr(data: &[u8]) -> Result<()> {
     err.write_all(data)?;
     err.flush()?;
     Ok(())
+}
+
+/// Format a server-broadcast [`SystemNoticeEvent`] cleanly for raw-mode stderr display,
+/// sanitizing stray terminal control bytes while preserving newlines as CRLF.
+pub fn format_system_notice(host: &str, notice: &SystemNoticeEvent) -> String {
+    let mut clean = String::with_capacity(notice.message.len() + 8);
+    for ch in notice.message.chars() {
+        match ch {
+            '\r' => {}
+            '\n' => clean.push_str("\r\n"),
+            '\t' => clean.push('\t'),
+            c if c.is_control() => {}
+            c => clean.push(c),
+        }
+    }
+    format!(
+        "\r\nBroadcast message from {host} ({}): {clean}\r\n",
+        notice.kind
+    )
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {

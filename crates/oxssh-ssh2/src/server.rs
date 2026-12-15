@@ -352,6 +352,10 @@ impl Ssh2ServerAuth {
     }
 }
 
+/// Optional callback checking `/run/nologin` / `/etc/nologin` for a connecting username.
+/// Returns `Some(message)` to display and reject non-root login, or `None` to allow.
+pub type Ssh2NologinCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Configuration for [`Ssh2Server`].
 #[derive(Clone)]
 pub struct Ssh2ServerConfig {
@@ -395,6 +399,8 @@ pub struct Ssh2ServerConfig {
     pub auth: Ssh2ServerAuth,
     /// Optional `oxssh_config::ServerConfig` policy evaluated per login.
     pub server_policy: Option<Arc<ServerConfig>>,
+    /// Optional `/run/nologin` check returning a denial message for non-root users.
+    pub nologin_check: Option<Ssh2NologinCheck>,
 }
 
 impl fmt::Debug for Ssh2ServerConfig {
@@ -435,6 +441,7 @@ impl Ssh2ServerConfig {
             backend_queue_depth: 512,
             auth,
             server_policy: None,
+            nologin_check: None,
         }
     }
 
@@ -797,6 +804,7 @@ pub struct Ssh2Server {
     auth: Arc<Ssh2ServerAuth>,
     policy: Option<Arc<ServerConfig>>,
     banner: Option<Arc<String>>,
+    nologin_check: Option<Ssh2NologinCheck>,
     max_auth_attempts: usize,
     auth_rejection_time: Duration,
     auth_rejection_time_initial: Option<Duration>,
@@ -834,6 +842,7 @@ impl Ssh2Server {
             auth: Arc::new(config.auth),
             policy: config.server_policy,
             banner: config.banner.map(Arc::new),
+            nologin_check: config.nologin_check,
             max_auth_attempts: config.max_auth_attempts,
             auth_rejection_time: config.auth_rejection_time,
             auth_rejection_time_initial: config.auth_rejection_time_initial,
@@ -856,6 +865,7 @@ impl Ssh2Server {
             auth: Arc::clone(&self.auth),
             policy: self.policy.clone(),
             banner: self.banner.clone(),
+            nologin_check: self.nologin_check.clone(),
             max_auth_attempts: self.max_auth_attempts,
             auth_rejection_time: self.auth_rejection_time,
             auth_rejection_time_initial: self.auth_rejection_time_initial,
@@ -990,6 +1000,7 @@ pub struct Ssh2ServerHandler {
     auth: Arc<Ssh2ServerAuth>,
     policy: Option<Arc<ServerConfig>>,
     banner: Option<Arc<String>>,
+    nologin_check: Option<Ssh2NologinCheck>,
     max_auth_attempts: usize,
     auth_rejection_time: Duration,
     auth_rejection_time_initial: Option<Duration>,
@@ -1032,6 +1043,10 @@ impl Ssh2ServerHandler {
         self.policy
             .as_ref()
             .map(|cfg| cfg.resolve_for_login(user, &[], self.peer_ip()))
+    }
+
+    fn check_nologin(&self, user: &str) -> Option<String> {
+        self.nologin_check.as_ref().and_then(|f| f(user))
     }
 
     fn check_pubkey_policy(
@@ -1227,7 +1242,13 @@ impl server::Handler for Ssh2ServerHandler {
     type Error = russh::Error;
 
     async fn authentication_banner(&mut self) -> std::result::Result<Option<String>, Self::Error> {
-        Ok(self.banner.as_deref().cloned())
+        let nologin = self.check_nologin("__nologin_probe__");
+        match (self.banner.as_deref(), nologin) {
+            (Some(b), Some(nl)) => Ok(Some(format!("{b}\n{nl}\n"))),
+            (Some(b), None) => Ok(Some(b.clone())),
+            (None, Some(nl)) => Ok(Some(format!("{nl}\n"))),
+            (None, None) => Ok(None),
+        }
     }
 
     async fn auth_none(&mut self, user: &str) -> std::result::Result<Auth, Self::Error> {
@@ -1245,6 +1266,9 @@ impl server::Handler for Ssh2ServerHandler {
                 proceed_with_methods: Some(self.auth.advertised_methods()),
                 partial_success: false,
             });
+        }
+        if self.check_nologin(user).is_some() {
+            return Ok(Auth::reject());
         }
         let eff = self.resolve_policy(user);
         if self.is_auth_limit_reached(eff.as_ref()) {
@@ -1289,6 +1313,9 @@ impl server::Handler for Ssh2ServerHandler {
         if self.is_auth_limit_reached(eff.as_ref()) {
             return Err(russh::Error::Disconnect);
         }
+        if self.check_nologin(user).is_some() {
+            return Ok(Auth::reject());
+        }
         if let Some(ref e) = eff
             && (!e.login_allowed || !e.pubkey_authentication)
         {
@@ -1329,6 +1356,9 @@ impl server::Handler for Ssh2ServerHandler {
         if self.is_auth_limit_reached(eff.as_ref()) {
             return Err(russh::Error::Disconnect);
         }
+        if self.check_nologin(user).is_some() {
+            return self.record_auth_failure(started, eff.as_ref()).await;
+        }
         if validate_ssh2_sig_algorithm(key.algorithm).is_err() {
             return self.record_auth_failure(started, eff.as_ref()).await;
         }
@@ -1367,6 +1397,9 @@ impl server::Handler for Ssh2ServerHandler {
         let eff = self.resolve_policy(user);
         if self.is_auth_limit_reached(eff.as_ref()) {
             return Err(russh::Error::Disconnect);
+        }
+        if self.check_nologin(user).is_some() {
+            return self.record_auth_failure(started, eff.as_ref()).await;
         }
         // Reject certificates signed with weak SHA-1 RSA or DSA CA signatures.
         if matches!(
@@ -1412,6 +1445,9 @@ impl server::Handler for Ssh2ServerHandler {
         if self.is_auth_limit_reached(eff.as_ref()) {
             return Err(russh::Error::Disconnect);
         }
+        if self.check_nologin(user).is_some() {
+            return self.record_auth_failure(started, eff.as_ref()).await;
+        }
         let Some(ref verifier) = self.auth.password else {
             return self.record_auth_failure(started, eff.as_ref()).await;
         };
@@ -1447,6 +1483,9 @@ impl server::Handler for Ssh2ServerHandler {
         let eff = self.resolve_policy(user);
         if self.is_auth_limit_reached(eff.as_ref()) {
             return Err(russh::Error::Disconnect);
+        }
+        if self.check_nologin(user).is_some() {
+            return self.record_auth_failure(started, eff.as_ref()).await;
         }
         let Some(ref verifier) = self.auth.kbd_interactive else {
             return self.record_auth_failure(started, eff.as_ref()).await;
@@ -1504,6 +1543,15 @@ impl server::Handler for Ssh2ServerHandler {
         session: &mut server::Session,
     ) -> std::result::Result<(), Self::Error> {
         let user = self.authenticated_user.clone().unwrap_or_default();
+        if let Some(nologin_msg) = self.check_nologin(&user) {
+            let _ = session.debug(true, &nologin_msg, "en");
+            let _ = session.disconnect(
+                Disconnect::NoMoreAuthMethodsAvailable,
+                &nologin_msg,
+                "en",
+            );
+            return Err(russh::Error::Disconnect);
+        }
         let permissions = self
             .permissions
             .clone()

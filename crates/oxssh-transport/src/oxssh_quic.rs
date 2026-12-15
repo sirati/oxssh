@@ -49,8 +49,9 @@ use oxssh_multipath::{
 };
 use oxssh_proto::{
     AuthMethodPayload, Capabilities, DedupOutcome, IssuedChallengeWire, OXSSH_PROTO_VERSION,
-    OxMessage, SessionSummary, ZeroRttEnvelope, ZeroRttIntent, ZeroRttPlaintext, decode_payload,
-    encode_payload, open_zero_rtt, read_message, seal_zero_rtt, write_message,
+    OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind, ZeroRttEnvelope,
+    ZeroRttIntent, ZeroRttPlaintext, decode_payload, encode_payload, open_zero_rtt, read_message,
+    seal_zero_rtt, write_message,
 };
 use oxssh_ssh2::{
     AgentConnectSpec, InMemoryIdentity, KbdInteractiveCallback, KbdInteractiveChallenge,
@@ -62,7 +63,7 @@ use rustls::pki_types::CertificateDer;
 use ssh_key::{Certificate, PrivateKey, PublicKey};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
@@ -1578,6 +1579,7 @@ fn spawn_client_control_actor(
     mut ctrl_recv: quinn::RecvStream,
     mut cmd_rx: mpsc::Receiver<ClientControlCmd>,
     restart_tx: watch::Sender<Option<u32>>,
+    system_notice_tx: broadcast::Sender<SystemNoticeEvent>,
     metrics_tx: watch::Sender<FlakyMetrics>,
     socket_watch_tx: watch::Sender<Option<Arc<AdaptiveRedundancySocket>>>,
     bonded_paths_tx: watch::Sender<usize>,
@@ -1851,6 +1853,17 @@ fn spawn_client_control_actor(
                         Ok(OxMessage::GracefulRestartNotice { retry_after_ms }) => {
                             restart_tx.send_replace(Some(retry_after_ms));
                         }
+                        Ok(OxMessage::SystemNotice {
+                            kind,
+                            message,
+                            scheduled_unix_secs,
+                        }) => {
+                            let _ = system_notice_tx.send(SystemNoticeEvent {
+                                kind,
+                                message,
+                                scheduled_unix_secs,
+                            });
+                        }
                         Ok(OxMessage::KeystrokeChaff { .. }) => {}
                         Ok(OxMessage::SessionListResponse { sessions }) => {
                             if let Some(PendingControlRpc::ListSessions(reply)) = pending_rpcs.pop_front() {
@@ -2055,6 +2068,7 @@ pub struct OxQuicClient {
     demux: DatagramDemuxHandle,
     next_udp_channel_id: Arc<AtomicU32>,
     restart_rx: watch::Receiver<Option<u32>>,
+    system_notice_tx: broadcast::Sender<SystemNoticeEvent>,
     metrics_rx: watch::Receiver<FlakyMetrics>,
     socket_rx: watch::Receiver<Option<Arc<AdaptiveRedundancySocket>>>,
     bonded_paths_rx: watch::Receiver<usize>,
@@ -2339,6 +2353,7 @@ impl OxQuicClient {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (restart_tx, restart_rx) = watch::channel(None);
+        let (system_notice_tx, _initial_notice_rx) = broadcast::channel(64);
         let (metrics_tx, metrics_rx) = watch::channel(initial_metrics);
         let (socket_watch_tx, socket_rx) = watch::channel(adaptive_socket.clone());
         let (bonded_paths_tx, bonded_paths_rx) = watch::channel(1usize);
@@ -2360,6 +2375,7 @@ impl OxQuicClient {
             ctrl_recv,
             ctrl_cmd_rx,
             restart_tx,
+            system_notice_tx.clone(),
             metrics_tx,
             socket_watch_tx,
             bonded_paths_tx,
@@ -2382,6 +2398,7 @@ impl OxQuicClient {
             demux,
             next_udp_channel_id: Arc::new(AtomicU32::new(1)),
             restart_rx,
+            system_notice_tx,
             metrics_rx,
             socket_rx,
             bonded_paths_rx,
@@ -2435,6 +2452,11 @@ impl OxQuicClient {
     /// Subscribe to server `GracefulRestartNotice` notifications (`Some(retry_after_ms)`).
     pub fn graceful_restart_rx(&self) -> watch::Receiver<Option<u32>> {
         self.restart_rx.clone()
+    }
+
+    /// Subscribe to server-broadcast `OxMessage::SystemNotice` events arriving on the control stream.
+    pub fn system_notice_rx(&self) -> broadcast::Receiver<SystemNoticeEvent> {
+        self.system_notice_tx.subscribe()
     }
 
     /// Subscribe to this client's shutdown notification (`true` once closed).
@@ -4420,6 +4442,10 @@ impl OxMultipathHub {
     }
 }
 
+/// Callback checking whether a username should be denied login due to `/run/nologin`
+/// (returns `Some(message)` to notify and reject the user, or `None` to allow login).
+pub type OxNologinCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Configuration for [`OxQuicServer`].
 #[derive(Clone)]
 pub struct OxQuicServerConfig {
@@ -4437,6 +4463,8 @@ pub struct OxQuicServerConfig {
     pub challenge_pool: Option<ServerChallengePoolHandle>,
     /// Maximum single-use forward-secret 0-RTT challenges issued per `ZeroRttDeviceRegister`.
     pub zero_rtt_challenge_pool_size: usize,
+    /// Optional `/run/nologin` check returning a denial notice for non-root users.
+    pub nologin_check: Option<OxNologinCheck>,
 }
 
 impl fmt::Debug for OxQuicServerConfig {
@@ -4471,7 +4499,14 @@ impl OxQuicServerConfig {
             multipath_hub: None,
             challenge_pool: None,
             zero_rtt_challenge_pool_size: DEFAULT_ZERO_RTT_CHALLENGE_POOL_SIZE,
+            nologin_check: None,
         }
+    }
+
+    /// Attach an optional `/run/nologin` check callback evaluated for connecting users.
+    pub fn with_nologin_check(mut self, check: OxNologinCheck) -> Self {
+        self.nologin_check = Some(check);
+        self
     }
 
     /// Attach a shared [`OxMultipathHub`] so sibling paths arriving on another local listener
@@ -4793,6 +4828,23 @@ impl OxServerConnectionHandle {
             .map_err(|_| OxError::ActorClosed("server control writer closed".into()))
     }
 
+    /// Send a `SystemNotice` broadcast message on the control stream.
+    pub async fn send_system_notice(
+        &self,
+        kind: SystemNoticeKind,
+        message: impl Into<String>,
+        scheduled_unix_secs: Option<u64>,
+    ) -> Result<()> {
+        self.ctrl_out_tx
+            .send(OxMessage::SystemNotice {
+                kind,
+                message: message.into(),
+                scheduled_unix_secs,
+            })
+            .await
+            .map_err(|_| OxError::ActorClosed("server control writer closed".into()))
+    }
+
     /// Send a `RedundancyFeedback` hint on the control stream.
     pub async fn send_redundancy_feedback(
         &self,
@@ -4997,6 +5049,7 @@ pub struct OxQuicServer {
     config: Arc<OxQuicServerConfig>,
     next_conn_id: Arc<AtomicU64>,
     multipath_hub: OxMultipathHub,
+    notice_tx: broadcast::Sender<SystemNoticeEvent>,
 }
 
 impl fmt::Debug for OxQuicServer {
@@ -5013,11 +5066,34 @@ impl OxQuicServer {
             .multipath_hub
             .clone()
             .unwrap_or_else(OxMultipathHub::spawn_default);
+        let (notice_tx, _initial_rx) = broadcast::channel(64);
         Self {
             config: Arc::new(config),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             multipath_hub,
+            notice_tx,
         }
+    }
+
+    /// Broadcast an `OxMessage::SystemNotice` onto every active authenticated `oxssh/1`
+    /// connection's control stream. Returns the number of active subscribers reached.
+    pub fn broadcast_system_notice(
+        &self,
+        kind: SystemNoticeKind,
+        message: impl Into<String>,
+        scheduled_unix_secs: Option<u64>,
+    ) -> usize {
+        self.notice_tx
+            .send(SystemNoticeEvent {
+                kind,
+                message: message.into(),
+                scheduled_unix_secs,
+            })
+            .unwrap_or(0)
+    }
+
+    fn check_nologin(&self, username: &str) -> Option<String> {
+        self.config.nologin_check.as_ref().and_then(|f| f(username))
     }
 
     pub fn config(&self) -> &OxQuicServerConfig {
@@ -5144,6 +5220,7 @@ impl OxQuicServer {
 
         // Spawn single-owner control stream writer actor.
         let mut ctrl_send = auth_ok.ctrl_send;
+        let mut notice_rx = self.notice_tx.subscribe();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -5151,6 +5228,22 @@ impl OxQuicServer {
                     res = shutdown_rx_w.changed() => {
                         if res.is_err() || *shutdown_rx_w.borrow() {
                             break;
+                        }
+                    }
+                    maybe_notice = notice_rx.recv() => {
+                        match maybe_notice {
+                            Ok(ev) => {
+                                let msg = OxMessage::SystemNotice {
+                                    kind: ev.kind,
+                                    message: ev.message,
+                                    scheduled_unix_secs: ev.scheduled_unix_secs,
+                                };
+                                if write_message(&mut ctrl_send, &msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
                     maybe_msg = ctrl_out_rx.recv() => {
@@ -5624,6 +5717,18 @@ impl OxQuicServer {
             return Err(OxError::Protocol(format!("unsupported version {version}")));
         }
 
+        // Enforce `/run/nologin` for non-root users, returning the nologin message before denying.
+        if let Some(nologin_msg) = self.check_nologin(&username) {
+            let _ = send_reject_hello(&mut ctrl_send, false, &nologin_msg).await;
+            let _ = ctrl_send.finish();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            conn.close(
+                quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                b"nologin active",
+            );
+            return Err(OxError::AuthFailed(nologin_msg));
+        }
+
         let now_ms = now_unix_ms();
         let negotiated_caps = intersect_capabilities(self.config.capabilities, client_caps);
 
@@ -6014,6 +6119,18 @@ impl OxQuicServer {
                     return Err(OxError::AuthFailed("0-RTT username mismatch".into()));
                 }
 
+                // Enforce `/run/nologin` for non-root users before accepting 0-RTT login.
+                if let Some(nologin_msg) = self.check_nologin(&username) {
+                    let _ = send_reject_hello(ctrl_send, false, &nologin_msg).await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        b"nologin active",
+                    );
+                    return Err(OxError::AuthFailed(nologin_msg));
+                }
+
                 // CRITICAL SECURITY CHECK: Re-verify the bound SSH public key / certificate
                 // against `authorized_keys` / KRL / source-IP rules right now so revoked keys
                 // can NEVER authenticate with unused challenges!
@@ -6292,6 +6409,26 @@ impl OxQuicServer {
             } else {
                 req_user
             };
+
+            if let Some(nologin_msg) = self.check_nologin(&effective_user) {
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &OxMessage::AuthResult {
+                        ok: false,
+                        key_accepted_probe: false,
+                        message: nologin_msg.clone(),
+                        server_x25519_pub: None,
+                    },
+                )
+                .await;
+                let _ = ctrl_send.finish();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                    b"nologin active",
+                );
+                return Err(OxError::AuthFailed(nologin_msg));
+            }
 
             match method {
                 AuthMethodPayload::PublicKeyProbe {

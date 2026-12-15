@@ -282,6 +282,13 @@ pub fn spawn_pty(
                 drop(pair.slave);
                 Box::new(spawned)
             } else {
+                // When running as root without a user drop (e.g., root shell), still assign
+                // `tty` group + `0620` mode so OS `wall`/`shutdown` broadcasts reach the PTY.
+                if let Some(slave_path) = tty_name.as_deref()
+                    && crate::privsep::current_euid() == 0
+                {
+                    let _ = unix_spawn::configure_pty_slave_permissions(slave_path, 0, 0);
+                }
                 let builder = build_portable_command(&command, env_vars, cwd, None);
                 let spawned = pair.slave.spawn_command(builder).map_err(|err| {
                     OxError::Io(std::io::Error::other(format!(
@@ -760,6 +767,29 @@ mod unix_spawn {
 
     use super::PtyCommand;
 
+    /// Compute OpenSSH-compatible `(gid, mode)` for a Unix PTY slave device:
+    /// when the `"tty"` group exists, use `(tty_gid, 0o620)` so OS `wall` and
+    /// `shutdown` broadcasts can write directly to active PTYs; otherwise fall
+    /// back to `(user_gid, 0o600)`.
+    pub(super) fn pty_slave_gid_and_mode(user_gid: u32, tty_gid: Option<u32>) -> (u32, u32) {
+        match tty_gid {
+            Some(gid) => (gid, 0o620),
+            None => (user_gid, 0o600),
+        }
+    }
+
+    pub(super) fn configure_pty_slave_permissions(
+        slave_path: &Path,
+        owner_uid: u32,
+        fallback_gid: u32,
+    ) -> Result<()> {
+        let (target_gid, target_mode) =
+            pty_slave_gid_and_mode(fallback_gid, privsep::lookup_group_gid("tty"));
+        privsep::chown_path(slave_path, owner_uid, target_gid)?;
+        privsep::set_mode(slave_path, target_mode)?;
+        Ok(())
+    }
+
     #[allow(unsafe_code)]
     pub(super) fn spawn_with_user_drop(
         command: &PtyCommand,
@@ -769,10 +799,10 @@ mod unix_spawn {
         identity: &UserIdentity,
     ) -> Result<Child> {
         // When running as root, assign ownership of the PTY slave to the target
-        // user before opening and dropping privileges (OpenSSH `pty_setowner`).
+        // user and group `tty` with mode `0620` (matching OpenSSH `pty_setowner`)
+        // so OS `wall`/`shutdown` broadcasts can write directly to active PTYs.
         if privsep::current_euid() == 0 {
-            privsep::chown_path(slave_path, identity.uid, identity.gid)?;
-            privsep::set_mode_0600(slave_path)?;
+            configure_pty_slave_permissions(slave_path, identity.uid, identity.gid)?;
         }
 
         let slave_file = OpenOptions::new()
@@ -1181,5 +1211,17 @@ mod tests {
         assert_eq!(unix_signals::parse_signal_name("SIGINT").unwrap(), libc::SIGINT);
         assert_eq!(unix_signals::parse_signal_name("hup").unwrap(), libc::SIGHUP);
         assert!(unix_signals::parse_signal_name("BOGUS").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_slave_tty_group_and_mode_selection() {
+        assert_eq!(unix_spawn::pty_slave_gid_and_mode(1000, Some(5)), (5, 0o620));
+        assert_eq!(unix_spawn::pty_slave_gid_and_mode(1000, None), (1000, 0o600));
+        // Verify getgrnam_r returns cleanly for a missing group without panicking.
+        assert_eq!(
+            crate::privsep::lookup_group_gid("oxssh_nonexistent_group_xyz_99999"),
+            None
+        );
     }
 }

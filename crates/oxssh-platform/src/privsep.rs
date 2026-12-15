@@ -211,9 +211,23 @@ pub fn detach_daemon_session() -> Result<()> {
     }
 }
 
+/// Look up a Unix group's numeric GID by name (e.g. `"tty"`), returning `None`
+/// if the group does not exist or on non-Unix platforms.
+pub fn lookup_group_gid(group_name: &str) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        unix_impl::lookup_group_gid(group_name)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group_name;
+        None
+    }
+}
+
 #[cfg(unix)]
 pub(crate) use unix_impl::{
-    chown_path, close_extra_fds_pre_exec, drop_privileges_pre_exec, set_mode_0600,
+    chown_path, close_extra_fds_pre_exec, drop_privileges_pre_exec, set_mode, set_mode_0600,
 };
 
 #[cfg(unix)]
@@ -799,9 +813,55 @@ mod unix_impl {
         Ok(())
     }
 
-    pub(crate) fn set_mode_0600(path: &Path) -> Result<()> {
-        std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
+        std::fs::set_permissions(path, Permissions::from_mode(mode))?;
         Ok(())
+    }
+
+    pub(crate) fn set_mode_0600(path: &Path) -> Result<()> {
+        set_mode(path, 0o600)
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn lookup_group_gid(group_name: &str) -> Option<u32> {
+        let c_name = CString::new(group_name).ok()?;
+        // SAFETY: `sysconf(_SC_GETGR_R_SIZE_MAX)` is a read-only OS query.
+        let hint = unsafe { libc::sysconf(libc::_SC_GETGR_R_SIZE_MAX) };
+        let mut buf_size = if hint <= 0 {
+            4096
+        } else {
+            (hint as usize).clamp(4096, 65_536)
+        };
+        loop {
+            let mut buf = vec![0u8; buf_size];
+            // SAFETY: `libc::group` is a C POD struct valid when zero-initialized.
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::group = ptr::null_mut();
+
+            // SAFETY: `c_name` is NUL-terminated and `grp`, `buf`, and `result` are valid
+            // writable pointers of the declared sizes for the duration of `getgrnam_r`.
+            let rc = unsafe {
+                libc::getgrnam_r(
+                    c_name.as_ptr(),
+                    &mut grp,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+
+            if rc == libc::ERANGE {
+                if buf_size >= 1024 * 1024 {
+                    return None;
+                }
+                buf_size = buf_size.saturating_mul(2);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            return Some(grp.gr_gid);
+        }
     }
 
     #[allow(unsafe_code)]
