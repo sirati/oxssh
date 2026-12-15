@@ -51,7 +51,7 @@ use oxssh_platform::netmon::{
     NetworkChangeEvent, probe_route_local_ip, spawn_network_event_watcher,
 };
 use oxssh_platform::privsep::{check_private_key_modes, detach_daemon_session};
-use oxssh_platform::pty::{RawModeGuard, local_window_size};
+use oxssh_platform::pty::{RawModeGuard, StdinPollOutcome, local_window_size, poll_stdin_readable};
 use oxssh_proto::{OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind, ZeroRttIntent};
 use oxssh_session::{decompress_output, parse_session_id_hex};
 use oxssh_shell::{
@@ -2776,10 +2776,13 @@ async fn drive_ox_session_once(
     };
 
     let mut restart_rx = client.graceful_restart_rx();
+    let mut restart_rx_open = true;
     let mut system_notice_rx = client.system_notice_rx();
     let mut notice_rx_open = true;
     let mut handoff_rx = client.session_handoff_rx();
+    let mut handoff_rx_open = true;
     let mut flaky_rx = client.flaky_metrics();
+    let mut flaky_rx_open = true;
 
     // Dropping `_probe_stop_tx` when `drive_ox_session_once` returns immediately halts any
     // background UDP stall watcher or UDP upgrade prober.
@@ -2876,13 +2879,19 @@ async fn drive_ox_session_once(
             }
 
             // Server `SessionHandoff` updates (detached `--session-holder` direct survival ports + pinned cert).
-            res = handoff_rx.changed() => {
-                if res.is_ok()
-                    && let Some(h) = client.session_handoff(session_id)
-                    && *current_handoff != Some(h)
-                {
-                    *current_handoff = Some(h);
-                    handoff_watch_tx.send_replace(*current_handoff);
+            res = handoff_rx.changed(), if handoff_rx_open => {
+                match res {
+                    Ok(()) => {
+                        if let Some(h) = client.session_handoff(session_id)
+                            && *current_handoff != Some(h)
+                        {
+                            *current_handoff = Some(h);
+                            handoff_watch_tx.send_replace(*current_handoff);
+                        }
+                    }
+                    Err(_) => {
+                        handoff_rx_open = false;
+                    }
                 }
             }
 
@@ -2914,13 +2923,20 @@ async fn drive_ox_session_once(
             }
 
             // Server GracefulRestartNotice -> trigger clean reconnect!
-            res = restart_rx.changed() => {
-                if res.is_ok() && let Some(retry_ms) = *restart_rx.borrow() {
-                    return Ok(OxIoOutcome::ReconnectNeeded {
-                        retry_after: Some(Duration::from_millis(u64::from(retry_ms))),
-                        reason: Some("server requested graceful restart".into()),
-                        prefer_tcp_qmux: false,
-                    });
+            res = restart_rx.changed(), if restart_rx_open => {
+                match res {
+                    Ok(()) => {
+                        if let Some(retry_ms) = *restart_rx.borrow() {
+                            return Ok(OxIoOutcome::ReconnectNeeded {
+                                retry_after: Some(Duration::from_millis(u64::from(retry_ms))),
+                                reason: Some("server requested graceful restart".into()),
+                                prefer_tcp_qmux: false,
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        restart_rx_open = false;
+                    }
                 }
             }
 
@@ -2980,7 +2996,7 @@ async fn drive_ox_session_once(
             }
 
             // Adaptive `ScreenDiffMode::Auto` activation when RTT/loss crosses thresholds.
-            res = flaky_rx.changed(), if watch_auto_screen_diff && !enhance.screen_diff_active => {
+            res = flaky_rx.changed(), if flaky_rx_open && watch_auto_screen_diff && !enhance.screen_diff_active => {
                 if res.is_ok() {
                     let m = *flaky_rx.borrow();
                     if m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
@@ -2998,6 +3014,8 @@ async fn drive_ox_session_once(
                             }
                         }
                     }
+                } else {
+                    flaky_rx_open = false;
                 }
             }
 
@@ -3908,6 +3926,7 @@ async fn run_no_command_loop(
         match current {
             ClientTransport::OxQuic(ox) => {
                 let mut restart_rx = ox.graceful_restart_rx();
+                let mut restart_open = true;
                 let mut system_notice_rx = ox.system_notice_rx();
                 let mut notice_open = true;
                 let conn_closed = ox.connection().closed();
@@ -3957,9 +3976,16 @@ async fn run_no_command_loop(
                                 Err(broadcast::error::RecvError::Closed) => notice_open = false,
                             }
                         }
-                        res = restart_rx.changed() => {
-                            if res.is_ok() && let Some(ms) = *restart_rx.borrow() {
-                                break Some(Duration::from_millis(u64::from(ms)));
+                        res = restart_rx.changed(), if restart_open => {
+                            match res {
+                                Ok(()) => {
+                                    if let Some(ms) = *restart_rx.borrow() {
+                                        break Some(Duration::from_millis(u64::from(ms)));
+                                    }
+                                }
+                                Err(_) => {
+                                    restart_open = false;
+                                }
                             }
                         }
                         _ = &mut conn_closed => break Some(Duration::from_millis(250)),
@@ -4365,6 +4391,21 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
             let mut stdin = io::stdin();
             let mut buf = [0u8; 4096];
             loop {
+                if tx.is_closed() {
+                    break;
+                }
+                match poll_stdin_readable(Duration::from_millis(100)) {
+                    Ok(None) => continue,
+                    Ok(Some(StdinPollOutcome::Hangup)) => {
+                        let _ = tx.blocking_send(StdinChunk::TtyRevoked);
+                        break;
+                    }
+                    Ok(Some(StdinPollOutcome::Readable)) => {}
+                    Err(_) => {
+                        let _ = tx.blocking_send(StdinChunk::TtyRevoked);
+                        break;
+                    }
+                }
                 match stdin.read(&mut buf) {
                     Ok(0) => {
                         let _ = tx.blocking_send(StdinChunk::Eof);

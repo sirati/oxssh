@@ -50,8 +50,8 @@ pub use privsep::{
 #[cfg(unix)]
 pub use privsep::{verify_peer_uid, verify_peer_uid_or_root};
 pub use pty::{
-    AsyncPty, ForegroundProcessInfo, PtyCommand, PtyControl, RawModeGuard, local_window_size,
-    spawn_pty,
+    AsyncPty, ForegroundProcessInfo, PtyCommand, PtyControl, RawModeGuard, StdinPollOutcome,
+    local_window_size, poll_stdin_readable, spawn_pty,
 };
 pub use sys_notices::{
     CANCELLED_SHUTDOWN_MESSAGE, DEFAULT_DBUS_SYSTEM_SOCKET, DEFAULT_NOLOGIN_MESSAGE,

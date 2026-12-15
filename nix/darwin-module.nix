@@ -231,6 +231,9 @@ in
             ];
           RunAtLoad = true;
           KeepAlive = true;
+          # Keep detached `--session-holder` child processes alive across launchd
+          # restarts and nix-darwin activations (equivalent to systemd KillMode=process).
+          AbandonProcessGroup = true;
           StandardOutPath =
             if cfg.user != null then
               "/Users/${cfg.user}/Library/Logs/oxsshd.log"
