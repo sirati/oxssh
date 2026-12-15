@@ -2185,6 +2185,7 @@ dependencies = [
  "hex",
  "libc",
  "oxssh-core",
+ "oxssh-proto",
  "portable-pty",
  "rand 0.9.5",
  "serde",

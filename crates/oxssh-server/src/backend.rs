@@ -28,7 +28,10 @@ use oxssh_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
     flaky_transport_config,
 };
-use oxssh_platform::{PtyCommand, spawn_pty};
+use oxssh_platform::{
+    PtyCommand, SystemNoticeEvent, SystemNoticeKind, SystemNoticeMonitorConfig,
+    check_nologin_in_paths, spawn_pty, spawn_system_notice_monitor,
+};
 use oxssh_proto::{
     AuthMethodPayload, Capabilities, DedupOutcome, OXSSH_PROTO_VERSION, OxMessage, SessionSummary,
     ZeroRttIntent, read_message, write_message,
@@ -102,6 +105,7 @@ pub struct RunningServerOptions {
     pub use_subprocess_holders: bool,
     pub holder_executable: Option<PathBuf>,
     pub auth_overrides: ServerAuthOverrides,
+    pub system_notice_config: SystemNoticeMonitorConfig,
 }
 
 impl RunningServerOptions {
@@ -122,6 +126,7 @@ impl RunningServerOptions {
             use_subprocess_holders: false,
             holder_executable: None,
             auth_overrides: ServerAuthOverrides::default(),
+            system_notice_config: SystemNoticeMonitorConfig::default(),
         }
     }
 }
@@ -129,6 +134,10 @@ impl RunningServerOptions {
 enum RuntimeControlCmd {
     BroadcastGracefulRestart {
         retry_after_ms: u32,
+        reply: oneshot::Sender<usize>,
+    },
+    BroadcastSystemNotice {
+        notice: SystemNoticeEvent,
         reply: oneshot::Sender<usize>,
     },
     ActiveOxConnCount {
@@ -223,6 +232,9 @@ impl RunningServer {
             },
         )?;
 
+        let nologin_paths = options.system_notice_config.nologin_paths.clone();
+        let nologin_check = build_nologin_check(nologin_paths.clone());
+
         let banner_text = read_banner_file(options.config.banner.as_deref());
         let ox_cfg = build_ox_quic_server_config(
             Arc::clone(&primary_host_key),
@@ -231,12 +243,14 @@ impl RunningServer {
             banner_text.clone(),
             multipath_hub.clone(),
             challenge_pool.clone(),
+            Some(Arc::clone(&nologin_check)),
         );
         let ssh2_cfg = build_ssh2_server_config(
             &options.host_keys,
             privsep.clone(),
             &options.config,
             banner_text,
+            Some(nologin_check),
         );
         let ssh3_cfg = build_ssh3_server_config(
             config_rx.clone(),
@@ -297,6 +311,7 @@ impl RunningServer {
         }
 
         let (runtime_ctrl_tx, runtime_ctrl_rx) = mpsc::channel::<RuntimeControlCmd>(64);
+        let sys_notice_rx = spawn_system_notice_monitor(options.system_notice_config);
         let runtime = OxServerRuntime::new(
             config_rx,
             privsep.clone(),
@@ -304,12 +319,14 @@ impl RunningServer {
             options.sessions_dir.clone(),
             bound_addrs.clone(),
             options.single_user,
+            nologin_paths,
         );
         let runtime_task = tokio::spawn(runtime.run(
             ox_quic_rx,
             ssh3_rx,
             ssh2_rx,
             runtime_ctrl_rx,
+            sys_notice_rx,
         ));
 
         Ok(Self {
@@ -423,6 +440,30 @@ impl RunningServer {
         .await
     }
 
+    /// Broadcast a system notice (shutdown, reboot, sleep, hibernate, resume, wall, nologin, general)
+    /// to every active `oxssh/1` QUIC client and every active `SSH-2.0` session channel.
+    pub async fn broadcast_system_notice(
+        &self,
+        kind: SystemNoticeKind,
+        message: impl Into<String>,
+        scheduled_unix_secs: Option<u64>,
+    ) -> Result<usize> {
+        self.broadcast_system_notice_event(SystemNoticeEvent {
+            kind,
+            message: message.into(),
+            scheduled_unix_secs,
+        })
+        .await
+    }
+
+    /// Broadcast a pre-built [`SystemNoticeEvent`] to all active clients.
+    pub async fn broadcast_system_notice_event(&self, notice: SystemNoticeEvent) -> Result<usize> {
+        ask(&self.runtime_ctrl_tx, |reply| {
+            RuntimeControlCmd::BroadcastSystemNotice { notice, reply }
+        })
+        .await
+    }
+
     /// Count currently connected `oxssh/1` QUIC clients.
     pub async fn active_quic_connections(&self) -> Result<usize> {
         ask(&self.runtime_ctrl_tx, |reply| {
@@ -489,6 +530,7 @@ struct Ssh2ChannelState {
     env: Vec<(String, String)>,
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
     ctrl_tx: Option<mpsc::Sender<Ssh2ChannelCtrl>>,
+    is_subsystem: bool,
 }
 
 struct Ssh2ConnEntry {
@@ -527,6 +569,8 @@ pub struct OxServerRuntime {
     sessions_dir: PathBuf,
     server_addrs: Vec<SocketAddr>,
     single_user: bool,
+    nologin_paths: Vec<PathBuf>,
+    host_label: String,
     ox_conns: HashMap<OxConnectionId, OxConnEntry>,
     ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
     ssh3_conns: HashMap<u64, Ssh3ConnEntry>,
@@ -542,7 +586,13 @@ impl OxServerRuntime {
         sessions_dir: PathBuf,
         server_addrs: Vec<SocketAddr>,
         single_user: bool,
+        nologin_paths: Vec<PathBuf>,
     ) -> Self {
+        let host_label = hostname::get()
+            .ok()
+            .and_then(|s| s.into_string().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".to_owned());
         Self {
             config_rx,
             privsep,
@@ -550,6 +600,8 @@ impl OxServerRuntime {
             sessions_dir,
             server_addrs,
             single_user,
+            nologin_paths,
+            host_label,
             ox_conns: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
@@ -564,6 +616,7 @@ impl OxServerRuntime {
         mut ssh3_rx: mpsc::Receiver<Ssh3ServerEvent>,
         mut ssh2_rx: mpsc::Receiver<Ssh2ServerEvent>,
         mut ctrl_rx: mpsc::Receiver<RuntimeControlCmd>,
+        mut sys_notice_rx: mpsc::Receiver<SystemNoticeEvent>,
     ) {
         let mut sweep = tokio::time::interval(Duration::from_secs(10));
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -571,6 +624,7 @@ impl OxServerRuntime {
         let mut ox_closed = false;
         let mut ssh3_closed = false;
         let mut ssh2_closed = false;
+        let mut notice_closed = false;
 
         loop {
             if ox_closed && ssh3_closed && ssh2_closed {
@@ -591,10 +645,29 @@ impl OxServerRuntime {
                             }
                             let _ = reply.send(sent);
                         }
+                        Some(RuntimeControlCmd::BroadcastSystemNotice { notice, reply }) => {
+                            let delivered = self.broadcast_notice(&notice).await;
+                            let _ = reply.send(delivered);
+                        }
                         Some(RuntimeControlCmd::ActiveOxConnCount { reply }) => {
                             let _ = reply.send(self.ox_conns.len());
                         }
                         Some(RuntimeControlCmd::Shutdown) | None => break,
+                    }
+                }
+
+                maybe_notice = sys_notice_rx.recv(), if !notice_closed => {
+                    match maybe_notice {
+                        Some(notice) => {
+                            let delivered = self.broadcast_notice(&notice).await;
+                            info!(
+                                kind = %notice.kind,
+                                delivered,
+                                message = %notice.message,
+                                "broadcasted OS system notice to connected clients"
+                            );
+                        }
+                        None => notice_closed = true,
                     }
                 }
 
@@ -632,6 +705,62 @@ impl OxServerRuntime {
         self.ssh2_conns.clear();
         self.ssh3_conns.clear();
         self.pending_resumes.clear();
+    }
+
+    async fn broadcast_notice(&self, notice: &SystemNoticeEvent) -> usize {
+        let mut delivered = 0usize;
+        for entry in self.ox_conns.values() {
+            if entry
+                .conn
+                .send_system_notice(
+                    notice.kind,
+                    notice.message.clone(),
+                    notice.scheduled_unix_secs,
+                )
+                .await
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+
+        if !self.ssh2_conns.is_empty() {
+            let formatted = format!(
+                "\r\nBroadcast message from {} ({}): {}\r\n",
+                self.host_label,
+                notice.kind,
+                notice.message.replace('\r', "").replace('\n', "\r\n"),
+            );
+            let payload = Bytes::from(formatted);
+            for entry in self.ssh2_conns.values() {
+                let mut conn_delivered = false;
+                for (&channel_id, ch_state) in &entry.channels {
+                    if ch_state.is_subsystem {
+                        continue;
+                    }
+                    if entry
+                        .session_handle
+                        .extended_data(channel_id, 1, payload.clone())
+                        .await
+                        .is_ok()
+                    {
+                        conn_delivered = true;
+                    }
+                }
+                if conn_delivered {
+                    delivered += 1;
+                }
+            }
+        }
+
+        delivered
+    }
+
+    fn nologin_denial_for(&self, username: &str, uid: u32) -> Option<String> {
+        if username == "root" || uid == 0 {
+            return None;
+        }
+        check_nologin_in_paths(&self.nologin_paths)
     }
 
     fn primary_server_addr(&self) -> SocketAddr {
@@ -690,6 +819,13 @@ impl OxServerRuntime {
                 };
                 if !effective.login_allowed {
                     conn.close(b"login not allowed");
+                    return;
+                }
+                if let Some(nologin_msg) = self.nologin_denial_for(&conn.username, account.uid) {
+                    let _ = conn
+                        .send_system_notice(SystemNoticeKind::NoLogin, nologin_msg, None)
+                        .await;
+                    conn.close(b"nologin active");
                     return;
                 }
                 self.ox_conns.insert(
@@ -1243,6 +1379,16 @@ impl OxServerRuntime {
                         .await;
                     return;
                 }
+                if let Some(nologin_msg) = self.nologin_denial_for(&user, bundle.account.uid) {
+                    let _ = session_handle
+                        .disconnect(
+                            oxssh_ssh2::russh::Disconnect::NoMoreAuthMethodsAvailable,
+                            nologin_msg,
+                            "en".into(),
+                        )
+                        .await;
+                    return;
+                }
                 self.ssh2_conns.insert(
                     conn_id,
                     Ssh2ConnEntry {
@@ -1394,10 +1540,14 @@ impl OxServerRuntime {
                 reply,
                 ..
             } => {
-                let Some(entry) = self.ssh2_conns.get(&conn_id) else {
+                let server_addr = self.primary_server_addr();
+                let Some(entry) = self.ssh2_conns.get_mut(&conn_id) else {
                     let _ = reply.send(SessionRequestReply::Reject);
                     return;
                 };
+                if let Some(ch_state) = entry.channels.get_mut(&channel_id) {
+                    ch_state.is_subsystem = true;
+                }
                 let Some(ch) = channel else {
                     let _ = reply.send(SessionRequestReply::Reject);
                     return;
@@ -1434,7 +1584,7 @@ impl OxServerRuntime {
                         &entry.permissions,
                         &entry.account,
                         entry.peer_addr,
-                        self.primary_server_addr(),
+                        server_addr,
                         entry.forwards.agent_socket_path(),
                         entry.forwards.x11_display(),
                         None,
@@ -1661,6 +1811,9 @@ impl OxServerRuntime {
         if let Some(ref fc) = forced
             && is_internal_sftp_command(fc)
         {
+            if let Some(ch_state) = entry.channels.get_mut(&channel_id) {
+                ch_state.is_subsystem = true;
+            }
             let Some(ch) = channel else {
                 let _ = reply.send(SessionRequestReply::Reject);
                 return;
@@ -1915,7 +2068,11 @@ impl OxServerRuntime {
                 else {
                     return;
                 };
-                if !bundle.effective.login_allowed {
+                if !bundle.effective.login_allowed
+                    || self
+                        .nologin_denial_for(&conv.username, bundle.account.uid)
+                        .is_some()
+                {
                     return;
                 }
                 let perms = conv
@@ -3380,6 +3537,9 @@ pub async fn run_privsep_net_child(
         ));
     }
 
+    let sys_notice_cfg = SystemNoticeMonitorConfig::default();
+    let nologin_paths = sys_notice_cfg.nologin_paths.clone();
+    let sys_notice_rx = spawn_system_notice_monitor(sys_notice_cfg);
     let runtime = OxServerRuntime::new(
         config_rx,
         privsep.clone(),
@@ -3387,8 +3547,15 @@ pub async fn run_privsep_net_child(
         sessions_dir,
         bound_addrs.clone(),
         false,
+        nologin_paths,
     );
-    let runtime_task = tokio::spawn(runtime.run(ox_rx, ssh3_rx, ssh2_rx, ctrl_rx));
+    let runtime_task = tokio::spawn(runtime.run(
+        ox_rx,
+        ssh3_rx,
+        ssh2_rx,
+        ctrl_rx,
+        sys_notice_rx,
+    ));
 
     let next_conn_id = Arc::new(AtomicU64::new(1));
     let banner = read_banner_file(config.banner.as_deref());
@@ -3850,6 +4017,23 @@ fn connection_bandwidth_tier(conn: &OxServerConnectionHandle) -> BandwidthTier {
     BandwidthTier::from_metrics(rtt_ms, loss_ppm)
 }
 
+fn build_nologin_check(
+    nologin_paths: Vec<PathBuf>,
+) -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
+    Arc::new(move |username: &str| {
+        if username == "root" {
+            return None;
+        }
+        #[cfg(unix)]
+        if let Ok(id) = oxssh_platform::UserIdentity::lookup(username)
+            && id.uid == 0
+        {
+            return None;
+        }
+        check_nologin_in_paths(&nologin_paths)
+    })
+}
+
 fn build_ox_quic_server_config(
     host_key: Arc<HostKeyPair>,
     privsep: PrivsepAuthHandle,
@@ -3857,6 +4041,7 @@ fn build_ox_quic_server_config(
     banner: Option<String>,
     multipath_hub: OxMultipathHub,
     challenge_pool: ServerChallengePoolHandle,
+    nologin_check: Option<oxssh_transport::OxNologinCheck>,
 ) -> OxQuicServerConfig {
     let p_keys = privsep.clone();
     let resolver: oxssh_transport::OxAuthorizedKeysResolver = Arc::new(move |user, peer_ip| {
@@ -3935,6 +4120,7 @@ fn build_ox_quic_server_config(
     ox_cfg.max_auth_tries = cfg.max_auth_tries;
     ox_cfg.login_grace_time = Duration::from_secs(cfg.login_grace_time_secs.clamp(5, 600));
     ox_cfg.max_channels_per_conn = DEFAULT_MAX_CHANNELS_PER_CONN;
+    ox_cfg.nologin_check = nologin_check;
     ox_cfg
 }
 
@@ -3943,6 +4129,7 @@ fn build_ssh2_server_config(
     privsep: PrivsepAuthHandle,
     cfg: &ServerConfig,
     banner: Option<String>,
+    nologin_check: Option<oxssh_ssh2::Ssh2NologinCheck>,
 ) -> Ssh2ServerConfig {
     let p_keys = privsep.clone();
     let resolver: oxssh_ssh2::AuthorizedKeysResolver = Arc::new(move |user, peer_ip| {
@@ -4030,6 +4217,7 @@ fn build_ssh2_server_config(
         ssh2_cfg = ssh2_cfg.with_host_key_pair(extra);
     }
     ssh2_cfg.banner = banner;
+    ssh2_cfg.nologin_check = nologin_check;
     ssh2_cfg = ssh2_cfg.with_server_policy(Arc::new(cfg.clone()));
     ssh2_cfg
 }

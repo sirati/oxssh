@@ -39,6 +39,6 @@ pub use forwards::{
 };
 pub use runner::{
     BG_READY_PATH_ENV, ClientRunner, ControlCommandOutput, DoctorReport, EXIT_CODE_ERROR,
-    execute_control_command, load_known_hosts_store, load_known_hosts_store_with_oxssh_path,
-    load_oxssh_known_hosts_from, run_cli, run_doctor,
+    execute_control_command, format_system_notice, load_known_hosts_store,
+    load_known_hosts_store_with_oxssh_path, load_oxssh_known_hosts_from, run_cli, run_doctor,
 };

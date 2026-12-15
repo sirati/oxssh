@@ -182,6 +182,46 @@ fn capabilities_opt_in_defaults_and_extended_messages_roundtrip() {
             capabilities: Capabilities::client_default(),
             envelope: vec![0x99; 210],
         },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::Shutdown,
+            message: "The system is going down for shutdown/reboot NOW!".into(),
+            scheduled_unix_secs: Some(1_800_000_000),
+        },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::Reboot,
+            message: "Scheduled reboot in 5 minutes".into(),
+            scheduled_unix_secs: Some(1_800_000_300),
+        },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::Sleep,
+            message: "The system is going to sleep / hibernate NOW!".into(),
+            scheduled_unix_secs: None,
+        },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::Hibernate,
+            message: "System entering hibernation".into(),
+            scheduled_unix_secs: None,
+        },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::Resume,
+            message: "The system has resumed from sleep / hibernate.".into(),
+            scheduled_unix_secs: None,
+        },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::Wall,
+            message: "Broadcast message from root@host".into(),
+            scheduled_unix_secs: None,
+        },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::NoLogin,
+            message: "System maintenance in progress".into(),
+            scheduled_unix_secs: None,
+        },
+        OxMessage::SystemNotice {
+            kind: SystemNoticeKind::General,
+            message: "Scheduled shutdown has been cancelled.".into(),
+            scheduled_unix_secs: None,
+        },
     ];
     for msg in samples {
         let encoded = encode_message(&msg).unwrap();

@@ -27,6 +27,7 @@ pub mod ipc;
 pub mod netmon;
 pub mod privsep;
 pub mod pty;
+pub mod sys_notices;
 pub mod tunnel;
 pub mod x11;
 
@@ -36,18 +37,29 @@ pub use agent::{
 };
 pub use ipc::{LocalIpcListener, LocalIpcStream};
 pub use netmon::{
-    DEFAULT_NETMON_POLL_INTERVAL, current_network_fingerprint, probe_route_local_ip,
+    ClockJumpDetector, DEFAULT_NETMON_POLL_INTERVAL, DEFAULT_WAKE_JUMP_THRESHOLD,
+    NetworkChangeEvent, current_network_fingerprint, probe_route_local_ip,
     spawn_network_change_watcher, spawn_network_change_watcher_with_interval,
+    spawn_network_event_watcher, spawn_network_event_watcher_with_config,
 };
 pub use privsep::{
     UserIdentity, check_private_key_modes, check_strict_modes, close_extra_fds,
     create_private_dir, current_euid, current_uid, detach_daemon_session, drop_privileges,
+    lookup_group_gid,
 };
 #[cfg(unix)]
 pub use privsep::{verify_peer_uid, verify_peer_uid_or_root};
 pub use pty::{
     AsyncPty, ForegroundProcessInfo, PtyCommand, PtyControl, RawModeGuard, local_window_size,
     spawn_pty,
+};
+pub use sys_notices::{
+    CANCELLED_SHUTDOWN_MESSAGE, DEFAULT_DBUS_SYSTEM_SOCKET, DEFAULT_NOLOGIN_MESSAGE,
+    DEFAULT_NOLOGIN_PATHS, DEFAULT_SCHEDULED_SHUTDOWN_PATH, DEFAULT_SYS_NOTICE_POLL_INTERVAL,
+    ScheduledShutdown, SystemNoticeEvent, SystemNoticeKind, SystemNoticeMonitorConfig,
+    check_nologin_in_paths, check_nologin_message, encode_dbus_add_match_call,
+    encode_dbus_hello_call, encode_dbus_login1_bool_signal, format_dbus_auth_external,
+    parse_dbus_login1_signal, parse_scheduled_shutdown, spawn_system_notice_monitor,
 };
 pub use tunnel::{AsyncTunnel, open_tunnel};
 pub use x11::{

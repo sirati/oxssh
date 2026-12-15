@@ -2395,3 +2395,58 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
     let _ = pool2.shutdown().await;
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn test_ox_quic_server_broadcast_system_notice_reaches_active_clients() {
+    use oxssh_proto::SystemNoticeKind;
+
+    let host_key = Arc::new(HostKeyPair::generate_ed25519("notice-host").unwrap());
+    let user_key = gen_ed25519_key();
+    let mut ddos_cfg = DdosConfig::default();
+    ddos_cfg.penalties.enabled = false;
+
+    let server = spawn_dual_server(
+        Arc::clone(&host_key),
+        &[&user_key],
+        ddos_cfg,
+        None,
+        "notice",
+        None,
+    )
+    .await;
+    let port = server.local_addr().port();
+
+    let client = HandshakeRacer::connect(make_connect_params(
+        port,
+        "alice",
+        user_key,
+        TransportMode::Quic,
+    ))
+    .await
+    .unwrap()
+    .into_ox_quic()
+    .unwrap();
+    let mut rx = client.system_notice_rx();
+
+    // Ensure server control writer task has subscribed by completing one roundtrip ping.
+    assert!(client.ping().await.is_ok());
+
+    let ox_srv = server.ox_quic_server().expect("ox_quic_server");
+    let reached = ox_srv.broadcast_system_notice(
+        SystemNoticeKind::Wall,
+        "Direct OxQuicServer broadcast test",
+        None,
+    );
+    assert_eq!(reached, 1);
+
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("notice timeout")
+        .expect("notice recv");
+    assert_eq!(ev.kind, SystemNoticeKind::Wall);
+    assert_eq!(ev.message, "Direct OxQuicServer broadcast test");
+    assert_eq!(ev.scheduled_unix_secs, None);
+
+    client.close();
+    server.shutdown().await;
+}
