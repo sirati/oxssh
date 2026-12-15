@@ -1389,6 +1389,7 @@ struct InteractiveEnhanceState {
     predictor: Option<LocalEchoPredictor>,
     local_readline: Option<LocalReadline>,
     shell_mirror: Option<TerminalMirror>,
+    shell_mirror_has_output: bool,
     apc_stdin_parser: Option<AnsiExtStreamParser>,
     nested_session_nonce: u64,
     next_probe_id: u32,
@@ -1411,6 +1412,7 @@ impl InteractiveEnhanceState {
                 predictor: None,
                 local_readline: None,
                 shell_mirror: None,
+                shell_mirror_has_output: false,
                 apc_stdin_parser: None,
                 nested_session_nonce: 0,
                 next_probe_id: 1,
@@ -1465,6 +1467,7 @@ impl InteractiveEnhanceState {
             predictor,
             local_readline,
             shell_mirror,
+            shell_mirror_has_output: false,
             apc_stdin_parser,
             nested_session_nonce,
             next_probe_id: 1,
@@ -1577,6 +1580,7 @@ impl InteractiveEnhanceState {
         }
         if let Some(ref mut mirror) = self.shell_mirror {
             mirror.feed(bytes);
+            self.shell_mirror_has_output = true;
             if let Some(ref mut rl) = self.local_readline {
                 let snap = mirror.snapshot();
                 rl.sync_from_snapshot(&snap);
@@ -1663,6 +1667,7 @@ impl InteractiveEnhanceState {
             }
             if let Some(ref mut mirror) = self.shell_mirror {
                 mirror.feed(&to_write);
+                self.shell_mirror_has_output = true;
             }
             write_local_stderr(&to_write)?;
         } else {
@@ -1700,7 +1705,26 @@ impl InteractiveEnhanceState {
             ) {
                 rl.set_server_confirmed(true);
             }
-            rl.apply_server_message_action(msg, clear_local_on_fallback)
+            let action = rl.apply_server_message_action(msg, clear_local_on_fallback);
+            if matches!(
+                msg,
+                AnsiExtMessage::ShellAssistStatus { active: true, .. }
+                    | AnsiExtMessage::HistorySync { .. }
+                    | AnsiExtMessage::ShellHookHello { .. }
+                    | AnsiExtMessage::CompletionCacheUpdate { .. }
+            ) {
+                if let Some(ref dec) = self.screen_decoder
+                    && dec.is_initialized()
+                {
+                    rl.sync_from_snapshot(dec.snapshot());
+                } else if self.shell_mirror_has_output
+                    && let Some(ref mirror) = self.shell_mirror
+                {
+                    let snap = mirror.snapshot();
+                    rl.sync_from_snapshot(&snap);
+                }
+            }
+            action
         } else {
             Default::default()
         };
@@ -5460,5 +5484,107 @@ fn run_query_option(query: &str) -> Result<i32> {
         other => Err(OxError::Config(format!(
             "unsupported query option '-Q {other}' (supported: kex, cipher, mac, key, sig)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxssh_term::ScreenDiffEngine;
+
+    #[test]
+    fn shell_assist_status_resyncs_prompt_from_screen_decoder_when_frame_arrives_first() {
+        let size = WindowSize {
+            cols: 120,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let opts = PrimarySessionOptions {
+            command: None,
+            is_subsystem: false,
+            allocate_pty: true,
+            stdin_null: false,
+            escape_char: EscapeChar::default(),
+            obscure_keystroke_timing: ObscureKeystrokeTiming::No,
+            env_vars: Vec::new(),
+            forward_agent: false,
+            agent_override: None,
+            x11: None,
+            persist_session: true,
+            attach_name: None,
+            saved_attach: None,
+            zero_rtt: false,
+            host: "tspapa".to_owned(),
+            quic_port: 2323,
+            screen_diff: ScreenDiffMode::Yes,
+            predictive_echo: PredictiveEchoConfigMode::Auto,
+            predict_underline: true,
+            predict_threshold_ms: 30,
+            shell_assist: true,
+            shell_assist_max_history: 1000,
+            nested_terminal_passthrough: false,
+            tcp_companion: TcpCompanionMode::No,
+        };
+
+        let mut enhance = InteractiveEnhanceState::new(&opts, size);
+        enhance.screen_diff_active = true;
+        if let Some(ref mut rl) = enhance.local_readline {
+            rl.set_server_confirmed(true);
+            rl.set_screen_diff_active(true);
+            // Simulate suspended during nixos-rebuild with stale shorter prompt.
+            rl.set_host_shell_active(false);
+        }
+
+        // Server sends ScreenDiffFrame containing Done. line + full prompt BEFORE
+        // `ShellAssistStatus { active: true }`.
+        let mut server = ScreenDiffEngine::new(size);
+        server.feed_pty_output(
+            b"Done. The new configuration is /nix/store/7x8ssqk1gi9ws1469x8xx3lkb27dgclc-nixos-system-papa-nixos-desktop2026-26.11.20261111.d4f25a3\r\n",
+        );
+        let ps1 = concat!(
+            "\x1b]0;sirati@papa-nixos-desktop2026: ~/sirati-nixos\x07",
+            "@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:",
+            "\x1b[34;1m~\x1b[0m\x1b[34;1m/\x1b[0m\x1b[33;1msirati-nixos/\x1b[0m\x1b[0m ",
+            "\x1b[31m\u{25cf}10\x1b[0m",
+            "\x1b[34m\u{271a}24\x1b[0m",
+            "\x1b[36m\u{2026}2\x1b[0m",
+            "\x1b[34;1m\u{2691}1\x1b[0m$ ",
+        )
+        .as_bytes();
+        server.feed_pty_output(ps1);
+        let frame = server.render_motion_frame().expect("frame").encode();
+
+        // Decode frame directly into `screen_decoder` and sync `local_readline`
+        // (avoiding writing ANSI escape codes to test stdout).
+        let dec = enhance.screen_decoder.as_mut().expect("screen_decoder");
+        let _ = dec.decode_bytes(&frame).expect("decode");
+        assert!(dec.is_initialized());
+        if let Some(ref mut rl) = enhance.local_readline {
+            rl.sync_from_snapshot(dec.snapshot());
+            assert!(!rl.is_active(), "still suspended before ShellAssistStatus active=true");
+            assert_eq!(rl.prompt_col(), Some(52));
+            // Also verify `on_shell_assist_message` explicitly re-syncs from `screen_decoder`
+            // even if `prompt_col` had been cleared while suspended.
+            rl.set_host_shell_active(false);
+            assert_eq!(rl.prompt_col(), None);
+        }
+
+        // Now `ShellAssistStatus { active: true }` arrives via `on_shell_assist_message`.
+        let wire = enhance
+            .on_shell_assist_message(&AnsiExtMessage::ShellAssistStatus {
+                active: true,
+                shell: oxssh_shell::ShellKind::Bash,
+            })
+            .expect("on_shell_assist_message");
+        assert!(wire.is_empty());
+
+        let rl = enhance.local_readline.as_ref().expect("local_readline");
+        assert!(rl.is_active());
+        assert_eq!(rl.prompt_col(), Some(52));
+        assert_eq!(
+            rl.prompt_display(),
+            "@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$ "
+        );
     }
 }

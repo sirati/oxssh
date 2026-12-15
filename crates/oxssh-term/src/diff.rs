@@ -693,7 +693,11 @@ pub(crate) fn render_ansi_diff_between_opts(
     let prev_modes = prev.modes;
     let prev_title = prev.title.as_deref();
 
-    let mut base_cur_pos: Option<(u16, u16)> = Some((prev.cursor.row, prev.cursor.col));
+    let mut base_cur_pos: Option<(u16, u16)> = if force_unknown_style {
+        None
+    } else {
+        Some((prev.cursor.row, prev.cursor.col))
+    };
     let mut base_cur_style: Option<CellStyle> = if force_unknown_style {
         None
     } else {

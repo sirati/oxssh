@@ -1558,6 +1558,8 @@ pub struct ClientScreenDecoder {
     local_display: Option<ScreenSnapshot>,
     local_saved_primary: Option<ScreenSnapshot>,
     local_parser: Processor,
+    local_style: CellStyle,
+    local_input_needs_wrap: bool,
     local_style_dirty: bool,
     synchronized_output: bool,
     initialized: bool,
@@ -1576,10 +1578,18 @@ impl ClientScreenDecoder {
             local_display: None,
             local_saved_primary: None,
             local_parser: Processor::new(),
+            local_style: CellStyle::default(),
+            local_input_needs_wrap: false,
             local_style_dirty: false,
             synchronized_output: true,
             initialized: false,
         }
+    }
+
+    /// Returns `true` once at least one server frame has been decoded into `self.shadow`.
+    #[must_use]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
     }
 
     /// Builder toggle for wrapping emitted local-terminal updates in Synchronized Output (`?2026h`/`?2026l`).
@@ -1610,11 +1620,25 @@ impl ClientScreenDecoder {
         if ansi_bytes.is_empty() || !self.initialized {
             return;
         }
-        let display = self
-            .local_display
-            .get_or_insert_with(|| self.shadow.clone());
-        let mut applier = SnapshotAnsiApplier::new(display, &mut self.local_saved_primary);
+        if self.local_display.is_none() {
+            self.local_display = Some(self.shadow.clone());
+            self.local_saved_primary = self.saved_primary.clone();
+            self.local_parser = Processor::new();
+            self.local_style = CellStyle::default();
+            self.local_input_needs_wrap = false;
+        }
+        let Some(display) = self.local_display.as_mut() else {
+            return;
+        };
+        let mut applier = SnapshotAnsiApplier::with_state(
+            display,
+            &mut self.local_saved_primary,
+            self.local_style,
+            self.local_input_needs_wrap,
+        );
         self.local_parser.advance(&mut applier, ansi_bytes);
+        self.local_style = applier.style;
+        self.local_input_needs_wrap = applier.input_needs_wrap;
         self.local_style_dirty = true;
     }
 
@@ -1627,6 +1651,9 @@ impl ClientScreenDecoder {
             self.saved_primary = None;
             self.local_display = None;
             self.local_saved_primary = None;
+            self.local_parser = Processor::new();
+            self.local_style = CellStyle::default();
+            self.local_input_needs_wrap = false;
             self.local_style_dirty = false;
             self.initialized = false;
         }
@@ -1650,6 +1677,9 @@ impl ClientScreenDecoder {
             self.saved_primary = None;
             self.local_display = None;
             self.local_saved_primary = None;
+            self.local_parser = Processor::new();
+            self.local_style = CellStyle::default();
+            self.local_input_needs_wrap = false;
             self.local_style_dirty = false;
         }
 
@@ -1672,12 +1702,18 @@ impl ClientScreenDecoder {
         let mut rendered = if frame.full_resync || dims_changed || !was_initialized {
             self.local_display = None;
             self.local_saved_primary = None;
+            self.local_parser = Processor::new();
+            self.local_style = CellStyle::default();
+            self.local_input_needs_wrap = false;
             self.local_style_dirty = false;
             render_full_clear_and_paint(&self.shadow, self.synchronized_output)
         } else {
             let had_local = self.local_display.is_some();
             let rendered_from = self.local_display.take().unwrap_or(before);
             self.local_saved_primary = None;
+            self.local_parser = Processor::new();
+            self.local_style = CellStyle::default();
+            self.local_input_needs_wrap = false;
             let force_unknown_style = std::mem::take(&mut self.local_style_dirty) || had_local;
             render_ansi_diff_between_opts(
                 &rendered_from,
@@ -1716,12 +1752,21 @@ impl<'a> SnapshotAnsiApplier<'a> {
         snap: &'a mut ScreenSnapshot,
         saved_primary: &'a mut Option<ScreenSnapshot>,
     ) -> Self {
+        Self::with_state(snap, saved_primary, CellStyle::default(), false)
+    }
+
+    fn with_state(
+        snap: &'a mut ScreenSnapshot,
+        saved_primary: &'a mut Option<ScreenSnapshot>,
+        style: CellStyle,
+        input_needs_wrap: bool,
+    ) -> Self {
         let rows = usize::from(snap.rows);
         Self {
             snap,
             saved_primary,
-            style: CellStyle::default(),
-            input_needs_wrap: false,
+            style,
+            input_needs_wrap,
             scroll_start: 0,
             scroll_end: rows,
         }
@@ -1975,6 +2020,7 @@ impl Handler for SnapshotAnsiApplier<'_> {
         if n == 0 {
             return;
         }
+        self.clear_wide_partner_at(row, start);
         let base = row * cols;
         let blank = self.blank_with_bg();
         let num_cells = cols - (start + n);
@@ -1982,6 +2028,9 @@ impl Handler for SnapshotAnsiApplier<'_> {
             self.snap.cells[base + start + n + offset] = self.snap.cells[base + start + offset];
         }
         self.snap.cells[base + start..base + start + n].fill(blank);
+        if cols > 0 && self.snap.cells[base + cols - 1].wide {
+            self.snap.cells[base + cols - 1] = blank;
+        }
     }
 
     fn insert_blank_lines(&mut self, lines: usize) {
@@ -2006,9 +2055,13 @@ impl Handler for SnapshotAnsiApplier<'_> {
         if n == 0 {
             return;
         }
+        self.clear_wide_partner_at(row, start);
+        let end = start + n;
+        if end < cols {
+            self.clear_wide_partner_at(row, end);
+        }
         let base = row * cols;
         let blank = self.blank_with_bg();
-        let end = start + n;
         let num_cells = cols - end;
         for offset in 0..num_cells {
             self.snap.cells[base + start + offset] = self.snap.cells[base + end + offset];
@@ -2022,6 +2075,10 @@ impl Handler for SnapshotAnsiApplier<'_> {
         let row = usize::from(self.snap.cursor.row);
         let start = usize::from(self.snap.cursor.col);
         let end = (start + count).min(cols);
+        if start < end {
+            self.clear_wide_partner_at(row, start);
+            self.clear_wide_partner_at(row, end - 1);
+        }
         let base = row * cols;
         let blank = self.blank_with_bg();
         self.snap.cells[base + start..base + end].fill(blank);
@@ -2037,6 +2094,10 @@ impl Handler for SnapshotAnsiApplier<'_> {
             LineClearMode::Left => (0, (col + 1).min(cols)),
             LineClearMode::All => (0, cols),
         };
+        if left < right {
+            self.clear_wide_partner_at(row, left);
+            self.clear_wide_partner_at(row, right - 1);
+        }
         let base = row * cols;
         let blank = self.blank_with_bg();
         self.snap.cells[base + left..base + right].fill(blank);
@@ -2174,6 +2235,7 @@ impl Handler for SnapshotAnsiApplier<'_> {
                 self.snap.cells.fill(SnapshotCell::default());
                 self.snap.alt_screen = true;
                 self.snap.modes.kitty_keyboard_flags = 0;
+                self.input_needs_wrap = false;
                 self.scroll_start = 0;
                 self.scroll_end = self.rows();
             }
@@ -2207,6 +2269,7 @@ impl Handler for SnapshotAnsiApplier<'_> {
                 }
                 self.snap.alt_screen = false;
                 self.snap.modes.kitty_keyboard_flags = 0;
+                self.input_needs_wrap = false;
                 self.scroll_start = 0;
                 self.scroll_end = self.rows();
             }

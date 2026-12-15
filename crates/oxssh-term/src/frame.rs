@@ -115,14 +115,20 @@ pub struct ChunkSignals {
     pub max_cup_row: u16,
 }
 
-/// Zero-allocation streaming CSI & iTerm2 DCS scanner handling escape sequences split
-/// across arbitrary 4 KiB PTY `read()` boundaries (e.g. `\x1b[?20` + `26l`).
+/// Maximum OSC body length tracked for incomplete-tail coalescing (prevents an
+/// unterminated OSC from stalling `has_incomplete_tail` indefinitely).
+const MAX_OSC_TRACK_LEN: u16 = 4096;
+
+/// Zero-allocation streaming CSI, OSC & iTerm2 DCS scanner handling escape sequences split
+/// across arbitrary 4 KiB PTY `read()` boundaries (e.g. `\x1b[?20` + `26l` or split OSC titles).
 #[derive(Debug, Clone, Copy)]
 pub struct StreamingSignalScanner {
-    /// 0 = ground, 1 = ESC, 2 = CSI params, 3 = DCS body, 4 = DCS ESC (awaiting `\`)
+    /// 0 = ground, 1 = ESC, 2 = CSI params, 3 = DCS body, 4 = DCS ESC (awaiting `\`),
+    /// 5 = OSC body, 6 = OSC ESC (awaiting `\`)
     state: u8,
     buf: [u8; 16],
     len: u8,
+    osc_len: u16,
     /// Authoritative DEC Mode 2026 boolean register (preserved across watchdog expiry for DECRQM).
     sync_mode_2026: bool,
 }
@@ -141,6 +147,7 @@ impl StreamingSignalScanner {
             state: 0,
             buf: [0; 16],
             len: 0,
+            osc_len: 0,
             sync_mode_2026: false,
         }
     }
@@ -183,6 +190,10 @@ impl StreamingSignalScanner {
                         // DCS (used by iTerm2 Synchronized Updates `\x1bP=1s\x1b\\` / `=2s`).
                         self.state = 3;
                         self.len = 0;
+                    } else if b == b']' {
+                        // OSC (e.g. prompt window title `\x1b]0;user@host: path\x07`).
+                        self.state = 5;
+                        self.osc_len = 0;
                     } else if b == 0x1b {
                         self.state = 1;
                     } else {
@@ -219,7 +230,7 @@ impl StreamingSignalScanner {
                         self.len += 1;
                     }
                 }
-                _ => {
+                4 => {
                     // State 4: ESC inside DCS; expect `\` (ST) to complete DCS.
                     if b == b'\\' {
                         self.classify_dcs(&mut sig);
@@ -228,12 +239,48 @@ impl StreamingSignalScanner {
                     } else if b == b'[' {
                         self.state = 2;
                         self.len = 0;
+                    } else if b == b']' {
+                        self.state = 5;
+                        self.osc_len = 0;
                     } else if b == 0x1b {
                         self.state = 1;
                         self.len = 0;
                     } else {
                         self.state = 0;
                         self.len = 0;
+                    }
+                }
+                5 => {
+                    // State 5: OSC body; terminated by BEL (`\x07`), ST (`\x1b\\`), CAN/SUB, or cap.
+                    if b == 0x07 || b == 0x18 || b == 0x1a {
+                        self.state = 0;
+                        self.osc_len = 0;
+                    } else if b == 0x1b {
+                        self.state = 6;
+                    } else if self.osc_len < MAX_OSC_TRACK_LEN {
+                        self.osc_len += 1;
+                    } else {
+                        self.state = 0;
+                        self.osc_len = 0;
+                    }
+                }
+                _ => {
+                    // State 6: ESC inside OSC; expect `\` (ST) to complete OSC.
+                    self.osc_len = 0;
+                    if b == b'\\' {
+                        self.state = 0;
+                    } else if b == b'[' {
+                        self.state = 2;
+                        self.len = 0;
+                    } else if b == b'P' {
+                        self.state = 3;
+                        self.len = 0;
+                    } else if b == b']' {
+                        self.state = 5;
+                    } else if b == 0x1b {
+                        self.state = 1;
+                    } else {
+                        self.state = 0;
                     }
                 }
             }

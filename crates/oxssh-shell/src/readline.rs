@@ -389,6 +389,9 @@ pub struct LocalReadline {
     /// `true` when columns `0..prompt_col` on the current terminal row still hold the
     /// original styled prompt so normal redraws only erase from `prompt_col` onward.
     prompt_preserved_on_screen: bool,
+    /// Tracks whether the most recent synced remote [`ScreenSnapshot`] displayed a
+    /// complete, ready shell prompt (`None` until `sync_from_snapshot` is first called).
+    snapshot_prompt_ready: Option<bool>,
     /// Number of wrapped rows below `prompt_row` where the last render left the cursor.
     last_cursor_row_offset: u16,
     /// Whether the last rendered edit line wrapped past `term_cols`.
@@ -436,6 +439,7 @@ impl LocalReadline {
             prompt_col: None,
             prompt_display_width: 2,
             prompt_preserved_on_screen: false,
+            snapshot_prompt_ready: None,
             last_cursor_row_offset: 0,
             last_line_wrapped: false,
             pending_tab: None,
@@ -468,7 +472,12 @@ impl LocalReadline {
         if self.password_mode {
             return Some(ReadlineSuspendReason::PasswordOrNoEcho);
         }
-        if self.non_shell_mode || self.mouse_mode || !self.host_shell_active || self.handed_off_to_remote {
+        if self.non_shell_mode
+            || self.mouse_mode
+            || !self.host_shell_active
+            || self.handed_off_to_remote
+            || matches!(self.snapshot_prompt_ready, Some(false))
+        {
             return Some(ReadlineSuspendReason::NonShellProgram);
         }
         None
@@ -543,7 +552,8 @@ impl LocalReadline {
         }
         self.last_cursor_row_offset = 0;
         self.last_line_wrapped = false;
-        self.prompt_preserved_on_screen = self.prompt_col.is_some();
+        self.prompt_preserved_on_screen =
+            self.prompt_preserved_on_screen && self.prompt_col.is_some();
         let rendered = self.render_line();
         self.record_after_render();
         rendered
@@ -595,17 +605,17 @@ impl LocalReadline {
         self.password_mode = info.is_password_like;
         self.non_shell_mode = info.is_non_shell_repl;
         self.mouse_mode = snap.modes.any_mouse();
-        if !self.is_active() {
-            self.reset_edit_buffer();
-            return;
-        }
-        // Only capture/refresh the saved colored prompt when not mid-edit so typing
-        // never corrupts the captured prompt styles or column geometry.
-        if info.safe_to_probe
-            && !info.prompt_prefix.is_empty()
-            && self.line.is_empty()
-            && self.search.is_none()
-        {
+
+        // Always inspect and capture/refresh styled prompt geometry from the
+        // authoritative remote snapshot BEFORE checking `self.is_active()`, so a
+        // `ScreenDiffFrame` arriving ahead of `ShellAssistStatus { active: true }`
+        // (or while editing) never drops the new prompt or keeps a stale shorter
+        // `prompt_col` / `prompt_ansi`.
+        let screen_safe = !info.is_alt_screen
+            && !info.is_password_like
+            && !info.is_non_shell_repl
+            && !self.mouse_mode;
+        if screen_safe && info.safe_to_probe && !info.prompt_prefix.is_empty() {
             self.prompt_display = info.prompt_prefix;
             let styled = render_snapshot_row_range_ansi(
                 snap,
@@ -617,8 +627,24 @@ impl LocalReadline {
             self.prompt_col = Some(info.prompt_end_col);
             self.prompt_display_width = usize::from(info.prompt_end_col);
             self.prompt_preserved_on_screen = true;
-            self.last_cursor_row_offset = 0;
-            self.last_line_wrapped = false;
+            self.snapshot_prompt_ready = Some(true);
+            if self.line.is_empty() && self.search.is_none() {
+                self.last_cursor_row_offset = 0;
+                self.last_line_wrapped = false;
+            }
+        } else {
+            self.prompt_preserved_on_screen = false;
+            if !screen_safe || (self.line.is_empty() && self.search.is_none()) {
+                self.clear_captured_prompt();
+                self.snapshot_prompt_ready = Some(false);
+            }
+        }
+
+        if !self.is_active() {
+            self.clear_edit_buffer_only();
+            if self.snapshot_prompt_ready != Some(true) {
+                self.clear_captured_prompt();
+            }
         }
     }
 
@@ -753,6 +779,18 @@ impl LocalReadline {
         &self.line
     }
 
+    /// Captured prompt end column from the latest synced snapshot, if any.
+    #[must_use]
+    pub const fn prompt_col(&self) -> Option<u16> {
+        self.prompt_col
+    }
+
+    /// Current plain-text prompt display string.
+    #[must_use]
+    pub fn prompt_display(&self) -> &str {
+        &self.prompt_display
+    }
+
     /// Current cursor position as a char index (`0..=line.chars().count()`).
     #[must_use]
     pub const fn cursor(&self) -> usize {
@@ -782,6 +820,9 @@ impl LocalReadline {
                 .any(|&b| b == b'\r' || b == b'\n' || b == 0x03 || b == 0x04)
             {
                 self.handed_off_to_remote = false;
+                if self.snapshot_prompt_ready.is_some() {
+                    self.snapshot_prompt_ready = Some(false);
+                }
             }
             return ReadlineAction {
                 local_render: Vec::new(),
@@ -859,6 +900,9 @@ impl LocalReadline {
                     }
                     action.local_render.extend_from_slice(b"\r\n");
                     self.reset_edit_buffer();
+                    if self.snapshot_prompt_ready.is_some() {
+                        self.snapshot_prompt_ready = Some(false);
+                    }
                     needs_redraw = false;
                 }
                 DecodedKey::Ctrl(0x03) => {
@@ -867,6 +911,9 @@ impl LocalReadline {
                     action.wire_bytes.push(0x03);
                     action.local_render.extend_from_slice(b"^C\r\n");
                     self.reset_edit_buffer();
+                    if self.snapshot_prompt_ready.is_some() {
+                        self.snapshot_prompt_ready = Some(false);
+                    }
                     needs_redraw = false;
                 }
                 DecodedKey::Ctrl(0x04) => {
@@ -1178,7 +1225,7 @@ impl LocalReadline {
         }
     }
 
-    fn reset_edit_buffer(&mut self) {
+    fn clear_edit_buffer_only(&mut self) {
         self.line.clear();
         self.cursor = 0;
         self.history_index = None;
@@ -1188,9 +1235,21 @@ impl LocalReadline {
         self.last_was_tab = false;
         self.pending_tab = None;
         self.last_arg_cycle = None;
-        self.prompt_preserved_on_screen = false;
         self.last_cursor_row_offset = 0;
         self.last_line_wrapped = false;
+    }
+
+    fn clear_captured_prompt(&mut self) {
+        self.prompt_display = "$ ".to_owned();
+        self.prompt_ansi = None;
+        self.prompt_col = None;
+        self.prompt_display_width = 2;
+        self.prompt_preserved_on_screen = false;
+    }
+
+    fn reset_edit_buffer(&mut self) {
+        self.clear_edit_buffer_only();
+        self.clear_captured_prompt();
     }
 
     fn char_len(&self) -> usize {
@@ -1531,6 +1590,9 @@ impl LocalReadline {
             DecodedKey::Ctrl(0x03) => {
                 // Ctrl-C aborts search & resets line, forwarding SIGINT byte.
                 self.reset_edit_buffer();
+                if self.snapshot_prompt_ready.is_some() {
+                    self.snapshot_prompt_ready = Some(false);
+                }
                 action.wire_bytes.push(0x03);
                 action.local_render.extend_from_slice(b"^C\r\n");
                 *needs_redraw = false;
@@ -1585,6 +1647,9 @@ impl LocalReadline {
                 }
                 action.local_render.extend_from_slice(b"\r\n");
                 self.reset_edit_buffer();
+                if self.snapshot_prompt_ready.is_some() {
+                    self.snapshot_prompt_ready = Some(false);
+                }
                 *needs_redraw = false;
             }
             DecodedKey::Escape

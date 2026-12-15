@@ -174,6 +174,12 @@ pub struct ShellAssistOutputs {
     pub arm_settle_timer: Option<Duration>,
     /// If `true`, cancel any armed probe settle timer.
     pub cancel_settle_timer: bool,
+    /// If `Some(delay)`, arm a deferred foreground-shell status re-check once the
+    /// minimum check interval elapses (so fast transitions like command exit -> prompt
+    /// in `< 100 ms` are never dropped by throttling).
+    pub arm_fg_check_timer: Option<Duration>,
+    /// If `true`, cancel any pending deferred foreground-shell status re-check timer.
+    pub cancel_fg_check_timer: bool,
     /// If `Some(active)`, toggle `SessionAttachment::set_probe_suppression(active)`.
     pub set_probe_suppression: Option<bool>,
 }
@@ -383,6 +389,7 @@ impl ShellAssistController {
         }
         if !self.shell_assist_enabled {
             out.cancel_settle_timer = true;
+            out.cancel_fg_check_timer = true;
         }
         out
     }
@@ -511,13 +518,17 @@ impl ShellAssistController {
             return out;
         }
         let now = self.now_ms();
+        let elapsed = now.saturating_sub(self.last_fg_check_ms);
         if !force
             && self.last_host_shell_active.is_some()
-            && now.saturating_sub(self.last_fg_check_ms) < FG_CHECK_MIN_INTERVAL_MS
+            && elapsed < FG_CHECK_MIN_INTERVAL_MS
         {
+            let remaining = FG_CHECK_MIN_INTERVAL_MS.saturating_sub(elapsed).max(1);
+            out.arm_fg_check_timer = Some(Duration::from_millis(remaining));
             return out;
         }
         self.last_fg_check_ms = now;
+        out.cancel_fg_check_timer = true;
 
         let (active, shell, cwd) = if self.nested_relay.is_relay_active() {
             (true, ShellKind::Unknown, None)
@@ -648,6 +659,8 @@ impl ShellAssistController {
 
         // Fast zero-PTY-pollution path for trusted host bash/zsh!
         if let Some((shell, canonical, cwd)) = self.resolve_trusted_host_shell(att).await {
+            self.last_fg_check_ms = self.now_ms();
+            out.cancel_fg_check_timer = true;
             self.last_fg_cwd = cwd;
             if self.last_host_shell_active != Some(true) {
                 self.last_host_shell_active = Some(true);
@@ -688,6 +701,8 @@ impl ShellAssistController {
 
         // Foreground process is NOT a trusted host shell (e.g. `ssh`, container, or TUI):
         // suspend LocalReadline cleanly rather than injecting unsolicited keystrokes into the PTY!
+        self.last_fg_check_ms = self.now_ms();
+        out.cancel_fg_check_timer = true;
         if !self.nested_relay.is_relay_active() && self.last_host_shell_active != Some(false) {
             self.last_host_shell_active = Some(false);
             out.upstream_messages.push(AnsiExtMessage::ShellAssistStatus {
@@ -754,6 +769,8 @@ impl ShellAssistController {
         // Prefer root-verified out-of-band shell helper (hook OR live host foreground shell)
         // so typing NEVER injects probe characters into the user's live PTY!
         if let Some((shell, bin_path, cwd)) = self.resolve_trusted_host_shell(att).await {
+            self.last_fg_check_ms = self.now_ms();
+            out.cancel_fg_check_timer = true;
             if cwd.is_some() && cwd != self.last_fg_cwd {
                 self.last_fg_cwd = cwd.clone();
                 self.prefetched_keys.clear();
@@ -869,6 +886,8 @@ impl ShellAssistController {
         // `vim`, `btop`): NEVER inject `\t\t` probes into the live PTY! Tell the client to
         // suspend LocalReadline and hand off any pending Tab directly to the remote program.
         if !self.nested_relay.is_relay_active() {
+            self.last_fg_check_ms = self.now_ms();
+            out.cancel_fg_check_timer = true;
             if self.last_host_shell_active != Some(false) {
                 self.last_host_shell_active = Some(false);
                 out.upstream_messages.push(AnsiExtMessage::ShellAssistStatus {
@@ -1280,5 +1299,96 @@ mod tests {
         assert!(!ctrl.is_shell_assist_enabled());
         assert!(!ctrl.is_nested_passthrough_enabled());
         assert!(!ctrl.should_schedule_idle_probe());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fg_check_throttle_arms_deferred_timer_and_recovers_fast_prompt_transition() {
+        use oxssh_platform::PtyCommand;
+        use oxssh_session::{SessionCommand, SessionConfig, SessionRegistryHandle};
+
+        let bash = Path::new("/bin/bash");
+        let shell_path = if bash.exists() && verify_trusted_shell_binary(bash).is_ok() {
+            bash.to_path_buf()
+        } else if let Ok(p) = std::env::var("SHELL")
+            && verify_trusted_shell_binary(Path::new(&p)).is_ok()
+            && Path::new(&p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("bash") || n.eq_ignore_ascii_case("zsh"))
+        {
+            PathBuf::from(p)
+        } else {
+            return;
+        };
+
+        let cfg = SessionConfig::new("fg-throttle-test")
+            .expect("cfg")
+            .with_idle_timeout(Duration::from_secs(30));
+        let sid = cfg.session_id;
+        let secret = cfg.resume_secret.clone();
+
+        let registry = SessionRegistryHandle::spawn();
+        let (_info, _local) = registry
+            .create_session(
+                cfg,
+                SessionCommand::Pty {
+                    command: PtyCommand::Shell(Some(shell_path)),
+                    size: WindowSize::default(),
+                    env: vec![
+                        ("TERM".to_owned(), "xterm-256color".to_owned()),
+                        ("HISTFILE".to_owned(), "/dev/null".to_owned()),
+                        ("HISTFILESIZE".to_owned(), "0".to_owned()),
+                        ("SAVEHIST".to_owned(), "0".to_owned()),
+                    ],
+                    cwd: None,
+                    user_drop: None,
+                },
+            )
+            .await
+            .expect("create pty session");
+
+        let att = registry.resume(sid, secret, 0).await.expect("attach");
+
+        let mut ctrl = ShellAssistController::new(ShellAssistSessionConfig {
+            is_pty: true,
+            shell_assist_enabled: true,
+            ..ShellAssistSessionConfig::default()
+        });
+
+        // Simulate `nixos-rebuild` just finished checking foreground status (`active = false`)
+        // at `t = 0`, and then bash emits its prompt `< 100 ms` later (`t = 53 ms`):
+        ctrl.last_host_shell_active = Some(false);
+        ctrl.last_fg_check_ms = ctrl.now_ms();
+
+        // Throttled check MUST arm `arm_fg_check_timer` instead of silently dropping the transition!
+        let throttled = ctrl.sync_foreground_shell_status(&att, false).await;
+        assert!(
+            throttled.upstream_messages.is_empty(),
+            "throttled check should defer rather than probe immediately"
+        );
+        assert!(
+            throttled
+                .arm_fg_check_timer
+                .is_some_and(|d| d <= Duration::from_millis(FG_CHECK_MIN_INTERVAL_MS)),
+            "throttled check must arm deferred fg_check timer, got {:?}",
+            throttled.arm_fg_check_timer
+        );
+
+        // When the deferred timer fires (`force = true`), it detects host bash and emits
+        // `ShellAssistStatus { active: true }` + cancels the timer!
+        let forced = ctrl.sync_foreground_shell_status(&att, true).await;
+        assert!(forced.cancel_fg_check_timer);
+        assert!(forced.arm_fg_check_timer.is_none());
+        assert!(
+            forced
+                .upstream_messages
+                .iter()
+                .any(|m| matches!(m, AnsiExtMessage::ShellAssistStatus { active: true, .. })),
+            "forced timer check must emit ShellAssistStatus {{ active: true }}, got {:?}",
+            forced.upstream_messages
+        );
+
+        registry.terminate(sid).await.expect("terminate");
     }
 }

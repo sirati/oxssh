@@ -2640,7 +2640,7 @@ async fn drive_ox_session_open(
             .await;
     }
 
-    let att = match ctx
+    let mut att = match ctx
         .sessions
         .resume(spawned.session_id, spawned.resume_secret, 0)
         .await
@@ -2695,13 +2695,17 @@ async fn drive_ox_session_open(
     let mut screen_diff_enabled = false;
     if is_pty {
         if let Some((enabled, full_resync)) = pre_screen_diff {
+            if enabled {
+                let _ = att.take_replay_chunks();
+            }
             if att.set_screen_diff(enabled, full_resync).await.is_ok() {
                 screen_diff_enabled = enabled;
             }
-        } else if ctx.conn.capabilities.screen_diff
-            && att.set_screen_diff(true, false).await.is_ok()
-        {
-            screen_diff_enabled = true;
+        } else if ctx.conn.capabilities.screen_diff {
+            let _ = att.take_replay_chunks();
+            if att.set_screen_diff(true, false).await.is_ok() {
+                screen_diff_enabled = true;
+            }
         }
     }
 
@@ -2782,13 +2786,19 @@ async fn bridge_ox_session_attachment(
     .await;
 }
 
+struct AssistTimers<'a> {
+    settle_armed: &'a mut bool,
+    settle_sleep: Pin<&'a mut tokio::time::Sleep>,
+    fg_check_armed: &'a mut bool,
+    fg_check_sleep: Pin<&'a mut tokio::time::Sleep>,
+}
+
 async fn dispatch_shell_assist_outputs(
     out: ShellAssistOutputs,
     att: &SessionAttachment,
     send: &mut quinn::SendStream,
     enable_zstd: bool,
-    settle_armed: &mut bool,
-    mut settle_sleep: Pin<&mut tokio::time::Sleep>,
+    timers: &mut AssistTimers<'_>,
 ) -> bool {
     if out.set_probe_suppression == Some(true) {
         let _ = att.set_probe_suppression(true).await;
@@ -2812,11 +2822,24 @@ async fn dispatch_shell_assist_outputs(
         }
     }
     if out.cancel_settle_timer {
-        *settle_armed = false;
+        *timers.settle_armed = false;
     }
     if let Some(delay) = out.arm_settle_timer {
-        *settle_armed = true;
-        settle_sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+        *timers.settle_armed = true;
+        timers
+            .settle_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + delay);
+    }
+    if out.cancel_fg_check_timer {
+        *timers.fg_check_armed = false;
+    }
+    if let Some(delay) = out.arm_fg_check_timer {
+        let new_dl = tokio::time::Instant::now() + delay;
+        if !*timers.fg_check_armed || new_dl < timers.fg_check_sleep.deadline() {
+            *timers.fg_check_armed = true;
+            timers.fg_check_sleep.as_mut().reset(new_dl);
+        }
     }
     true
 }
@@ -2843,6 +2866,10 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
     let settle_sleep = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(settle_sleep);
 
+    let mut fg_check_armed = false;
+    let fg_check_sleep = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(fg_check_sleep);
+
     let mut idle_probe_armed = assist.should_schedule_idle_probe();
     let idle_probe_sleep = tokio::time::sleep(if idle_probe_armed {
         DEFAULT_IDLE_PROBE_DELAY
@@ -2861,21 +2888,18 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                         if !chunk.is_stderr && assist.is_active() {
                             let mut out = assist.handle_pty_output(&chunk.payload, &att).await;
                             let clean = std::mem::take(&mut out.clean_pty_bytes);
-                            if !clean.is_empty() {
-                                chunk.offset = chunk.offset.saturating_add(offset_shift);
-                                chunk.payload = clean;
-                                let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
-                                if write_message(&mut send, &msg).await.is_err() {
-                                    break;
-                                }
-                            }
+                            let mut timers = AssistTimers {
+                                settle_armed: &mut settle_armed,
+                                settle_sleep: settle_sleep.as_mut(),
+                                fg_check_armed: &mut fg_check_armed,
+                                fg_check_sleep: fg_check_sleep.as_mut(),
+                            };
                             if !dispatch_shell_assist_outputs(
                                 out,
                                 &att,
                                 &mut send,
                                 enable_zstd,
-                                &mut settle_armed,
-                                settle_sleep.as_mut(),
+                                &mut timers,
                             )
                             .await
                             {
@@ -2887,12 +2911,19 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                                 &att,
                                 &mut send,
                                 enable_zstd,
-                                &mut settle_armed,
-                                settle_sleep.as_mut(),
+                                &mut timers,
                             )
                             .await
                             {
                                 break;
+                            }
+                            if !clean.is_empty() {
+                                chunk.offset = chunk.offset.saturating_add(offset_shift);
+                                chunk.payload = clean;
+                                let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
+                                if write_message(&mut send, &msg).await.is_err() {
+                                    break;
+                                }
                             }
                             if assist.should_schedule_idle_probe() {
                                 idle_probe_armed = true;
@@ -2910,25 +2941,30 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                         }
                     }
                     Some(SessionEvent::ScreenDiff(mut chunk)) => {
-                        chunk.offset = chunk.offset.saturating_add(offset_shift);
-                        let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
-                        if write_message(&mut send, &msg).await.is_err() {
-                            break;
-                        }
                         if assist.is_shell_assist_enabled() {
                             let fg_out = assist.sync_foreground_shell_status(&att, false).await;
+                            let mut timers = AssistTimers {
+                                settle_armed: &mut settle_armed,
+                                settle_sleep: settle_sleep.as_mut(),
+                                fg_check_armed: &mut fg_check_armed,
+                                fg_check_sleep: fg_check_sleep.as_mut(),
+                            };
                             if !dispatch_shell_assist_outputs(
                                 fg_out,
                                 &att,
                                 &mut send,
                                 enable_zstd,
-                                &mut settle_armed,
-                                settle_sleep.as_mut(),
+                                &mut timers,
                             )
                             .await
                             {
                                 break;
                             }
+                        }
+                        chunk.offset = chunk.offset.saturating_add(offset_shift);
+                        let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
+                        if write_message(&mut send, &msg).await.is_err() {
+                            break;
                         }
                         if assist.should_schedule_idle_probe() && !idle_probe_armed {
                             idle_probe_armed = true;
@@ -2940,13 +2976,18 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                     Some(SessionEvent::ProbePtyBytes(raw)) => {
                         if assist.is_shell_assist_enabled() {
                             let out = assist.handle_probe_pty_bytes(&raw);
+                            let mut timers = AssistTimers {
+                                settle_armed: &mut settle_armed,
+                                settle_sleep: settle_sleep.as_mut(),
+                                fg_check_armed: &mut fg_check_armed,
+                                fg_check_sleep: fg_check_sleep.as_mut(),
+                            };
                             if !dispatch_shell_assist_outputs(
                                 out,
                                 &att,
                                 &mut send,
                                 enable_zstd,
-                                &mut settle_armed,
-                                settle_sleep.as_mut(),
+                                &mut timers,
                             )
                             .await
                             {
@@ -3001,13 +3042,18 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                     Some(OxMessage::SessionInput { seq, payload }) => {
                         if assist.is_probing() {
                             let out = assist.handle_user_input();
+                            let mut timers = AssistTimers {
+                                settle_armed: &mut settle_armed,
+                                settle_sleep: settle_sleep.as_mut(),
+                                fg_check_armed: &mut fg_check_armed,
+                                fg_check_sleep: fg_check_sleep.as_mut(),
+                            };
                             if !dispatch_shell_assist_outputs(
                                 out,
                                 &att,
                                 &mut send,
                                 enable_zstd,
-                                &mut settle_armed,
-                                settle_sleep.as_mut(),
+                                &mut timers,
                             )
                             .await
                             {
@@ -3058,13 +3104,18 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                                 break;
                             }
                         }
+                        let mut timers = AssistTimers {
+                            settle_armed: &mut settle_armed,
+                            settle_sleep: settle_sleep.as_mut(),
+                            fg_check_armed: &mut fg_check_armed,
+                            fg_check_sleep: fg_check_sleep.as_mut(),
+                        };
                         if !dispatch_shell_assist_outputs(
                             out,
                             &att,
                             &mut send,
                             enable_zstd,
-                            &mut settle_armed,
-                            settle_sleep.as_mut(),
+                            &mut timers,
                         )
                         .await
                         {
@@ -3088,13 +3139,18 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                         let out = assist
                             .handle_prefetch(prefix, is_filepath, max_candidates, max_depth, &att)
                             .await;
+                        let mut timers = AssistTimers {
+                            settle_armed: &mut settle_armed,
+                            settle_sleep: settle_sleep.as_mut(),
+                            fg_check_armed: &mut fg_check_armed,
+                            fg_check_sleep: fg_check_sleep.as_mut(),
+                        };
                         if !dispatch_shell_assist_outputs(
                             out,
                             &att,
                             &mut send,
                             enable_zstd,
-                            &mut settle_armed,
-                            settle_sleep.as_mut(),
+                            &mut timers,
                         )
                         .await
                         {
@@ -3122,13 +3178,39 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
             _ = &mut settle_sleep, if settle_armed => {
                 settle_armed = false;
                 let out = assist.handle_probe_settle(&att).await;
+                let mut timers = AssistTimers {
+                    settle_armed: &mut settle_armed,
+                    settle_sleep: settle_sleep.as_mut(),
+                    fg_check_armed: &mut fg_check_armed,
+                    fg_check_sleep: fg_check_sleep.as_mut(),
+                };
                 if !dispatch_shell_assist_outputs(
                     out,
                     &att,
                     &mut send,
                     enable_zstd,
-                    &mut settle_armed,
-                    settle_sleep.as_mut(),
+                    &mut timers,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            _ = &mut fg_check_sleep, if fg_check_armed => {
+                fg_check_armed = false;
+                let fg_out = assist.sync_foreground_shell_status(&att, true).await;
+                let mut timers = AssistTimers {
+                    settle_armed: &mut settle_armed,
+                    settle_sleep: settle_sleep.as_mut(),
+                    fg_check_armed: &mut fg_check_armed,
+                    fg_check_sleep: fg_check_sleep.as_mut(),
+                };
+                if !dispatch_shell_assist_outputs(
+                    fg_out,
+                    &att,
+                    &mut send,
+                    enable_zstd,
+                    &mut timers,
                 )
                 .await
                 {
@@ -3138,13 +3220,18 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
             _ = &mut idle_probe_sleep, if idle_probe_armed => {
                 idle_probe_armed = false;
                 let out = assist.handle_idle_probe_tick(&att).await;
+                let mut timers = AssistTimers {
+                    settle_armed: &mut settle_armed,
+                    settle_sleep: settle_sleep.as_mut(),
+                    fg_check_armed: &mut fg_check_armed,
+                    fg_check_sleep: fg_check_sleep.as_mut(),
+                };
                 if !dispatch_shell_assist_outputs(
                     out,
                     &att,
                     &mut send,
                     enable_zstd,
-                    &mut settle_armed,
-                    settle_sleep.as_mut(),
+                    &mut timers,
                 )
                 .await
                 {
