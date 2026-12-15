@@ -494,6 +494,10 @@ async fn run_authorized_keys_command(
 
 /// Build an [`AuthorizedKeysVerifier`] for `(username, peer_ip)` enforcing policy,
 /// `StrictModes`, `TrustedUserCAKeys`, `RevokedKeys`/KRL, and `AuthorizedKeysCommand`.
+///
+/// Does NOT early-return an error for unknown or disallowed users: returns an empty verifier
+/// (zero entries, zero trusted CAs, so authorization always fails closed) paired with a denied
+/// `EffectiveServerConfig` so callers still execute key parsing and signature verification work.
 pub async fn resolve_authorized_keys_verifier(
     config: &ServerConfig,
     overrides: &ServerAuthOverrides,
@@ -502,26 +506,42 @@ pub async fn resolve_authorized_keys_verifier(
     single_user: bool,
     strict_modes: bool,
 ) -> Result<(Arc<AuthorizedKeysVerifier>, EffectiveServerConfig)> {
-    let (eff, account) = resolve_effective_policy(
+    let policy_res = resolve_effective_policy(
         config,
         username,
         peer_ip,
         single_user,
         overrides.allow_virtual_users,
-    )?;
+    );
 
-    if !eff.login_allowed {
-        return Err(OxError::AuthFailed(
-            eff.deny_reason
-                .clone()
-                .unwrap_or_else(|| format!("login denied for user '{username}'")),
-        ));
+    let (eff, account) = match policy_res {
+        Ok((eff, account)) => (eff, Some(account)),
+        Err(err) => {
+            tracing::debug!(
+                user = %username,
+                %peer_ip,
+                error = %err,
+                "user resolution failed during authorized_keys lookup; returning empty verifier"
+            );
+            let mut denied_eff = config.resolve_for_login(username, &[], peer_ip);
+            denied_eff.login_allowed = false;
+            return Ok((Arc::new(AuthorizedKeysVerifier::new()), denied_eff));
+        }
+    };
+
+    if !eff.login_allowed || !eff.pubkey_authentication {
+        tracing::debug!(
+            user = %username,
+            %peer_ip,
+            login_allowed = eff.login_allowed,
+            pubkey_auth = eff.pubkey_authentication,
+            deny_reason = ?eff.deny_reason,
+            "policy denied public key auth; returning empty verifier"
+        );
+        return Ok((Arc::new(AuthorizedKeysVerifier::new()), eff));
     }
-    if !eff.pubkey_authentication {
-        return Err(OxError::AuthFailed(
-            "public key authentication is disabled".into(),
-        ));
-    }
+
+    let account = account.expect("account is Some when policy resolution succeeded");
 
     if let Some(ref static_verifier) = overrides.static_authorized_keys {
         let (ca_lines, revoked_bytes) = load_ca_and_revoked(&eff)?;
@@ -561,6 +581,9 @@ pub async fn resolve_authorized_keys_verifier(
 }
 
 /// Resolve an [`AuthorizedKeysBundle`] (serializable across the privsep IPC channel).
+///
+/// Returns an empty bundle (zero keys, zero CAs) for unknown or disallowed users instead of
+/// early-returning an error so callers execute uniform key/signature verification work.
 pub async fn resolve_authorized_keys_bundle(
     config: &ServerConfig,
     overrides: &ServerAuthOverrides,
@@ -569,26 +592,55 @@ pub async fn resolve_authorized_keys_bundle(
     single_user: bool,
     strict_modes: bool,
 ) -> Result<(AuthorizedKeysBundle, EffectiveServerConfig)> {
-    let (eff, account) = resolve_effective_policy(
+    let policy_res = resolve_effective_policy(
         config,
         username,
         peer_ip,
         single_user,
         overrides.allow_virtual_users,
-    )?;
+    );
 
-    if !eff.login_allowed {
-        return Err(OxError::AuthFailed(
-            eff.deny_reason
-                .clone()
-                .unwrap_or_else(|| format!("login denied for user '{username}'")),
+    let (eff, account) = match policy_res {
+        Ok((eff, account)) => (eff, Some(account)),
+        Err(err) => {
+            tracing::debug!(
+                user = %username,
+                %peer_ip,
+                error = %err,
+                "user resolution failed during authorized_keys bundle lookup; returning empty bundle"
+            );
+            let mut denied_eff = config.resolve_for_login(username, &[], peer_ip);
+            denied_eff.login_allowed = false;
+            return Ok((
+                AuthorizedKeysBundle {
+                    raw_lines: String::new(),
+                    trusted_ca_lines: Vec::new(),
+                    revoked_bytes: None,
+                },
+                denied_eff,
+            ));
+        }
+    };
+
+    if !eff.login_allowed || !eff.pubkey_authentication {
+        tracing::debug!(
+            user = %username,
+            %peer_ip,
+            login_allowed = eff.login_allowed,
+            pubkey_auth = eff.pubkey_authentication,
+            "policy denied public key auth; returning empty bundle"
+        );
+        return Ok((
+            AuthorizedKeysBundle {
+                raw_lines: String::new(),
+                trusted_ca_lines: Vec::new(),
+                revoked_bytes: None,
+            },
+            eff,
         ));
     }
-    if !eff.pubkey_authentication {
-        return Err(OxError::AuthFailed(
-            "public key authentication is disabled".into(),
-        ));
-    }
+
+    let account = account.expect("account is Some when policy resolution succeeded");
 
     let mut raw_lines = if let Some(ref static_v) = overrides.static_authorized_keys {
         // Re-serialize static entries so IPC transport preserves entries cleanly.
@@ -630,6 +682,8 @@ pub async fn resolve_authorized_keys_bundle(
 /// Synchronous `authorized_keys` lookup for SSH3's synchronous `AuthorizedKeysLookup` hook.
 ///
 /// Safe to call from both `current_thread` and `multi_thread` Tokio runtimes without locks.
+/// Returns an empty `AuthorizedKeysVerifier` for unknown/disallowed users so SSH3 JWT
+/// verification still executes dummy Ed25519 signature verification work.
 pub fn resolve_authorized_keys_sync(
     config: &ServerConfig,
     overrides: &ServerAuthOverrides,
@@ -638,16 +692,17 @@ pub fn resolve_authorized_keys_sync(
     single_user: bool,
     strict_modes: bool,
 ) -> Option<AuthorizedKeysVerifier> {
-    let (eff, account) = resolve_effective_policy(
+    let Ok((eff, account)) = resolve_effective_policy(
         config,
         username,
         peer_ip,
         single_user,
         overrides.allow_virtual_users,
-    )
-    .ok()?;
+    ) else {
+        return Some(AuthorizedKeysVerifier::new());
+    };
     if !eff.login_allowed || !eff.pubkey_authentication {
-        return None;
+        return Some(AuthorizedKeysVerifier::new());
     }
 
     let (ca_lines, revoked_bytes) = load_ca_and_revoked(&eff).ok()?;
@@ -675,6 +730,14 @@ pub fn resolve_authorized_keys_sync(
     bundle.into_verifier().ok()
 }
 
+fn password_auth_enabled_in_config(config: &ServerConfig) -> bool {
+    config.password_authentication
+        || config
+            .match_blocks
+            .iter()
+            .any(|m| m.password_authentication == Some(true))
+}
+
 /// Verify a password login against `EffectiveServerConfig`, optional programmatic override,
 /// and (on Unix when running privileged) `/etc/shadow` SHA-256 (`$5$`) / SHA-512 (`$6$`).
 pub async fn verify_password(
@@ -685,15 +748,46 @@ pub async fn verify_password(
     peer_ip: IpAddr,
     single_user: bool,
 ) -> Result<Option<(AuthorizedPermissions, EffectiveServerConfig)>> {
-    let (eff, _account) = resolve_effective_policy(
+    let pw_enabled = password_auth_enabled_in_config(config);
+
+    let (eff, _account) = match resolve_effective_policy(
         config,
         username,
         peer_ip,
         single_user,
         overrides.allow_virtual_users,
-    )?;
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::debug!(
+                user = %username,
+                %peer_ip,
+                error = %err,
+                "password auth user lookup failed"
+            );
+            if pw_enabled {
+                let _ = std::hint::black_box(verify_shadow_crypt_hash(
+                    password.as_bytes(),
+                    DUMMY_SHADOW_SHA512_HASH,
+                ));
+            }
+            return Ok(None);
+        }
+    };
 
     if !eff.login_allowed || !eff.allows_password_for(username) {
+        tracing::debug!(
+            user = %username,
+            %peer_ip,
+            login_allowed = eff.login_allowed,
+            "password auth denied by policy"
+        );
+        if pw_enabled || eff.password_authentication {
+            let _ = std::hint::black_box(verify_shadow_crypt_hash(
+                password.as_bytes(),
+                DUMMY_SHADOW_SHA512_HASH,
+            ));
+        }
         return Ok(None);
     }
 
@@ -730,6 +824,8 @@ pub fn verify_password_sync(
     peer_ip: IpAddr,
     single_user: bool,
 ) -> bool {
+    let pw_enabled = password_auth_enabled_in_config(config);
+
     let Ok((eff, _)) = resolve_effective_policy(
         config,
         username,
@@ -737,9 +833,21 @@ pub fn verify_password_sync(
         single_user,
         overrides.allow_virtual_users,
     ) else {
+        if pw_enabled {
+            let _ = std::hint::black_box(verify_shadow_crypt_hash(
+                password.as_bytes(),
+                DUMMY_SHADOW_SHA512_HASH,
+            ));
+        }
         return false;
     };
     if !eff.login_allowed || !eff.allows_password_for(username) {
+        if pw_enabled || eff.password_authentication {
+            let _ = std::hint::black_box(verify_shadow_crypt_hash(
+                password.as_bytes(),
+                DUMMY_SHADOW_SHA512_HASH,
+            ));
+        }
         return false;
     }
     if let Some(ref sync_v) = overrides.sync_password_verifier {
@@ -763,28 +871,66 @@ pub fn verify_password_sync(
 
 const CRYPT_B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-#[cfg(unix)]
-fn verify_unix_shadow_password(username: &str, password: &str) -> bool {
-    let Ok(content) = std::fs::read_to_string("/etc/shadow") else {
+/// Fixed valid 5000-round `$6$` SHA-512 shadow hash executed for unknown, locked, disallowed,
+/// or unsupported-scheme accounts so password verification timing matches a real shadow check.
+const DUMMY_SHADOW_SHA512_HASH: &str = "$6$oxsshdummysalt01$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1";
+
+fn is_supported_shadow_crypt_hash(hash: &str) -> bool {
+    if hash.is_empty() || hash.starts_with('!') || hash.starts_with('*') {
+        return false;
+    }
+    let Some(rest) = hash.strip_prefix('$') else {
         return false;
     };
-    for line in content.lines() {
-        let mut parts = line.split(':');
-        let Some(user) = parts.next() else {
-            continue;
-        };
-        if user != username {
-            continue;
-        }
-        let Some(hash) = parts.next() else {
-            return false;
-        };
-        if hash.is_empty() || hash.starts_with('!') || hash.starts_with('*') {
-            return false;
-        }
-        return verify_shadow_crypt_hash(password.as_bytes(), hash);
+    let Some((alg, after_alg)) = rest.split_once('$') else {
+        return false;
+    };
+    if alg != "5" && alg != "6" {
+        return false;
     }
-    false
+    let after_rounds = if let Some(r_rest) = after_alg.strip_prefix("rounds=") {
+        let Some((r_str, rem)) = r_rest.split_once('$') else {
+            return false;
+        };
+        if r_str.parse::<usize>().is_err() {
+            return false;
+        }
+        rem
+    } else {
+        after_alg
+    };
+    after_rounds.contains('$')
+}
+
+/// Scan an entire `/etc/shadow` buffer without `break`, selecting either the matching eligible
+/// `$5$`/`$6$` hash or [`DUMMY_SHADOW_SHA512_HASH`], always executing `verify_shadow_crypt_hash`,
+/// and returning `eligible & hash_ok`.
+fn verify_shadow_content(content: Option<&str>, username: &str, password: &str) -> bool {
+    let mut selected_hash: &str = DUMMY_SHADOW_SHA512_HASH;
+    let mut eligible = false;
+
+    if let Some(text) = content {
+        for line in text.lines() {
+            let mut parts = line.split(':');
+            let user = parts.next().unwrap_or("");
+            let hash = parts.next().unwrap_or("");
+            let user_matches = ct_eq_bytes(user.as_bytes(), username.as_bytes());
+            let hash_supported = is_supported_shadow_crypt_hash(hash);
+            if user_matches & hash_supported & !eligible {
+                selected_hash = hash;
+                eligible = true;
+            }
+        }
+    }
+
+    let hash_ok = verify_shadow_crypt_hash(password.as_bytes(), selected_hash);
+    eligible & hash_ok
+}
+
+#[cfg(unix)]
+fn verify_unix_shadow_password(username: &str, password: &str) -> bool {
+    let content = std::fs::read_to_string("/etc/shadow").ok();
+    verify_shadow_content(content.as_deref(), username, password)
 }
 
 /// Verify `password` against a glibc/Unix `$5$` (SHA-256) or `$6$` (SHA-512) shadow hash string.
@@ -822,14 +968,9 @@ pub fn verify_shadow_crypt_hash(password: &[u8], expected_hash: &str) -> bool {
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    aws_lc_rs::constant_time::verify_slices_are_equal(&da, &db).is_ok()
 }
 
 fn b64_from_24bit(out: &mut String, b2: u8, b1: u8, b0: u8, n: usize) {
@@ -1043,5 +1184,56 @@ mod tests {
         // Explicit rounds=10000 SHA-512 test vector (16-byte truncated salt per Drepper spec):
         let expected_rounds = "$6$rounds=10000$saltstringsaltst$OW1/O6BYHV6BcXZu8QVeXbDWra3Oeqh0sbHbbMCVNSnCM/UrjmM0Dp8vOuZeHBy/YTBmSK6H9qs/y3RnOaw5v.";
         assert!(verify_shadow_crypt_hash(b"Hello world!", expected_rounds));
+    }
+
+    #[test]
+    fn shadow_content_scans_full_buffer_and_handles_locked_unknown_and_unsupported() {
+        let shadow = "\
+root:!:19000:0:99999:7:::
+daemon:*:19000:0:99999:7:::
+modern:$y$j9T$abcdefghijklmnop$0123456789abcdef:19000:0:99999:7:::
+alice:$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1:19000:0:99999:7:::
+bob:$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5:19000:0:99999:7:::
+";
+        assert!(verify_shadow_content(Some(shadow), "alice", "Hello world!"));
+        assert!(!verify_shadow_content(Some(shadow), "alice", "Wrong password"));
+        assert!(verify_shadow_content(Some(shadow), "bob", "Hello world!"));
+        assert!(!verify_shadow_content(Some(shadow), "root", "Hello world!"));
+        assert!(!verify_shadow_content(Some(shadow), "daemon", "Hello world!"));
+        assert!(!verify_shadow_content(Some(shadow), "modern", "Hello world!"));
+        assert!(!verify_shadow_content(Some(shadow), "nonexistent", "Hello world!"));
+        assert!(!verify_shadow_content(None, "alice", "Hello world!"));
+    }
+
+    #[tokio::test]
+    async fn resolve_authorized_keys_does_not_early_error_for_unknown_user() {
+        let cfg = ServerConfig::default();
+        let overrides = ServerAuthOverrides {
+            allow_virtual_users: false,
+            ..Default::default()
+        };
+        let (verifier, eff) = resolve_authorized_keys_verifier(
+            &cfg,
+            &overrides,
+            "oxssh_nonexistent_user_99999",
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            false,
+            false,
+        )
+        .await
+        .expect("unknown user must return empty fail-closed verifier rather than short-circuit error");
+        assert!(!eff.login_allowed);
+        assert!(verifier.entries().is_empty());
+
+        let sync_verifier = resolve_authorized_keys_sync(
+            &cfg,
+            &overrides,
+            "oxssh_nonexistent_user_99999",
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            false,
+            false,
+        )
+        .expect("sync lookup must return empty fail-closed verifier for unknown user");
+        assert!(sync_verifier.entries().is_empty());
     }
 }

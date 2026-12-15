@@ -12,14 +12,15 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, StatusCode};
 use oxssh_core::{DEFAULT_MAX_CHANNELS_PER_CONN, OxError, Result};
-use oxssh_crypto::{AuthorizedKeysVerifier, AuthorizedPermissions};
+use oxssh_crypto::{AuthorizedKeysVerifier, AuthorizedPermissions, ct_eq_sha256};
+use rand::RngCore;
 use ssh_key::PublicKey;
 use tokio::sync::{mpsc, watch};
 
@@ -35,22 +36,25 @@ use crate::wire::{
     SSH3_CONVERSATION_ID_LEN, SSH3_DEFAULT_MAX_PACKET_SIZE, SSH3_EXTENDED_DATA_STDERR,
     SSH3_PROTOCOL, Ssh3AuthHeader, Ssh3ChannelHeader, Ssh3ChannelMessage, Ssh3ChannelRequest,
     Ssh3ChannelType, export_ssh3_conversation_id, peek_ssh3_jwt_claims, read_varint_async,
-    verify_ssh3_jwt_against_authorized_keys,
+    run_dummy_ed25519_jws_verify, verify_ssh3_jwt_against_authorized_keys,
 };
 
 /// Default timeout for reading HTTP/3 request headers or an SSH3 channel header.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Pluggable password verifier callback `(username, password) -> bool` (disabled by default).
-pub type PasswordVerifier = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Default minimum latency floor enforced before returning `401 Unauthorized` on SSH3 auth failure.
+pub const DEFAULT_SSH3_AUTH_FAILURE_FLOOR: Duration = Duration::from_millis(200);
+
+/// Pluggable password verifier callback `(username, password, peer_ip) -> bool` (disabled by default).
+pub type PasswordVerifier = Arc<dyn Fn(&str, &str, IpAddr) -> bool + Send + Sync>;
 
 /// Pluggable OIDC / external Bearer token verifier `(token, conversation_id) -> Result<username>`.
 pub type OidcTokenVerifier =
     Arc<dyn Fn(&str, &[u8; SSH3_CONVERSATION_ID_LEN]) -> Result<String> + Send + Sync>;
 
-/// Per-user `AuthorizedKeysVerifier` lookup callback for multi-user SSH3 servers.
+/// Per-user `AuthorizedKeysVerifier` lookup callback `(username, peer_ip)` for multi-user SSH3 servers.
 pub type AuthorizedKeysLookup =
-    Arc<dyn Fn(&str) -> Option<AuthorizedKeysVerifier> + Send + Sync>;
+    Arc<dyn Fn(&str, IpAddr) -> Option<AuthorizedKeysVerifier> + Send + Sync>;
 
 /// Server configuration for [`Ssh3ServerHandler`].
 #[derive(Clone)]
@@ -74,6 +78,9 @@ pub struct Ssh3ServerConfig {
     pub max_channels_per_conn: usize,
     /// Maximum accepted HTTP/3 header section size in bytes.
     pub max_field_section_size: usize,
+    /// Minimum response pacing floor enforced before returning `401 Unauthorized` on auth failure
+    /// (default: 200ms + 0..=20ms jitter).
+    pub auth_failure_floor: Duration,
 }
 
 impl fmt::Debug for Ssh3ServerConfig {
@@ -105,6 +112,7 @@ impl Ssh3ServerConfig {
             jwt_max_lifetime_secs: DEFAULT_JWT_MAX_LIFETIME_SECS,
             max_channels_per_conn: DEFAULT_MAX_CHANNELS_PER_CONN,
             max_field_section_size: DEFAULT_MAX_FIELD_SECTION_SIZE,
+            auth_failure_floor: DEFAULT_SSH3_AUTH_FAILURE_FLOOR,
         }
     }
 
@@ -121,7 +129,14 @@ impl Ssh3ServerConfig {
             jwt_max_lifetime_secs: DEFAULT_JWT_MAX_LIFETIME_SECS,
             max_channels_per_conn: DEFAULT_MAX_CHANNELS_PER_CONN,
             max_field_section_size: DEFAULT_MAX_FIELD_SECTION_SIZE,
+            auth_failure_floor: DEFAULT_SSH3_AUTH_FAILURE_FLOOR,
         }
+    }
+
+    /// Override the uniform pacing floor enforced before returning `401 Unauthorized`.
+    pub fn with_auth_failure_floor(mut self, floor: Duration) -> Self {
+        self.auth_failure_floor = floor;
+        self
     }
 
     fn normalized_path(&self) -> String {
@@ -576,6 +591,7 @@ impl Ssh3ServerHandler {
                         }
 
                         // 3. Authenticate request (conversation-bound JWT, Basic password, or OIDC).
+                        let auth_started = tokio::time::Instant::now();
                         let auth_result = self.authenticate_request(
                             &req,
                             &conversation_id,
@@ -585,7 +601,16 @@ impl Ssh3ServerHandler {
                         let (username, auth_method, permissions) = match auth_result {
                             Ok(ok) => ok,
                             Err(err) => {
-                                tracing::info!(peer = %peer_addr, error = %err, "SSH3 auth rejected");
+                                tracing::debug!(peer = %peer_addr, error = %err, "SSH3 auth rejected");
+                                if !self.config.auth_failure_floor.is_zero() {
+                                    let jitter_ms = rand::rng().next_u64() % 21;
+                                    tokio::time::sleep_until(
+                                        auth_started
+                                            + self.config.auth_failure_floor
+                                            + Duration::from_millis(jitter_ms),
+                                    )
+                                    .await;
+                                }
                                 let _ = send_simple_status(
                                     &mut send,
                                     StatusCode::UNAUTHORIZED,
@@ -872,7 +897,7 @@ impl Ssh3ServerHandler {
                         self.config
                             .authorized_keys_for_user
                             .as_ref()
-                            .and_then(|lookup| lookup(u))
+                            .and_then(|lookup| lookup(u, peer_addr.ip()))
                     })
                     .or_else(|| self.config.authorized_keys.clone());
 
@@ -897,6 +922,10 @@ impl Ssh3ServerHandler {
                         }
                         Err(e) => jwt_err = Some(e),
                     }
+                } else if self.config.authorized_keys_for_user.is_some() {
+                    // User lookup returned None (unknown/disallowed user): run dummy Ed25519
+                    // signature verification so compute work matches a real check.
+                    run_dummy_ed25519_jws_verify(&token);
                 }
 
                 // Fallback to external OIDC Bearer token verifier if configured.
@@ -915,7 +944,7 @@ impl Ssh3ServerHandler {
                         "HTTP Basic password authentication is disabled".into(),
                     ));
                 };
-                if verifier(&username, &password) {
+                if verifier(&username, &password, peer_addr.ip()) {
                     Ok((username, Ssh3AuthMethod::BasicPassword, None))
                 } else {
                     Err(OxError::AuthFailed("invalid Basic credentials".into()))
@@ -959,12 +988,5 @@ async fn send_simple_status(
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    ct_eq_sha256(a, b)
 }

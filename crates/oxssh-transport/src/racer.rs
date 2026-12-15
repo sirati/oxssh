@@ -502,6 +502,7 @@ impl ConnectParams {
         params.capabilities.shell_assist = resolved.shell_assist;
         params.capabilities.nested_passthrough = resolved.nested_terminal_passthrough;
         params.capabilities.multipath = resolved.multipath != MultipathMode::Off;
+        params.require_post_quantum = resolved.require_post_quantum;
         if let Some(ref bind) = resolved.bind_address
             && let Ok(ip) = bind.parse::<IpAddr>()
         {

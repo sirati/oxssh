@@ -18,10 +18,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::digest::{SHA256, digest as sha256_digest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD as BASE64_NO_PAD;
 use oxssh_core::{OxError, Result};
-use ssh_encoding::{Decode, Decoder};
+use ssh_encoding::{Decode, Decoder, Encode};
 use ssh_key::certificate::CertType;
 use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, Certificate, HashAlg, PublicKey};
@@ -223,6 +225,16 @@ impl Default for AuthorizedKeyOptions {
 pub struct AuthorizedKeyEntry {
     pub options: AuthorizedKeyOptions,
     pub public_key: PublicKey,
+    /// Precomputed SHA-256 digest of the wire-encoded `public_key.key_data()` for constant-time scans.
+    pub key_digest: [u8; 32],
+}
+
+fn compute_key_data_digest(key_data: &KeyData) -> [u8; 32] {
+    let encoded = key_data.encode_vec().unwrap_or_default();
+    let d = sha256_digest(&SHA256, &encoded);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
 }
 
 /// Effective permissions granted to an authenticated SSH session after verifying either
@@ -733,18 +745,27 @@ impl AuthorizedKeysVerifier {
         }
 
         // Plain public key authorization against non-CA `authorized_keys` entries.
+        // Scan all entries without early `return` using constant-time 32-byte digest comparison.
+        let presented_digest = compute_key_data_digest(presented_key.key_data());
+        let mut matched_perms: Option<AuthorizedPermissions> = None;
         let mut last_err: Option<OxError> = None;
         for entry in &self.entries {
-            if entry.options.cert_authority {
-                continue;
+            let is_non_ca = !entry.options.cert_authority;
+            let digest_eq = verify_slices_are_equal(&entry.key_digest, &presented_digest).is_ok();
+            if is_non_ca && digest_eq {
+                match check_entry_constraints(&entry.options, peer_ip, now_unix) {
+                    Ok(()) => {
+                        if matched_perms.is_none() {
+                            matched_perms = Some(permissions_from_options(&entry.options));
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
-            if entry.public_key.key_data() != presented_key.key_data() {
-                continue;
-            }
-            match check_entry_constraints(&entry.options, peer_ip, now_unix) {
-                Ok(()) => return Ok(permissions_from_options(&entry.options)),
-                Err(e) => last_err = Some(e),
-            }
+        }
+
+        if let Some(perms) = matched_perms {
+            return Ok(perms);
         }
 
         Err(last_err.unwrap_or_else(|| {
@@ -766,28 +787,38 @@ impl AuthorizedKeysVerifier {
             return Err(OxError::AuthFailed("user certificate is revoked".into()));
         }
 
-        // 1. Check `cert-authority` lines in `authorized_keys`.
+        // 1. Check `cert-authority` lines in `authorized_keys` without early return.
+        let ca_digest = compute_key_data_digest(cert.signature_key());
+        let mut matched_perms: Option<AuthorizedPermissions> = None;
         let mut last_err: Option<OxError> = None;
-        for entry in self.entries.iter().filter(|e| e.options.cert_authority) {
-            if entry.public_key.key_data() != cert.signature_key() {
-                continue;
+        for entry in &self.entries {
+            let is_ca = entry.options.cert_authority;
+            let digest_eq = verify_slices_are_equal(&entry.key_digest, &ca_digest).is_ok();
+            if is_ca && digest_eq {
+                if let Err(e) = check_entry_constraints(&entry.options, peer_ip, now_unix) {
+                    last_err = Some(e);
+                } else {
+                    match validate_user_certificate(
+                        cert,
+                        username,
+                        peer_ip,
+                        now_unix,
+                        std::slice::from_ref(&entry.public_key),
+                        entry.options.principals.as_deref(),
+                        Some(&entry.options),
+                    ) {
+                        Ok(perms) => {
+                            if matched_perms.is_none() {
+                                matched_perms = Some(perms);
+                            }
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
             }
-            if let Err(e) = check_entry_constraints(&entry.options, peer_ip, now_unix) {
-                last_err = Some(e);
-                continue;
-            }
-            match validate_user_certificate(
-                cert,
-                username,
-                peer_ip,
-                now_unix,
-                std::slice::from_ref(&entry.public_key),
-                entry.options.principals.as_deref(),
-                Some(&entry.options),
-            ) {
-                Ok(perms) => return Ok(perms),
-                Err(e) => last_err = Some(e),
-            }
+        }
+        if let Some(perms) = matched_perms {
+            return Ok(perms);
         }
 
         // 2. Check global `TrustedUserCAKeys`.
@@ -1053,9 +1084,11 @@ pub fn parse_authorized_keys_line(line: &str) -> Result<AuthorizedKeyEntry> {
         ));
     }
 
+    let key_digest = compute_key_data_digest(public_key.key_data());
     Ok(AuthorizedKeyEntry {
         options,
         public_key,
+        key_digest,
     })
 }
 

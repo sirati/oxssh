@@ -11,6 +11,7 @@ workspace = true
 oxssh-core.workspace = true
 oxssh-crypto.workspace = true
 oxssh-config.workspace = true
+oxssh-platform.workspace = true
 oxssh-udpmux.workspace = true
 tokio.workspace = true
 russh.workspace = true

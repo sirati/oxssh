@@ -22,7 +22,7 @@ use oxssh_core::{
 };
 use oxssh_crypto::{
     AuthorizedPermissions, HostKeyPair, ServerChallengePool, ServerChallengePoolConfig,
-    ServerChallengePoolHandle, ServerTlsOptions, load_or_create_stateless_reset_key,
+    ServerChallengePoolHandle, ServerTlsOptions, ct_eq_sha256, load_or_create_stateless_reset_key,
 };
 use oxssh_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
@@ -50,11 +50,12 @@ use oxssh_ssh3::{
     Ssh3ServerEvent, Ssh3ServerHandler, Ssh3ServerSession,
 };
 use oxssh_transport::{
-    DdosConfig, DdosHandle, DualServer, DualServerConfig, DualServerSenders,
-    OXSSH_APP_ERR_AUTH_FAILED, OXSSH_APP_ERR_DUPLICATE, OXSSH_APP_ERR_PROTOCOL,
-    OXSSH_APP_ERR_REPLAY, OxConnectionId, OxKbdStep, OxMultipathHub, OxQuicServerConfig,
-    OxServerAuth, OxServerConnectionHandle, OxServerEvent, StartupPermit, export_oxssh_auth_secret,
-    negotiated_alpn, now_unix_ms,
+    DEFAULT_AUTH_FAILURE_FLOOR, DdosConfig, DdosHandle, DualServer, DualServerConfig,
+    DualServerSenders, GENERIC_AUTH_FAILED_MSG, GENERIC_ZERO_RTT_REJECTED_MSG,
+    MAX_PUBKEY_PROBES_PER_CONN, OXSSH_APP_ERR_AUTH_FAILED, OXSSH_APP_ERR_DUPLICATE,
+    OXSSH_APP_ERR_PROTOCOL, OxConnectionId, OxKbdStep, OxMultipathHub, OxQuicServerConfig,
+    OxServerAuth, OxServerConnectionHandle, OxServerEvent, PUBKEY_PROBE_REJECT_FLOOR,
+    StartupPermit, auth_failure_deadline, export_oxssh_auth_secret, negotiated_alpn, now_unix_ms,
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -66,7 +67,8 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{
     ServerAuthOverrides, UserAccountSummary, enforce_root_forced_command_policy,
-    expand_server_path_tokens, resolve_authorized_keys_sync, verify_password_sync,
+    expand_server_path_tokens, lookup_user_group_names, resolve_authorized_keys_sync,
+    verify_password_sync,
 };
 use crate::forwarding::{
     ConnectionForwardState, ForwardingPolicy, handle_ox_agent_forward,
@@ -902,11 +904,17 @@ impl OxServerRuntime {
                     && let Some(owner) = self.session_owners.get(&session_id)
                     && owner != &conn.username
                 {
+                    debug!(
+                        user = %conn.username,
+                        owner = %owner,
+                        %session_id,
+                        "session resume rejected: session belongs to another user"
+                    );
                     let _ = write_message(
                         &mut send,
                         &OxMessage::ErrorNotice {
                             code: 403,
-                            message: "session belongs to another user".into(),
+                            message: "session resume rejected".into(),
                         },
                     )
                     .await;
@@ -953,11 +961,17 @@ impl OxServerRuntime {
                     let mut att = match attachment {
                         Ok(a) => a,
                         Err(err) => {
+                            debug!(
+                                user = %conn.username,
+                                %session_id,
+                                error = %err,
+                                "session resume rejected"
+                            );
                             let _ = write_message(
                                 &mut send,
                                 &OxMessage::ErrorNotice {
-                                    code: 404,
-                                    message: err.to_string(),
+                                    code: 403,
+                                    message: "session resume rejected".into(),
                                 },
                             )
                             .await;
@@ -3488,6 +3502,7 @@ pub async fn run_privsep_net_child(
             server_names: vec!["localhost".to_owned()],
             enable_zero_rtt: true,
         },
+        config.require_post_quantum,
     )
     .await?;
 
@@ -3559,7 +3574,13 @@ pub async fn run_privsep_net_child(
 
     let next_conn_id = Arc::new(AtomicU64::new(1));
     let banner = read_banner_file(config.banner.as_deref());
-    let ssh3_handler = Ssh3ServerHandler::new(Ssh3ServerConfig::with_url_path(&config.ssh3_url_path));
+    let ssh3_handler = if config.ssh3_enabled {
+        Some(Ssh3ServerHandler::new(Ssh3ServerConfig::with_url_path(
+            &config.ssh3_url_path,
+        )))
+    } else {
+        None
+    };
 
     let mut accept_tasks = Vec::new();
     for ep in endpoints.clone() {
@@ -3639,8 +3660,17 @@ pub async fn run_privsep_net_child(
                                     .await;
                                 }
                                 Some(a) if a == ALPN_HTTP3 => {
-                                    permit.release();
-                                    let _ = ssh3_hi.handle_connection(conn, ssh3_i).await;
+                                    if let Some(handler) = ssh3_hi {
+                                        permit.release();
+                                        let _ = handler.handle_connection(conn, ssh3_i).await;
+                                    } else {
+                                        let _ = ddos_i.record_no_auth(peer_ip).await;
+                                        conn.close(
+                                            quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                                            b"h3 disabled",
+                                        );
+                                        drop(permit);
+                                    }
                                 }
                                 _ => {
                                     let _ = ddos_i.record_no_auth(peer_ip).await;
@@ -3720,9 +3750,67 @@ async fn handle_privsep_ox_connection(
         let now_ms = now_unix_ms();
         let negotiated_caps = client_caps.intersect(Capabilities::all());
 
+        let auth_failure_floor = DEFAULT_AUTH_FAILURE_FLOOR;
+        let probe_reject_floor = auth_failure_floor.min(PUBKEY_PROBE_REJECT_FLOOR);
+
         // 0-RTT unsealing runs strictly in privileged parent via IPC!
         if let Some(env) = zero_rtt {
-            let pt = privsep.unseal_zero_rtt(env).await?;
+            let z_started = tokio::time::Instant::now();
+            let pt = match privsep.unseal_zero_rtt(env).await {
+                Ok(pt) => pt,
+                Err(e) => {
+                    debug!(%peer_addr, error = %e, "privsep 0-RTT unseal failed");
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(z_started, auth_failure_floor))
+                        .await;
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &OxMessage::ServerHello {
+                            version: OXSSH_PROTO_VERSION,
+                            accepted: false,
+                            duplicate_winner: false,
+                            capabilities: Capabilities::default(),
+                            server_time_ms: now_ms,
+                            banner: Some(GENERIC_ZERO_RTT_REJECTED_MSG.into()),
+                            resumed_session: None,
+                        },
+                    )
+                    .await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
+                }
+            };
+            if !ct_eq_sha256(pt.username.as_bytes(), username.as_bytes()) {
+                debug!(%peer_addr, "privsep 0-RTT username mismatch");
+                let _ = ddos.record_auth_fail(peer_ip).await;
+                tokio::time::sleep_until(auth_failure_deadline(z_started, auth_failure_floor))
+                    .await;
+                let _ = write_message(
+                    &mut ctrl_send,
+                    &OxMessage::ServerHello {
+                        version: OXSSH_PROTO_VERSION,
+                        accepted: false,
+                        duplicate_winner: false,
+                        capabilities: Capabilities::default(),
+                        server_time_ms: now_ms,
+                        banner: Some(GENERIC_ZERO_RTT_REJECTED_MSG.into()),
+                        resumed_session: None,
+                    },
+                )
+                .await;
+                let _ = ctrl_send.finish();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                    GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                );
+                return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
+            }
             let dedup = ddos
                 .check_and_record_handshake(pt.handshake_id, pt.attempt_idx, pt.timestamp_ms, now_ms)
                 .await?;
@@ -3733,9 +3821,30 @@ async fn handle_privsep_ox_connection(
                     return Err(OxError::DuplicateHandshake);
                 }
                 DedupOutcome::ReplayAttack | DedupOutcome::ExpiredTimestamp => {
+                    debug!(%peer_addr, ?dedup, "privsep 0-RTT replay/expired rejected");
                     let _ = ddos.record_auth_fail(peer_ip).await;
-                    conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_REPLAY), b"replay");
-                    return Err(OxError::ReplayRejected("0-RTT replay".into()));
+                    tokio::time::sleep_until(auth_failure_deadline(z_started, auth_failure_floor))
+                        .await;
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &OxMessage::ServerHello {
+                            version: OXSSH_PROTO_VERSION,
+                            accepted: false,
+                            duplicate_winner: false,
+                            capabilities: Capabilities::default(),
+                            server_time_ms: now_ms,
+                            banner: Some(GENERIC_ZERO_RTT_REJECTED_MSG.into()),
+                            resumed_session: None,
+                        },
+                    )
+                    .await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
                 }
             }
             if let ZeroRttIntent::FreshConnect {
@@ -3788,6 +3897,61 @@ async fn handle_privsep_ox_connection(
                         .unwrap_or_else(default_authorized_permissions);
                     return Ok((username, perms, ctrl_send, ctrl_recv));
                 }
+                debug!(%peer_addr, user = %username, reason = %out.message, "privsep 0-RTT fresh connect rejected");
+                let _ = ddos.record_auth_fail(peer_ip).await;
+                tokio::time::sleep_until(auth_failure_deadline(z_started, auth_failure_floor))
+                    .await;
+                write_message(
+                    &mut ctrl_send,
+                    &OxMessage::ServerHello {
+                        version: OXSSH_PROTO_VERSION,
+                        accepted: true,
+                        duplicate_winner: false,
+                        capabilities: negotiated_caps,
+                        server_time_ms: now_ms,
+                        banner: banner.clone(),
+                        resumed_session: None,
+                    },
+                )
+                .await?;
+                write_message(
+                    &mut ctrl_send,
+                    &OxMessage::AuthResult {
+                        ok: false,
+                        key_accepted_probe: false,
+                        message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
+                        server_x25519_pub: Some(host_info.x25519_public_bytes),
+                    },
+                )
+                .await?;
+            } else {
+                debug!(%peer_addr, user = %username, "privsep 0-RTT intent unsupported; falling back to 1-RTT");
+                let _ = ddos.record_auth_fail(peer_ip).await;
+                tokio::time::sleep_until(auth_failure_deadline(z_started, auth_failure_floor))
+                    .await;
+                write_message(
+                    &mut ctrl_send,
+                    &OxMessage::ServerHello {
+                        version: OXSSH_PROTO_VERSION,
+                        accepted: true,
+                        duplicate_winner: false,
+                        capabilities: negotiated_caps,
+                        server_time_ms: now_ms,
+                        banner: banner.clone(),
+                        resumed_session: None,
+                    },
+                )
+                .await?;
+                write_message(
+                    &mut ctrl_send,
+                    &OxMessage::AuthResult {
+                        ok: false,
+                        key_accepted_probe: false,
+                        message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
+                        server_x25519_pub: Some(host_info.x25519_public_bytes),
+                    },
+                )
+                .await?;
             }
         } else {
             let dedup = ddos
@@ -3797,24 +3961,24 @@ async fn handle_privsep_ox_connection(
                 conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_DUPLICATE), b"duplicate");
                 return Err(OxError::DuplicateHandshake);
             }
+            write_message(
+                &mut ctrl_send,
+                &OxMessage::ServerHello {
+                    version: OXSSH_PROTO_VERSION,
+                    accepted: true,
+                    duplicate_winner: false,
+                    capabilities: negotiated_caps,
+                    server_time_ms: now_ms,
+                    banner: banner.clone(),
+                    resumed_session: None,
+                },
+            )
+            .await?;
         }
-
-        write_message(
-            &mut ctrl_send,
-            &OxMessage::ServerHello {
-                version: OXSSH_PROTO_VERSION,
-                accepted: true,
-                duplicate_winner: false,
-                capabilities: negotiated_caps,
-                server_time_ms: now_ms,
-                banner: banner.clone(),
-                resumed_session: None,
-            },
-        )
-        .await?;
 
         let exporter_secret = export_oxssh_auth_secret(&conn)?;
         let mut failed = 0usize;
+        let mut probe_count = 0usize;
         loop {
             let OxMessage::AuthRequest {
                 username: req_user,
@@ -3823,11 +3987,43 @@ async fn handle_privsep_ox_connection(
             else {
                 return Err(OxError::Protocol("expected AuthRequest".into()));
             };
+            let started = tokio::time::Instant::now();
             let user = if req_user.is_empty() {
                 username.clone()
             } else {
                 req_user
             };
+
+            let is_probe = matches!(method, AuthMethodPayload::PublicKeyProbe { .. });
+            if is_probe {
+                probe_count = probe_count.saturating_add(1);
+                if probe_count > MAX_PUBKEY_PROBES_PER_CONN {
+                    debug!(
+                        %peer_addr,
+                        %user,
+                        probe_count,
+                        "privsep unsigned PublicKeyProbe cap exceeded"
+                    );
+                    if !probe_reject_floor.is_zero() {
+                        tokio::time::sleep_until(started + probe_reject_floor).await;
+                    }
+                    let _ = write_message(
+                        &mut ctrl_send,
+                        &OxMessage::AuthResult {
+                            ok: false,
+                            key_accepted_probe: false,
+                            message: GENERIC_AUTH_FAILED_MSG.into(),
+                            server_x25519_pub: None,
+                        },
+                    )
+                    .await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_AUTH_FAILED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
+                }
+            }
 
             let privsep_method = match method {
                 AuthMethodPayload::PublicKeyProbe {
@@ -3854,17 +4050,28 @@ async fn handle_privsep_ox_connection(
                     PrivsepAuthMethod::KeyboardInteractive { responses }
                 }
                 AuthMethodPayload::SessionResume { .. } => {
+                    debug!(%peer_addr, %user, "privsep SessionResume auth method rejected");
                     failed += 1;
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(started, auth_failure_floor))
+                        .await;
                     write_message(
                         &mut ctrl_send,
                         &OxMessage::AuthResult {
                             ok: false,
                             key_accepted_probe: false,
-                            message: "use 0-RTT or pubkey auth".into(),
+                            message: GENERIC_AUTH_FAILED_MSG.into(),
                             server_x25519_pub: None,
                         },
                     )
                     .await?;
+                    if failed >= max_auth_tries {
+                        conn.close(
+                            quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                            GENERIC_AUTH_FAILED_MSG.as_bytes(),
+                        );
+                        return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
+                    }
                     continue;
                 }
             };
@@ -3899,16 +4106,38 @@ async fn handle_privsep_ox_connection(
                 .await?;
                 continue;
             }
-            if !out.probe_ok {
-                failed += 1;
-                let _ = ddos.record_auth_fail(peer_ip).await;
+            if is_probe {
+                // Unsigned PublicKeyProbe rejections NEVER burn `failed` tries!
+                if !out.probe_ok && !probe_reject_floor.is_zero() {
+                    tokio::time::sleep_until(started + probe_reject_floor).await;
+                }
+                write_message(
+                    &mut ctrl_send,
+                    &OxMessage::AuthResult {
+                        ok: false,
+                        key_accepted_probe: out.probe_ok,
+                        message: if out.probe_ok {
+                            "public key probe accepted".into()
+                        } else {
+                            GENERIC_AUTH_FAILED_MSG.into()
+                        },
+                        server_x25519_pub: None,
+                    },
+                )
+                .await?;
+                continue;
             }
+
+            debug!(%peer_addr, %user, reason = %out.message, "privsep auth rejected");
+            failed += 1;
+            let _ = ddos.record_auth_fail(peer_ip).await;
+            tokio::time::sleep_until(auth_failure_deadline(started, auth_failure_floor)).await;
             write_message(
                 &mut ctrl_send,
                 &OxMessage::AuthResult {
                     ok: false,
-                    key_accepted_probe: out.probe_ok,
-                    message: out.message,
+                    key_accepted_probe: false,
+                    message: GENERIC_AUTH_FAILED_MSG.into(),
                     server_x25519_pub: None,
                 },
             )
@@ -3917,9 +4146,9 @@ async fn handle_privsep_ox_connection(
             if failed >= max_auth_tries {
                 conn.close(
                     quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
-                    b"too many auth tries",
+                    GENERIC_AUTH_FAILED_MSG.as_bytes(),
                 );
-                return Err(OxError::AuthFailed("too many auth tries".into()));
+                return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
             }
         }
     };
@@ -4219,6 +4448,7 @@ fn build_ssh2_server_config(
     ssh2_cfg.banner = banner;
     ssh2_cfg.nologin_check = nologin_check;
     ssh2_cfg = ssh2_cfg.with_server_policy(Arc::new(cfg.clone()));
+    ssh2_cfg.user_groups_resolver = Some(Arc::new(lookup_user_group_names));
     ssh2_cfg
 }
 
@@ -4233,31 +4463,17 @@ fn build_ssh3_server_config(
 
     let cfg_rx_k = config_rx.clone();
     let ov_k = overrides.clone();
-    ssh3_cfg.authorized_keys_for_user = Some(Arc::new(move |user: &str| {
+    ssh3_cfg.authorized_keys_for_user = Some(Arc::new(move |user: &str, peer_ip: IpAddr| {
         let cfg = cfg_rx_k.borrow().clone();
-        resolve_authorized_keys_sync(
-            &cfg,
-            &ov_k,
-            user,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            single_user,
-            strict_modes,
-        )
+        resolve_authorized_keys_sync(&cfg, &ov_k, user, peer_ip, single_user, strict_modes)
     }));
 
     if cur.password_authentication || overrides.sync_password_verifier.is_some() {
         let cfg_rx_p = config_rx;
         let ov_p = overrides;
-        ssh3_cfg.password_verifier = Some(Arc::new(move |user: &str, pass: &str| {
+        ssh3_cfg.password_verifier = Some(Arc::new(move |user: &str, pass: &str, peer_ip: IpAddr| {
             let cfg = cfg_rx_p.borrow().clone();
-            verify_password_sync(
-                &cfg,
-                &ov_p,
-                user,
-                pass,
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                single_user,
-            )
+            verify_password_sync(&cfg, &ov_p, user, pass, peer_ip, single_user)
         }));
     }
 
@@ -4577,9 +4793,5 @@ fn hash_resume_secret(secret: &ResumeSecret) -> [u8; 32] {
 }
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }

@@ -2098,6 +2098,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2258,6 +2259,7 @@ dependencies = [
 name = "oxssh-session"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "hex",
  "oxssh-core",
@@ -2295,6 +2297,7 @@ dependencies = [
  "oxssh-config",
  "oxssh-core",
  "oxssh-crypto",
+ "oxssh-platform",
  "oxssh-udpmux",
  "rand 0.9.5",
  "russh",

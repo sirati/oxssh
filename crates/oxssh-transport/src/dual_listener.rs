@@ -122,9 +122,6 @@ impl DualServerConfig {
         if ssh3.is_some() {
             alpns.push(ALPN_HTTP3.to_vec());
         }
-        if alpns.is_empty() {
-            alpns = vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()];
-        }
 
         Self {
             listen_addr,

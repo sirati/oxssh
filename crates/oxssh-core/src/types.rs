@@ -26,8 +26,18 @@ impl fmt::Display for SessionId {
 }
 
 /// 256-bit resume secret authorizing session reattachment without full re-auth.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Eq, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct ResumeSecret(pub [u8; 32]);
+
+impl PartialEq for ResumeSecret {
+    fn eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for (&x, &y) in self.0.iter().zip(other.0.iter()) {
+            diff |= x ^ y;
+        }
+        std::hint::black_box(diff) == 0
+    }
+}
 
 impl fmt::Debug for ResumeSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -193,5 +203,35 @@ impl Default for FlakyMetrics {
             duplicates_sent: 0,
             duplicates_dropped_rx: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::{Zeroize, ZeroizeOnDrop};
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn resume_secret_constant_time_eq_redacted_debug_and_zeroize() {
+        assert_zeroize_on_drop::<ResumeSecret>();
+
+        let a = ResumeSecret([0xA5; 32]);
+        let b = ResumeSecret([0xA5; 32]);
+        assert_eq!(a, b);
+        assert_eq!(format!("{a:?}"), "ResumeSecret([REDACTED])");
+
+        let mut diff_first = [0xA5; 32];
+        diff_first[0] ^= 0x01;
+        assert_ne!(a, ResumeSecret(diff_first));
+
+        let mut diff_last = [0xA5; 32];
+        diff_last[31] ^= 0x80;
+        assert_ne!(a, ResumeSecret(diff_last));
+
+        let mut wiped = ResumeSecret([0xFF; 32]);
+        wiped.zeroize();
+        assert_eq!(wiped.0, [0u8; 32]);
     }
 }

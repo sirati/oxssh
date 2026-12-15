@@ -33,10 +33,12 @@ use oxssh_core::{
 use oxssh_crypto::{
     AuthorizedKeysVerifier, AuthorizedPermissions, ChallengeVerifyOutcome, EmbeddedHostKeyBinding,
     HostKeyPair, OXSSH_TLS_EXPORTER_LABEL, ServerChallengePoolHandle, build_tls_binding_sshsig,
-    extract_and_verify_host_key_binding, format_openssh_pubkey, load_public_key,
-    parse_openssh_certificate, parse_openssh_pubkey, sign_tls_binding, sign_zero_rtt_fresh,
-    ssh_fingerprint_sha256, tls_binding_signed_data, validate_certificate_keys,
-    validate_private_key, validate_public_key, verify_tls_binding, verify_zero_rtt_fresh,
+    ct_eq_sha256, dummy_ed25519_public_key, dummy_tls_binding_signature,
+    dummy_zero_rtt_fresh_signature, extract_and_verify_host_key_binding, format_openssh_pubkey,
+    load_public_key, parse_openssh_certificate, parse_openssh_pubkey, sign_tls_binding,
+    sign_zero_rtt_fresh, ssh_fingerprint_sha256, tls_binding_signed_data,
+    validate_certificate_keys, validate_private_key, validate_public_key, verify_tls_binding,
+    verify_zero_rtt_fresh,
 };
 use oxssh_flaky::{
     AdaptiveRedundancySocket, migrate_adaptive_endpoint, spawn_quinn_loss_feeder,
@@ -86,6 +88,37 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default maximum single-use forward-secret 0-RTT challenges issued per `ZeroRttDeviceRegister`.
 pub const DEFAULT_ZERO_RTT_CHALLENGE_POOL_SIZE: usize = 16;
+
+/// Default minimum latency floor enforced before writing any rejected `AuthResult` or 0-RTT failure.
+pub const DEFAULT_AUTH_FAILURE_FLOOR: Duration = Duration::from_millis(200);
+
+/// Maximum unsigned `PublicKeyProbe` attempts allowed per connection.
+pub const MAX_PUBKEY_PROBES_PER_CONN: usize = 64;
+
+/// Uniform minimum pacing floor on rejected unsigned `PublicKeyProbe` requests.
+pub const PUBKEY_PROBE_REJECT_FLOOR: Duration = Duration::from_millis(20);
+
+/// Uniform pacing floor across non-accepted forward-secret 0-RTT challenge outcomes.
+pub const ZERO_RTT_CHALLENGE_REJECT_FLOOR: Duration = Duration::from_millis(30);
+
+/// Generic pre-auth wire error string for rejected 1-RTT authentication attempts.
+pub const GENERIC_AUTH_FAILED_MSG: &str = "authentication failed";
+
+/// Generic pre-auth wire error string for rejected 0-RTT authentication attempts.
+pub const GENERIC_ZERO_RTT_REJECTED_MSG: &str = "0-RTT authentication rejected";
+
+/// Compute `started + floor + jitter_0_to_20ms` for uniform auth-failure pacing.
+/// Returns `started` without jitter when `floor.is_zero()`.
+pub fn auth_failure_deadline(
+    started: tokio::time::Instant,
+    floor: Duration,
+) -> tokio::time::Instant {
+    if floor.is_zero() {
+        return started;
+    }
+    let jitter_ms = rand::rng().next_u64() % 21;
+    started + floor + Duration::from_millis(jitter_ms)
+}
 
 /// Current wall-clock Unix time in milliseconds.
 pub fn now_unix_ms() -> u64 {
@@ -4465,6 +4498,9 @@ pub struct OxQuicServerConfig {
     pub zero_rtt_challenge_pool_size: usize,
     /// Optional `/run/nologin` check returning a denial notice for non-root users.
     pub nologin_check: Option<OxNologinCheck>,
+    /// Minimum response pacing floor before writing any rejected `AuthResult` or 0-RTT failure
+    /// (default `200ms` + `0..=20ms` jitter).
+    pub auth_failure_floor: Duration,
 }
 
 impl fmt::Debug for OxQuicServerConfig {
@@ -4482,6 +4518,7 @@ impl fmt::Debug for OxQuicServerConfig {
                 "zero_rtt_challenge_pool_size",
                 &self.zero_rtt_challenge_pool_size,
             )
+            .field("auth_failure_floor", &self.auth_failure_floor)
             .finish()
     }
 }
@@ -4500,12 +4537,20 @@ impl OxQuicServerConfig {
             challenge_pool: None,
             zero_rtt_challenge_pool_size: DEFAULT_ZERO_RTT_CHALLENGE_POOL_SIZE,
             nologin_check: None,
+            auth_failure_floor: DEFAULT_AUTH_FAILURE_FLOOR,
         }
     }
 
     /// Attach an optional `/run/nologin` check callback evaluated for connecting users.
     pub fn with_nologin_check(mut self, check: OxNologinCheck) -> Self {
         self.nologin_check = Some(check);
+        self
+    }
+
+    /// Override the uniform pacing floor enforced before writing any rejected `AuthResult` or
+    /// 0-RTT failure.
+    pub fn with_auth_failure_floor(mut self, floor: Duration) -> Self {
+        self.auth_failure_floor = floor;
         self
     }
 
@@ -5734,28 +5779,65 @@ impl OxQuicServer {
 
         // ---- Case 1: 0-RTT envelope attached inside ClientHello ----
         if let Some(env) = zero_rtt {
+            let z_started = tokio::time::Instant::now();
             if env.handshake_id != handshake_id || env.attempt_idx != attempt_idx {
+                debug!(%peer_addr, "0-RTT handshake metadata mismatch");
                 let _ = ddos.record_auth_fail(peer_ip).await;
-                let _ = send_reject_hello(&mut ctrl_send, false, "0-RTT handshake metadata mismatch").await;
-                conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_REPLAY), b"0-RTT mismatch");
-                return Err(OxError::Protocol("0-RTT handshake metadata mismatch".into()));
+                tokio::time::sleep_until(auth_failure_deadline(
+                    z_started,
+                    self.config.auth_failure_floor,
+                ))
+                .await;
+                let _ =
+                    send_reject_hello(&mut ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
+                let _ = ctrl_send.finish();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                    GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                );
+                return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
             }
 
             let pt = match open_zero_rtt(&env, self.config.host_key.x25519_secret_bytes()) {
                 Ok(pt) => pt,
                 Err(e) => {
+                    debug!(%peer_addr, error = %e, "0-RTT decryption failed");
                     let _ = ddos.record_auth_fail(peer_ip).await;
-                    let _ = send_reject_hello(&mut ctrl_send, false, "0-RTT decryption failed").await;
-                    conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED), b"0-RTT failed");
-                    return Err(e);
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        z_started,
+                        self.config.auth_failure_floor,
+                    ))
+                    .await;
+                    let _ = send_reject_hello(&mut ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG)
+                        .await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
                 }
             };
 
-            if pt.username != username {
+            if !ct_eq_sha256(pt.username.as_bytes(), username.as_bytes()) {
+                debug!(%peer_addr, "0-RTT username mismatch");
                 let _ = ddos.record_auth_fail(peer_ip).await;
-                let _ = send_reject_hello(&mut ctrl_send, false, "0-RTT username mismatch").await;
-                conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED), b"username mismatch");
-                return Err(OxError::AuthFailed("0-RTT username mismatch".into()));
+                tokio::time::sleep_until(auth_failure_deadline(
+                    z_started,
+                    self.config.auth_failure_floor,
+                ))
+                .await;
+                let _ =
+                    send_reject_hello(&mut ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
+                let _ = ctrl_send.finish();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                    GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                );
+                return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
             }
 
             let outcome = ddos
@@ -5775,17 +5857,22 @@ impl OxQuicServer {
                     return Err(OxError::DuplicateHandshake);
                 }
                 DedupOutcome::ReplayAttack | DedupOutcome::ExpiredTimestamp => {
+                    debug!(%peer_addr, ?outcome, "0-RTT replay or expired token rejected");
                     let _ = ddos.record_auth_fail(peer_ip).await;
-                    let reason = if outcome == DedupOutcome::ExpiredTimestamp {
-                        "0-RTT token expired"
-                    } else {
-                        "0-RTT replay attack rejected"
-                    };
-                    let _ = send_reject_hello(&mut ctrl_send, false, reason).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        z_started,
+                        self.config.auth_failure_floor,
+                    ))
+                    .await;
+                    let _ = send_reject_hello(&mut ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG)
+                        .await;
                     let _ = ctrl_send.finish();
                     tokio::time::sleep(Duration::from_millis(25)).await;
-                    conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_REPLAY), reason.as_bytes());
-                    return Err(OxError::ReplayRejected(reason.into()));
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
                 }
             }
 
@@ -5847,7 +5934,13 @@ impl OxQuicServer {
                     }
 
                     // Resume secret invalid/expired: allow fallback to standard 1-RTT auth.
+                    debug!(%peer_addr, user = %username, "0-RTT session resume rejected");
                     let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        z_started,
+                        self.config.auth_failure_floor,
+                    ))
+                    .await;
                     write_message(
                         &mut ctrl_send,
                         &OxMessage::ServerHello {
@@ -5866,7 +5959,7 @@ impl OxQuicServer {
                         &OxMessage::AuthResult {
                             ok: false,
                             key_accepted_probe: false,
-                            message: "0-RTT session resume rejected".into(),
+                            message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
                             server_x25519_pub: Some(self.config.host_key.x25519_public_bytes()),
                         },
                     )
@@ -5940,7 +6033,13 @@ impl OxQuicServer {
                             })));
                         }
                         Err(e) => {
+                            debug!(%peer_addr, user = %username, error = %e, "0-RTT fresh connect rejected");
                             let _ = ddos.record_auth_fail(peer_ip).await;
+                            tokio::time::sleep_until(auth_failure_deadline(
+                                z_started,
+                                self.config.auth_failure_floor,
+                            ))
+                            .await;
                             write_message(
                                 &mut ctrl_send,
                                 &OxMessage::ServerHello {
@@ -5959,7 +6058,7 @@ impl OxQuicServer {
                                 &OxMessage::AuthResult {
                                     ok: false,
                                     key_accepted_probe: false,
-                                    message: format!("0-RTT fresh connect rejected: {e}"),
+                                    message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
                                     server_x25519_pub: Some(
                                         self.config.host_key.x25519_public_bytes(),
                                     ),
@@ -6039,6 +6138,7 @@ impl OxQuicServer {
         envelope: Vec<u8>,
         ctrl_send: &mut quinn::SendStream,
     ) -> Result<FsZeroRttStep> {
+        let started = tokio::time::Instant::now();
         let peer_ip = peer_addr.ip();
         if version != OXSSH_PROTO_VERSION {
             let _ = ddos.record_no_auth(peer_ip).await;
@@ -6065,6 +6165,7 @@ impl OxQuicServer {
         // Under UDP flood load (> 50% MaxStartups), skip X25519 / vault work completely so the
         // server stays DoS-resistant and legitimate clients cleanly fall back to 1-RTT.
         if ddos.should_require_quic_retry() {
+            debug!(%peer_addr, "0-RTT disabled under flood load; requesting 1-RTT fallback");
             write_message(
                 ctrl_send,
                 &OxMessage::ServerHello {
@@ -6073,7 +6174,7 @@ impl OxQuicServer {
                     duplicate_winner: false,
                     capabilities: negotiated_caps,
                     server_time_ms: now_ms,
-                    banner: Some("0-RTT disabled under flood load; retry 1-RTT".into()),
+                    banner: Some(GENERIC_ZERO_RTT_REJECTED_MSG.into()),
                     resumed_session: None,
                 },
             )
@@ -6082,6 +6183,8 @@ impl OxQuicServer {
         }
 
         let Some(pool) = &self.config.challenge_pool else {
+            debug!(%peer_addr, "0-RTT challenge pool disabled; requesting 1-RTT fallback");
+            tokio::time::sleep_until(started + ZERO_RTT_CHALLENGE_REJECT_FLOOR).await;
             write_message(
                 ctrl_send,
                 &OxMessage::ServerHello {
@@ -6090,7 +6193,7 @@ impl OxQuicServer {
                     duplicate_winner: false,
                     capabilities: negotiated_caps,
                     server_time_ms: now_ms,
-                    banner: Some("0-RTT challenge unavailable; falling back to 1-RTT".into()),
+                    banner: Some(GENERIC_ZERO_RTT_REJECTED_MSG.into()),
                     resumed_session: None,
                 },
             )
@@ -6107,16 +6210,22 @@ impl OxQuicServer {
                 username,
                 ..
             } => {
-                if body.username != username {
+                if !ct_eq_sha256(body.username.as_bytes(), username.as_bytes()) {
+                    debug!(%peer_addr, "forward-secret 0-RTT username mismatch");
                     let _ = ddos.record_auth_fail(peer_ip).await;
-                    let _ = send_reject_hello(ctrl_send, false, "0-RTT username mismatch").await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config.auth_failure_floor.max(ZERO_RTT_CHALLENGE_REJECT_FLOOR),
+                    ))
+                    .await;
+                    let _ = send_reject_hello(ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
                     let _ = ctrl_send.finish();
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     conn.close(
                         quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
-                        b"0-RTT username mismatch",
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
                     );
-                    return Err(OxError::AuthFailed("0-RTT username mismatch".into()));
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
                 }
 
                 // Enforce `/run/nologin` for non-root users before accepting 0-RTT login.
@@ -6145,16 +6254,23 @@ impl OxQuicServer {
                 {
                     Ok(pair) => pair,
                     Err(e) => {
+                        debug!(%peer_addr, user = %username, error = %e, "0-RTT public key no longer authorized");
                         let _ = ddos.record_auth_fail(peer_ip).await;
-                        let reason = format!("0-RTT public key no longer authorized: {e}");
-                        let _ = send_reject_hello(ctrl_send, false, &reason).await;
+                        tokio::time::sleep_until(auth_failure_deadline(
+                            started,
+                            self.config.auth_failure_floor.max(ZERO_RTT_CHALLENGE_REJECT_FLOOR),
+                        ))
+                        .await;
+                        let _ =
+                            send_reject_hello(ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG)
+                                .await;
                         let _ = ctrl_send.finish();
                         tokio::time::sleep(Duration::from_millis(25)).await;
                         conn.close(
                             quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
-                            b"0-RTT key unauthorized",
+                            GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
                         );
-                        return Err(OxError::AuthFailed(reason));
+                        return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
                     }
                 };
 
@@ -6258,6 +6374,12 @@ impl OxQuicServer {
                                 authed_pubkey_fingerprint: ssh_pubkey_fingerprint,
                             })))
                         } else {
+                            debug!(%peer_addr, user = %username, "forward-secret 0-RTT session resume rejected");
+                            tokio::time::sleep_until(auth_failure_deadline(
+                                started,
+                                self.config.auth_failure_floor,
+                            ))
+                            .await;
                             write_message(
                                 ctrl_send,
                                 &OxMessage::ServerHello {
@@ -6276,7 +6398,7 @@ impl OxQuicServer {
                                 &OxMessage::AuthResult {
                                     ok: false,
                                     key_accepted_probe: false,
-                                    message: "0-RTT session resume rejected".into(),
+                                    message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
                                     server_x25519_pub: Some(
                                         self.config.host_key.x25519_public_bytes(),
                                     ),
@@ -6305,45 +6427,27 @@ impl OxQuicServer {
                 );
                 Err(OxError::DuplicateHandshake)
             }
-            ChallengeVerifyOutcome::ReplayRejected => {
+            ChallengeVerifyOutcome::ReplayRejected
+            | ChallengeVerifyOutcome::InvalidClientSignature
+            | ChallengeVerifyOutcome::InvalidEnvelope => {
+                debug!(%peer_addr, ?outcome, "forward-secret 0-RTT challenge rejected");
                 let _ = ddos.record_auth_fail(peer_ip).await;
-                let reason = "0-RTT challenge replay rejected";
-                let _ = send_reject_hello(ctrl_send, false, reason).await;
-                let _ = ctrl_send.finish();
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                conn.close(
-                    quinn::VarInt::from_u32(OXSSH_APP_ERR_REPLAY),
-                    reason.as_bytes(),
-                );
-                Err(OxError::ReplayRejected(reason.into()))
-            }
-            ChallengeVerifyOutcome::InvalidClientSignature => {
-                let _ = ddos.record_auth_fail(peer_ip).await;
-                let reason = "0-RTT challenge client signature invalid";
-                let _ = send_reject_hello(ctrl_send, false, reason).await;
+                tokio::time::sleep_until(started + ZERO_RTT_CHALLENGE_REJECT_FLOOR).await;
+                let _ = send_reject_hello(ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
                 let _ = ctrl_send.finish();
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 conn.close(
                     quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
-                    reason.as_bytes(),
+                    GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
                 );
-                Err(OxError::AuthFailed(reason.into()))
-            }
-            ChallengeVerifyOutcome::InvalidEnvelope => {
-                let _ = ddos.record_auth_fail(peer_ip).await;
-                let reason = "0-RTT challenge envelope invalid";
-                let _ = send_reject_hello(ctrl_send, false, reason).await;
-                let _ = ctrl_send.finish();
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                conn.close(
-                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
-                    reason.as_bytes(),
-                );
-                Err(OxError::AuthFailed(reason.into()))
+                Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()))
             }
             ChallengeVerifyOutcome::UnknownOrBurned => {
                 // Do NOT penalize (could be host key rotation or cleared ephemeral server vault):
-                // reply with rejected ServerHello and allow seamless 1-RTT ClientHello fallback!
+                // reply with generic rejected ServerHello after uniform floor and allow seamless
+                // 1-RTT ClientHello fallback!
+                debug!(%peer_addr, "forward-secret 0-RTT challenge unknown or burned; falling back to 1-RTT");
+                tokio::time::sleep_until(started + ZERO_RTT_CHALLENGE_REJECT_FLOOR).await;
                 write_message(
                     ctrl_send,
                     &OxMessage::ServerHello {
@@ -6352,9 +6456,7 @@ impl OxQuicServer {
                         duplicate_winner: false,
                         capabilities: negotiated_caps,
                         server_time_ms: now_ms,
-                        banner: Some(
-                            "0-RTT challenge unavailable; falling back to 1-RTT".into(),
-                        ),
+                        banner: Some(GENERIC_ZERO_RTT_REJECTED_MSG.into()),
                         resumed_session: None,
                     },
                 )
@@ -6383,6 +6485,7 @@ impl OxQuicServer {
         let exporter_secret = export_oxssh_auth_secret(conn)?;
         let host_fp = self.config.host_key.fingerprint_sha256();
         let mut failed_tries = 0usize;
+        let mut probe_count = 0usize;
 
         loop {
             let req = match read_message(&mut ctrl_recv).await {
@@ -6395,6 +6498,7 @@ impl OxQuicServer {
                 }
             };
 
+            let started = tokio::time::Instant::now();
             let OxMessage::AuthRequest {
                 username: req_user,
                 method,
@@ -6435,6 +6539,38 @@ impl OxQuicServer {
                     public_key_openssh,
                     certificate_openssh,
                 } => {
+                    probe_count = probe_count.saturating_add(1);
+                    let probe_floor = self
+                        .config
+                        .auth_failure_floor
+                        .min(PUBKEY_PROBE_REJECT_FLOOR);
+                    if probe_count > MAX_PUBKEY_PROBES_PER_CONN {
+                        debug!(
+                            %peer_addr,
+                            user = %effective_user,
+                            probe_count,
+                            "unsigned PublicKeyProbe per-connection cap exceeded"
+                        );
+                        if !probe_floor.is_zero() {
+                            tokio::time::sleep_until(started + probe_floor).await;
+                        }
+                        let _ = write_message(
+                            &mut ctrl_send,
+                            &OxMessage::AuthResult {
+                                ok: false,
+                                key_accepted_probe: false,
+                                message: GENERIC_AUTH_FAILED_MSG.into(),
+                                server_x25519_pub: None,
+                            },
+                        )
+                        .await;
+                        conn.close(
+                            quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                            GENERIC_AUTH_FAILED_MSG.as_bytes(),
+                        );
+                        return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
+                    }
+
                     let accepted = self
                         .authorize_presented_pubkey(
                             &effective_user,
@@ -6444,6 +6580,9 @@ impl OxQuicServer {
                         )
                         .await
                         .is_ok();
+                    if !accepted && !probe_floor.is_zero() {
+                        tokio::time::sleep_until(started + probe_floor).await;
+                    }
                     write_message(
                         &mut ctrl_send,
                         &OxMessage::AuthResult {
@@ -6452,7 +6591,7 @@ impl OxQuicServer {
                             message: if accepted {
                                 "public key probe accepted".into()
                             } else {
-                                "public key not authorized".into()
+                                GENERIC_AUTH_FAILED_MSG.into()
                             },
                             server_x25519_pub: None,
                         },
@@ -6467,70 +6606,103 @@ impl OxQuicServer {
                     let presented_openssh = certificate_openssh
                         .clone()
                         .unwrap_or_else(|| public_key_openssh.clone());
-                    let auth_res = async {
-                        let (presented_key, permissions) = self
-                            .authorize_presented_pubkey(
-                                &effective_user,
-                                peer_ip,
-                                &public_key_openssh,
-                                certificate_openssh.as_deref(),
-                            )
-                            .await?;
-                        verify_tls_binding(
-                            &presented_key,
+
+                    // Always resolve verifier, parse presented key, check authorization, AND
+                    // execute signature verification without early returns.
+                    let verifier_res = self.resolve_pubkey_verifier(&effective_user, peer_ip).await;
+                    let parsed_res = parse_openssh_pubkey(&presented_openssh);
+                    let authz_res = match (&verifier_res, &parsed_res) {
+                        (Ok(verifier), Ok(pk)) => verifier.authorize(&effective_user, pk, peer_ip),
+                        (Err(e), _) => Err(OxError::AuthFailed(e.to_string())),
+                        (_, Err(e)) => Err(OxError::AuthFailed(e.to_string())),
+                    };
+
+                    let sig_res = match &parsed_res {
+                        Ok(pk) => verify_tls_binding(
+                            pk,
                             &exporter_secret,
                             host_fp,
                             &effective_user,
                             &signature_blob,
-                        )?;
-                        let fp = ssh_fingerprint_sha256(&presented_key);
-                        Ok::<(AuthorizedPermissions, String), OxError>((permissions, fp))
-                    }
-                    .await;
+                        ),
+                        Err(_) => {
+                            let dummy_pk = dummy_ed25519_public_key();
+                            let dummy_sig = dummy_tls_binding_signature();
+                            let _ = std::hint::black_box(verify_tls_binding(
+                                &dummy_pk,
+                                &[0u8; 32],
+                                "SHA256:dummy",
+                                "dummy",
+                                &dummy_sig,
+                            ));
+                            Err(OxError::AuthFailed("invalid public key".into()))
+                        }
+                    };
 
-                    match auth_res {
-                        Ok((permissions, pk_fp)) => {
-                            write_message(
-                                &mut ctrl_send,
-                                &OxMessage::AuthResult {
-                                    ok: true,
-                                    key_accepted_probe: false,
-                                    message: "public key authenticated".into(),
-                                    server_x25519_pub: Some(
-                                        self.config.host_key.x25519_public_bytes(),
-                                    ),
-                                },
-                            )
-                            .await?;
-                            return Ok(PreAuthOutcome::Primary(Box::new(PreAuthSuccess {
-                                handshake_id,
-                                attempt_idx,
-                                username: effective_user,
-                                capabilities: negotiated_caps,
-                                permissions,
-                                ctrl_send,
-                                ctrl_recv,
-                                zero_rtt_fresh: None,
-                                resumed_session: None,
-                                authed_pubkey_openssh: Some(presented_openssh),
-                                authed_pubkey_fingerprint: Some(pk_fp),
-                            })));
-                        }
-                        Err(e) => {
-                            failed_tries += 1;
-                            let _ = ddos.record_auth_fail(peer_ip).await;
-                            write_message(
-                                &mut ctrl_send,
-                                &OxMessage::AuthResult {
-                                    ok: false,
-                                    key_accepted_probe: false,
-                                    message: format!("public key auth failed: {e}"),
-                                    server_x25519_pub: None,
-                                },
-                            )
-                            .await?;
-                        }
+                    let policy_ok = verifier_res.is_ok();
+                    let key_ok = parsed_res.is_ok();
+                    let authz_ok = authz_res.is_ok();
+                    let sig_ok = sig_res.is_ok();
+                    let all_ok = policy_ok & key_ok & authz_ok & sig_ok;
+
+                    if all_ok {
+                        let (Ok(presented_key), Ok(permissions)) = (parsed_res, authz_res) else {
+                            unreachable!("all_ok implies parsed_res and authz_res are Ok");
+                        };
+                        let pk_fp = ssh_fingerprint_sha256(&presented_key);
+                        write_message(
+                            &mut ctrl_send,
+                            &OxMessage::AuthResult {
+                                ok: true,
+                                key_accepted_probe: false,
+                                message: "public key authenticated".into(),
+                                server_x25519_pub: Some(
+                                    self.config.host_key.x25519_public_bytes(),
+                                ),
+                            },
+                        )
+                        .await?;
+                        return Ok(PreAuthOutcome::Primary(Box::new(PreAuthSuccess {
+                            handshake_id,
+                            attempt_idx,
+                            username: effective_user,
+                            capabilities: negotiated_caps,
+                            permissions,
+                            ctrl_send,
+                            ctrl_recv,
+                            zero_rtt_fresh: None,
+                            resumed_session: None,
+                            authed_pubkey_openssh: Some(presented_openssh),
+                            authed_pubkey_fingerprint: Some(pk_fp),
+                        })));
                     }
+
+                    debug!(
+                        %peer_addr,
+                        user = %effective_user,
+                        verifier_err = ?verifier_res.err(),
+                        parse_err = ?parsed_res.err(),
+                        authz_err = ?authz_res.err(),
+                        sig_err = ?sig_res.err(),
+                        "public key auth rejected"
+                    );
+                    failed_tries += 1;
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config.auth_failure_floor,
+                    ))
+                    .await;
+                    write_message(
+                        &mut ctrl_send,
+                        &OxMessage::AuthResult {
+                            ok: false,
+                            key_accepted_probe: false,
+                            message: GENERIC_AUTH_FAILED_MSG.into(),
+                            server_x25519_pub: None,
+                        },
+                    )
+                    .await?;
                 }
                 AuthMethodPayload::Password { password } => {
                     let accepted = if let Some(ref verifier) = self.config.auth.password {
@@ -6564,14 +6736,20 @@ impl OxQuicServer {
                             authed_pubkey_fingerprint: None,
                         })));
                     }
+                    debug!(%peer_addr, user = %effective_user, "password auth rejected");
                     failed_tries += 1;
                     let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config.auth_failure_floor,
+                    ))
+                    .await;
                     write_message(
                         &mut ctrl_send,
                         &OxMessage::AuthResult {
                             ok: false,
                             key_accepted_probe: false,
-                            message: "password authentication failed".into(),
+                            message: GENERIC_AUTH_FAILED_MSG.into(),
                             server_x25519_pub: None,
                         },
                     )
@@ -6627,14 +6805,20 @@ impl OxQuicServer {
                             .await?;
                         }
                         OxKbdStep::Reject => {
+                            debug!(%peer_addr, user = %effective_user, "keyboard-interactive auth rejected");
                             failed_tries += 1;
                             let _ = ddos.record_auth_fail(peer_ip).await;
+                            tokio::time::sleep_until(auth_failure_deadline(
+                                started,
+                                self.config.auth_failure_floor,
+                            ))
+                            .await;
                             write_message(
                                 &mut ctrl_send,
                                 &OxMessage::AuthResult {
                                     ok: false,
                                     key_accepted_probe: false,
-                                    message: "keyboard-interactive authentication failed".into(),
+                                    message: GENERIC_AUTH_FAILED_MSG.into(),
                                     server_x25519_pub: None,
                                 },
                             )
@@ -6681,14 +6865,20 @@ impl OxQuicServer {
                             authed_pubkey_fingerprint: None,
                         })));
                     }
+                    debug!(%peer_addr, user = %effective_user, "session resume auth rejected");
                     failed_tries += 1;
                     let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config.auth_failure_floor,
+                    ))
+                    .await;
                     write_message(
                         &mut ctrl_send,
                         &OxMessage::AuthResult {
                             ok: false,
                             key_accepted_probe: false,
-                            message: "session resume failed".into(),
+                            message: GENERIC_AUTH_FAILED_MSG.into(),
                             server_x25519_pub: None,
                         },
                     )
@@ -6699,9 +6889,9 @@ impl OxQuicServer {
             if failed_tries >= self.config.max_auth_tries {
                 conn.close(
                     quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
-                    b"too many auth failures",
+                    GENERIC_AUTH_FAILED_MSG.as_bytes(),
                 );
-                return Err(OxError::AuthFailed("too many authentication failures".into()));
+                return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
             }
         }
     }
@@ -6749,20 +6939,63 @@ impl OxQuicServer {
         public_key_openssh: &str,
         signature_blob: &[u8],
     ) -> Result<(PublicKey, AuthorizedPermissions)> {
-        let verifier = self.resolve_pubkey_verifier(username, peer_ip).await?;
-        let pubkey = parse_openssh_pubkey(public_key_openssh)?;
-        let perms = verifier.authorize(username, &pubkey, peer_ip)?;
-        verify_zero_rtt_fresh(
-            &pubkey,
-            handshake_id,
-            attempt_idx,
-            timestamp_ms,
-            client_nonce,
-            &self.config.host_key.x25519_public_bytes(),
-            username,
-            signature_blob,
-        )?;
-        Ok((pubkey, perms))
+        // Always resolve verifier, parse presented key, check authorization, AND execute
+        // `verify_zero_rtt_fresh` (using a fixed dummy Ed25519 key + dummy transcript if parsing
+        // fails) regardless of whether user/policy/authorized_keys lookup succeeded.
+        let verifier_res = self.resolve_pubkey_verifier(username, peer_ip).await;
+        let parsed_res = parse_openssh_pubkey(public_key_openssh);
+        let authz_res = match (&verifier_res, &parsed_res) {
+            (Ok(verifier), Ok(pk)) => verifier.authorize(username, pk, peer_ip),
+            (Err(e), _) => Err(OxError::AuthFailed(e.to_string())),
+            (_, Err(e)) => Err(OxError::AuthFailed(e.to_string())),
+        };
+        let sig_res = match &parsed_res {
+            Ok(pk) => verify_zero_rtt_fresh(
+                pk,
+                handshake_id,
+                attempt_idx,
+                timestamp_ms,
+                client_nonce,
+                &self.config.host_key.x25519_public_bytes(),
+                username,
+                signature_blob,
+            ),
+            Err(_) => {
+                let dummy_pk = dummy_ed25519_public_key();
+                let dummy_sig = dummy_zero_rtt_fresh_signature();
+                let _ = std::hint::black_box(verify_zero_rtt_fresh(
+                    &dummy_pk,
+                    HandshakeId([0u8; 16]),
+                    0,
+                    0,
+                    &[0u8; 16],
+                    &[0u8; 32],
+                    "dummy",
+                    &dummy_sig,
+                ));
+                Err(OxError::AuthFailed("invalid public key".into()))
+            }
+        };
+
+        let policy_ok = verifier_res.is_ok();
+        let key_ok = parsed_res.is_ok();
+        let authz_ok = authz_res.is_ok();
+        let sig_ok = sig_res.is_ok();
+        let all_ok = policy_ok & key_ok & authz_ok & sig_ok;
+
+        if all_ok {
+            let (Ok(pubkey), Ok(perms)) = (parsed_res, authz_res) else {
+                unreachable!("all_ok implies parsed_res and authz_res are Ok");
+            };
+            return Ok((pubkey, perms));
+        }
+
+        Err(verifier_res
+            .err()
+            .or_else(|| parsed_res.err())
+            .or_else(|| authz_res.err())
+            .or_else(|| sig_res.err())
+            .unwrap_or_else(|| OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into())))
     }
 
     async fn verify_session_resume(

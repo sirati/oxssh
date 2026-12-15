@@ -28,8 +28,9 @@ use oxssh_core::{
 };
 use oxssh_crypto::{
     AuthorizedKeysVerifier, AuthorizedPermissions, HostKeyPair, OXSSH_HOST_KEY_EXT_OID,
-    PermitTarget, ServerTlsOptions, TLS_CERT_BINDING_DOMAIN, parse_openssh_pubkey,
-    pq_crypto_provider, verify_tls_binding, verify_zero_rtt_fresh,
+    PermitTarget, ServerTlsOptions, TLS_CERT_BINDING_DOMAIN, dummy_ed25519_public_key,
+    dummy_tls_binding_signature, dummy_zero_rtt_fresh_signature, parse_openssh_pubkey,
+    pq_crypto_provider, pq_only_crypto_provider, verify_tls_binding, verify_zero_rtt_fresh,
 };
 use oxssh_platform::{
     PtyCommand, UserIdentity, close_extra_fds, current_euid, detach_daemon_session,
@@ -40,7 +41,7 @@ use oxssh_session::{
     SessionCommand, SessionConfig, SessionHolder, SessionHolderHandle, generate_resume_secret,
     generate_session_id,
 };
-use oxssh_transport::OxKbdStep;
+use oxssh_transport::{GENERIC_AUTH_FAILED_MSG, GENERIC_ZERO_RTT_REJECTED_MSG, OxKbdStep};
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
     KeyPair, KeyUsagePurpose, PKCS_ED25519, PublicKeyData,
@@ -926,44 +927,39 @@ async fn verify_auth_in_parent(
                 cfg.strict_modes,
             )
             .await;
-            let Ok((verifier, eff)) = verifier_res else {
-                return Ok(VerifyAuthOutcome {
-                    accepted: false,
-                    probe_ok: false,
-                    message: "public key probe denied".into(),
-                    permissions: None,
-                    effective: None,
-                    challenge: None,
-                });
-            };
             let presented_str = certificate_openssh.as_deref().unwrap_or(&public_key_openssh);
-            let Ok(presented) = parse_openssh_pubkey(presented_str) else {
-                return Ok(VerifyAuthOutcome {
-                    accepted: false,
-                    probe_ok: false,
-                    message: "invalid public key".into(),
-                    permissions: None,
-                    effective: Some(Box::new(eff)),
-                    challenge: None,
-                });
+            let parsed_res = parse_openssh_pubkey(presented_str);
+            let (ok, eff_opt) = match (&verifier_res, &parsed_res) {
+                (Ok((verifier, eff)), Ok(presented)) => {
+                    let policy_ok = eff.login_allowed & eff.pubkey_authentication;
+                    let authz_ok = verifier
+                        .authorize(username, presented, peer_ip)
+                        .and_then(|perms| {
+                            enforce_root_forced_command_policy(username, eff, &perms)?;
+                            Ok(perms)
+                        })
+                        .is_ok();
+                    (policy_ok & authz_ok, Some(Box::new(eff.clone())))
+                }
+                (Ok((_, eff)), Err(e)) => {
+                    tracing::debug!(user = %username, %peer_ip, error = %e, "privsep pubkey probe parse failed");
+                    (false, Some(Box::new(eff.clone())))
+                }
+                (Err(e), _) => {
+                    tracing::debug!(user = %username, %peer_ip, error = %e, "privsep pubkey probe resolver failed");
+                    (false, None)
+                }
             };
-            let ok = verifier
-                .authorize(username, &presented, peer_ip)
-                .and_then(|perms| {
-                    enforce_root_forced_command_policy(username, &eff, &perms)?;
-                    Ok(perms)
-                })
-                .is_ok();
             Ok(VerifyAuthOutcome {
                 accepted: false,
                 probe_ok: ok,
                 message: if ok {
                     "public key probe accepted".into()
                 } else {
-                    "public key not authorized".into()
+                    GENERIC_AUTH_FAILED_MSG.into()
                 },
                 permissions: None,
-                effective: Some(Box::new(eff)),
+                effective: eff_opt,
                 challenge: None,
             })
         }
@@ -973,7 +969,10 @@ async fn verify_auth_in_parent(
             signature_blob,
             exporter_secret,
         } => {
-            let (verifier, eff) = match resolve_authorized_keys_verifier(
+            // Always resolve verifier, parse presented key, check authorization & root policy,
+            // AND execute `verify_tls_binding` (using fixed dummy Ed25519 key + dummy transcript
+            // if key parsing fails) without early returns.
+            let verifier_res = resolve_authorized_keys_verifier(
                 server_cfg,
                 &cfg.overrides,
                 username,
@@ -981,81 +980,85 @@ async fn verify_auth_in_parent(
                 cfg.single_user,
                 cfg.strict_modes,
             )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return Ok(VerifyAuthOutcome {
-                        accepted: false,
-                        probe_ok: false,
-                        message: e.to_string(),
-                        permissions: None,
-                        effective: None,
-                        challenge: None,
-                    });
-                }
-            };
+            .await;
             let presented_str = certificate_openssh.as_deref().unwrap_or(&public_key_openssh);
-            let presented = match parse_openssh_pubkey(presented_str) {
-                Ok(pk) => pk,
-                Err(e) => {
-                    return Ok(VerifyAuthOutcome {
-                        accepted: false,
-                        probe_ok: false,
-                        message: e.to_string(),
-                        permissions: None,
-                        effective: Some(Box::new(eff)),
-                        challenge: None,
+            let parsed_res = parse_openssh_pubkey(presented_str);
+
+            let (policy_ok, authz_res, eff_opt) = match (&verifier_res, &parsed_res) {
+                (Ok((verifier, eff)), Ok(presented)) => {
+                    let pol = eff.login_allowed & eff.pubkey_authentication;
+                    let res = verifier.authorize(username, presented, peer_ip).and_then(|perms| {
+                        enforce_root_forced_command_policy(username, eff, &perms)?;
+                        Ok(perms)
                     });
+                    (pol, res, Some(Box::new(eff.clone())))
+                }
+                (Ok((_, eff)), Err(e)) => (
+                    eff.login_allowed & eff.pubkey_authentication,
+                    Err(OxError::AuthFailed(e.to_string())),
+                    Some(Box::new(eff.clone())),
+                ),
+                (Err(e), _) => (false, Err(OxError::AuthFailed(e.to_string())), None),
+            };
+
+            let sig_res = match &parsed_res {
+                Ok(presented) => verify_tls_binding(
+                    presented,
+                    &exporter_secret,
+                    cfg.host_key.fingerprint_sha256(),
+                    username,
+                    &signature_blob,
+                ),
+                Err(_) => {
+                    let dummy_pk = dummy_ed25519_public_key();
+                    let dummy_sig = dummy_tls_binding_signature();
+                    let _ = std::hint::black_box(verify_tls_binding(
+                        &dummy_pk,
+                        &[0u8; 32],
+                        "SHA256:dummy",
+                        "dummy",
+                        &dummy_sig,
+                    ));
+                    Err(OxError::AuthFailed("invalid public key".into()))
                 }
             };
-            let perms = match verifier.authorize(username, &presented, peer_ip) {
-                Ok(p) => p,
-                Err(e) => {
-                    return Ok(VerifyAuthOutcome {
-                        accepted: false,
-                        probe_ok: false,
-                        message: e.to_string(),
-                        permissions: None,
-                        effective: Some(Box::new(eff)),
-                        challenge: None,
-                    });
-                }
-            };
-            if let Err(e) = enforce_root_forced_command_policy(username, &eff, &perms) {
-                return Ok(VerifyAuthOutcome {
+
+            let key_ok = parsed_res.is_ok();
+            let authz_ok = authz_res.is_ok();
+            let sig_ok = sig_res.is_ok();
+            let all_ok = policy_ok & key_ok & authz_ok & sig_ok;
+
+            if all_ok {
+                let Ok(perms) = authz_res else {
+                    unreachable!("all_ok implies authz_res is Ok");
+                };
+                Ok(VerifyAuthOutcome {
+                    accepted: true,
+                    probe_ok: false,
+                    message: "public key authenticated".into(),
+                    permissions: Some(WireAuthorizedPermissions::from(&perms)),
+                    effective: eff_opt,
+                    challenge: None,
+                })
+            } else {
+                tracing::debug!(
+                    user = %username,
+                    %peer_ip,
+                    policy_ok,
+                    parse_err = ?parsed_res.err(),
+                    authz_err = ?authz_res.err(),
+                    sig_err = ?sig_res.err(),
+                    "privsep public key auth rejected"
+                );
+                Ok(VerifyAuthOutcome {
                     accepted: false,
                     probe_ok: false,
-                    message: e.to_string(),
+                    message: GENERIC_AUTH_FAILED_MSG.into(),
                     permissions: None,
-                    effective: Some(Box::new(eff)),
+                    effective: eff_opt,
                     challenge: None,
-                });
+                })
             }
-            if let Err(e) = verify_tls_binding(
-                &presented,
-                &exporter_secret,
-                cfg.host_key.fingerprint_sha256(),
-                username,
-                &signature_blob,
-            ) {
-                return Ok(VerifyAuthOutcome {
-                    accepted: false,
-                    probe_ok: false,
-                    message: e.to_string(),
-                    permissions: None,
-                    effective: Some(Box::new(eff)),
-                    challenge: None,
-                });
-            }
-            Ok(VerifyAuthOutcome {
-                accepted: true,
-                probe_ok: false,
-                message: "public key authenticated".into(),
-                permissions: Some(WireAuthorizedPermissions::from(&perms)),
-                effective: Some(Box::new(eff)),
-                challenge: None,
-            })
         }
         PrivsepAuthMethod::ZeroRttFresh {
             public_key_openssh,
@@ -1065,7 +1068,10 @@ async fn verify_auth_in_parent(
             timestamp_ms,
             client_nonce,
         } => {
-            let (verifier, eff) = match resolve_authorized_keys_verifier(
+            // Always resolve verifier, parse presented key, check authorization & root policy,
+            // AND execute `verify_zero_rtt_fresh` (using fixed dummy Ed25519 key + dummy
+            // transcript if key parsing fails) without early returns.
+            let verifier_res = resolve_authorized_keys_verifier(
                 server_cfg,
                 &cfg.overrides,
                 username,
@@ -1073,83 +1079,90 @@ async fn verify_auth_in_parent(
                 cfg.single_user,
                 cfg.strict_modes,
             )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return Ok(VerifyAuthOutcome {
-                        accepted: false,
-                        probe_ok: false,
-                        message: e.to_string(),
-                        permissions: None,
-                        effective: None,
-                        challenge: None,
+            .await;
+            let parsed_res = parse_openssh_pubkey(&public_key_openssh);
+
+            let (policy_ok, authz_res, eff_opt) = match (&verifier_res, &parsed_res) {
+                (Ok((verifier, eff)), Ok(presented)) => {
+                    let pol = eff.login_allowed & eff.pubkey_authentication;
+                    let res = verifier.authorize(username, presented, peer_ip).and_then(|perms| {
+                        enforce_root_forced_command_policy(username, eff, &perms)?;
+                        Ok(perms)
                     });
+                    (pol, res, Some(Box::new(eff.clone())))
+                }
+                (Ok((_, eff)), Err(e)) => (
+                    eff.login_allowed & eff.pubkey_authentication,
+                    Err(OxError::AuthFailed(e.to_string())),
+                    Some(Box::new(eff.clone())),
+                ),
+                (Err(e), _) => (false, Err(OxError::AuthFailed(e.to_string())), None),
+            };
+
+            let sig_res = match &parsed_res {
+                Ok(presented) => verify_zero_rtt_fresh(
+                    presented,
+                    handshake_id,
+                    attempt_idx,
+                    timestamp_ms,
+                    &client_nonce,
+                    &cfg.host_key.x25519_public_bytes(),
+                    username,
+                    &signature_blob,
+                ),
+                Err(_) => {
+                    let dummy_pk = dummy_ed25519_public_key();
+                    let dummy_sig = dummy_zero_rtt_fresh_signature();
+                    let _ = std::hint::black_box(verify_zero_rtt_fresh(
+                        &dummy_pk,
+                        HandshakeId([0u8; 16]),
+                        0,
+                        0,
+                        &[0u8; 16],
+                        &[0u8; 32],
+                        "dummy",
+                        &dummy_sig,
+                    ));
+                    Err(OxError::AuthFailed("invalid public key".into()))
                 }
             };
-            let presented = match parse_openssh_pubkey(&public_key_openssh) {
-                Ok(pk) => pk,
-                Err(e) => {
-                    return Ok(VerifyAuthOutcome {
-                        accepted: false,
-                        probe_ok: false,
-                        message: e.to_string(),
-                        permissions: None,
-                        effective: Some(Box::new(eff)),
-                        challenge: None,
-                    });
-                }
-            };
-            let perms = match verifier.authorize(username, &presented, peer_ip) {
-                Ok(p) => p,
-                Err(e) => {
-                    return Ok(VerifyAuthOutcome {
-                        accepted: false,
-                        probe_ok: false,
-                        message: e.to_string(),
-                        permissions: None,
-                        effective: Some(Box::new(eff)),
-                        challenge: None,
-                    });
-                }
-            };
-            if let Err(e) = enforce_root_forced_command_policy(username, &eff, &perms) {
-                return Ok(VerifyAuthOutcome {
+
+            let key_ok = parsed_res.is_ok();
+            let authz_ok = authz_res.is_ok();
+            let sig_ok = sig_res.is_ok();
+            let all_ok = policy_ok & key_ok & authz_ok & sig_ok;
+
+            if all_ok {
+                let Ok(perms) = authz_res else {
+                    unreachable!("all_ok implies authz_res is Ok");
+                };
+                Ok(VerifyAuthOutcome {
+                    accepted: true,
+                    probe_ok: false,
+                    message: "0-RTT fresh connect authenticated".into(),
+                    permissions: Some(WireAuthorizedPermissions::from(&perms)),
+                    effective: eff_opt,
+                    challenge: None,
+                })
+            } else {
+                tracing::debug!(
+                    user = %username,
+                    %peer_ip,
+                    policy_ok,
+                    parse_err = ?parsed_res.err(),
+                    authz_err = ?authz_res.err(),
+                    sig_err = ?sig_res.err(),
+                    "privsep 0-RTT fresh auth rejected"
+                );
+                Ok(VerifyAuthOutcome {
                     accepted: false,
                     probe_ok: false,
-                    message: e.to_string(),
+                    message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
                     permissions: None,
-                    effective: Some(Box::new(eff)),
+                    effective: eff_opt,
                     challenge: None,
-                });
+                })
             }
-            if let Err(e) = verify_zero_rtt_fresh(
-                &presented,
-                handshake_id,
-                attempt_idx,
-                timestamp_ms,
-                &client_nonce,
-                &cfg.host_key.x25519_public_bytes(),
-                username,
-                &signature_blob,
-            ) {
-                return Ok(VerifyAuthOutcome {
-                    accepted: false,
-                    probe_ok: false,
-                    message: e.to_string(),
-                    permissions: None,
-                    effective: Some(Box::new(eff)),
-                    challenge: None,
-                });
-            }
-            Ok(VerifyAuthOutcome {
-                accepted: true,
-                probe_ok: false,
-                message: "0-RTT fresh connect authenticated".into(),
-                permissions: Some(WireAuthorizedPermissions::from(&perms)),
-                effective: Some(Box::new(eff)),
-                challenge: None,
-            })
         }
         PrivsepAuthMethod::Password { password } => {
             match verify_password(
@@ -1173,7 +1186,7 @@ async fn verify_auth_in_parent(
                 None => Ok(VerifyAuthOutcome {
                     accepted: false,
                     probe_ok: false,
-                    message: "password authentication failed".into(),
+                    message: GENERIC_AUTH_FAILED_MSG.into(),
                     permissions: None,
                     effective: None,
                     challenge: None,
@@ -1181,18 +1194,29 @@ async fn verify_auth_in_parent(
             }
         }
         PrivsepAuthMethod::KeyboardInteractive { responses } => {
-            let (eff, _) = resolve_effective_policy(
+            let Ok((eff, _)) = resolve_effective_policy(
                 server_cfg,
                 username,
                 peer_ip,
                 cfg.single_user,
                 cfg.overrides.allow_virtual_users,
-            )?;
-            if !eff.login_allowed || !eff.kbd_interactive_authentication {
+            ) else {
+                tracing::debug!(user = %username, %peer_ip, "privsep keyboard-interactive user lookup failed");
                 return Ok(VerifyAuthOutcome {
                     accepted: false,
                     probe_ok: false,
-                    message: "keyboard-interactive authentication disabled".into(),
+                    message: GENERIC_AUTH_FAILED_MSG.into(),
+                    permissions: None,
+                    effective: None,
+                    challenge: None,
+                });
+            };
+            if !eff.login_allowed || !eff.kbd_interactive_authentication {
+                tracing::debug!(user = %username, %peer_ip, "privsep keyboard-interactive disabled by policy");
+                return Ok(VerifyAuthOutcome {
+                    accepted: false,
+                    probe_ok: false,
+                    message: GENERIC_AUTH_FAILED_MSG.into(),
                     permissions: None,
                     effective: Some(Box::new(eff)),
                     challenge: None,
@@ -1227,17 +1251,18 @@ async fn verify_auth_in_parent(
                     OxKbdStep::Reject => Ok(VerifyAuthOutcome {
                         accepted: false,
                         probe_ok: false,
-                        message: "keyboard-interactive rejected".into(),
+                        message: GENERIC_AUTH_FAILED_MSG.into(),
                         permissions: None,
                         effective: Some(Box::new(eff)),
                         challenge: None,
                     }),
                 }
             } else {
+                tracing::debug!(user = %username, %peer_ip, "no keyboard-interactive backend configured");
                 Ok(VerifyAuthOutcome {
                     accepted: false,
                     probe_ok: false,
-                    message: "no keyboard-interactive backend configured".into(),
+                    message: GENERIC_AUTH_FAILED_MSG.into(),
                     permissions: None,
                     effective: Some(Box::new(eff)),
                     challenge: None,
@@ -1721,13 +1746,21 @@ pub async fn build_privsep_host_bound_tls_cert(
 
 /// Build a post-quantum TLS 1.3 [`rustls::ServerConfig`] inside the unprivileged network child
 /// using [`build_privsep_host_bound_tls_cert`] (zero SSH host private key exposure).
+///
+/// Enforces post-quantum-only hybrid key exchange (`pq_only_crypto_provider`) when
+/// `require_post_quantum` is `true`.
 pub async fn build_privsep_server_tls_config(
     privsep: &PrivsepAuthHandle,
     options: &ServerTlsOptions,
+    require_post_quantum: bool,
 ) -> Result<rustls::ServerConfig> {
     let (cert_der, key_der) =
         build_privsep_host_bound_tls_cert(privsep, &options.server_names).await?;
-    let provider = pq_crypto_provider();
+    let provider = if require_post_quantum {
+        pq_only_crypto_provider()
+    } else {
+        pq_crypto_provider()
+    };
 
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])

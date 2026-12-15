@@ -104,11 +104,7 @@ pub fn parse_session_id_hex(s: &str) -> Option<SessionId> {
 }
 
 fn secrets_equal_ct(a: &ResumeSecret, b: &ResumeSecret) -> bool {
-    let mut diff = 0u8;
-    for (&x, &y) in a.0.iter().zip(b.0.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    aws_lc_rs::constant_time::verify_slices_are_equal(&a.0, &b.0).is_ok()
 }
 
 /// Process launch specification for a new [`SessionHolder`].

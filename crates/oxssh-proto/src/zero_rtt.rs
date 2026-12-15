@@ -107,7 +107,11 @@ pub fn seal_zero_rtt(
     let eph_pub = PublicKey::from(&eph_secret);
     let server_pub = PublicKey::from(*server_x25519_pub);
 
-    let mut shared = eph_secret.diffie_hellman(&server_pub).to_bytes();
+    let dh = eph_secret.diffie_hellman(&server_pub);
+    if !dh.was_contributory() {
+        return Err(OxError::Crypto("non-contributory X25519 public key".into()));
+    }
+    let mut shared = dh.to_bytes();
     let mut key = derive_aead_key(&shared, eph_pub.as_bytes(), server_x25519_pub);
     shared.zeroize();
 
@@ -164,7 +168,11 @@ pub fn open_zero_rtt(
     let server_pub = PublicKey::from(&server_secret);
     let eph_pub = PublicKey::from(envelope.ephemeral_x25519_pub);
 
-    let mut shared = server_secret.diffie_hellman(&eph_pub).to_bytes();
+    let dh = server_secret.diffie_hellman(&eph_pub);
+    if !dh.was_contributory() {
+        return Err(OxError::Crypto("non-contributory X25519 public key".into()));
+    }
+    let mut shared = dh.to_bytes();
     let mut key = derive_aead_key(&shared, &envelope.ephemeral_x25519_pub, server_pub.as_bytes());
     shared.zeroize();
 

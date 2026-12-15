@@ -613,6 +613,7 @@ pub struct CliOverrides {
     pub nested_terminal_passthrough: Option<bool>,
     pub alt_hostnames: Vec<String>,
     pub multipath: Option<MultipathMode>,
+    pub require_post_quantum: Option<bool>,
 }
 
 /// Fully resolved client configuration for a single target host.
@@ -788,6 +789,8 @@ pub struct ResolvedHostConfig {
     pub alt_hostnames: Vec<String>,
     /// OxSSH `Multipath` (`auto` default | `no` | `fastest` | `split`).
     pub multipath: MultipathMode,
+    /// OxSSH `RequirePostQuantum` (`no` default; enforces PQ-only TLS 1.3 and SSHv2 KEX).
+    pub require_post_quantum: bool,
     /// Additional standard OpenSSH compatibility directives (e.g. `ciphers`, `kexalgorithms`).
     pub compat_options: BTreeMap<String, String>,
 }
@@ -1414,6 +1417,10 @@ pub fn format_ssh_G(cfg: &ResolvedHostConfig) -> String {
         out.push_str(&format!("hostnames {}\n", cfg.alt_hostnames.join(",")));
     }
     out.push_str(&format!("multipath {}\n", cfg.multipath));
+    out.push_str(&format!(
+        "requirepostquantum {}\n",
+        yn(cfg.require_post_quantum)
+    ));
 
     out
 }
@@ -1571,6 +1578,7 @@ struct PartialClientConfig {
     nested_terminal_passthrough: Option<bool>,
     alt_hostnames: Vec<String>,
     multipath: Option<MultipathMode>,
+    require_post_quantum: Option<bool>,
     compat_options: BTreeMap<String, String>,
 }
 
@@ -1738,6 +1746,9 @@ impl PartialClientConfig {
         }
         if let Some(mp) = cli.multipath {
             self.multipath = Some(mp);
+        }
+        if let Some(pq) = cli.require_post_quantum {
+            self.require_post_quantum = Some(pq);
         }
     }
 
@@ -2033,6 +2044,7 @@ impl PartialClientConfig {
             nested_terminal_passthrough: self.nested_terminal_passthrough.unwrap_or(false),
             alt_hostnames: self.alt_hostnames,
             multipath: self.multipath.unwrap_or_default(),
+            require_post_quantum: self.require_post_quantum.unwrap_or(false),
             compat_options: self.compat_options,
         })
     }
@@ -3185,6 +3197,10 @@ fn apply_directive_line(
             let parsed = parse_multipath_mode(&v)?;
             state.multipath.get_or_insert(parsed);
         }
+        "requirepostquantum" => {
+            let b = parse_bool_option(&single_val()?)?;
+            state.require_post_quantum.get_or_insert(b);
+        }
 
         other => {
             if is_compat_openssh_keyword(other) {
@@ -3497,6 +3513,7 @@ fn is_known_client_keyword(lower: &str) -> bool {
             | "hostnames"
             | "althostname"
             | "multipath"
+            | "requirepostquantum"
     ) || is_compat_openssh_keyword(lower)
 }
 
@@ -4205,5 +4222,28 @@ Host tsneo-fast
         assert!(g.contains("shellassistmaxhistory 2500\n"));
         assert!(g.contains("nestedterminalpassthrough yes\n"));
         assert!(g.contains("multipath split\n"));
+    }
+
+    #[test]
+    fn require_post_quantum_client_directive_defaults_off_and_resolves() {
+        let default_cfg = resolve_from_str("", "plain-box").unwrap();
+        assert!(!default_cfg.require_post_quantum);
+        assert!(format_ssh_G(&default_cfg).contains("requirepostquantum no\n"));
+
+        let pq_cfg = resolve_from_str(
+            "Host pq-box\n  HostName 10.0.0.5\n  RequirePostQuantum yes\n",
+            "pq-box",
+        )
+        .unwrap();
+        assert!(pq_cfg.require_post_quantum);
+        assert!(format_ssh_G(&pq_cfg).contains("requirepostquantum yes\n"));
+
+        let cli_opt_cfg = ClientConfigLoader::empty()
+            .with_local_user("tester")
+            .with_home_dir("/tmp")
+            .with_cli_options(["RequirePostQuantum=yes"])
+            .resolve("plain-box")
+            .unwrap();
+        assert!(cli_opt_cfg.require_post_quantum);
     }
 }

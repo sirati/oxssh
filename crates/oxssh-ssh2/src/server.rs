@@ -125,6 +125,57 @@ impl fmt::Display for ConnectionId {
     }
 }
 
+/// Callback resolving Unix group names for a username so `Match Group`, `AllowGroups`,
+/// and `DenyGroups` directives are enforced during SSHv2 policy evaluation.
+pub type UserGroupsResolver = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+fn lookup_unix_user_groups(username: &str) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let identity = oxssh_platform::UserIdentity::lookup(username).ok();
+        let gids: Vec<u32> = identity
+            .as_ref()
+            .map(|id| {
+                let mut v = id.supplementary_gids.clone();
+                if !v.contains(&id.gid) {
+                    v.push(id.gid);
+                }
+                v
+            })
+            .unwrap_or_default();
+
+        let mut names = Vec::new();
+        if let Ok(content) = std::fs::read_to_string("/etc/group") {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let mut parts = trimmed.split(':');
+                let Some(group_name) = parts.next() else {
+                    continue;
+                };
+                let _passwd = parts.next();
+                let gid = parts.next().and_then(|s| s.parse::<u32>().ok());
+                let members = parts.next().unwrap_or("");
+                let matched_gid = gid.is_some_and(|g| gids.contains(&g));
+                let matched_member = members
+                    .split(',')
+                    .any(|m| !m.is_empty() && m.trim() == username);
+                if (matched_gid || matched_member) && !names.iter().any(|n| n == group_name) {
+                    names.push(group_name.to_owned());
+                }
+            }
+        }
+        names
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = username;
+        Vec::new()
+    }
+}
+
 /// Dynamic per-user `authorized_keys` resolver callback (e.g. loading `~user/.ssh/authorized_keys`
 /// or invoking `AuthorizedKeysCommand`).
 pub type AuthorizedKeysResolver = Arc<
@@ -401,6 +452,8 @@ pub struct Ssh2ServerConfig {
     pub server_policy: Option<Arc<ServerConfig>>,
     /// Optional `/run/nologin` check returning a denial message for non-root users.
     pub nologin_check: Option<Ssh2NologinCheck>,
+    /// Optional resolver returning Unix group names for a username (defaults to OS lookup).
+    pub user_groups_resolver: Option<UserGroupsResolver>,
 }
 
 impl fmt::Debug for Ssh2ServerConfig {
@@ -442,6 +495,7 @@ impl Ssh2ServerConfig {
             auth,
             server_policy: None,
             nologin_check: None,
+            user_groups_resolver: None,
         }
     }
 
@@ -803,6 +857,7 @@ pub struct Ssh2Server {
     russh_config: Arc<server::Config>,
     auth: Arc<Ssh2ServerAuth>,
     policy: Option<Arc<ServerConfig>>,
+    user_groups_resolver: Option<UserGroupsResolver>,
     banner: Option<Arc<String>>,
     nologin_check: Option<Ssh2NologinCheck>,
     max_auth_attempts: usize,
@@ -841,6 +896,7 @@ impl Ssh2Server {
             russh_config,
             auth: Arc::new(config.auth),
             policy: config.server_policy,
+            user_groups_resolver: config.user_groups_resolver,
             banner: config.banner.map(Arc::new),
             nologin_check: config.nologin_check,
             max_auth_attempts: config.max_auth_attempts,
@@ -864,6 +920,7 @@ impl Ssh2Server {
             peer_addr,
             auth: Arc::clone(&self.auth),
             policy: self.policy.clone(),
+            user_groups_resolver: self.user_groups_resolver.clone(),
             banner: self.banner.clone(),
             nologin_check: self.nologin_check.clone(),
             max_auth_attempts: self.max_auth_attempts,
@@ -999,6 +1056,7 @@ pub struct Ssh2ServerHandler {
     peer_addr: Option<SocketAddr>,
     auth: Arc<Ssh2ServerAuth>,
     policy: Option<Arc<ServerConfig>>,
+    user_groups_resolver: Option<UserGroupsResolver>,
     banner: Option<Arc<String>>,
     nologin_check: Option<Ssh2NologinCheck>,
     max_auth_attempts: usize,
@@ -1040,9 +1098,62 @@ impl Ssh2ServerHandler {
     }
 
     fn resolve_policy(&self, user: &str) -> Option<EffectiveServerConfig> {
-        self.policy
-            .as_ref()
-            .map(|cfg| cfg.resolve_for_login(user, &[], self.peer_ip()))
+        let cfg = self.policy.as_ref()?;
+        let groups: Vec<String> = match &self.user_groups_resolver {
+            Some(resolver) => resolver(user),
+            None => lookup_unix_user_groups(user),
+        };
+        let group_refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+        Some(cfg.resolve_for_login(user, &group_refs, self.peer_ip()))
+    }
+
+    fn has_global_trusted_user_ca(&self) -> bool {
+        if let Some(ref cfg) = self.policy
+            && (cfg.trusted_user_ca_keys.is_some()
+                || cfg
+                    .match_blocks
+                    .iter()
+                    .any(|m| m.trusted_user_ca_keys.is_some()))
+        {
+            return true;
+        }
+        match &self.auth.pubkey {
+            PubkeyAuthSource::Static {
+                verifier,
+                may_have_cas,
+            } => {
+                *may_have_cas
+                    && verifier_has_user_cas(verifier, None, self.ca_probe_cert.as_deref())
+            }
+            _ => false,
+        }
+    }
+
+    fn is_pubkey_globally_disabled(&self) -> bool {
+        if matches!(self.auth.pubkey, PubkeyAuthSource::Disabled) {
+            return true;
+        }
+        if let Some(ref cfg) = self.policy
+            && !cfg.pubkey_authentication
+            && !cfg
+                .match_blocks
+                .iter()
+                .any(|m| m.pubkey_authentication == Some(true))
+        {
+            return true;
+        }
+        false
+    }
+
+    async fn reject_pubkey_probe(
+        &self,
+        started: tokio::time::Instant,
+    ) -> std::result::Result<Auth, russh::Error> {
+        let floor = self.auth_rejection_time.min(Duration::from_millis(20));
+        if !floor.is_zero() {
+            tokio::time::sleep_until(started + floor).await;
+        }
+        Ok(Auth::reject())
     }
 
     fn check_nologin(&self, user: &str) -> Option<String> {
@@ -1290,8 +1401,12 @@ impl server::Handler for Ssh2ServerHandler {
         user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
+        let started = tokio::time::Instant::now();
         if self.is_auth_limit_reached(None) {
             return Err(russh::Error::Disconnect);
+        }
+        if self.is_pubkey_globally_disabled() {
+            return self.reject_pubkey_probe(started).await;
         }
         // Unsigned public-key offers never increment `failed_auth_attempts`, matching OpenSSH
         // `sshd` behavior so multi-key agents (e.g. 1Password with 15+ keys) can probe cleanly.
@@ -1302,11 +1417,19 @@ impl server::Handler for Ssh2ServerHandler {
                 alg = %offer.algorithm,
                 "rejecting weak offered publickey algorithm"
             );
-            return Ok(Auth::reject());
+            return self.reject_pubkey_probe(started).await;
         }
         if validate_public_key(offer.public_key).is_err() {
             debug!(conn = %self.conn_id, user, "rejecting weak offered public key");
-            return Ok(Auth::reject());
+            return self.reject_pubkey_probe(started).await;
+        }
+
+        // Eliminate the CA-presence username oracle: when global `TrustedUserCAKeys` (or a
+        // static CA verifier) is configured, return `PK_OK` (`Auth::Accept`) uniformly for ALL
+        // users (valid or unknown) and defer full authorization to the signed
+        // `auth_openssh_certificate` / `auth_publickey` step (which enforces `auth_rejection_time`).
+        if self.has_global_trusted_user_ca() {
+            return Ok(Auth::Accept);
         }
 
         let eff = self.resolve_policy(user);
@@ -1319,11 +1442,11 @@ impl server::Handler for Ssh2ServerHandler {
         if let Some(ref e) = eff
             && (!e.login_allowed || !e.pubkey_authentication)
         {
-            return Ok(Auth::reject());
+            return self.reject_pubkey_probe(started).await;
         }
 
         let Some((verifier, may_have_cas)) = self.resolve_pubkey_verifier(user).await else {
-            return Ok(Auth::reject());
+            return self.reject_pubkey_probe(started).await;
         };
 
         // Pre-check public keys against `authorized_keys` whenever no trusted user CAs are
@@ -1339,7 +1462,7 @@ impl server::Handler for Ssh2ServerHandler {
                 Ok(perms) if Self::check_pubkey_policy(eff.as_ref(), user, &perms) => {
                     Ok(Auth::Accept)
                 }
-                _ => Ok(Auth::reject()),
+                _ => self.reject_pubkey_probe(started).await,
             }
         } else {
             Ok(Auth::Accept)
