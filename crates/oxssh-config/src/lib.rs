@@ -16,10 +16,10 @@ pub use client::{
     DEFAULT_SSH3_URL_PATH, EscapeChar, ForwardAgent, HostnameResolver, IdentityAgent, JumpHost,
     LogLevel, MAX_INCLUDE_DEPTH, MultipathMode, ObscureKeystrokeTiming, PredictiveEchoConfigMode,
     PubkeyAuthentication, RedundancyMode, RequestTty, ResolvedHostConfig, ScreenDiffMode,
-    SessionType, StrictHostKeyChecking, SystemHostnameResolver, TunnelDeviceSpec, TunnelOption,
-    format_ssh_G, parse_jump_hosts, parse_multipath_mode, parse_predictive_echo_mode,
-    parse_redundancy_mode, parse_screen_diff_mode, parse_transport_mode, resolve_from_str,
-    resolve_host_config,
+    SessionType, StrictHostKeyChecking, SystemHostnameResolver, TcpCompanionMode, TunnelDeviceSpec,
+    TunnelOption, format_ssh_G, parse_jump_hosts, parse_multipath_mode, parse_predictive_echo_mode,
+    parse_redundancy_mode, parse_screen_diff_mode, parse_tcp_companion_mode, parse_transport_mode,
+    resolve_from_str, resolve_host_config,
 };
 pub use forward::{
     ForwardFlag, format_forward_endpoint, format_forward_spec, parse_config_forward,

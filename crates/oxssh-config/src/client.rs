@@ -465,6 +465,29 @@ impl fmt::Display for MultipathMode {
     }
 }
 
+/// Dual UDP + TCP (`QMUX`) companion & automatic UDP-blocked failover mode (`TcpCompanion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TcpCompanionMode {
+    /// Automatically race TCP `QMUX` on UDP-blocked networks and maintain a warm companion
+    /// TCP `QMUX` path alongside active UDP QUIC sessions when the server's TCP port is reachable.
+    #[default]
+    Auto,
+    /// Always enable TCP `QMUX` racing & companion path alongside UDP QUIC.
+    Yes,
+    /// Disable TCP `QMUX` companion path and `Auto` TCP `QMUX` fallback.
+    No,
+}
+
+impl fmt::Display for TcpCompanionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Yes => f.write_str("yes"),
+            Self::No => f.write_str("no"),
+        }
+    }
+}
+
 /// Single jump hop parsed from `ProxyJump` / `-J`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpHost {
@@ -613,6 +636,7 @@ pub struct CliOverrides {
     pub nested_terminal_passthrough: Option<bool>,
     pub alt_hostnames: Vec<String>,
     pub multipath: Option<MultipathMode>,
+    pub tcp_companion: Option<TcpCompanionMode>,
 }
 
 /// Fully resolved client configuration for a single target host.
@@ -788,6 +812,8 @@ pub struct ResolvedHostConfig {
     pub alt_hostnames: Vec<String>,
     /// OxSSH `Multipath` (`auto` default | `no` | `fastest` | `split`).
     pub multipath: MultipathMode,
+    /// OxSSH `TcpCompanion` (`auto` default | `yes` | `no`).
+    pub tcp_companion: TcpCompanionMode,
     /// Additional standard OpenSSH compatibility directives (e.g. `ciphers`, `kexalgorithms`).
     pub compat_options: BTreeMap<String, String>,
 }
@@ -1414,6 +1440,7 @@ pub fn format_ssh_G(cfg: &ResolvedHostConfig) -> String {
         out.push_str(&format!("hostnames {}\n", cfg.alt_hostnames.join(",")));
     }
     out.push_str(&format!("multipath {}\n", cfg.multipath));
+    out.push_str(&format!("tcpcompanion {}\n", cfg.tcp_companion));
 
     out
 }
@@ -1571,6 +1598,7 @@ struct PartialClientConfig {
     nested_terminal_passthrough: Option<bool>,
     alt_hostnames: Vec<String>,
     multipath: Option<MultipathMode>,
+    tcp_companion: Option<TcpCompanionMode>,
     compat_options: BTreeMap<String, String>,
 }
 
@@ -1738,6 +1766,9 @@ impl PartialClientConfig {
         }
         if let Some(mp) = cli.multipath {
             self.multipath = Some(mp);
+        }
+        if let Some(tc) = cli.tcp_companion {
+            self.tcp_companion = Some(tc);
         }
     }
 
@@ -2033,6 +2064,7 @@ impl PartialClientConfig {
             nested_terminal_passthrough: self.nested_terminal_passthrough.unwrap_or(false),
             alt_hostnames: self.alt_hostnames,
             multipath: self.multipath.unwrap_or_default(),
+            tcp_companion: self.tcp_companion.unwrap_or_default(),
             compat_options: self.compat_options,
         })
     }
@@ -3185,6 +3217,11 @@ fn apply_directive_line(
             let parsed = parse_multipath_mode(&v)?;
             state.multipath.get_or_insert(parsed);
         }
+        "tcpcompanion" => {
+            let v = single_val()?;
+            let parsed = parse_tcp_companion_mode(&v)?;
+            state.tcp_companion.get_or_insert(parsed);
+        }
 
         other => {
             if is_compat_openssh_keyword(other) {
@@ -3357,6 +3394,18 @@ pub fn parse_multipath_mode(v: &str) -> Result<MultipathMode> {
     }
 }
 
+/// Parses an OxSSH `TcpCompanion` setting (`auto|yes|no`).
+pub fn parse_tcp_companion_mode(v: &str) -> Result<TcpCompanionMode> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(TcpCompanionMode::Auto),
+        "yes" | "on" | "true" | "always" => Ok(TcpCompanionMode::Yes),
+        "no" | "off" | "false" => Ok(TcpCompanionMode::No),
+        _ => Err(OxError::Config(format!(
+            "invalid TcpCompanion '{v}' (expected auto|yes|no)"
+        ))),
+    }
+}
+
 fn is_ignored_unknown(keyword_lower: &str, patterns: &[String]) -> bool {
     patterns
         .iter()
@@ -3497,6 +3546,7 @@ fn is_known_client_keyword(lower: &str) -> bool {
             | "hostnames"
             | "althostname"
             | "multipath"
+            | "tcpcompanion"
     ) || is_compat_openssh_keyword(lower)
 }
 

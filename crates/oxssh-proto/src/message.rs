@@ -360,6 +360,16 @@ pub enum OxMessage {
     GracefulRestartNotice {
         retry_after_ms: u32,
     },
+    /// Direct survival endpoint advertised by `oxsshd` for an attached persistent session so
+    /// the client can stay seamlessly connected directly to the detached `--session-holder`
+    /// (verified against pinned `holder_cert_sha256` and authenticated with `resume_secret`)
+    /// even if `oxsshd` stops completely.
+    SessionHandoff {
+        session_id: SessionId,
+        direct_udp_port: u16,
+        direct_tcp_port: u16,
+        holder_cert_sha256: [u8; 32],
+    },
     ErrorNotice {
         code: u32,
         message: String,

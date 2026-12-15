@@ -33,15 +33,16 @@ use std::time::Duration;
 
 use oxssh_config::{
     AddressFamily, DEFAULT_SSH3_URL_PATH, MultipathMode, RedundancyMode, ResolvedHostConfig,
-    ScreenDiffMode,
+    ScreenDiffMode, TcpCompanionMode,
 };
 use oxssh_core::{
-    ALPN_HTTP3, ALPN_OXSSH_V1, DEFAULT_UDPMUX_LINKS, HandshakeId, OxError, Result,
-    TCP_MAGIC_SSH2, TransportMode,
+    ALPN_HTTP3, ALPN_OXSSH_V1, DEFAULT_UDPMUX_LINKS, HandshakeId, OxError, Result, ResumeSecret,
+    SessionId, TCP_MAGIC_SSH2, TransportMode,
 };
 use oxssh_crypto::{
     ClientTlsOptions, HostKeyPolicy, HostKeyPromptCallback, KnownHostsStore, SealedSpearheadBatch,
-    VerifiedServerHost, append_known_host, build_client_tls_config_with_pq, load_private_key,
+    VerifiedServerHost, append_known_host, build_client_tls_config_with_pq,
+    build_pinned_client_tls_config_with_pq, load_private_key,
 };
 use oxssh_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_client_config, flaky_endpoint_config,
@@ -70,12 +71,25 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::oxssh_quic::{
-    OxAuthConfig, OxHandshakeOptions, OxQuicClient, ZeroRttClientSpec, negotiated_alpn,
+    OxAuthConfig, OxHandshakeOptions, OxQuicClient, SessionHandoffInfo, ZeroRttClientSpec,
+    negotiated_alpn,
 };
 
 /// Default short preference grace period given to in-flight UDP QUIC handshakes when TCP
 /// finishes slightly earlier on a dual-stack server (cut short immediately if UDP errors).
 pub const DEFAULT_UDP_PREFERENCE_GRACE: Duration = Duration::from_millis(60);
+
+/// Default number of lightweight parallel TCP links maintained for the warm TCP `QMUX` companion
+/// path and automatic UDP-blocked TCP `QMUX` failover.
+pub const DEFAULT_TCP_COMPANION_LINKS: usize = 4;
+
+/// Head-start given to UDP QUIC + TCP `QMUX` before dialing plain TCP SSHv2 in `Auto` mode when
+/// TCP companion is active (prevents spurious SSHv2 pre-auth connects against fast `oxsshd` peers).
+const AUTO_SSH2_HEADSTART: Duration = Duration::from_millis(15);
+
+/// Preference grace given to an in-flight TCP `QMUX` handshake over plain TCP SSHv2 so UDP-blocked
+/// `oxsshd` servers upgrade to native `oxssh/1` over TCP `QMUX` instead of falling back to SSHv2.
+const QMUX_PREFERENCE_GRACE_OVER_SSH2: Duration = Duration::from_millis(300);
 
 /// Maximum distinct resolved IPv4/IPv6/alternate-target endpoints dialed concurrently per attempt.
 pub const MAX_CONCURRENT_DIAL_ENDPOINTS: usize = 8;
@@ -156,6 +170,7 @@ pub struct UnifiedAuthConfig {
     pub kbd_interactive_auth: bool,
     pub kbd_interactive_handler: Option<KbdInteractiveCallback>,
     pub ssh3_bearer_token: Option<Zeroizing<String>>,
+    pub session_resume: Option<(SessionId, ResumeSecret)>,
     pub batch_mode: bool,
 }
 
@@ -191,6 +206,7 @@ impl UnifiedAuthConfig {
             kbd_interactive_auth: true,
             kbd_interactive_handler: None,
             ssh3_bearer_token: None,
+            session_resume: None,
             batch_mode: false,
         }
     }
@@ -243,6 +259,7 @@ impl UnifiedAuthConfig {
             kbd_interactive_auth: ssh2.kbd_interactive_auth,
             kbd_interactive_handler: None,
             ssh3_bearer_token: None,
+            session_resume: None,
             batch_mode: ssh2.batch_mode,
         }
     }
@@ -263,7 +280,7 @@ impl UnifiedAuthConfig {
             password_provider: self.password_provider.clone(),
             kbd_interactive_auth: self.kbd_interactive_auth,
             kbd_interactive_handler: self.kbd_interactive_handler.clone(),
-            session_resume: None,
+            session_resume: self.session_resume.clone(),
             batch_mode: self.batch_mode,
         }
     }
@@ -335,6 +352,10 @@ pub struct ConnectParams {
     pub address_family: AddressFamily,
     /// Multipath split-tunneling & sibling bonding policy (`Auto`, `Off`, `FastestOnly`, `EqualSplit`).
     pub multipath_mode: MultipathMode,
+    /// Dual UDP + TCP (`QMUX`) companion & UDP-blocked failover policy (`Auto`, `Yes`, `No`).
+    pub tcp_companion: TcpCompanionMode,
+    /// Number of parallel TCP links used by the warm TCP `QMUX` companion / `Auto` QMUX path.
+    pub tcp_companion_links: usize,
     /// Transport selection mode (`Auto`, `Quic`, `Ssh3`, `Ssh2Tcp`, `QuicOverUdpMux`).
     pub transport_mode: TransportMode,
     /// Loaded `known_hosts` store.
@@ -394,6 +415,8 @@ impl fmt::Debug for ConnectParams {
             .field("quic_port", &self.quic_port)
             .field("address_family", &self.address_family)
             .field("multipath_mode", &self.multipath_mode)
+            .field("tcp_companion", &self.tcp_companion)
+            .field("tcp_companion_links", &self.tcp_companion_links)
             .field("transport_mode", &self.transport_mode)
             .field("host_key_policy", &self.host_key_policy)
             .field("udpmux_links", &self.udpmux_links)
@@ -421,6 +444,8 @@ impl ConnectParams {
             quic_port: None,
             address_family: AddressFamily::Any,
             multipath_mode: MultipathMode::Auto,
+            tcp_companion: TcpCompanionMode::Auto,
+            tcp_companion_links: DEFAULT_TCP_COMPANION_LINKS,
             transport_mode: TransportMode::Auto,
             known_hosts: KnownHostsStore::new(),
             host_key_policy: HostKeyPolicy::Ask,
@@ -477,6 +502,7 @@ impl ConnectParams {
         params.quic_port = resolved.quic_port;
         params.address_family = resolved.address_family;
         params.multipath_mode = resolved.multipath;
+        params.tcp_companion = resolved.tcp_companion;
         params.transport_mode = resolved.transport_mode;
         params.known_hosts = store;
         params.host_key_policy = host_key_policy_from_config(resolved.strict_host_key_checking);
@@ -617,6 +643,82 @@ async fn connect_ssh3_with_fallback(
         return Err(last_err);
     }
     params.build_ssh3_client_config().and_then(|_| unreachable!())
+}
+
+/// Connection parameters for dialing a detached `oxsshd --session-holder`'s direct survival
+/// endpoint (authenticated strictly against pinned `holder_cert_sha256` and `resume_secret`).
+#[derive(Clone)]
+pub struct DirectHolderConnectParams {
+    pub host: String,
+    pub connect_host: Option<String>,
+    pub alt_targets: Vec<String>,
+    pub address_family: AddressFamily,
+    pub direct_udp_port: u16,
+    pub direct_tcp_port: u16,
+    pub holder_cert_sha256: [u8; 32],
+    pub username: String,
+    pub session_id: SessionId,
+    pub resume_secret: ResumeSecret,
+    pub capabilities: Capabilities,
+    pub redundancy_mode: RedundancyMode,
+    pub tcp_companion_links: usize,
+    pub connect_timeout: Duration,
+    pub udp_preference_grace: Duration,
+    pub enable_bbr: bool,
+    pub idle_timeout_secs: u64,
+    pub keepalive_secs: u64,
+    pub require_post_quantum: bool,
+    pub local_bind_addr: Option<SocketAddr>,
+}
+
+impl fmt::Debug for DirectHolderConnectParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectHolderConnectParams")
+            .field("host", &self.host)
+            .field("connect_host", &self.connect_host)
+            .field("direct_udp_port", &self.direct_udp_port)
+            .field("direct_tcp_port", &self.direct_tcp_port)
+            .field("session_id", &self.session_id)
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
+impl DirectHolderConnectParams {
+    /// Derive direct survival holder connection parameters from an existing [`ConnectParams`]
+    /// and a server-delivered [`SessionHandoffInfo`].
+    pub fn from_connect_params(
+        base: &ConnectParams,
+        handoff: SessionHandoffInfo,
+        resume_secret: ResumeSecret,
+    ) -> Self {
+        Self {
+            host: base.host.clone(),
+            connect_host: base.connect_host.clone(),
+            alt_targets: base.alt_targets.clone(),
+            address_family: base.address_family,
+            direct_udp_port: handoff.direct_udp_port,
+            direct_tcp_port: handoff.direct_tcp_port,
+            holder_cert_sha256: handoff.holder_cert_sha256,
+            username: base.auth.username.clone(),
+            session_id: handoff.session_id,
+            resume_secret,
+            capabilities: base.effective_capabilities(),
+            redundancy_mode: base.redundancy_mode,
+            tcp_companion_links: base.tcp_companion_links.max(1),
+            connect_timeout: base.connect_timeout,
+            udp_preference_grace: base.udp_preference_grace,
+            enable_bbr: base.enable_bbr,
+            idle_timeout_secs: base.idle_timeout_secs,
+            keepalive_secs: base.keepalive_secs,
+            require_post_quantum: base.require_post_quantum,
+            local_bind_addr: base.local_bind_addr,
+        }
+    }
+
+    fn effective_dial_host(&self) -> &str {
+        self.connect_host.as_deref().unwrap_or(&self.host)
+    }
 }
 
 /// Specification for a single `ProxyJump` hop passed to [`HandshakeRacer::connect_with_proxy_jump`].
@@ -801,6 +903,180 @@ impl HandshakeRacer {
         hop_through_bastion(current, current_spec, current_is_direct_hop0, target).await
     }
 
+    /// Connect directly to a detached `oxsshd --session-holder` survival endpoint, racing BOTH
+    /// direct UDP QUIC (`direct_udp_port`) AND direct TCP `QMUX` (`direct_tcp_port`), strictly
+    /// pinned to `holder_cert_sha256` and authenticated with `(session_id, resume_secret)`.
+    pub async fn connect_direct_holder(params: DirectHolderConnectParams) -> Result<OxQuicClient> {
+        let handshake_id = random_handshake_id();
+        let udp_addrs = if params.direct_udp_port != 0 {
+            resolve_direct_holder_addrs(&params, params.direct_udp_port)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let tcp_addrs = if params.direct_tcp_port != 0 {
+            resolve_direct_holder_addrs(&params, params.direct_tcp_port)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut udp_done = udp_addrs.is_empty();
+        let mut tcp_done = tcp_addrs.is_empty();
+        if udp_done && tcp_done {
+            return Err(OxError::Transport(
+                "direct session-holder has neither UDP nor TCP survival port".into(),
+            ));
+        }
+
+        let p_udp = params.clone();
+        let mut udp_fut = Box::pin(async move {
+            let mut best_err = None;
+            for addr in udp_addrs {
+                match dial_pinned_udp_holder(addr, &p_udp, handshake_id, 0).await {
+                    Ok(c) => return Ok(c),
+                    Err(e) => best_err = merge_race_error(best_err, e),
+                }
+            }
+            Err(best_err.unwrap_or_else(|| {
+                OxError::Transport("direct holder UDP survival connect failed".into())
+            }))
+        });
+
+        let p_tcp = params.clone();
+        let mut tcp_fut = Box::pin(async move {
+            let mut best_err = None;
+            for addr in tcp_addrs {
+                match dial_pinned_tcp_qmux_holder(addr, &p_tcp, handshake_id, 1).await {
+                    Ok(c) => return Ok(c),
+                    Err(e) => best_err = merge_race_error(best_err, e),
+                }
+            }
+            Err(best_err.unwrap_or_else(|| {
+                OxError::Transport("direct holder TCP QMUX survival connect failed".into())
+            }))
+        });
+
+        let mut tcp_winner: Option<OxQuicClient> = None;
+        let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let mut best_err: Option<OxError> = None;
+
+        loop {
+            if udp_done {
+                if let Some(c) = tcp_winner.take() {
+                    return Ok(c);
+                }
+                if tcp_done {
+                    return Err(best_err.unwrap_or_else(|| {
+                        OxError::Transport("all direct holder survival attempts failed".into())
+                    }));
+                }
+            }
+
+            tokio::select! {
+                res = &mut udp_fut, if !udp_done => {
+                    udp_done = true;
+                    match res {
+                        Ok(c) => {
+                            if let Some(tc) = tcp_winner.take() {
+                                tc.close();
+                            }
+                            return Ok(c);
+                        }
+                        Err(e) => best_err = merge_race_error(best_err, e),
+                    }
+                }
+                res = &mut tcp_fut, if !tcp_done => {
+                    tcp_done = true;
+                    match res {
+                        Ok(c) => {
+                            if udp_done {
+                                return Ok(c);
+                            }
+                            tcp_winner = Some(c);
+                            grace_sleep =
+                                Some(Box::pin(tokio::time::sleep(params.udp_preference_grace)));
+                        }
+                        Err(e) => best_err = merge_race_error(best_err, e),
+                    }
+                }
+                _ = async {
+                    match grace_sleep.as_mut() {
+                        Some(s) => s.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    grace_sleep = None;
+                    if let Some(c) = tcp_winner.take() {
+                        return Ok(c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Connect directly to a detached `--session-holder`'s ephemeral UDP port only (used for
+    /// periodic UDP upgrade probing while running on TCP `QMUX`).
+    pub async fn connect_direct_holder_udp_only(
+        params: DirectHolderConnectParams,
+    ) -> Result<OxQuicClient> {
+        if params.direct_udp_port == 0 {
+            return Err(OxError::Transport(
+                "direct session-holder has no UDP survival port".into(),
+            ));
+        }
+        let addrs = resolve_direct_holder_addrs(&params, params.direct_udp_port).await?;
+        let hid = random_handshake_id();
+        let mut best_err = None;
+        for addr in addrs {
+            match dial_pinned_udp_holder(addr, &params, hid, 0).await {
+                Ok(c) => return Ok(c),
+                Err(e) => best_err = merge_race_error(best_err, e),
+            }
+        }
+        Err(best_err.unwrap_or_else(|| {
+            OxError::Transport("direct holder UDP probe failed".into())
+        }))
+    }
+
+    /// Connect directly to a detached `--session-holder`'s ephemeral TCP `QMUX` port only.
+    pub async fn connect_direct_holder_tcp_only(
+        params: DirectHolderConnectParams,
+    ) -> Result<OxQuicClient> {
+        if params.direct_tcp_port == 0 {
+            return Err(OxError::Transport(
+                "direct session-holder has no TCP QMUX survival port".into(),
+            ));
+        }
+        let addrs = resolve_direct_holder_addrs(&params, params.direct_tcp_port).await?;
+        let hid = random_handshake_id();
+        let mut best_err = None;
+        for addr in addrs {
+            match dial_pinned_tcp_qmux_holder(addr, &params, hid, 0).await {
+                Ok(c) => return Ok(c),
+                Err(e) => best_err = merge_race_error(best_err, e),
+            }
+        }
+        Err(best_err.unwrap_or_else(|| {
+            OxError::Transport("direct holder TCP QMUX connect failed".into())
+        }))
+    }
+
+    /// Spawn a background warm TCP `QMUX` companion path bonded via `OxMultipathHub` onto an
+    /// already-authenticated Direct UDP [`OxQuicClient`]. No-op if `tcp_companion == No` or
+    /// `multipath` was not negotiated.
+    pub fn spawn_tcp_companion(client: OxQuicClient, tcp_addr: SocketAddr, params: ConnectParams) {
+        if params.tcp_companion == TcpCompanionMode::No
+            || client.is_tcp_qmux()
+            || !client.capabilities().multipath
+        {
+            return;
+        }
+        spawn_tcp_companion_bonding_task(client, tcp_addr, params, InFlightQmux::DialFresh);
+    }
+
     async fn race_auto(
         tcp_addr: SocketAddr,
         quic_addr: SocketAddr,
@@ -808,6 +1084,7 @@ impl HandshakeRacer {
     ) -> Result<RacedConnection> {
         let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
         let alpns = vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()];
+        let enable_qmux = params.tcp_companion != TcpCompanionMode::No;
         let run_second_udp = params
             .forward_secret_zero_rtt_envelopes
             .as_ref()
@@ -826,28 +1103,76 @@ impl HandshakeRacer {
             params.clone(),
             handshake_id,
             1,
-            alpns,
+            alpns.clone(),
             false,
         ));
+
+        // Race lightweight TCP `QMUX` TLS probe alongside UDP so UDP-blocked `oxsshd` servers
+        // upgrade to native `oxssh/1` over TCP `QMUX` (and healthy UDP servers immediately bond
+        // this warm TCP `QMUX` connection as a companion sibling path via `OxMultipathHub`!).
+        let mut qmux_task = if enable_qmux {
+            let p_qmux = params.clone();
+            let qmux_alpns = vec![ALPN_OXSSH_V1.to_vec()];
+            Some(tokio::spawn(async move {
+                dial_quic_over_mux_tls_only(
+                    tcp_addr,
+                    p_qmux,
+                    qmux_alpns,
+                    params.tcp_companion_links.max(1),
+                )
+                .await
+            }))
+        } else {
+            None
+        };
+
         let params_tcp = params.clone();
-        let mut tcp = Box::pin(async move { dial_ssh2_tcp(tcp_addr, &params_tcp).await });
+        let mut tcp = Box::pin(async move {
+            if enable_qmux {
+                tokio::time::sleep(AUTO_SSH2_HEADSTART).await;
+            }
+            dial_ssh2_tcp(tcp_addr, &params_tcp).await
+        });
 
         let mut udp0_done = false;
         let mut udp1_done = !run_second_udp;
+        let mut qmux_done = !enable_qmux;
         let mut tcp_done = false;
+
+        let mut qmux_raw_winner: Option<RawMuxQuicHandshake> = None;
+        let mut qmux_grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let mut tcp_winner: Option<Ssh2Client> = None;
-        let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let mut ssh2_grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let mut best_err: Option<OxError> = None;
 
         loop {
             if udp0_done && udp1_done {
-                if let Some(ssh2) = tcp_winner.take() {
-                    return Ok(RacedConnection::Ssh2(ssh2));
+                if let Some(raw_mux) = qmux_raw_winner.take() {
+                    qmux_grace_sleep = None;
+                    match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
+                        Ok(conn) => {
+                            if let Some(ssh2) = tcp_winner.take() {
+                                ssh2.try_disconnect();
+                            }
+                            return Ok(conn);
+                        }
+                        Err(e) => {
+                            best_err = merge_race_error(best_err, e);
+                        }
+                    }
                 }
-                if tcp_done {
-                    return Err(best_err.unwrap_or_else(|| {
-                        OxError::Transport("all raced UDP and TCP handshake attempts failed".into())
-                    }));
+                if qmux_done {
+                    if let Some(ssh2) = tcp_winner.take() {
+                        return Ok(RacedConnection::Ssh2(ssh2));
+                    }
+                    if tcp_done {
+                        return Err(best_err.unwrap_or_else(|| {
+                            OxError::Transport(
+                                "all raced UDP, TCP QMUX, and TCP SSH2 handshake attempts failed"
+                                    .into(),
+                            )
+                        }));
+                    }
                 }
             }
 
@@ -859,6 +1184,13 @@ impl HandshakeRacer {
                             if let Some(ssh2) = tcp_winner.take() {
                                 ssh2.try_disconnect();
                             }
+                            attach_auto_tcp_companion(
+                                &conn,
+                                tcp_addr,
+                                &params,
+                                qmux_raw_winner.take(),
+                                qmux_task.take(),
+                            );
                             return Ok(conn);
                         }
                         Err(e) => {
@@ -873,6 +1205,13 @@ impl HandshakeRacer {
                             if let Some(ssh2) = tcp_winner.take() {
                                 ssh2.try_disconnect();
                             }
+                            attach_auto_tcp_companion(
+                                &conn,
+                                tcp_addr,
+                                &params,
+                                qmux_raw_winner.take(),
+                                qmux_task.take(),
+                            );
                             return Ok(conn);
                         }
                         Err(e) => {
@@ -880,15 +1219,67 @@ impl HandshakeRacer {
                         }
                     }
                 }
+                join_res = async {
+                    match qmux_task.as_mut() {
+                        Some(h) => h.await,
+                        None => std::future::pending().await,
+                    }
+                }, if !qmux_done => {
+                    qmux_task = None;
+                    qmux_done = true;
+                    match join_res {
+                        Ok(Ok(raw_mux)) => {
+                            if udp0_done && udp1_done {
+                                match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
+                                    Ok(conn) => {
+                                        if let Some(ssh2) = tcp_winner.take() {
+                                            ssh2.try_disconnect();
+                                        }
+                                        return Ok(conn);
+                                    }
+                                    Err(e) => {
+                                        best_err = merge_race_error(best_err, e);
+                                    }
+                                }
+                            } else {
+                                qmux_raw_winner = Some(raw_mux);
+                                qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(
+                                    params.udp_preference_grace,
+                                )));
+                                // Cancel SSH2 grace fallback — native `oxssh/1` over TCP QMUX is ready!
+                                ssh2_grace_sleep = None;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            best_err = merge_race_error(best_err, e);
+                            // If SSH2 already finished waiting on QMUX, tighten its grace to pure UDP grace.
+                            if tcp_winner.is_some() {
+                                ssh2_grace_sleep = Some(Box::pin(tokio::time::sleep(
+                                    params.udp_preference_grace,
+                                )));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
                 res = &mut tcp, if !tcp_done => {
                     tcp_done = true;
                     match res {
                         Ok(ssh2) => {
-                            if udp0_done && udp1_done {
+                            if udp0_done && udp1_done && qmux_done && qmux_raw_winner.is_none() {
                                 return Ok(RacedConnection::Ssh2(ssh2));
                             }
                             tcp_winner = Some(ssh2);
-                            grace_sleep = Some(Box::pin(tokio::time::sleep(params.udp_preference_grace)));
+                            if qmux_raw_winner.is_none() {
+                                let grace = if qmux_done {
+                                    params.udp_preference_grace
+                                } else {
+                                    params
+                                        .udp_preference_grace
+                                        .max(QMUX_PREFERENCE_GRACE_OVER_SSH2)
+                                };
+                                ssh2_grace_sleep = Some(Box::pin(tokio::time::sleep(grace)));
+                            }
                         }
                         Err(e) => {
                             best_err = merge_race_error(best_err, e);
@@ -896,13 +1287,42 @@ impl HandshakeRacer {
                     }
                 }
                 _ = async {
-                    match grace_sleep.as_mut() {
+                    match qmux_grace_sleep.as_mut() {
                         Some(s) => s.await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    grace_sleep = None;
+                    qmux_grace_sleep = None;
+                    if let Some(raw_mux) = qmux_raw_winner.take() {
+                        match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
+                            Ok(conn) => {
+                                if let Some(ssh2) = tcp_winner.take() {
+                                    ssh2.try_disconnect();
+                                }
+                                return Ok(conn);
+                            }
+                            Err(e) => {
+                                best_err = merge_race_error(best_err, e);
+                                if tcp_winner.is_some() {
+                                    ssh2_grace_sleep = Some(Box::pin(tokio::time::sleep(
+                                        params.udp_preference_grace,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = async {
+                    match ssh2_grace_sleep.as_mut() {
+                        Some(s) => s.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    ssh2_grace_sleep = None;
                     if let Some(ssh2) = tcp_winner.take() {
+                        if let Some(h) = qmux_task.take() {
+                            h.abort();
+                        }
                         return Ok(RacedConnection::Ssh2(ssh2));
                     }
                 }
@@ -918,6 +1338,8 @@ impl HandshakeRacer {
             .forward_secret_zero_rtt_envelopes
             .as_ref()
             .is_none_or(|v| v.is_empty() || v.len() >= 2);
+        let companion_tcp_addr = SocketAddr::new(quic_addr.ip(), params.port);
+        let companion_params = params.clone();
 
         let mut udp0 = Box::pin(dial_quic_attempt(
             quic_addr,
@@ -945,14 +1367,32 @@ impl HandshakeRacer {
                 res = &mut udp0, if !udp0_done => {
                     udp0_done = true;
                     match res {
-                        Ok(conn) => return Ok(conn),
+                        Ok(conn) => {
+                            if let RacedConnection::OxQuic(ref client) = conn {
+                                Self::spawn_tcp_companion(
+                                    client.clone(),
+                                    companion_tcp_addr,
+                                    companion_params,
+                                );
+                            }
+                            return Ok(conn);
+                        }
                         Err(e) => best_err = merge_race_error(best_err, e),
                     }
                 }
                 res = &mut udp1, if !udp1_done => {
                     udp1_done = true;
                     match res {
-                        Ok(conn) => return Ok(conn),
+                        Ok(conn) => {
+                            if let RacedConnection::OxQuic(ref client) = conn {
+                                Self::spawn_tcp_companion(
+                                    client.clone(),
+                                    companion_tcp_addr,
+                                    companion_params,
+                                );
+                            }
+                            return Ok(conn);
+                        }
                         Err(e) => best_err = merge_race_error(best_err, e),
                     }
                 }
@@ -999,35 +1439,81 @@ impl HandshakeRacer {
         }
         drop(quic_tx);
 
-        // Optional parallel TCP SSH2 fallback racer in `TransportMode::Auto`.
+        // Optional parallel TCP QMUX + TCP SSH2 fallback racers in `TransportMode::Auto`.
+        let enable_qmux = tcp_addrs.is_some() && params.tcp_companion != TcpCompanionMode::No;
+        let first_tcp_addr = tcp_addrs.as_ref().and_then(|v| v.first().copied());
+        let mut qmux_task = if let Some(addr) = first_tcp_addr
+            && enable_qmux
+        {
+            let p_qmux = params.clone();
+            let qmux_alpns = vec![ALPN_OXSSH_V1.to_vec()];
+            Some(tokio::spawn(async move {
+                dial_quic_over_mux_tls_only(
+                    addr,
+                    p_qmux,
+                    qmux_alpns,
+                    params.tcp_companion_links.max(1),
+                )
+                .await
+            }))
+        } else {
+            None
+        };
+
         let (cancel_tcp_tx, cancel_tcp_rx) = watch::channel(false);
         let mut tcp_done = tcp_addrs.is_none();
         let params_tcp = params.clone();
         let mut tcp_fut = Box::pin(async move {
             match tcp_addrs {
-                Some(addrs) => dial_ssh2_multi_tcp(addrs, params_tcp, cancel_tcp_rx).await,
+                Some(addrs) => {
+                    if enable_qmux {
+                        tokio::time::sleep(AUTO_SSH2_HEADSTART).await;
+                    }
+                    dial_ssh2_multi_tcp(addrs, params_tcp, cancel_tcp_rx).await
+                }
                 None => std::future::pending().await,
             }
         });
 
         let mut quic_closed = false;
+        let mut qmux_done = !enable_qmux;
+        let mut qmux_raw_winner: Option<RawMuxQuicHandshake> = None;
+        let mut qmux_grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let mut tcp_winner: Option<Ssh2Client> = None;
         let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let mut best_err: Option<OxError> = None;
 
         loop {
             if quic_closed {
-                if let Some(ssh2) = tcp_winner.take() {
-                    let _ = cancel_tls_tx.send(true);
-                    return Ok(RacedConnection::Ssh2(ssh2));
+                if let Some(raw_mux) = qmux_raw_winner.take() {
+                    qmux_grace_sleep = None;
+                    match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
+                        Ok(conn) => {
+                            let _ = cancel_tcp_tx.send(true);
+                            let _ = cancel_tls_tx.send(true);
+                            if let Some(ssh2) = tcp_winner.take() {
+                                ssh2.try_disconnect();
+                            }
+                            return Ok(conn);
+                        }
+                        Err(e) => {
+                            best_err = merge_race_error(best_err, e);
+                        }
+                    }
                 }
-                if tcp_done {
-                    let _ = cancel_tls_tx.send(true);
-                    return Err(best_err.unwrap_or_else(|| {
-                        OxError::Transport(
-                            "all concurrent multi-target handshake attempts failed".into(),
-                        )
-                    }));
+                if qmux_done {
+                    if let Some(ssh2) = tcp_winner.take() {
+                        let _ = cancel_tls_tx.send(true);
+                        return Ok(RacedConnection::Ssh2(ssh2));
+                    }
+                    if tcp_done {
+                        let _ = cancel_tls_tx.send(true);
+                        return Err(best_err.unwrap_or_else(|| {
+                            OxError::Transport(
+                                "all concurrent multi-target handshake attempts failed".into(),
+                            )
+                        }));
+                    }
                 }
             }
 
@@ -1083,11 +1569,25 @@ impl HandshakeRacer {
                                         let _ = cancel_tls_tx.send(true);
                                     }
 
+                                    // Also bond warm TCP QMUX companion when enabled.
+                                    let companion_addr = first_tcp_addr
+                                        .unwrap_or_else(|| SocketAddr::new(primary_addr.ip(), params.port));
+                                    attach_auto_tcp_companion(
+                                        &RacedConnection::OxQuic(client.clone()),
+                                        companion_addr,
+                                        &params,
+                                        qmux_raw_winner.take(),
+                                        qmux_task.take(),
+                                    );
+
                                     return Ok(RacedConnection::OxQuic(client));
                                 }
                                 Ok(other_quic) => {
                                     let _ = cancel_tcp_tx.send(true);
                                     let _ = cancel_tls_tx.send(true);
+                                    if let Some(h) = qmux_task.take() {
+                                        h.abort();
+                                    }
                                     if let Some(ssh2) = tcp_winner.take() {
                                         ssh2.try_disconnect();
                                     }
@@ -1099,6 +1599,9 @@ impl HandshakeRacer {
                                     if fatal_host_key {
                                         let _ = cancel_tcp_tx.send(true);
                                         let _ = cancel_tls_tx.send(true);
+                                        if let Some(h) = qmux_task.take() {
+                                            h.abort();
+                                        }
                                         if let Some(ssh2) = tcp_winner.take() {
                                             ssh2.try_disconnect();
                                         }
@@ -1109,20 +1612,99 @@ impl HandshakeRacer {
                         }
                     }
                 }
+                join_res = async {
+                    match qmux_task.as_mut() {
+                        Some(h) => h.await,
+                        None => std::future::pending().await,
+                    }
+                }, if !qmux_done => {
+                    qmux_task = None;
+                    qmux_done = true;
+                    match join_res {
+                        Ok(Ok(raw_mux)) => {
+                            if quic_closed {
+                                match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
+                                    Ok(conn) => {
+                                        let _ = cancel_tcp_tx.send(true);
+                                        let _ = cancel_tls_tx.send(true);
+                                        if let Some(ssh2) = tcp_winner.take() {
+                                            ssh2.try_disconnect();
+                                        }
+                                        return Ok(conn);
+                                    }
+                                    Err(e) => {
+                                        best_err = merge_race_error(best_err, e);
+                                    }
+                                }
+                            } else {
+                                qmux_raw_winner = Some(raw_mux);
+                                qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(
+                                    params.udp_preference_grace,
+                                )));
+                                grace_sleep = None;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            best_err = merge_race_error(best_err, e);
+                            if tcp_winner.is_some() {
+                                grace_sleep = Some(Box::pin(tokio::time::sleep(
+                                    params.udp_preference_grace,
+                                )));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
                 res = &mut tcp_fut, if !tcp_done => {
                     tcp_done = true;
                     match res {
                         Ok(ssh2) => {
-                            if quic_closed {
+                            if quic_closed && qmux_done && qmux_raw_winner.is_none() {
                                 let _ = cancel_tls_tx.send(true);
                                 return Ok(RacedConnection::Ssh2(ssh2));
                             }
                             tcp_winner = Some(ssh2);
-                            grace_sleep =
-                                Some(Box::pin(tokio::time::sleep(params.udp_preference_grace)));
+                            if qmux_raw_winner.is_none() {
+                                let grace = if qmux_done {
+                                    params.udp_preference_grace
+                                } else {
+                                    params
+                                        .udp_preference_grace
+                                        .max(QMUX_PREFERENCE_GRACE_OVER_SSH2)
+                                };
+                                grace_sleep = Some(Box::pin(tokio::time::sleep(grace)));
+                            }
                         }
                         Err(e) => {
                             best_err = merge_race_error(best_err, e);
+                        }
+                    }
+                }
+                _ = async {
+                    match qmux_grace_sleep.as_mut() {
+                        Some(s) => s.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    qmux_grace_sleep = None;
+                    if let Some(raw_mux) = qmux_raw_winner.take() {
+                        match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
+                            Ok(conn) => {
+                                let _ = cancel_tcp_tx.send(true);
+                                let _ = cancel_tls_tx.send(true);
+                                if let Some(ssh2) = tcp_winner.take() {
+                                    ssh2.try_disconnect();
+                                }
+                                return Ok(conn);
+                            }
+                            Err(e) => {
+                                best_err = merge_race_error(best_err, e);
+                                if tcp_winner.is_some() {
+                                    grace_sleep = Some(Box::pin(tokio::time::sleep(
+                                        params.udp_preference_grace,
+                                    )));
+                                }
+                            }
                         }
                     }
                 }
@@ -1135,6 +1717,9 @@ impl HandshakeRacer {
                     grace_sleep = None;
                     if let Some(ssh2) = tcp_winner.take() {
                         let _ = cancel_tls_tx.send(true);
+                        if let Some(h) = qmux_task.take() {
+                            h.abort();
+                        }
                         return Ok(RacedConnection::Ssh2(ssh2));
                     }
                 }
@@ -1357,7 +1942,7 @@ fn spawn_sibling_bonding_task(
     cancel_tls_tx: watch::Sender<bool>,
 ) {
     tokio::spawn(async move {
-        let mut next_path_num = primary_path_id.0.saturating_add(1);
+        let _ = primary_path_id;
         let mut attempt_counter: u8 = 1;
         let mut seen_addrs = HashSet::new();
         seen_addrs.insert(primary_addr);
@@ -1391,8 +1976,7 @@ fn spawn_sibling_bonding_task(
                         continue;
                     }
                     apply_redundancy_mode(&sib.sock, redundancy_mode);
-                    let pid = PathId(next_path_num);
-                    next_path_num = next_path_num.saturating_add(1);
+                    let pid = client.allocate_sibling_path_id();
                     let attempt_idx = attempt_counter;
                     attempt_counter = attempt_counter.saturating_add(1);
 
@@ -2378,6 +2962,7 @@ fn unified_auth_has_1rtt_fallback(auth: &UnifiedAuthConfig) -> bool {
         && (!auth.in_memory_keys.is_empty() || !auth.identity_files.is_empty() || auth.try_agent))
         || (auth.password_auth && (auth.password.is_some() || auth.password_provider.is_some()))
         || (auth.kbd_interactive_auth && auth.kbd_interactive_handler.is_some())
+        || auth.session_resume.is_some()
 }
 
 fn random_handshake_id() -> HandshakeId {
@@ -2535,4 +3120,682 @@ fn keep_alive_until_quic_closed(conn: quinn::Connection, guard: Arc<dyn Any + Se
         let _ = conn.closed().await;
         drop(guard);
     });
+}
+
+// ============================================================================
+// TCP QMUX Auto-Probe, Warm TCP Companion Bonding & Direct Holder Dialers
+// ============================================================================
+
+struct RawMuxQuicHandshake {
+    conn: quinn::Connection,
+    endpoint: quinn::Endpoint,
+    guard: Arc<UdpMuxGuard>,
+}
+
+enum InFlightQmux {
+    Ready(RawMuxQuicHandshake),
+    Pending(tokio::task::JoinHandle<Result<RawMuxQuicHandshake>>),
+    DialFresh,
+}
+
+fn attach_auto_tcp_companion(
+    winner: &RacedConnection,
+    tcp_addr: SocketAddr,
+    params: &ConnectParams,
+    ready_qmux: Option<RawMuxQuicHandshake>,
+    pending_qmux: Option<tokio::task::JoinHandle<Result<RawMuxQuicHandshake>>>,
+) {
+    let RacedConnection::OxQuic(client) = winner else {
+        if let Some(h) = pending_qmux {
+            h.abort();
+        }
+        return;
+    };
+    if params.tcp_companion == TcpCompanionMode::No
+        || client.is_tcp_qmux()
+        || !client.capabilities().multipath
+    {
+        if let Some(h) = pending_qmux {
+            h.abort();
+        }
+        return;
+    }
+
+    let source = if let Some(raw) = ready_qmux {
+        InFlightQmux::Ready(raw)
+    } else if let Some(handle) = pending_qmux {
+        InFlightQmux::Pending(handle)
+    } else {
+        InFlightQmux::DialFresh
+    };
+    spawn_tcp_companion_bonding_task(client.clone(), tcp_addr, params.clone(), source);
+}
+
+fn spawn_tcp_companion_bonding_task(
+    client: OxQuicClient,
+    tcp_addr: SocketAddr,
+    params: ConnectParams,
+    source: InFlightQmux,
+) {
+    tokio::spawn(async move {
+        let mut shutdown_rx = client.shutdown_rx();
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        let raw_opt = match source {
+            InFlightQmux::Ready(raw) => Some(raw),
+            InFlightQmux::Pending(mut handle) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        handle.abort();
+                        None
+                    }
+                    res = &mut handle => res.ok().and_then(Result::ok),
+                }
+            }
+            InFlightQmux::DialFresh => {
+                let p = params.clone();
+                let links = params.tcp_companion_links.max(1);
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => None,
+                    res = dial_quic_over_mux_tls_only(
+                        tcp_addr,
+                        p,
+                        vec![ALPN_OXSSH_V1.to_vec()],
+                        links,
+                    ) => res.ok(),
+                }
+            }
+        };
+
+        let Some(raw) = raw_opt else {
+            return;
+        };
+        if *shutdown_rx.borrow() {
+            raw.conn.close(0u32.into(), b"primary closed");
+            return;
+        }
+        if negotiated_alpn(&raw.conn).as_deref() != Some(ALPN_OXSSH_V1) {
+            raw.conn.close(0u32.into(), b"non-oxssh tcp companion");
+            return;
+        }
+
+        let Ok((group_id, group_secret, _primary_pid)) = client.request_multipath_group().await
+        else {
+            raw.conn.close(0u32.into(), b"multipath group unavailable");
+            return;
+        };
+        let pid = client.allocate_sibling_path_id();
+        let guard_any: Arc<dyn Any + Send + Sync> = raw.guard;
+
+        match client
+            .attach_sibling_path_with_guard(
+                raw.conn,
+                Some(raw.endpoint),
+                None,
+                pid,
+                group_id,
+                group_secret,
+                100,
+                Some(guard_any),
+                true,
+            )
+            .await
+        {
+            Ok(active_paths) => {
+                debug!(
+                    %tcp_addr,
+                    path_id = %pid,
+                    active_paths,
+                    "bonded warm TCP QMUX companion path"
+                );
+            }
+            Err(e) => {
+                debug!(
+                    %tcp_addr,
+                    path_id = %pid,
+                    error = %e,
+                    "warm TCP QMUX companion bonding skipped"
+                );
+            }
+        }
+    });
+}
+
+async fn complete_mux_quic_primary(
+    raw: RawMuxQuicHandshake,
+    params: &ConnectParams,
+    handshake_id: HandshakeId,
+) -> Result<RacedConnection> {
+    let RawMuxQuicHandshake {
+        conn,
+        endpoint,
+        guard,
+    } = raw;
+    let alpn = negotiated_alpn(&conn);
+    match alpn.as_deref() {
+        Some(a) if a == ALPN_OXSSH_V1 => {
+            let attempt_idx = match params.forward_secret_zero_rtt_envelopes.as_ref() {
+                Some(v) if !v.is_empty() && v.len() <= 2 => 0,
+                _ => 2,
+            };
+            let opts = OxHandshakeOptions {
+                handshake_id,
+                attempt_idx,
+                capabilities: params.effective_capabilities(),
+                multipath_policy: split_policy_from_multipath_mode(params.multipath_mode),
+                auth: params.auth.to_ox_auth_config(),
+                zero_rtt: params.zero_rtt.clone(),
+                prebuilt_zero_rtt_envelope: params.prebuilt_zero_rtt_envelope.clone(),
+                forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
+                timeout: params.connect_timeout,
+            };
+            let client =
+                OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts).await?;
+            let guard_any: Arc<dyn Any + Send + Sync> = guard;
+            client.attach_keep_alive(guard_any).await;
+            Ok(RacedConnection::OxQuic(client))
+        }
+        other => {
+            conn.close(0u32.into(), b"unexpected ALPN over QMUX");
+            Err(OxError::Protocol(format!(
+                "QMUX server negotiated unsupported ALPN: {:?}",
+                other.map(|b| String::from_utf8_lossy(b).into_owned())
+            )))
+        }
+    }
+}
+
+/// Probe-gated `AsyncRead` wrapper for direct TCP `"QMUX"` links: detects EITHER an `"SSH-"`
+/// banner (plain OpenSSH) OR an immediate clean EOF (e.g. `oxsshd --tcp-only`) before any valid
+/// `QMUX` frame arrives, signaling `qmux_rejected_tx` in 1 RTT.
+struct QmuxProbeRead {
+    inner: BoxRead,
+    checked: bool,
+    buf: [u8; 4],
+    filled: usize,
+    replay_pos: usize,
+    qmux_rejected_tx: watch::Sender<bool>,
+}
+
+impl QmuxProbeRead {
+    fn new(inner: BoxRead, qmux_rejected_tx: watch::Sender<bool>) -> Self {
+        Self {
+            inner,
+            checked: false,
+            buf: [0u8; 4],
+            filled: 0,
+            replay_pos: 0,
+            qmux_rejected_tx,
+        }
+    }
+}
+
+impl AsyncRead for QmuxProbeRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.checked {
+            while this.filled < 4 {
+                let filled = this.filled;
+                let mut tmp = ReadBuf::new(&mut this.buf[filled..4]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => {
+                        this.checked = true;
+                        this.qmux_rejected_tx.send_replace(true);
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(())) => {
+                        let n = tmp.filled().len();
+                        if n == 0 {
+                            this.checked = true;
+                            this.qmux_rejected_tx.send_replace(true);
+                            return Poll::Ready(Ok(()));
+                        }
+                        this.filled += n;
+                    }
+                }
+            }
+            this.checked = true;
+            if &this.buf == TCP_MAGIC_SSH2 {
+                this.qmux_rejected_tx.send_replace(true);
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "peer responded with SSH2 banner instead of QMUX",
+                )));
+            }
+        }
+
+        if this.replay_pos < this.filled {
+            let avail = this.filled - this.replay_pos;
+            let to_copy = avail.min(out.remaining());
+            out.put_slice(&this.buf[this.replay_pos..this.replay_pos + to_copy]);
+            this.replay_pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+
+        Pin::new(&mut this.inner).poll_read(cx, out)
+    }
+}
+
+/// Slot-0-first TCP `"QMUX"` connector: only opens slot 0 until `probe_confirmed_rx` flips to
+/// `true` (after QUIC TLS succeeds), preventing connection storms against plain OpenSSH or
+/// `--tcp-only` servers while ramping up to `num_links` parallel TCP links as soon as `QMUX` is
+/// verified.
+struct ProbeGatedTcpMuxConnector {
+    addr: SocketAddr,
+    session_token: [u8; SESSION_TOKEN_LEN],
+    total_slots: u16,
+    connect_timeout: Duration,
+    probe_confirmed_rx: watch::Receiver<bool>,
+    qmux_rejected_tx: watch::Sender<bool>,
+}
+
+impl LinkConnector for ProbeGatedTcpMuxConnector {
+    async fn connect_slot(&self, slot_idx: usize) -> Result<(BoxRead, BoxWrite)> {
+        let mut rejected_rx = self.qmux_rejected_tx.subscribe();
+        if *rejected_rx.borrow() {
+            return Err(OxError::Protocol("QMUX rejected by peer".into()));
+        }
+
+        if slot_idx > 0 {
+            let mut confirmed_rx = self.probe_confirmed_rx.clone();
+            while !*confirmed_rx.borrow() {
+                tokio::select! {
+                    biased;
+                    res = rejected_rx.changed() => {
+                        if res.is_err() || *rejected_rx.borrow() {
+                            return Err(OxError::Protocol("QMUX rejected by peer".into()));
+                        }
+                    }
+                    res = confirmed_rx.changed() => {
+                        if res.is_err() {
+                            return Err(OxError::Protocol("QMUX probe cancelled".into()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(self.addr))
+            .await
+            .map_err(|_| OxError::Timeout(format!("QMUX TCP connect to {} timed out", self.addr)))?
+            .map_err(OxError::Io)?;
+        let _ = stream.set_nodelay(true);
+        let (rd, mut wr) = stream.into_split();
+        let hello = Hello::new(self.session_token, slot_idx as u16, self.total_slots)?;
+        write_hello(&mut wr, &hello).await?;
+
+        if slot_idx == 0 {
+            Ok((
+                Box::new(QmuxProbeRead::new(
+                    Box::new(rd),
+                    self.qmux_rejected_tx.clone(),
+                )),
+                Box::new(wr),
+            ))
+        } else {
+            Ok((Box::new(rd), Box::new(wr)))
+        }
+    }
+}
+
+async fn dial_quic_over_mux_tls_only(
+    tcp_addr: SocketAddr,
+    params: ConnectParams,
+    alpn_protocols: Vec<Vec<u8>>,
+    num_links: usize,
+) -> Result<RawMuxQuicHandshake> {
+    let num_links = num_links.max(1);
+    let token = random_session_token();
+    let (pool, inbound_rx) = MuxPool::spawn(MuxPoolConfig {
+        num_links,
+        ..MuxPoolConfig::default()
+    })?;
+
+    let (probe_confirmed_tx, probe_confirmed_rx) = watch::channel(false);
+    let (qmux_rejected_tx, mut qmux_rejected_rx) = watch::channel(false);
+
+    let connector = Arc::new(ProbeGatedTcpMuxConnector {
+        addr: tcp_addr,
+        session_token: token,
+        total_slots: num_links as u16,
+        connect_timeout: params.connect_timeout,
+        probe_confirmed_rx,
+        qmux_rejected_tx,
+    });
+    let supervisors = spawn_link_supervisors_with_config(
+        pool.clone(),
+        connector,
+        num_links,
+        SupervisorConfig {
+            max_concurrent_connects: Some(8),
+            ..SupervisorConfig::default()
+        },
+    );
+
+    let link_ready = tokio::select! {
+        biased;
+        res = qmux_rejected_rx.changed() => {
+            if res.is_ok() && *qmux_rejected_rx.borrow() {
+                false
+            } else {
+                pool.wait_for_links(1, params.connect_timeout).await >= 1
+            }
+        }
+        up = pool.wait_for_links(1, params.connect_timeout) => up >= 1,
+    };
+    if !link_ready || *qmux_rejected_rx.borrow() {
+        supervisors.shutdown().await;
+        let _ = pool.shutdown().await;
+        return Err(OxError::Protocol(format!(
+            "peer at {tcp_addr} did not accept QMUX"
+        )));
+    }
+
+    let tls_res: Result<(quinn::Connection, quinn::Endpoint)> = async {
+        let (client_tls, mut verified_rx) = build_client_tls_config_with_pq(
+            ClientTlsOptions {
+                target_host: params.host.clone(),
+                target_port: params.effective_quic_port(),
+                known_hosts: params.known_hosts.clone(),
+                policy: params.host_key_policy,
+                prompt_callback: params.quic_host_key_prompt.clone(),
+                alpn_protocols,
+                enable_zero_rtt: true,
+            },
+            params.require_post_quantum,
+        )?;
+
+        let transport = Arc::new(flaky_transport_config(
+            params.enable_bbr,
+            params.idle_timeout_secs,
+            params.keepalive_secs,
+        ));
+        let quic_client_cfg = build_client_config(client_tls, transport)?;
+
+        let v_udp = Arc::new(VirtualUdpSocket::new(pool.clone(), inbound_rx, tcp_addr).await?);
+        let mut endpoint = v_udp.into_quinn_endpoint(flaky_endpoint_config(), None)?;
+        endpoint.set_default_client_config(quic_client_cfg);
+
+        let sni = if params.host.is_empty() {
+            "localhost"
+        } else {
+            params.host.as_str()
+        };
+        let connecting = endpoint
+            .connect(tcp_addr, sni)
+            .map_err(|e| OxError::Transport(format!("QMUX QUIC connect setup failed: {e}")))?;
+
+        let conn = tokio::select! {
+            biased;
+            res = async {
+                loop {
+                    if *qmux_rejected_rx.borrow() {
+                        return;
+                    }
+                    if qmux_rejected_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                let _ = res;
+                return Err(OxError::Protocol(format!(
+                    "peer at {tcp_addr} rejected QMUX during QUIC handshake"
+                )));
+            }
+            r = tokio::time::timeout(params.connect_timeout, connecting) => {
+                r.map_err(|_| OxError::Timeout(format!("QMUX QUIC handshake to {tcp_addr} timed out")))?
+                    .map_err(map_quinn_connect_err)?
+            }
+        };
+
+        persist_verified_host_if_needed(&mut verified_rx, &params);
+        Ok((conn, endpoint))
+    }
+    .await;
+
+    match tls_res {
+        Ok((conn, endpoint)) => {
+            // Slot 0 proved server speaks QMUX + valid oxssh TLS -> unleash slots 1..N!
+            probe_confirmed_tx.send_replace(true);
+            let guard = Arc::new(UdpMuxGuard {
+                pool,
+                supervisors,
+                _upstream: Some(Arc::new(probe_confirmed_tx)),
+            });
+            Ok(RawMuxQuicHandshake {
+                conn,
+                endpoint,
+                guard,
+            })
+        }
+        Err(e) => {
+            supervisors.shutdown().await;
+            let _ = pool.shutdown().await;
+            Err(e)
+        }
+    }
+}
+
+async fn resolve_direct_holder_addrs(
+    params: &DirectHolderConnectParams,
+    port: u16,
+) -> Result<Vec<SocketAddr>> {
+    let mut specs = Vec::with_capacity(1 + params.alt_targets.len());
+    specs.push(parse_target_spec(params.effective_dial_host(), port)?);
+    for raw in &params.alt_targets {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(mut spec) = parse_target_spec(trimmed, port) {
+            // Direct survival ports live on the holder's ephemeral high port, not alt_target's SSH port.
+            spec.port = Some(port);
+            specs.push(spec);
+        }
+    }
+    let family = address_family_filter(params.address_family);
+    let resolved = resolve_all_targets(&specs, port, family).await?;
+    let mut addrs = Vec::with_capacity(resolved.len().min(MAX_CONCURRENT_DIAL_ENDPOINTS));
+    for item in resolved {
+        if !addrs.contains(&item.addr) {
+            addrs.push(item.addr);
+            if addrs.len() >= MAX_CONCURRENT_DIAL_ENDPOINTS {
+                break;
+            }
+        }
+    }
+    if addrs.is_empty() {
+        return Err(OxError::Transport(format!(
+            "DNS lookup returned no addresses for direct holder {}:{port}",
+            params.effective_dial_host()
+        )));
+    }
+    Ok(addrs)
+}
+
+fn direct_holder_auth_config(params: &DirectHolderConnectParams) -> OxAuthConfig {
+    let mut auth = OxAuthConfig::new(params.username.clone());
+    auth.pubkey_auth = false;
+    auth.password_auth = false;
+    auth.kbd_interactive_auth = false;
+    auth.session_resume = Some((params.session_id, params.resume_secret.clone()));
+    auth
+}
+
+async fn dial_pinned_udp_holder(
+    udp_addr: SocketAddr,
+    params: &DirectHolderConnectParams,
+    handshake_id: HandshakeId,
+    attempt_idx: u8,
+) -> Result<OxQuicClient> {
+    let local_bind = match params.local_bind_addr {
+        Some(bind) if bind.is_ipv6() == udp_addr.is_ipv6() => bind,
+        _ if udp_addr.is_ipv6() => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+    };
+    let mut red_cfg = RedundancyConfig::client();
+    if let RedundancyMode::Fixed(n) = params.redundancy_mode
+        && n >= 1
+    {
+        red_cfg.initial_factor = n;
+    }
+    let sock = AdaptiveRedundancySocket::bind(local_bind, red_cfg)?;
+    apply_redundancy_mode(&sock, params.redundancy_mode);
+
+    let client_tls = build_pinned_client_tls_config_with_pq(
+        params.holder_cert_sha256,
+        vec![ALPN_OXSSH_V1.to_vec()],
+        params.require_post_quantum,
+    )?;
+    let transport = Arc::new(flaky_transport_config(
+        params.enable_bbr,
+        params.idle_timeout_secs,
+        params.keepalive_secs,
+    ));
+    let quic_client_cfg = build_client_config(client_tls, transport)?;
+
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        flaky_endpoint_config(),
+        None,
+        Arc::clone(&sock) as Arc<dyn quinn::AsyncUdpSocket>,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    endpoint.set_default_client_config(quic_client_cfg);
+
+    let sni = if params.host.is_empty() {
+        "localhost"
+    } else {
+        params.host.as_str()
+    };
+    let connecting = endpoint
+        .connect(udp_addr, sni)
+        .map_err(|e| OxError::Transport(format!("direct holder UDP connect setup failed: {e}")))?;
+
+    let conn = tokio::time::timeout(params.connect_timeout, connecting)
+        .await
+        .map_err(|_| OxError::Timeout(format!("direct holder UDP handshake to {udp_addr} timed out")))?
+        .map_err(map_quinn_connect_err)?;
+
+    let opts = OxHandshakeOptions {
+        handshake_id,
+        attempt_idx,
+        capabilities: params.capabilities,
+        multipath_policy: SplitPolicy::Auto,
+        auth: direct_holder_auth_config(params),
+        zero_rtt: None,
+        prebuilt_zero_rtt_envelope: None,
+        forward_secret_zero_rtt_envelopes: None,
+        timeout: params.connect_timeout,
+    };
+    OxQuicClient::handshake_and_auth(conn, Some(endpoint), Some(sock), opts).await
+}
+
+async fn dial_pinned_tcp_qmux_holder(
+    tcp_addr: SocketAddr,
+    params: &DirectHolderConnectParams,
+    handshake_id: HandshakeId,
+    attempt_idx: u8,
+) -> Result<OxQuicClient> {
+    let num_links = params.tcp_companion_links.max(1);
+    let token = random_session_token();
+    let (pool, inbound_rx) = MuxPool::spawn(MuxPoolConfig {
+        num_links,
+        ..MuxPoolConfig::default()
+    })?;
+    let connector = Arc::new(
+        TcpLinkConnector::new(tcp_addr, token, num_links as u16)
+            .with_connect_timeout(params.connect_timeout),
+    );
+    let supervisors = spawn_link_supervisors_with_config(
+        pool.clone(),
+        connector,
+        num_links,
+        SupervisorConfig {
+            max_concurrent_connects: Some(8),
+            ..SupervisorConfig::default()
+        },
+    );
+
+    if pool.wait_for_links(1, params.connect_timeout).await == 0 {
+        supervisors.shutdown().await;
+        let _ = pool.shutdown().await;
+        return Err(OxError::Transport(format!(
+            "failed establishing QMUX TCP links to direct holder {tcp_addr}"
+        )));
+    }
+
+    let connect_res: Result<OxQuicClient> = async {
+        let client_tls = build_pinned_client_tls_config_with_pq(
+            params.holder_cert_sha256,
+            vec![ALPN_OXSSH_V1.to_vec()],
+            params.require_post_quantum,
+        )?;
+        let transport = Arc::new(flaky_transport_config(
+            params.enable_bbr,
+            params.idle_timeout_secs,
+            params.keepalive_secs,
+        ));
+        let quic_client_cfg = build_client_config(client_tls, transport)?;
+
+        let v_udp = Arc::new(VirtualUdpSocket::new(pool.clone(), inbound_rx, tcp_addr).await?);
+        let mut endpoint = v_udp.into_quinn_endpoint(flaky_endpoint_config(), None)?;
+        endpoint.set_default_client_config(quic_client_cfg);
+
+        let sni = if params.host.is_empty() {
+            "localhost"
+        } else {
+            params.host.as_str()
+        };
+        let connecting = endpoint.connect(tcp_addr, sni).map_err(|e| {
+            OxError::Transport(format!("direct holder QMUX connect setup failed: {e}"))
+        })?;
+        let conn = tokio::time::timeout(params.connect_timeout, connecting)
+            .await
+            .map_err(|_| {
+                OxError::Timeout(format!(
+                    "direct holder QMUX handshake to {tcp_addr} timed out"
+                ))
+            })?
+            .map_err(map_quinn_connect_err)?;
+
+        let opts = OxHandshakeOptions {
+            handshake_id,
+            attempt_idx,
+            capabilities: params.capabilities,
+            multipath_policy: SplitPolicy::Auto,
+            auth: direct_holder_auth_config(params),
+            zero_rtt: None,
+            prebuilt_zero_rtt_envelope: None,
+            forward_secret_zero_rtt_envelopes: None,
+            timeout: params.connect_timeout,
+        };
+        OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts).await
+    }
+    .await;
+
+    match connect_res {
+        Ok(client) => {
+            let guard: Arc<dyn Any + Send + Sync> = Arc::new(UdpMuxGuard {
+                pool,
+                supervisors,
+                _upstream: None,
+            });
+            client.attach_keep_alive(guard).await;
+            Ok(client)
+        }
+        Err(e) => {
+            supervisors.shutdown().await;
+            let _ = pool.shutdown().await;
+            Err(e)
+        }
+    }
 }

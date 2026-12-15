@@ -37,8 +37,8 @@ use oxssh_platform::{
 };
 use oxssh_proto::{ZeroRttEnvelope, ZeroRttPlaintext, open_zero_rtt};
 use oxssh_session::{
-    SessionCommand, SessionConfig, SessionHolder, SessionHolderHandle, generate_resume_secret,
-    generate_session_id,
+    DirectSurvivalEndpoint, SessionCommand, SessionConfig, SessionHolder, SessionHolderHandle,
+    generate_resume_secret, generate_session_id,
 };
 use oxssh_transport::OxKbdStep;
 use rcgen::{
@@ -277,6 +277,12 @@ pub struct SpawnSessionRequest {
     pub resume_secret: Option<ResumeSecret>,
     pub idle_timeout_secs: u64,
     pub ring_capacity: usize,
+    /// Optional bind IP family hint for the detached `--session-holder`'s direct survival listener.
+    #[serde(default)]
+    pub survival_bind_ip: Option<IpAddr>,
+    /// Enforce post-quantum-only TLS 1.3 on the direct survival listener when `true`.
+    #[serde(default)]
+    pub require_post_quantum: bool,
 }
 
 /// Result returned when a session has been spawned and is ready to attach.
@@ -285,6 +291,8 @@ pub struct SpawnedSessionInfo {
     pub session_id: SessionId,
     pub resume_secret: ResumeSecret,
     pub ipc_path: Option<PathBuf>,
+    #[serde(default)]
+    pub direct_endpoint: Option<DirectSurvivalEndpoint>,
     #[serde(skip)]
     pub local_handle: Option<SessionHolderHandle>,
 }
@@ -1266,6 +1274,12 @@ pub struct SessionHolderLaunchSpec {
     pub ring_capacity: usize,
     pub drop_to_user: bool,
     pub expected_peer_uid: Option<u32>,
+    #[serde(default)]
+    pub enable_direct_survival: bool,
+    #[serde(default)]
+    pub survival_bind_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub require_post_quantum: bool,
 }
 
 /// Ready acknowledgment written back on stdout by `oxsshd --session-holder`.
@@ -1274,6 +1288,8 @@ pub struct SessionHolderReady {
     pub ok: bool,
     pub session_id: SessionId,
     pub ipc_path: Option<PathBuf>,
+    #[serde(default)]
+    pub direct_endpoint: Option<DirectSurvivalEndpoint>,
     pub error: Option<String>,
 }
 
@@ -1404,6 +1420,9 @@ async fn spawn_session_in_parent(
             ring_capacity,
             drop_to_user,
             expected_peer_uid: Some(current_euid()),
+            enable_direct_survival: req.persist,
+            survival_bind_ip: req.survival_bind_ip,
+            require_post_quantum: req.require_post_quantum,
         };
 
         return spawn_detached_holder_subprocess(&exe, &cfg.sessions_dir, launch_spec).await;
@@ -1441,6 +1460,7 @@ async fn spawn_session_in_parent(
         session_id,
         resume_secret,
         ipc_path,
+        direct_endpoint: None,
         local_handle: Some(handle),
     })
 }
@@ -1508,6 +1528,7 @@ pub async fn spawn_detached_holder_subprocess(
         session_id: ready.session_id,
         resume_secret,
         ipc_path: ready.ipc_path,
+        direct_endpoint: ready.direct_endpoint,
         local_handle: None,
     })
 }
@@ -1545,6 +1566,7 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
                                 ok: false,
                                 session_id: spec.session_id,
                                 ipc_path: None,
+                                direct_endpoint: None,
                                 error: Some(err.to_string()),
                             },
                         )
@@ -1563,6 +1585,7 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
                         ok: false,
                         session_id: spec.session_id,
                         ipc_path: None,
+                        direct_endpoint: None,
                         error: Some(err.to_string()),
                     },
                 )
@@ -1573,6 +1596,13 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     } else {
         None
     };
+
+    let direct_resume_secret = spec.resume_secret.clone();
+    let direct_username = spec.username.clone();
+    let direct_cwd = spec.cwd.clone();
+    let enable_direct_survival = spec.enable_direct_survival;
+    let survival_bind_ip = spec.survival_bind_ip;
+    let require_post_quantum = spec.require_post_quantum;
 
     let cmd = build_session_command(
         &spec.command,
@@ -1602,12 +1632,45 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
                     ok: false,
                     session_id: spec.session_id,
                     ipc_path: None,
+                    direct_endpoint: None,
                     error: Some(err.to_string()),
                 },
             )
             .await;
             return Err(err);
         }
+    };
+
+    let (survival_server, direct_endpoint) = if enable_direct_survival {
+        match crate::holder_direct::DirectSurvivalServer::start(
+            crate::holder_direct::DirectSurvivalConfig {
+                session_id: spec.session_id,
+                resume_secret: direct_resume_secret,
+                username: direct_username,
+                bind_ip: survival_bind_ip,
+                require_post_quantum,
+                default_cwd: direct_cwd,
+                handle: handle.clone(),
+            },
+        )
+        .await
+        {
+            Ok(srv) => {
+                let ep = srv.endpoint_info();
+                let _ = handle.set_direct_endpoint(Some(ep)).await;
+                (Some(srv), Some(ep))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %spec.session_id,
+                    error = %err,
+                    "failed starting direct survival listener on --session-holder; continuing with IPC only"
+                );
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
     };
 
     let ipc_path = handle.ipc_path().map(Path::to_path_buf);
@@ -1617,6 +1680,7 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
             ok: true,
             session_id: spec.session_id,
             ipc_path,
+            direct_endpoint,
             error: None,
         },
     )
@@ -1625,6 +1689,12 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     // Wait until the SessionHolder actor shuts down (process exited + drained, terminated, or idle timeout).
     while handle.info().await.is_ok() {
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    if let Some(srv) = survival_server {
+        // Brief grace window so any directly connected client receives final ExitStatus cleanly.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        srv.shutdown().await;
     }
 
     Ok(())

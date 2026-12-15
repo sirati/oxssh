@@ -239,6 +239,14 @@ pub enum AttachAuth {
     AuthenticatedTakeover,
 }
 
+/// Ephemeral direct UDP/TCP survival listener exposed by a detached `--session-holder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSurvivalEndpoint {
+    pub direct_udp_port: u16,
+    pub direct_tcp_port: u16,
+    pub holder_cert_sha256: [u8; 32],
+}
+
 /// Detailed live status snapshot of a [`SessionHolder`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -252,6 +260,9 @@ pub struct SessionInfo {
     pub last_input_seq: Option<u64>,
     pub exited: Option<i32>,
     pub ipc_path: Option<PathBuf>,
+    /// Direct survival endpoint advertised by detached `--session-holder` processes.
+    #[serde(default)]
+    pub direct_endpoint: Option<DirectSurvivalEndpoint>,
 }
 
 impl SessionInfo {
@@ -678,6 +689,14 @@ enum HolderCmd {
     GetInfo {
         reply: oneshot::Sender<SessionInfo>,
     },
+    SetDirectEndpoint {
+        endpoint: Option<DirectSurvivalEndpoint>,
+        reply: oneshot::Sender<()>,
+    },
+    VerifySecret {
+        resume_secret: ResumeSecret,
+        reply: oneshot::Sender<bool>,
+    },
     Attach {
         auth: AttachAuth,
         last_acked_offset: u64,
@@ -765,6 +784,7 @@ struct AttachedClient {
 pub struct SessionHolder {
     config: SessionConfig,
     ipc_path: Option<PathBuf>,
+    direct_endpoint: Option<DirectSurvivalEndpoint>,
     ring: OutputRingBuffer,
     /// Non-overlapping half-open `[start, end)` byte intervals in `ring` originating from stderr.
     stderr_spans: VecDeque<(u64, u64)>,
@@ -881,6 +901,7 @@ impl SessionHolder {
             ring: OutputRingBuffer::new(config.ring_capacity),
             config,
             ipc_path: ipc_path.clone(),
+            direct_endpoint: None,
             stderr_spans: VecDeque::new(),
             screen_engine,
             frame_coalescer,
@@ -1039,6 +1060,7 @@ impl SessionHolder {
                 None
             },
             ipc_path: self.ipc_path.clone(),
+            direct_endpoint: self.direct_endpoint,
         }
     }
 
@@ -1317,6 +1339,19 @@ impl SessionHolder {
         match cmd {
             HolderCmd::GetInfo { reply } => {
                 let _ = reply.send(self.info());
+                true
+            }
+            HolderCmd::SetDirectEndpoint { endpoint, reply } => {
+                self.direct_endpoint = endpoint;
+                let _ = reply.send(());
+                true
+            }
+            HolderCmd::VerifySecret {
+                resume_secret,
+                reply,
+            } => {
+                let ok = secrets_equal_ct(&resume_secret, &self.config.resume_secret);
+                let _ = reply.send(ok);
                 true
             }
             HolderCmd::Attach {
@@ -1624,6 +1659,26 @@ impl SessionHolderHandle {
 
     pub async fn info(&self) -> Result<SessionInfo> {
         actor::ask(&self.tx, |reply| HolderCmd::GetInfo { reply }).await
+    }
+
+    pub async fn set_direct_endpoint(
+        &self,
+        endpoint: Option<DirectSurvivalEndpoint>,
+    ) -> Result<()> {
+        actor::ask(&self.tx, |reply| HolderCmd::SetDirectEndpoint {
+            endpoint,
+            reply,
+        })
+        .await
+    }
+
+    /// Constant-time check of `resume_secret` without detaching any currently attached client.
+    pub async fn verify_resume_secret(&self, resume_secret: ResumeSecret) -> Result<bool> {
+        actor::ask(&self.tx, |reply| HolderCmd::VerifySecret {
+            resume_secret,
+            reply,
+        })
+        .await
     }
 
     pub async fn attach(
@@ -2005,6 +2060,9 @@ impl Drop for SessionAttachment {
 enum IpcClientMsg {
     QuerySummary,
     QuerySnapshot,
+    VerifySecret {
+        resume_secret: ResumeSecret,
+    },
     Attach {
         auth: AttachAuth,
         last_acked_offset: u64,
@@ -2076,6 +2134,7 @@ enum IpcReplyPayload {
 enum IpcServerMsg {
     Summary(SessionInfo),
     Snapshot(Option<ScreenSnapshot>),
+    SecretVerified(bool),
     AttachedHeader {
         session_id: SessionId,
         replay_from_offset: u64,
@@ -2251,6 +2310,18 @@ async fn handle_ipc_connection(
                     return Ok(());
                 }
             },
+            IpcClientMsg::VerifySecret { resume_secret } => {
+                match handle.verify_resume_secret(resume_secret).await {
+                    Ok(valid) => {
+                        write_ipc_msg(&mut stream, &IpcServerMsg::SecretVerified(valid)).await?;
+                    }
+                    Err(err) => {
+                        let (kind, message) = ox_error_to_ipc(err);
+                        write_ipc_msg(&mut stream, &IpcServerMsg::Error { kind, message }).await?;
+                        return Ok(());
+                    }
+                }
+            }
             IpcClientMsg::Terminate { request_id } => {
                 let result = match handle.terminate().await {
                     Ok(()) => IpcReplyPayload::Ok,
@@ -2458,6 +2529,11 @@ async fn handle_ipc_connection(
                         write_ipc_msg(&mut stream, &IpcServerMsg::Snapshot(snap)).await?;
                     }
                 }
+                IpcClientMsg::VerifySecret { resume_secret } => {
+                    if let Ok(valid) = handle.verify_resume_secret(resume_secret).await {
+                        write_ipc_msg(&mut stream, &IpcServerMsg::SecretVerified(valid)).await?;
+                    }
+                }
                 IpcClientMsg::Attach { .. } => {
                     write_ipc_msg(
                         &mut stream,
@@ -2566,6 +2642,19 @@ async fn query_ipc_summary(sock_path: &Path) -> Result<SessionInfo> {
         Some(IpcServerMsg::Error { kind, message }) => Err(ipc_to_ox_error(kind, message)),
         _ => Err(OxError::Protocol(
             "unexpected IPC response to QuerySummary".to_owned(),
+        )),
+    }
+}
+
+async fn verify_secret_via_ipc(sock_path: &Path, resume_secret: ResumeSecret) -> Result<bool> {
+    let mut stream = LocalIpcStream::connect(sock_path).await?;
+    write_ipc_msg(&mut stream, &IpcClientMsg::VerifySecret { resume_secret }).await?;
+    let mut reader = CancelSafeFrameBuf::new();
+    match reader.read_next::<IpcServerMsg>(&mut stream).await? {
+        Some(IpcServerMsg::SecretVerified(valid)) => Ok(valid),
+        Some(IpcServerMsg::Error { kind, message }) => Err(ipc_to_ox_error(kind, message)),
+        _ => Err(OxError::Protocol(
+            "unexpected IPC response to VerifySecret".to_owned(),
         )),
     }
 }
@@ -2767,6 +2856,7 @@ async fn run_ipc_client_bridge(
                 IpcServerMsg::Error { .. }
                 | IpcServerMsg::Summary(_)
                 | IpcServerMsg::Snapshot(_)
+                | IpcServerMsg::SecretVerified(_)
                 | IpcServerMsg::AttachedHeader { .. }
                 | IpcServerMsg::ReplayChunk(_) => {
                     decode_err = true;
@@ -2967,6 +3057,15 @@ impl RegistryEntry {
         match self {
             Self::Local { handle, .. } => handle.info().await,
             Self::RemoteIpc { socket_path, .. } => query_ipc_summary(socket_path).await,
+        }
+    }
+
+    async fn verify_resume_secret(&self, resume_secret: ResumeSecret) -> Result<bool> {
+        match self {
+            Self::Local { handle, .. } => handle.verify_resume_secret(resume_secret).await,
+            Self::RemoteIpc { socket_path, .. } => {
+                verify_secret_via_ipc(socket_path, resume_secret).await
+            }
         }
     }
 
@@ -3300,6 +3399,22 @@ impl SessionRegistryHandle {
                 Ok(None)
             }
         }
+    }
+
+    /// Verify a 256-bit `resume_secret` for `session_id` without displacing any active attachment.
+    pub async fn verify_resume_secret(
+        &self,
+        session_id: SessionId,
+        resume_secret: ResumeSecret,
+    ) -> Result<bool> {
+        let entry = actor::ask(&self.tx, |reply| RegistryCmd::Lookup {
+            session_id,
+            reply,
+        })
+        .await?
+        .ok_or_else(|| OxError::SessionNotFound(session_id.to_string()))?;
+
+        entry.verify_resume_secret(resume_secret).await
     }
 
     /// Resume a session using its 256-bit `resume_secret` and `last_acked_offset`.

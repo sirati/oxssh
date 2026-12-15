@@ -27,14 +27,15 @@ pub use oxssh_quic::{
     OxPasswordVerifier, OxProxyJumpUdpRelay, OxPubkeyAuthSource, OxQuicClient, OxQuicServer,
     OxQuicServerConfig, OxResumeVerifier, OxReverseStreamLocalListener, OxReverseTcpListener,
     OxReverseTcpStream, OxServerAuth, OxServerConnectionHandle, OxServerEvent, OxSessionReader,
-    OxSessionStream, OxSessionWriter, OxStreamLocalStream, OxTunnelChannel, OxUdpChannel,
-    OxUdpChannelResponder, OxUdpReceiver, OxUdpSender, OxX11Channel, SessionResumedInfo,
-    ZeroRttClientIntent, ZeroRttClientSpec, ZeroRttFreshInfo, export_oxssh_auth_secret,
-    map_quic_write_error, negotiated_alpn, now_unix_ms, peer_host_key_binding,
-    send_raw_multipath_join, serve_direct_tcp_relay, serve_udp_relay, unrestricted_permissions,
+    OxSessionStream, OxSessionWriter, OxStreamLocalStream, OxTransportKind, OxTunnelChannel,
+    OxUdpChannel, OxUdpChannelResponder, OxUdpReceiver, OxUdpSender, OxX11Channel,
+    SessionHandoffInfo, SessionResumedInfo, ZeroRttClientIntent, ZeroRttClientSpec,
+    ZeroRttFreshInfo, export_oxssh_auth_secret, map_quic_write_error, negotiated_alpn,
+    now_unix_ms, peer_host_key_binding, send_raw_multipath_join, serve_direct_tcp_relay,
+    serve_udp_relay, unrestricted_permissions,
 };
 pub use racer::{
-    ConnectParams, DEFAULT_UDP_PREFERENCE_GRACE, HandshakeRacer, JumpConnectSpec,
-    MAX_CONCURRENT_DIAL_ENDPOINTS, RacedConnection, UnifiedAuthConfig,
-    split_policy_from_multipath_mode,
+    ConnectParams, DEFAULT_TCP_COMPANION_LINKS, DEFAULT_UDP_PREFERENCE_GRACE,
+    DirectHolderConnectParams, HandshakeRacer, JumpConnectSpec, MAX_CONCURRENT_DIAL_ENDPOINTS,
+    RacedConnection, UnifiedAuthConfig, split_policy_from_multipath_mode,
 };

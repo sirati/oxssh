@@ -274,6 +274,7 @@ async fn run_two_process_privsep_parent(
 async fn drive_daemon_signals(cli: &OxsshdCli, server: RunningServer) -> Result<()> {
     #[cfg(unix)]
     {
+        use std::time::Duration;
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sigint = signal(SignalKind::interrupt())?;
@@ -282,11 +283,11 @@ async fn drive_daemon_signals(cli: &OxsshdCli, server: RunningServer) -> Result<
         loop {
             tokio::select! {
                 _ = sigterm.recv() => {
-                    info!("received SIGTERM; broadcasting GracefulRestartNotice and shutting down");
+                    info!("received SIGTERM; broadcasting SessionHandoff + GracefulRestartNotice, releasing listeners, and draining active SSHv2 sessions");
                     break;
                 }
                 _ = sigint.recv() => {
-                    info!("received SIGINT; broadcasting GracefulRestartNotice and shutting down");
+                    info!("received SIGINT; broadcasting SessionHandoff + GracefulRestartNotice, releasing listeners, and draining active SSHv2 sessions");
                     break;
                 }
                 _ = sighup.recv() => {
@@ -301,6 +302,20 @@ async fn drive_daemon_signals(cli: &OxsshdCli, server: RunningServer) -> Result<
                 }
             }
         }
+
+        // Release listening sockets immediately and drain active SSHv2 sessions up to 30 s
+        // (a second SIGTERM/SIGINT aborts the drain immediately).
+        tokio::select! {
+            res = server.graceful_restart_with_drain(500, Duration::from_secs(30)) => res,
+            _ = sigterm.recv() => {
+                info!("received second SIGTERM during SSHv2 drain; exiting immediately");
+                Ok(())
+            }
+            _ = sigint.recv() => {
+                info!("received second SIGINT during SSHv2 drain; exiting immediately");
+                Ok(())
+            }
+        }
     }
 
     #[cfg(not(unix))]
@@ -308,9 +323,10 @@ async fn drive_daemon_signals(cli: &OxsshdCli, server: RunningServer) -> Result<
         let _ = cli;
         let _ = tokio::signal::ctrl_c().await;
         info!("received Ctrl-C; broadcasting GracefulRestartNotice and shutting down");
+        server
+            .graceful_restart_with_drain(500, std::time::Duration::from_secs(30))
+            .await
     }
-
-    server.graceful_restart(500).await
 }
 
 async fn wait_for_shutdown_signal(stop_tx: watch::Sender<bool>) {

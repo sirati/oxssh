@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aws_lc_rs::hmac;
@@ -174,8 +175,12 @@ pub struct DualServer {
     quic_endpoint: Option<quinn::Endpoint>,
     ox_quic_server: Option<OxQuicServer>,
     mux_bridge: Option<MuxServerBridgeHandle>,
-    shutdown_tx: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
+    stop_accept_tx: watch::Sender<bool>,
+    force_disconnect_tx: watch::Sender<bool>,
+    active_ssh2_count: Arc<AtomicUsize>,
+    active_ssh2_rx: watch::Receiver<usize>,
+    accept_tasks: Vec<JoinHandle<()>>,
+    aux_tasks: Vec<JoinHandle<()>>,
 }
 
 impl DualServer {
@@ -218,8 +223,12 @@ impl DualServer {
         }
 
         let ddos = DdosHandle::spawn(config.ddos.clone());
-        let (shutdown_tx, _) = watch::channel(false);
-        let mut tasks = Vec::new();
+        let (stop_accept_tx, _) = watch::channel(false);
+        let (force_disconnect_tx, _) = watch::channel(false);
+        let active_ssh2_count = Arc::new(AtomicUsize::new(0));
+        let (active_ssh2_tx, active_ssh2_rx) = watch::channel(0usize);
+        let mut accept_tasks = Vec::new();
+        let mut aux_tasks = Vec::new();
 
         // Bind TCP and UDP onto the EXACT same port (even when listen_addr.port() == 0).
         let (tcp_listener, udp_socket, local_addr) =
@@ -277,9 +286,9 @@ impl DualServer {
                 senders.ox_quic_tx.clone(),
                 senders.ssh3_tx.clone(),
                 config.quic_handshake_timeout,
-                shutdown_tx.subscribe(),
+                stop_accept_tx.subscribe(),
             );
-            tasks.push(udp_task);
+            accept_tasks.push(udp_task);
 
             let bridge = if config.tcp_enabled {
                 let target_udp = normalize_loopback_target(udp_addr.unwrap_or(local_addr));
@@ -299,7 +308,7 @@ impl DualServer {
                 let (internal_tx, internal_rx) = mpsc::channel(config.event_queue_depth.max(32));
                 let (reg_tx, reg_rx) = mpsc::channel::<(ConnectionId, StartupPermit)>(256);
                 let server = Ssh2Server::with_event_sender(ssh2_cfg, internal_tx)?;
-                tasks.push(spawn_ssh2_permit_tracker(
+                aux_tasks.push(spawn_ssh2_permit_tracker(
                     internal_rx,
                     reg_rx,
                     senders.ssh2_tx.clone(),
@@ -317,9 +326,12 @@ impl DualServer {
                 permit_reg_tx,
                 mux_bridge.clone(),
                 config.tcp_peek_timeout,
-                shutdown_tx.subscribe(),
+                stop_accept_tx.subscribe(),
+                force_disconnect_tx.subscribe(),
+                Arc::clone(&active_ssh2_count),
+                active_ssh2_tx.clone(),
             );
-            tasks.push(tcp_task);
+            accept_tasks.push(tcp_task);
         }
 
         info!(
@@ -338,8 +350,12 @@ impl DualServer {
             quic_endpoint,
             ox_quic_server,
             mux_bridge,
-            shutdown_tx,
-            tasks,
+            stop_accept_tx,
+            force_disconnect_tx,
+            active_ssh2_count,
+            active_ssh2_rx,
+            accept_tasks,
+            aux_tasks,
         })
     }
 
@@ -375,25 +391,68 @@ impl DualServer {
         self.mux_bridge.as_ref()
     }
 
-    /// Gracefully shut down UDP/TCP listeners, QUIC endpoint, `MuxServerBridge`, and `DdosActor`.
-    pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(ref ep) = self.quic_endpoint {
-            ep.close(0u32.into(), b"server shutdown");
+    /// Number of currently active TCP SSHv2 sessions owned by this listener.
+    pub fn active_ssh2_connections(&self) -> usize {
+        self.active_ssh2_count.load(Ordering::Acquire)
+    }
+
+    /// Lock-free watch receiver notified whenever the active SSHv2 session count changes.
+    pub fn active_ssh2_rx(&self) -> watch::Receiver<usize> {
+        self.active_ssh2_rx.clone()
+    }
+
+    /// Immediately stop accepting new TCP and UDP connections and release listening sockets so a
+    /// successor `oxsshd` can bind the exact same port right away, WITHOUT disconnecting already
+    /// active SSHv2 sessions.
+    pub async fn stop_accepting(&mut self) {
+        let _ = self.stop_accept_tx.send(true);
+        if let Some(ep) = self.quic_endpoint.take() {
+            ep.close(0u32.into(), b"server stopping listeners");
         }
-        if let Some(ref bridge) = self.mux_bridge {
+        self.adaptive_socket = None;
+        if let Some(bridge) = self.mux_bridge.take() {
             let _ = bridge.shutdown().await;
         }
-        for t in self.tasks.drain(..) {
+        for t in self.accept_tasks.drain(..) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+        }
+    }
+
+    /// Stop accepting new connections immediately (freeing listening ports), allow active SSHv2
+    /// sessions up to `ssh2_drain_timeout` to finish cleanly without resetting their TCP streams,
+    /// and then cleanly disconnect any remaining sessions and shut down.
+    pub async fn shutdown_with_ssh2_drain(mut self, ssh2_drain_timeout: Duration) {
+        self.stop_accepting().await;
+
+        if !ssh2_drain_timeout.is_zero() && self.active_ssh2_connections() > 0 {
+            let mut rx = self.active_ssh2_rx.clone();
+            let _ = tokio::time::timeout(ssh2_drain_timeout, async {
+                while *rx.borrow() > 0 {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+
+        let _ = self.force_disconnect_tx.send(true);
+        for t in self.aux_tasks.drain(..) {
             let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
         }
         self.ddos.shutdown().await;
+    }
+
+    /// Gracefully shut down UDP/TCP listeners, QUIC endpoint, `MuxServerBridge`, and `DdosActor`.
+    pub async fn shutdown(self) {
+        self.shutdown_with_ssh2_drain(Duration::ZERO).await;
     }
 }
 
 impl Drop for DualServer {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.stop_accept_tx.send(true);
+        let _ = self.force_disconnect_tx.send(true);
         if let Some(ref ep) = self.quic_endpoint {
             ep.close(0u32.into(), b"server dropped");
         }
@@ -672,6 +731,27 @@ async fn drive_ssh3_connection_with_permit(
 // TCP Demultiplexing Accept Loop ("SSH-" -> Ssh2Server, "QMUX" -> MuxServerBridge)
 // ============================================================================
 
+struct ActiveSsh2Guard {
+    count: Arc<AtomicUsize>,
+    tx: watch::Sender<usize>,
+}
+
+impl ActiveSsh2Guard {
+    fn enter(count: Arc<AtomicUsize>, tx: watch::Sender<usize>) -> Self {
+        let next = count.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        tx.send_replace(next);
+        Self { count, tx }
+    }
+}
+
+impl Drop for ActiveSsh2Guard {
+    fn drop(&mut self) {
+        let prev = self.count.fetch_sub(1, Ordering::AcqRel);
+        self.tx.send_replace(prev.saturating_sub(1));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_tcp_accept_loop(
     listener: TcpListener,
     ddos: DdosHandle,
@@ -679,14 +759,17 @@ fn spawn_tcp_accept_loop(
     permit_reg_tx: Option<mpsc::Sender<(ConnectionId, StartupPermit)>>,
     mux_bridge: Option<MuxServerBridgeHandle>,
     peek_timeout: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
+    mut stop_accept_rx: watch::Receiver<bool>,
+    force_disconnect_rx: watch::Receiver<bool>,
+    active_ssh2_count: Arc<AtomicUsize>,
+    active_ssh2_tx: watch::Sender<usize>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
-                res = shutdown_rx.changed() => {
-                    if res.is_err() || *shutdown_rx.borrow() {
+                res = stop_accept_rx.changed() => {
+                    if res.is_err() || *stop_accept_rx.borrow() {
                         break;
                     }
                 }
@@ -714,7 +797,9 @@ fn spawn_tcp_accept_loop(
                     let ssh2_c = ssh2_server.clone();
                     let reg_c = permit_reg_tx.clone();
                     let mux_c = mux_bridge.clone();
-                    let mut conn_shutdown = shutdown_rx.clone();
+                    let mut conn_disconnect = force_disconnect_rx.clone();
+                    let ssh2_cnt = Arc::clone(&active_ssh2_count);
+                    let ssh2_tx = active_ssh2_tx.clone();
 
                     tokio::spawn(async move {
                         let mut magic = [0u8; 4];
@@ -747,6 +832,7 @@ fn spawn_tcp_accept_loop(
                                 .await
                             {
                                 Ok(session) => {
+                                    let _active_guard = ActiveSsh2Guard::enter(ssh2_cnt, ssh2_tx);
                                     let conn_id = session.conn_id();
                                     let handle = session.handle();
                                     if let Some(ref reg_tx) = reg_c {
@@ -760,8 +846,8 @@ fn spawn_tcp_accept_loop(
                                                 debug!(%peer_addr, error = %e, "SSH2 session ended");
                                             }
                                         }
-                                        changed = conn_shutdown.changed() => {
-                                            if changed.is_ok() && *conn_shutdown.borrow() {
+                                        changed = conn_disconnect.changed() => {
+                                            if changed.is_ok() && *conn_disconnect.borrow() {
                                                 let _ = handle
                                                     .disconnect(
                                                         oxssh_ssh2::russh::Disconnect::ByApplication,

@@ -182,6 +182,12 @@ fn capabilities_opt_in_defaults_and_extended_messages_roundtrip() {
             capabilities: Capabilities::client_default(),
             envelope: vec![0x99; 210],
         },
+        OxMessage::SessionHandoff {
+            session_id: SessionId([0xaa; 16]),
+            direct_udp_port: 49_152,
+            direct_tcp_port: 49_153,
+            holder_cert_sha256: [0xbb; 32],
+        },
     ];
     for msg in samples {
         let encoded = encode_message(&msg).unwrap();
