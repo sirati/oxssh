@@ -1060,19 +1060,7 @@ impl SessionHolder {
         let Some(ref mut engine) = self.screen_engine else {
             return;
         };
-        let prev_sync = engine.synchronized_output();
-        engine.set_synchronized_output(false);
-        let residual_ansi = engine.render_full_resync(0);
-        engine.set_synchronized_output(prev_sync);
-        let mirror = engine.mirror();
-        let frame = MotionDiffFrame {
-            full_resync: true,
-            cols: mirror.cols(),
-            rows: mirror.rows(),
-            is_alt_screen: mirror.is_alt_screen(),
-            block_copies: Vec::new(),
-            residual_ansi,
-        };
+        let frame = engine.render_full_resync_motion_frame();
         if let Some(ref mut coalescer) = self.frame_coalescer {
             coalescer.on_flush_at(Instant::now());
         }
@@ -3592,7 +3580,12 @@ mod tests {
                         pixel_width: 0,
                         pixel_height: 0,
                     },
-                    env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
+                    env: vec![
+                        ("TERM".to_owned(), "xterm-256color".to_owned()),
+                        ("HISTFILE".to_owned(), "/dev/null".to_owned()),
+                        ("HISTFILESIZE".to_owned(), "0".to_owned()),
+                        ("SAVEHIST".to_owned(), "0".to_owned()),
+                    ],
                     cwd: None,
                     user_drop: None,
                 },
@@ -4140,6 +4133,9 @@ mod tests {
                         env: vec![
                             ("TERM".to_owned(), "xterm-256color".to_owned()),
                             ("PS1".to_owned(), "".to_owned()),
+                            ("HISTFILE".to_owned(), "/dev/null".to_owned()),
+                            ("HISTFILESIZE".to_owned(), "0".to_owned()),
+                            ("SAVEHIST".to_owned(), "0".to_owned()),
                         ],
                         cwd: None,
                         user_drop: None,

@@ -145,6 +145,35 @@ impl CompletionCache {
         }
     }
 
+    /// Returns `true` if the cache already contains a server-supplied entry covering the
+    /// active token of `line_before_cursor` (even if its candidate list is empty or none match).
+    #[must_use]
+    pub fn has_covering_entry(&self, line_before_cursor: &str) -> bool {
+        let mut best_key: Option<&str> = None;
+        for key in self.entries.keys() {
+            if line_before_cursor.starts_with(key.as_str())
+                && best_key.is_none_or(|prev| key.len() > prev.len())
+            {
+                best_key = Some(key.as_str());
+            }
+        }
+        if let Some(key) = best_key {
+            let suffix = &line_before_cursor[key.len()..];
+            if !suffix.contains(char::is_whitespace) {
+                return true;
+            }
+        }
+        let token = current_token(line_before_cursor);
+        if !token.is_empty() {
+            for key in self.entries.keys() {
+                if !key.is_empty() && token.starts_with(key.as_str()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Look up matching completion candidates for `line_before_cursor`.
     ///
     /// Finds the longest cached prefix matching `line_before_cursor` and filters
@@ -335,6 +364,17 @@ enum DecodedKey {
 pub struct LocalReadline {
     config: LocalReadlineConfig,
     server_confirmed: bool,
+    /// `true` while the remote server reports a trusted interactive host shell (or opted-in
+    /// nested OxSSH relay) owns the foreground PTY. Set `false` when `ssh`, `vim`, `btop`,
+    /// `docker`, etc. owns the foreground PTY so keystrokes pass through natively.
+    host_shell_active: bool,
+    /// `true` after a Tab cache miss handed the current command line over to the underlying
+    /// remote shell; resets automatically on Enter, Ctrl-C, or Ctrl-D.
+    handed_off_to_remote: bool,
+    /// Mirrors whether `--screen-diff` is currently active on the client so Tab fallback
+    /// erases the local draft only in raw mode (in screen-diff mode `ClientScreenDecoder`
+    /// already tracks local output via `note_local_output`).
+    screen_diff_active: bool,
     alt_screen: bool,
     password_mode: bool,
     non_shell_mode: bool,
@@ -384,6 +424,9 @@ impl LocalReadline {
         Self {
             config,
             server_confirmed: false,
+            host_shell_active: true,
+            handed_off_to_remote: false,
+            screen_diff_active: false,
             alt_screen: false,
             password_mode: false,
             non_shell_mode: false,
@@ -425,7 +468,7 @@ impl LocalReadline {
         if self.password_mode {
             return Some(ReadlineSuspendReason::PasswordOrNoEcho);
         }
-        if self.non_shell_mode || self.mouse_mode {
+        if self.non_shell_mode || self.mouse_mode || !self.host_shell_active || self.handed_off_to_remote {
             return Some(ReadlineSuspendReason::NonShellProgram);
         }
         None
@@ -449,8 +492,61 @@ impl LocalReadline {
     pub fn set_server_confirmed(&mut self, confirmed: bool) {
         self.server_confirmed = confirmed;
         if !confirmed {
+            self.handed_off_to_remote = false;
             self.reset_edit_buffer();
         }
+    }
+
+    /// Update whether a trusted host shell currently owns the remote foreground PTY.
+    pub fn set_host_shell_active(&mut self, active: bool) {
+        self.host_shell_active = active;
+        if !active {
+            self.handed_off_to_remote = false;
+            self.reset_edit_buffer();
+        }
+    }
+
+    /// Record whether `--screen-diff` mode is currently active on the client.
+    pub fn set_screen_diff_active(&mut self, active: bool) {
+        self.screen_diff_active = active;
+    }
+
+    /// Returns `true` when a Tab completion is waiting for an in-flight server prefetch reply.
+    #[must_use]
+    pub const fn has_pending_tab(&self) -> bool {
+        self.pending_tab.is_some()
+    }
+
+    /// Flush a timed-out or unresolved pending Tab directly to the underlying remote shell
+    /// and yield the current command line to it so native shell completion always works.
+    pub fn fallback_pending_tab_to_remote(&mut self, clear_local_line: bool) -> ReadlineAction {
+        if !self.is_active() || self.pending_tab.is_none() {
+            self.pending_tab = None;
+            return ReadlineAction::default();
+        }
+        self.pending_tab = None;
+        let mut action = ReadlineAction {
+            handled: true,
+            ..ReadlineAction::default()
+        };
+        self.handoff_line_to_remote_with_tab(&mut action, clear_local_line);
+        action
+    }
+
+    /// Re-render the active local edit line after a remote `ScreenDiffFrame` repaints the
+    /// screen, preventing locally typed text from disappearing when a remote frame redraws
+    /// the prompt or clears an earlier completion menu.
+    #[must_use]
+    pub fn render_overlay_after_remote_diff(&mut self) -> Vec<u8> {
+        if !self.is_active() || (self.line.is_empty() && self.search.is_none()) {
+            return Vec::new();
+        }
+        self.last_cursor_row_offset = 0;
+        self.last_line_wrapped = false;
+        self.prompt_preserved_on_screen = self.prompt_col.is_some();
+        let rendered = self.render_line();
+        self.record_after_render();
+        rendered
     }
 
     /// Update terminal width used for double-Tab candidate menus.
@@ -536,20 +632,37 @@ impl LocalReadline {
     /// waiting on a cache fill for the current edit line, immediately complete and
     /// return the local ANSI render bytes.
     pub fn apply_server_message_with_render(&mut self, msg: &AnsiExtMessage) -> Vec<u8> {
+        self.apply_server_message_action(msg, false).local_render
+    }
+
+    /// Apply a server-sent [`AnsiExtMessage`] and return a full [`ReadlineAction`].
+    ///
+    /// If a deferred `Tab` was waiting on a server prefetch and the arrived
+    /// `CompletionCacheUpdate` still produced no local match, immediately hands the
+    /// line + `\t` off to the underlying remote shell via `wire_bytes` so Tab is never lost.
+    pub fn apply_server_message_action(
+        &mut self,
+        msg: &AnsiExtMessage,
+        clear_local_line_on_fallback: bool,
+    ) -> ReadlineAction {
         match msg {
+            AnsiExtMessage::ShellAssistStatus { active, .. } => {
+                self.set_host_shell_active(*active);
+                ReadlineAction::default()
+            }
             AnsiExtMessage::HistorySync {
                 entries,
                 incremental,
                 ..
             } => {
                 self.sync_history(entries.clone(), *incremental);
-                Vec::new()
+                ReadlineAction::default()
             }
             AnsiExtMessage::ShellHookHello {
                 recent_history, ..
             } => {
                 self.sync_history(recent_history.clone(), true);
-                Vec::new()
+                ReadlineAction::default()
             }
             AnsiExtMessage::CompletionCacheUpdate { .. } => {
                 let updated = self.cache.apply_message(msg);
@@ -562,7 +675,10 @@ impl LocalReadline {
                 {
                     let prev_double = self.last_was_tab;
                     self.last_was_tab = p_double;
-                    let mut action = ReadlineAction::default();
+                    let mut action = ReadlineAction {
+                        handled: true,
+                        ..ReadlineAction::default()
+                    };
                     let mut needs_redraw = false;
                     if self.try_apply_cached_tab(&mut action, &mut needs_redraw) {
                         self.pending_tab = None;
@@ -571,13 +687,25 @@ impl LocalReadline {
                             action.local_render.extend_from_slice(&rendered);
                             self.record_after_render();
                         }
-                        return action.local_render;
+                        return action;
                     }
                     self.last_was_tab = prev_double;
+                    // Server answered for this prefix and produced no local match:
+                    // immediately pass the current line + Tab through to the remote shell!
+                    let before_byte = char_to_byte_idx(&self.line, self.cursor);
+                    let before_cursor = &self.line[..before_byte];
+                    if self.cache.has_covering_entry(before_cursor) {
+                        self.pending_tab = None;
+                        self.handoff_line_to_remote_with_tab(
+                            &mut action,
+                            clear_local_line_on_fallback,
+                        );
+                        return action;
+                    }
                 }
-                Vec::new()
+                ReadlineAction::default()
             }
-            _ => Vec::new(),
+            _ => ReadlineAction::default(),
         }
     }
 
@@ -648,6 +776,20 @@ impl LocalReadline {
     /// When inactive or suspended, returns `handled: false` with the original
     /// `raw_bytes` untouched in `wire_bytes`.
     pub fn handle_input(&mut self, raw_bytes: &[u8]) -> ReadlineAction {
+        if self.handed_off_to_remote {
+            if raw_bytes
+                .iter()
+                .any(|&b| b == b'\r' || b == b'\n' || b == 0x03 || b == 0x04)
+            {
+                self.handed_off_to_remote = false;
+            }
+            return ReadlineAction {
+                local_render: Vec::new(),
+                wire_bytes: raw_bytes.to_vec(),
+                prefetch_hint: None,
+                handled: false,
+            };
+        }
         if !self.is_active() {
             return ReadlineAction {
                 local_render: Vec::new(),
@@ -1489,11 +1631,59 @@ impl LocalReadline {
             self.pending_tab = None;
             return;
         }
-        // Cache miss: record deferred Tab so the moment the server's prefetch reply
-        // arrives it auto-completes (or renders double-Tab columns) with zero PTY desync.
+        let before_byte = char_to_byte_idx(&self.line, self.cursor);
+        let before_cursor = &self.line[..before_byte];
+        if self.cache.has_covering_entry(before_cursor) {
+            // The server already answered for this prefix and returned no local matches:
+            // hand the command line + Tab directly to the underlying remote shell immediately!
+            self.pending_tab = None;
+            self.handoff_line_to_remote_with_tab(action, !self.screen_diff_active);
+            *needs_redraw = false;
+            return;
+        }
+        // Cache miss with prefetch in flight: record deferred Tab so either the arriving
+        // prefetch completes it immediately or the short client fallback timer hands it
+        // directly to the underlying remote shell.
         self.pending_tab = Some((self.line.clone(), self.cursor, self.last_was_tab));
         self.last_was_tab = true;
         *needs_redraw = true;
+    }
+
+    /// Flush the locally buffered command line + `\t` to the underlying remote shell and
+    /// suspend `LocalReadline` until Enter/Ctrl-C/Ctrl-D so native remote completion
+    /// (including double-Tab menus and subsequent edits) works seamlessly.
+    fn handoff_line_to_remote_with_tab(
+        &mut self,
+        action: &mut ReadlineAction,
+        clear_local_line: bool,
+    ) {
+        if clear_local_line {
+            if self.last_cursor_row_offset > 0 {
+                let mut up = String::with_capacity(8);
+                let _ = write!(up, "\x1b[{}A", self.last_cursor_row_offset);
+                action.local_render.extend_from_slice(up.as_bytes());
+            }
+            if let Some(pcol) = self.prompt_col {
+                let mut clear_seq = String::with_capacity(24);
+                let _ = write!(clear_seq, "\x1b[{}G\x1b[m\x1b[K", usize::from(pcol) + 1);
+                action.local_render.extend_from_slice(clear_seq.as_bytes());
+                if self.last_line_wrapped {
+                    action.local_render.extend_from_slice(b"\x1b[J");
+                }
+            }
+        }
+        let line_chars = self.char_len();
+        let trailing_chars = line_chars.saturating_sub(self.cursor);
+        if !self.line.is_empty() {
+            action.wire_bytes.push(0x15); // Ctrl-U clears any stale remote partial line
+            action.wire_bytes.extend_from_slice(self.line.as_bytes());
+            for _ in 0..trailing_chars {
+                action.wire_bytes.extend_from_slice(b"\x1b[D");
+            }
+        }
+        action.wire_bytes.push(b'\t');
+        self.reset_edit_buffer();
+        self.handed_off_to_remote = true;
     }
 
     /// Try to satisfy Tab completion strictly from the local cache + synced history.
@@ -2181,5 +2371,93 @@ mod tests {
         m.feed(b"user@host:~$ \x1b[?1003h\x1b[?1006h");
         rl.sync_from_snapshot(&m.snapshot());
         assert!(!rl.is_active());
+    }
+
+    #[test]
+    fn tab_cache_miss_falls_back_to_remote_shell_and_resumes_after_enter() {
+        let mut rl = active_readline();
+        rl.set_screen_diff_active(true);
+
+        // User types `ssh h` and presses Tab before any completion cache exists.
+        rl.handle_input(b"ssh h");
+        let tab = rl.handle_input(b"\t");
+        assert!(tab.prefetch_hint.is_some());
+        assert!(rl.has_pending_tab());
+
+        // Server answers with 0 matches -> MUST immediately hand off line + Tab to remote shell!
+        let act = rl.apply_server_message_action(
+            &AnsiExtMessage::CompletionCacheUpdate {
+                prefix: "ssh ".into(),
+                level: 1,
+                is_filepath: false,
+                candidates: Vec::new(),
+                exhausted: true,
+            },
+            false,
+        );
+        assert!(!rl.has_pending_tab());
+        assert_eq!(act.wire_bytes, b"\x15ssh h\t");
+        assert!(!rl.is_active(), "must yield current line to remote shell");
+
+        // Subsequent Tab and edits pass straight through to remote shell until Enter!
+        let tab2 = rl.handle_input(b"\t");
+        assert!(!tab2.handled);
+        assert_eq!(tab2.wire_bytes, b"\t");
+
+        let enter = rl.handle_input(b"\r");
+        assert!(!enter.handled);
+        assert_eq!(enter.wire_bytes, b"\r");
+        assert!(rl.is_active(), "must re-activate on next prompt after Enter");
+    }
+
+    #[test]
+    fn host_shell_status_suspends_on_nested_ssh_and_diff_overlay_keeps_typed_line() {
+        use oxssh_core::WindowSize;
+        use oxssh_term::TerminalMirror;
+
+        let mut rl = active_readline();
+        let mut tty = TerminalMirror::new(WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        tty.feed(b"\x1b[1;32muser@papa\x1b[m:$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+
+        // Type `ssh hetzner1` locally, then simulate a remote ScreenDiff repainting the prompt.
+        let typed = rl.handle_input(b"ssh hetzner1");
+        tty.feed(&typed.local_render);
+        tty.feed(b"\x1b[1;1H\x1b[1;32muser@papa\x1b[m:$ \x1b[K");
+        let re_overlay = rl.render_overlay_after_remote_diff();
+        assert!(!re_overlay.is_empty());
+        tty.feed(&re_overlay);
+        assert!(
+            tty.snapshot().row_text(0).contains("ssh hetzner1"),
+            "typed command line must remain visible after remote ScreenDiff repaint"
+        );
+
+        // When user launches `ssh hetzner1`, server sends ShellAssistStatus { active: false }.
+        rl.apply_server_message_action(
+            &AnsiExtMessage::ShellAssistStatus {
+                active: false,
+                shell: crate::probe::ShellKind::Unknown,
+            },
+            false,
+        );
+        assert!(!rl.is_active());
+        let raw = rl.handle_input(b"ls -la\t");
+        assert!(!raw.handled);
+        assert_eq!(raw.wire_bytes, b"ls -la\t");
+
+        // When `ssh hetzner1` exits, server sends ShellAssistStatus { active: true }.
+        rl.apply_server_message_action(
+            &AnsiExtMessage::ShellAssistStatus {
+                active: true,
+                shell: crate::probe::ShellKind::Bash,
+            },
+            false,
+        );
+        assert!(rl.is_active());
     }
 }

@@ -124,6 +124,15 @@ pub enum AnsiExtMessage {
         loss_ppm: u32,
         bandwidth_tier: BandwidthTier,
     },
+    /// Server-side foreground shell status update.
+    ///
+    /// When `active == false` (for example after launching `ssh`, `vim`, `btop`,
+    /// `docker`, or `python` on the remote host), the client immediately suspends
+    /// `LocalReadline` so every keystroke passes natively to the foreground program.
+    ShellAssistStatus {
+        active: bool,
+        shell: ShellKind,
+    },
 }
 
 /// Pure-Rust IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial).

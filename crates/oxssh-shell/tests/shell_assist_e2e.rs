@@ -888,7 +888,9 @@ fn e2e_bash_init_script_emits_valid_apc_frame_in_real_bash() {
 
     // Run real interactive bash (non-TTY) evaluating the init script, seeding 7 history items,
     // and invoking `_oxssh_prompt_hook` (must emit only the last 5!).
+    // CRITICAL: isolate HISTFILE/HISTFILESIZE so interactive bash never touches the host user's ~/.bash_history.
     let driver = concat!(
+        "unset HISTFILE; HISTFILESIZE=0; ",
         "eval \"$1\"; ",
         "history -c; ",
         "history -s 'cmd1'; history -s 'cmd2'; history -s 'cmd3'; ",
@@ -900,6 +902,8 @@ fn e2e_bash_init_script_emits_valid_apc_frame_in_real_bash() {
         .args(["--noprofile", "--norc", "-i", "-c", driver, "oxssh-test", script])
         .stdin(std::process::Stdio::null())
         .env("TERM", "xterm-256color")
+        .env("HISTFILE", "/dev/null")
+        .env("HISTFILESIZE", "0")
         .env_remove("TMUX")
         .output()
         .expect("execute real bash");

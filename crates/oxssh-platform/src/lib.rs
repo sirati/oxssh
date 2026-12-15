@@ -36,8 +36,8 @@ pub use agent::{
 };
 pub use ipc::{LocalIpcListener, LocalIpcStream};
 pub use netmon::{
-    DEFAULT_NETMON_POLL_INTERVAL, current_network_fingerprint, spawn_network_change_watcher,
-    spawn_network_change_watcher_with_interval,
+    DEFAULT_NETMON_POLL_INTERVAL, current_network_fingerprint, probe_route_local_ip,
+    spawn_network_change_watcher, spawn_network_change_watcher_with_interval,
 };
 pub use privsep::{
     UserIdentity, check_private_key_modes, check_strict_modes, close_extra_fds,

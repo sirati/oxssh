@@ -102,6 +102,11 @@ pub struct MotionDiffFrame {
     pub block_copies: Vec<BlockCopyOp>,
     /// Minimal ANSI delta applied after `block_copies` to patch mutated/new cells and modes.
     pub residual_ansi: Vec<u8>,
+    /// Verbatim non-grid escape sequences (queries, OSC, DCS/Sixel, APC/Kitty graphics, BEL,
+    /// `modifyOtherKeys`, custom private/ANSI modes) emitted straight to the local terminal
+    /// immediately after grid/cursor synchronization.
+    #[serde(default)]
+    pub passthrough_ansi: Vec<u8>,
 }
 
 impl MotionDiffFrame {
@@ -121,7 +126,12 @@ impl MotionDiffFrame {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         let op_count = self.block_copies.len().min(MAX_BLOCK_COPY_OPS);
-        11 + op_count * 12 + self.residual_ansi.len()
+        let passthrough_wire = if self.passthrough_ansi.is_empty() {
+            0
+        } else {
+            4 + self.passthrough_ansi.len()
+        };
+        11 + op_count * 12 + self.residual_ansi.len() + passthrough_wire
     }
 }
 
@@ -154,17 +164,19 @@ impl std::error::Error for MotionCodecError {}
 /// Encode a [`MotionDiffFrame`] into a compact little-endian binary wire representation.
 ///
 /// Layout:
-/// - `[0]` version (`1`) in high nibble (`<< 4`), flags in low nibble (`bit 0`: `full_resync`, `bit 1`: `is_alt_screen`)
+/// - `[0]` version (`1`) in high nibble (`<< 4`), flags in low nibble (`bit 0`: `full_resync`, `bit 1`: `is_alt_screen`, `bit 2`: `has_passthrough`)
 /// - `[1..3]` `cols: u16` LE
 /// - `[3..5]` `rows: u16` LE
 /// - `[5..7]` `block_copies.len(): u16` LE
 /// - `[7..7 + 12*N]` `BlockCopyOp` entries (6 x `u16` LE each)
 /// - `[..+4]` `residual_ansi.len(): u32` LE
 /// - `[..]` `residual_ansi` bytes
+/// - optional (only when `bit 2` is set): `passthrough_ansi.len(): u32` LE + `passthrough_ansi` bytes
 #[must_use]
 pub fn encode_motion_frame(frame: &MotionDiffFrame) -> Vec<u8> {
     let op_count = frame.block_copies.len().min(MAX_BLOCK_COPY_OPS);
-    let total_len = 11 + op_count * 12 + frame.residual_ansi.len();
+    let has_passthrough = !frame.passthrough_ansi.is_empty();
+    let total_len = frame.encoded_len();
     let mut out = Vec::with_capacity(total_len);
 
     let mut header = MOTION_FRAME_VERSION << 4;
@@ -173,6 +185,9 @@ pub fn encode_motion_frame(frame: &MotionDiffFrame) -> Vec<u8> {
     }
     if frame.is_alt_screen {
         header |= 0x02;
+    }
+    if has_passthrough {
+        header |= 0x04;
     }
     out.push(header);
     out.extend_from_slice(&frame.cols.to_le_bytes());
@@ -190,6 +205,10 @@ pub fn encode_motion_frame(frame: &MotionDiffFrame) -> Vec<u8> {
 
     out.extend_from_slice(&(frame.residual_ansi.len() as u32).to_le_bytes());
     out.extend_from_slice(&frame.residual_ansi);
+    if has_passthrough {
+        out.extend_from_slice(&(frame.passthrough_ansi.len() as u32).to_le_bytes());
+        out.extend_from_slice(&frame.passthrough_ansi);
+    }
     out
 }
 
@@ -206,6 +225,7 @@ pub fn decode_motion_frame(bytes: &[u8]) -> Result<MotionDiffFrame, MotionCodecE
     }
     let full_resync = (header & 0x01) != 0;
     let is_alt_screen = (header & 0x02) != 0;
+    let has_passthrough = (header & 0x04) != 0;
 
     let cols = u16::from_le_bytes([bytes[1], bytes[2]]);
     let rows = u16::from_le_bytes([bytes[3], bytes[4]]);
@@ -251,17 +271,44 @@ pub fn decode_motion_frame(bytes: &[u8]) -> Result<MotionDiffFrame, MotionCodecE
         return Err(MotionCodecError::FrameTooLarge(residual_len));
     }
 
-    let expected_total = len_end
+    let residual_end = len_end
         .checked_add(residual_len)
         .ok_or(MotionCodecError::Truncated)?;
-    if bytes.len() < expected_total {
+    if bytes.len() < residual_end {
         return Err(MotionCodecError::Truncated);
     }
+    let residual_ansi = bytes[len_end..residual_end].to_vec();
+
+    let (passthrough_ansi, expected_total) = if has_passthrough {
+        let pt_len_end = residual_end
+            .checked_add(4)
+            .ok_or(MotionCodecError::Truncated)?;
+        if bytes.len() < pt_len_end {
+            return Err(MotionCodecError::Truncated);
+        }
+        let pt_len = u32::from_le_bytes([
+            bytes[residual_end],
+            bytes[residual_end + 1],
+            bytes[residual_end + 2],
+            bytes[residual_end + 3],
+        ]) as usize;
+        if pt_len > MAX_FRAME_BYTES {
+            return Err(MotionCodecError::FrameTooLarge(pt_len));
+        }
+        let pt_end = pt_len_end
+            .checked_add(pt_len)
+            .ok_or(MotionCodecError::Truncated)?;
+        if bytes.len() < pt_end {
+            return Err(MotionCodecError::Truncated);
+        }
+        (bytes[pt_len_end..pt_end].to_vec(), pt_end)
+    } else {
+        (Vec::new(), residual_end)
+    };
+
     if bytes.len() > expected_total {
         return Err(MotionCodecError::TrailingBytes(bytes.len() - expected_total));
     }
-
-    let residual_ansi = bytes[len_end..expected_total].to_vec();
 
     Ok(MotionDiffFrame {
         full_resync,
@@ -270,6 +317,7 @@ pub fn decode_motion_frame(bytes: &[u8]) -> Result<MotionDiffFrame, MotionCodecE
         is_alt_screen,
         block_copies,
         residual_ansi,
+        passthrough_ansi,
     })
 }
 
@@ -1621,7 +1669,7 @@ impl ClientScreenDecoder {
         // Step 3: Render universal standard ANSI for the user's real local terminal.
         // Always emit a clean clear-and-home on initial sync, resync, or resize so
         // pre-existing local terminal rows/cursor position never cause a row offset.
-        if frame.full_resync || dims_changed || !was_initialized {
+        let mut rendered = if frame.full_resync || dims_changed || !was_initialized {
             self.local_display = None;
             self.local_saved_primary = None;
             self.local_style_dirty = false;
@@ -1640,7 +1688,16 @@ impl ClientScreenDecoder {
                 true,
                 force_unknown_style,
             )
+        };
+
+        // Step 4: Forward any non-grid passthrough sequences (queries, OSC, DCS/Sixel,
+        // APC/Kitty graphics, BEL, modifyOtherKeys, custom private/ANSI modes) strictly
+        // AFTER grid/cursor sync and outside Synchronized Output brackets so cursor
+        // queries (e.g. CPR `CSI 6 n`) and graphics anchor at the exact updated cursor!
+        if !frame.passthrough_ansi.is_empty() {
+            rendered.extend_from_slice(&frame.passthrough_ansi);
         }
+        rendered
     }
 }
 
@@ -2250,6 +2307,7 @@ mod tests {
                 },
             ],
             residual_ansi: b"\x1b[1;51H\x1b[32m99.4%\x1b[m".to_vec(),
+            passthrough_ansi: Vec::new(),
         };
 
         let wire = frame.encode();
@@ -2275,6 +2333,7 @@ mod tests {
                 height: 2,
             }],
             residual_ansi: Vec::new(),
+            passthrough_ansi: Vec::new(),
         };
         assert!(matches!(
             MotionDiffFrame::decode(&bad_frame.encode()),
@@ -2590,5 +2649,80 @@ mod tests {
         local_tty.feed(&decoder.decode_bytes(&wire_motion).unwrap());
         assert_snapshots_equal(&engine.mirror().snapshot(), decoder.snapshot());
         assert_snapshots_equal(&engine.mirror().snapshot(), &local_tty.snapshot());
+    }
+
+    #[test]
+    fn screen_diff_preserves_all_queries_osc_dcs_apc_bel_and_custom_modes_end_to_end() {
+        let dims = WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut engine = ScreenDiffEngine::new(dims);
+        let mut decoder = ClientScreenDecoder::new(dims);
+
+        // 1. Combined grid + OSC 52 + OSC 11 query + DCS Sixel + APC Kitty + custom private modes.
+        let pty_frame1 = concat!(
+            "\x1b[2J\x1b[HHello \x1b[?1016;2031;2048h\x1b[>4;2m",
+            "\x1b]11;?\x07\x1b]52;c;aGVsbG8=\x1b\\",
+            "\x1bPq#0;2;0;0;0#0!4~\x1b\\",
+            "\x1b_Ga=T,f=24;AAAA\x1b\\",
+            "\x1b[6n\x07",
+        );
+        engine.feed_pty_output(pty_frame1.as_bytes());
+        let mf1 = engine.render_motion_frame().expect("frame 1");
+        let wire1 = mf1.encode();
+        assert_eq!(wire1.len(), mf1.encoded_len());
+        let decoded_frame1 = MotionDiffFrame::decode(&wire1).expect("decode frame 1");
+        assert_eq!(decoded_frame1, mf1);
+
+        let local1 = decoder.decode_bytes(&wire1).expect("render frame 1");
+        let text1 = String::from_utf8_lossy(&local1);
+        for seq in [
+            "\x1b[?1016h",
+            "\x1b[?2031h",
+            "\x1b[?2048h",
+            "\x1b[>4;2m",
+            "\x1b]11;?\x07",
+            "\x1b]52;c;aGVsbG8=\x1b\\",
+            "\x1bPq#0;2;0;0;0#0!4~\x1b\\",
+            "\x1b_Ga=T,f=24;AAAA\x1b\\",
+            "\x1b[6n",
+            "\x07",
+        ] {
+            assert!(
+                text1.contains(seq),
+                "expected passthrough sequence {seq:?} in local output {text1:?}"
+            );
+        }
+        // Passthrough MUST appear AFTER SYNC_OUTPUT_END so cursor position is updated first!
+        let sync_end_pos = text1.find("\x1b[?2026l").expect("sync end");
+        let cpr_pos = text1.find("\x1b[6n").expect("cpr");
+        assert!(cpr_pos > sync_end_pos);
+
+        // 2. Pure query frame with ZERO visible cell change MUST still emit a frame!
+        engine.feed_pty_output(b"\x1b[c\x1b[>q\x1b[?2048$p\x1b[18t");
+        let mf2 = engine
+            .render_motion_frame()
+            .expect("query-only frame must not be dropped");
+        let local2 = decoder.decode_bytes(&mf2.encode()).expect("render frame 2");
+        let text2 = String::from_utf8_lossy(&local2);
+        assert!(text2.contains("\x1b[c"));
+        assert!(text2.contains("\x1b[>q"));
+        assert!(text2.contains("\x1b[?2048$p"));
+        assert!(text2.contains("\x1b[18t"));
+
+        // 3. Reconnect full resync MUST restore active custom modes & modifyOtherKeys!
+        let resync = engine.render_full_resync_motion_frame();
+        let mut decoder2 = ClientScreenDecoder::new(dims);
+        let local3 = decoder2
+            .decode_bytes(&resync.encode())
+            .expect("render resync");
+        let text3 = String::from_utf8_lossy(&local3);
+        assert!(text3.contains("\x1b[?1016h"));
+        assert!(text3.contains("\x1b[?2031h"));
+        assert!(text3.contains("\x1b[?2048h"));
+        assert!(text3.contains("\x1b[>4;2m"));
     }
 }

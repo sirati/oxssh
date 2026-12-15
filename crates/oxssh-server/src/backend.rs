@@ -2511,6 +2511,19 @@ async fn bridge_ox_session_attachment_shifted(
                             {
                                 break;
                             }
+                            let fg_out = assist.sync_foreground_shell_status(&att, false).await;
+                            if !dispatch_shell_assist_outputs(
+                                fg_out,
+                                &att,
+                                &mut send,
+                                enable_zstd,
+                                &mut settle_armed,
+                                settle_sleep.as_mut(),
+                            )
+                            .await
+                            {
+                                break;
+                            }
                             if assist.should_schedule_idle_probe() {
                                 idle_probe_armed = true;
                                 idle_probe_sleep
@@ -2531,6 +2544,21 @@ async fn bridge_ox_session_attachment_shifted(
                         let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
                         if write_message(&mut send, &msg).await.is_err() {
                             break;
+                        }
+                        if assist.is_shell_assist_enabled() {
+                            let fg_out = assist.sync_foreground_shell_status(&att, false).await;
+                            if !dispatch_shell_assist_outputs(
+                                fg_out,
+                                &att,
+                                &mut send,
+                                enable_zstd,
+                                &mut settle_armed,
+                                settle_sleep.as_mut(),
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                         if assist.should_schedule_idle_probe() && !idle_probe_armed {
                             idle_probe_armed = true;
@@ -3304,7 +3332,9 @@ pub async fn run_privsep_net_child(
 
     let mut ep_cfg = flaky_endpoint_config();
     ep_cfg.reset_key(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &reset_key)));
-    let transport = Arc::new(flaky_transport_config(true, 120, 15));
+    // Generous 10-minute idle timeout (600 s) with 15 s keepalives so flaky links,
+    // Wi-Fi roams, and temporary blackouts survive just as reliably as (or better than) TCP.
+    let transport = Arc::new(flaky_transport_config(true, 600, 15));
     let quic_srv_cfg = build_server_config(server_tls, transport)?;
 
     let ddos = DdosHandle::spawn(DdosConfig::from_server_config(&config));

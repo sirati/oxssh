@@ -349,23 +349,22 @@ pub fn build_trusted_completion_command(
         ShellKind::Bash => {
             // Static script: $1 = prefix, $2 = max_results, $3 = optional cwd.
             // Supports:
-            //  1) Multi-word lines (`prog ...`): loads system bash-completion (without
-            //     globbing /nix/store), runs the registered completion function for `prog`,
-            //     and falls back to `compgen -f` when no programmable completion replies.
+            //  1) Multi-word lines (`prog ...`): safely loads user `.bashrc` / `.bash_completion`
+            //     and system `bash-completion` (with history completely disabled and stdout
+            //     silenced so custom completions like `ssh-completion.sh` work instantly!),
+            //     executes `-F` / `-W` / `-C` / `-G` / `-d` specs, and falls back to `compgen -f`
+            //     only when no restrictive spec overrides filename completion.
             //  2) Filepath prefixes (`./`, `../`, `/`, `~/`, `.foo`): `compgen -f` with `/` on dirs.
             //  3) Empty or single-word command prefix: `compgen -c` sorted and deduplicated.
             const SCRIPT: &str = concat!(
+                "set +o history 2>/dev/null; unset HISTFILE; HISTFILESIZE=0; ",
                 "if [ -n \"$3\" ]; then builtin cd -- \"$3\" 2>/dev/null || exit 0; fi; ",
                 "p=\"$1\"; limit=\"$2\"; ",
                 "if [[ \"$p\" == *' '* ]]; then ",
-                "  shopt -s progcomp 2>/dev/null; unset BASH_COMPLETION_VERSINFO; PS1='$ '; ",
-                "  for bc in /run/current-system/sw/share/bash-completion/bash_completion /usr/share/bash-completion/bash_completion /opt/homebrew/share/bash-completion/bash_completion /etc/profile.d/bash_completion.sh; do ",
-                "    if [ -r \"$bc\" ]; then . \"$bc\" 2>/dev/null; break; fi; ",
-                "  done; ",
-                "  if ! declare -F _comp_load >/dev/null 2>&1 && ! declare -F _completion_loader >/dev/null 2>&1 && [ -r /etc/bashrc ]; then ",
-                "    bc_line=$(grep -m1 -o '/[^[:space:]\"]*bash_completion\\.sh' /etc/bashrc 2>/dev/null); ",
-                "    [ -n \"$bc_line\" ] && [ -r \"$bc_line\" ] && . \"$bc_line\" 2>/dev/null; ",
-                "  fi; ",
+                "  shopt -s progcomp 2>/dev/null; PROMPT_COMMAND=''; PS1='$ '; ",
+                "  [ -r \"$HOME/.bashrc\" ] && source \"$HOME/.bashrc\" >/dev/null 2>&1; ",
+                "  set +o history 2>/dev/null; unset HISTFILE; HISTFILESIZE=0; ",
+                "  [ -r \"$HOME/.bash_completion\" ] && source \"$HOME/.bash_completion\" >/dev/null 2>&1; ",
                 "  COMP_LINE=\"$p\"; COMP_POINT=${#COMP_LINE}; ",
                 "  read -ra COMP_WORDS <<< \"$p\"; ",
                 "  if [[ \"$p\" == *' ' ]]; then COMP_WORDS+=(\"\"); fi; ",
@@ -373,16 +372,37 @@ pub fn build_trusted_completion_command(
                 "  prog=\"${COMP_WORDS[0]}\"; cur=\"${COMP_WORDS[$COMP_CWORD]}\"; ",
                 "  prev=\"\"; if [ \"$COMP_CWORD\" -gt 0 ]; then prev=\"${COMP_WORDS[$((COMP_CWORD-1))]}\"; fi; ",
                 "  COMPREPLY=(); ",
-                "  if declare -F _comp_load >/dev/null 2>&1; then _comp_load \"$prog\" 2>/dev/null; ",
-                "  elif declare -F _completion_loader >/dev/null 2>&1; then _completion_loader \"$prog\" 2>/dev/null; fi; ",
                 "  spec=$(complete -p \"$prog\" 2>/dev/null); ",
+                "  if [ -z \"$spec\" ]; then ",
+                "    if ! declare -F _comp_load >/dev/null 2>&1 && ! declare -F _completion_loader >/dev/null 2>&1; then ",
+                "      unset BASH_COMPLETION_VERSINFO; ",
+                "      for bc in /run/current-system/sw/share/bash-completion/bash_completion /usr/share/bash-completion/bash_completion /opt/homebrew/share/bash-completion/bash_completion /etc/profile.d/bash_completion.sh; do ",
+                "        if [ -r \"$bc\" ]; then source \"$bc\" >/dev/null 2>&1; break; fi; ",
+                "      done; ",
+                "      if ! declare -F _comp_load >/dev/null 2>&1 && ! declare -F _completion_loader >/dev/null 2>&1 && [ -r /etc/bashrc ]; then ",
+                "        bc_line=$(grep -m1 -o '/[^[:space:]\"]*bash_completion\\.sh' /etc/bashrc 2>/dev/null); ",
+                "        [ -n \"$bc_line\" ] && [ -r \"$bc_line\" ] && source \"$bc_line\" >/dev/null 2>&1; ",
+                "      fi; ",
+                "    fi; ",
+                "    if declare -F _comp_load >/dev/null 2>&1; then _comp_load \"$prog\" >/dev/null 2>&1; ",
+                "    elif declare -F _completion_loader >/dev/null 2>&1; then _completion_loader \"$prog\" >/dev/null 2>&1; fi; ",
+                "    spec=$(complete -p \"$prog\" 2>/dev/null); ",
+                "  fi; ",
                 "  fn=$(printf '%s' \"$spec\" | sed -n 's/.* -F \\([^ ]*\\).*/\\1/p'); ",
                 "  if [ -n \"$fn\" ] && declare -F \"$fn\" >/dev/null 2>&1; then ",
-                "    \"$fn\" \"$prog\" \"$cur\" \"$prev\" 2>/dev/null; ",
+                "    \"$fn\" \"$prog\" \"$cur\" \"$prev\" >/dev/null 2>&1; ",
+                "  elif [[ \"$spec\" == *' -W '* ]]; then ",
+                "    wlist=$(printf '%s' \"$spec\" | sed -n \"s/.* -W '\\([^']*\\)'.*/\\1/p; t; s/.* -W \\\"\\([^\\\"]*\\)\\\".*/\\1/p; t; s/.* -W \\([^ ]*\\).*/\\1/p\"); ",
+                "    [ -n \"$wlist\" ] && mapfile -t COMPREPLY < <(compgen -W \"$wlist\" -- \"$cur\" 2>/dev/null); ",
+                "  elif [[ \"$spec\" == *' -C '* ]]; then ",
+                "    ccmd=$(printf '%s' \"$spec\" | sed -n \"s/.* -C '\\([^']*\\)'.*/\\1/p; t; s/.* -C \\([^ ]*\\).*/\\1/p\"); ",
+                "    [ -n \"$ccmd\" ] && mapfile -t COMPREPLY < <(\"$ccmd\" \"$prog\" \"$cur\" \"$prev\" 2>/dev/null); ",
+                "  elif [[ \"$spec\" == *' -d'* ]] && [[ \"$spec\" != *' -f'* ]]; then ",
+                "    mapfile -t COMPREPLY < <(compgen -d -- \"$cur\" 2>/dev/null); ",
                 "  fi; ",
                 "  if [ \"${#COMPREPLY[@]}\" -gt 0 ]; then ",
                 "    printf '%s\\n' \"${COMPREPLY[@]}\" | sed 's/[[:space:]]*$//' | LC_ALL=C sort -u | head -n \"$limit\"; ",
-                "  else ",
+                "  elif [ -z \"$spec\" ] || [[ \"$spec\" == *'-o default'* ]] || [[ \"$spec\" == *'-o bashdefault'* ]] || [[ \"$spec\" == *'-o plusdirs'* ]] || [[ \"$spec\" == *' -f'* ]]; then ",
                 "    n=0; while IFS= read -r f; do ",
                 "      [ -d \"$f\" ] && printf '%s/\\n' \"$f\" || printf '%s\\n' \"$f\"; ",
                 "      n=$((n+1)); [ \"$n\" -ge \"$limit\" ] && break; ",
@@ -397,18 +417,24 @@ pub fn build_trusted_completion_command(
                 "  compgen -c -- \"$p\" 2>/dev/null | LC_ALL=C sort -u | head -n \"$limit\"; ",
                 "fi"
             );
+            // Multi-word completions use `-i` (strictly with `HISTFILE=/dev/null`, `set +o history`,
+            // `unset HISTFILE`) so user `.bashrc` guards (`[[ $- == *i* ]] || return`) do not skip
+            // custom `complete -F` definitions such as `ssh-completion.sh`.
+            let mut args = vec!["--noprofile".into(), "--norc".into()];
+            if prefix.contains(' ') {
+                args.push("-i".into());
+            }
+            args.extend([
+                "-c".into(),
+                SCRIPT.into(),
+                "oxssh-complete".into(),
+                prefix.to_owned(),
+                limit,
+                cwd_arg,
+            ]);
             Ok(TrustedShellCommand {
                 program: verified,
-                args: vec![
-                    "--noprofile".into(),
-                    "--norc".into(),
-                    "-c".into(),
-                    SCRIPT.into(),
-                    "oxssh-complete".into(),
-                    prefix.to_owned(),
-                    limit,
-                    cwd_arg,
-                ],
+                args,
             })
         }
         ShellKind::Zsh => {
@@ -495,9 +521,12 @@ pub fn build_trusted_history_command(
     match shell {
         ShellKind::Bash => {
             const SCRIPT: &str = concat!(
-                "HISTFILE=\"${2:-$HOME/.bash_history}\"; ",
+                "f=\"${2:-$HOME/.bash_history}\"; ",
+                "unset HISTFILE; ",
+                "HISTSIZE=\"$1\"; ",
+                "HISTFILESIZE=''; ",
                 "HISTTIMEFORMAT=''; ",
-                "builtin history -r \"$HISTFILE\" 2>/dev/null; ",
+                "builtin history -r \"$f\" 2>/dev/null; ",
                 "builtin history \"$1\" 2>/dev/null"
             );
             Ok(TrustedShellCommand {
@@ -515,8 +544,11 @@ pub fn build_trusted_history_command(
         }
         ShellKind::Zsh => {
             const SCRIPT: &str = concat!(
-                "HISTFILE=\"${2:-$HOME/.zsh_history}\"; ",
-                "fc -R \"$HISTFILE\" 2>/dev/null; ",
+                "f=\"${2:-$HOME/.zsh_history}\"; ",
+                "unset HISTFILE; ",
+                "HISTSIZE=\"$1\"; ",
+                "SAVEHIST=0; ",
+                "fc -R \"$f\" 2>/dev/null; ",
                 "fc -ln \"-$1\" 2>/dev/null"
             );
             Ok(TrustedShellCommand {
@@ -720,6 +752,9 @@ mod tests {
                 .expect("verified multi-word command");
         let ls_out = std::process::Command::new(&ls_cmd.program)
             .args(&ls_cmd.args)
+            .env("HISTFILE", "/dev/null")
+            .env("HISTFILESIZE", "0")
+            .env("SAVEHIST", "0")
             .output()
             .expect("spawn verified bash ls completion");
         assert!(ls_out.status.success());

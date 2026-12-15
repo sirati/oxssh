@@ -24,8 +24,8 @@ use quinn::{
 };
 
 /// Upper bound for PMTU discovery leaving headroom for IP/UDP headers plus the 5-byte
-/// OxSSH `RedundancyHeader` inside a 1500-byte Ethernet MTU.
-pub const FLAKY_MTU_UPPER_BOUND: u16 = 1440;
+/// OxSSH `RedundancyHeader` across both Ethernet (1500 B) and tunnelled links (e.g. Tailscale 1280 B).
+pub const FLAKY_MTU_UPPER_BOUND: u16 = 1420;
 
 /// Default per-stream receive flow-control window (4 MiB).
 pub const FLAKY_STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
@@ -119,7 +119,7 @@ pub fn flaky_transport_config(
     let mut mtud = MtuDiscoveryConfig::default();
     mtud.upper_bound(FLAKY_MTU_UPPER_BOUND)
         .interval(Duration::from_secs(300))
-        .black_hole_cooldown(Duration::from_secs(30));
+        .black_hole_cooldown(Duration::from_secs(5));
     cfg.mtu_discovery_config(Some(mtud));
 
     cfg

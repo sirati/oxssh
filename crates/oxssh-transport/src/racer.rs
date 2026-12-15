@@ -439,7 +439,7 @@ impl ConnectParams {
             connect_timeout: Duration::from_secs(15),
             udp_preference_grace: DEFAULT_UDP_PREFERENCE_GRACE,
             enable_bbr: true,
-            idle_timeout_secs: 60,
+            idle_timeout_secs: 300,
             keepalive_secs: 15,
             capabilities: Capabilities::client_default(),
             require_post_quantum: false,
@@ -491,6 +491,13 @@ impl ConnectParams {
         } else {
             15
         };
+        if resolved.server_alive_interval_secs > 0 {
+            let alive_window = resolved
+                .server_alive_interval_secs
+                .saturating_mul(u64::from(resolved.server_alive_count_max.max(1)))
+                .saturating_mul(2);
+            params.idle_timeout_secs = params.idle_timeout_secs.max(alive_window);
+        }
         params.capabilities.screen_diff = resolved.screen_diff != ScreenDiffMode::No;
         params.capabilities.shell_assist = resolved.shell_assist;
         params.capabilities.nested_passthrough = resolved.nested_terminal_passthrough;

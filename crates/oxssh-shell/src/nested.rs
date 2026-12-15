@@ -665,7 +665,8 @@ impl NestedRelayState {
             AnsiExtMessage::ViewportResolved { .. }
             | AnsiExtMessage::ServerAck { .. }
             | AnsiExtMessage::ShellHookHello { .. }
-            | AnsiExtMessage::ShellHookRequestFull { .. } => {
+            | AnsiExtMessage::ShellHookRequestFull { .. }
+            | AnsiExtMessage::ShellAssistStatus { .. } => {
                 // Handled directly by the local session controller rather than relayed verbatim.
             }
         }

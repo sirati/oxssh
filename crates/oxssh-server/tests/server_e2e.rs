@@ -119,6 +119,13 @@ fn base_test_server_config() -> ServerConfig {
         udp_enabled: true,
         tcp_enabled: true,
         print_motd: false,
+        accept_env: vec![
+            "LANG".to_owned(),
+            "LC_*".to_owned(),
+            "HISTFILE".to_owned(),
+            "HISTFILESIZE".to_owned(),
+            "SAVEHIST".to_owned(),
+        ],
         ..Default::default()
     };
     cfg.per_source_penalties.enabled = false;
@@ -493,6 +500,9 @@ async fn test3_exec_pty_shell_accept_env_force_command_and_banner() {
 
     // 3b. Interactive PTY shell + window resize + exit
     let (_sid, _sec, mut pty_sess) = client.open_session(None, false).await.unwrap();
+    pty_sess.set_env("HISTFILE", "/dev/null").await.unwrap();
+    pty_sess.set_env("HISTFILESIZE", "0").await.unwrap();
+    pty_sess.set_env("SAVEHIST", "0").await.unwrap();
     pty_sess
         .request_pty(
             "xterm-256color",
@@ -517,7 +527,7 @@ async fn test3_exec_pty_shell_accept_env_force_command_and_banner() {
         .await
         .unwrap();
     pty_sess
-        .send_input(1, b"echo PTY_HELLO:$TERM; exit 7\n".to_vec())
+        .send_input(1, b" unset HISTFILE; echo PTY_HELLO:$TERM; exit 7\n".to_vec())
         .await
         .unwrap();
 

@@ -47,7 +47,7 @@ use oxssh_mux::{
     PtySpec, SessionInputEvent, SessionOutputEvent,
 };
 use oxssh_platform::agent::connect_local_agent;
-use oxssh_platform::netmon::spawn_network_change_watcher;
+use oxssh_platform::netmon::{probe_route_local_ip, spawn_network_change_watcher};
 use oxssh_platform::privsep::{check_private_key_modes, detach_daemon_session};
 use oxssh_platform::pty::{RawModeGuard, local_window_size};
 use oxssh_proto::{OxMessage, SessionSummary, ZeroRttIntent};
@@ -812,6 +812,16 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         .await?
     } else {
         let env_vars = collect_forwarded_env(&resolved);
+        let effective_persist_session = if resolved.persist_session_explicit {
+            resolved.persist_session
+        } else {
+            allocate_pty
+        };
+        let effective_zero_rtt = if resolved.zero_rtt_explicit {
+            resolved.zero_rtt
+        } else {
+            effective_persist_session
+        };
         let session_opts = PrimarySessionOptions {
             command: effective_command,
             is_subsystem: resolved.session_type == SessionType::Subsystem,
@@ -823,10 +833,10 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             forward_agent: agent_enabled,
             agent_override: agent_override.flatten(),
             x11: x11_config,
-            persist_session: resolved.persist_session,
+            persist_session: effective_persist_session,
             attach_name: args.attach.clone().or_else(|| resolved.restore_session.clone()),
             saved_attach,
-            zero_rtt: resolved.zero_rtt,
+            zero_rtt: effective_zero_rtt,
             host: resolved.hostname.clone(),
             quic_port: resolved.effective_quic_port(),
             screen_diff: resolved.screen_diff,
@@ -1089,6 +1099,11 @@ fn spawn_netmon_migration_task(
 ) {
     let mut net_rx = spawn_network_change_watcher();
     tokio::spawn(async move {
+        let initial_remote = match transport_rx.borrow().clone() {
+            ClientTransport::OxQuic(ox) => Some(ox.connection().remote_address()),
+            _ => None,
+        };
+        let mut last_route_ip = initial_remote.and_then(probe_route_local_ip);
         loop {
             tokio::select! {
                 biased;
@@ -1104,7 +1119,22 @@ fn spawn_netmon_migration_task(
                     let generation = *net_rx.borrow();
                     let current = transport_rx.borrow().clone();
                     if let ClientTransport::OxQuic(ox) = current {
-                        let target_is_v6 = ox.connection().remote_address().is_ipv6();
+                        let remote_addr = ox.connection().remote_address();
+                        let next_route_ip = probe_route_local_ip(remote_addr);
+                        // Avoid unnecessary UDP port rebinds when unrelated interfaces
+                        // (e.g. macOS AirDrop/awdl0 or secondary tunnels) change while
+                        // the active route to our peer is unchanged!
+                        if next_route_ip == last_route_ip && next_route_ip.is_some() {
+                            debug!(
+                                generation,
+                                %remote_addr,
+                                route_ip = ?next_route_ip,
+                                "ignoring unrelated network change; route to peer unchanged"
+                            );
+                            continue;
+                        }
+                        last_route_ip = next_route_ip;
+                        let target_is_v6 = remote_addr.is_ipv6();
                         let new_bind = local_bind_addr.unwrap_or_else(|| {
                             if target_is_v6 {
                                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
@@ -1117,7 +1147,8 @@ fn spawn_netmon_migration_task(
                                 info!(
                                     generation,
                                     new_local_addr = %new_local,
-                                    "migrated QUIC socket after network interface/route change"
+                                    route_ip = ?next_route_ip,
+                                    "migrated QUIC socket after route change to peer"
                                 );
                             }
                             Err(e) => {
@@ -1302,6 +1333,9 @@ impl InteractiveEnhanceState {
                     .is_ok()
                 {
                     self.screen_diff_active = true;
+                    if let Some(ref mut rl) = self.local_readline {
+                        rl.set_screen_diff_active(true);
+                    }
                 }
             }
         }
@@ -1392,9 +1426,16 @@ impl InteractiveEnhanceState {
                 return Ok(false);
             }
         };
-        if let Some(ref mut rl) = self.local_readline {
+        let re_overlay = if let Some(ref mut rl) = self.local_readline {
             rl.sync_from_snapshot(dec.snapshot());
-        }
+            if !rendered.is_empty() {
+                rl.render_overlay_after_remote_diff()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         if !rendered.is_empty() {
             if let Some(ref mut pred) = self.predictor {
                 let out = pred.on_server_output(&rendered);
@@ -1404,6 +1445,9 @@ impl InteractiveEnhanceState {
             } else {
                 write_local_stdout(&rendered)?;
             }
+        }
+        if !re_overlay.is_empty() {
+            self.write_local_readline_render(&re_overlay)?;
         }
         Ok(true)
     }
@@ -1424,24 +1468,43 @@ impl InteractiveEnhanceState {
         Ok(())
     }
 
-    fn on_shell_assist_message(&mut self, msg: &AnsiExtMessage) -> Result<()> {
-        let pending_render = if let Some(ref mut rl) = self.local_readline {
+    fn has_pending_tab(&self) -> bool {
+        self.local_readline
+            .as_ref()
+            .is_some_and(LocalReadline::has_pending_tab)
+    }
+
+    fn fallback_pending_tab_to_remote(&mut self) -> Result<Vec<u8>> {
+        let Some(ref mut rl) = self.local_readline else {
+            return Ok(Vec::new());
+        };
+        let action = rl.fallback_pending_tab_to_remote(!self.screen_diff_active);
+        if !action.local_render.is_empty() {
+            self.write_local_readline_render(&action.local_render)?;
+        }
+        Ok(action.wire_bytes)
+    }
+
+    fn on_shell_assist_message(&mut self, msg: &AnsiExtMessage) -> Result<Vec<u8>> {
+        let clear_local_on_fallback = !self.screen_diff_active;
+        let action = if let Some(ref mut rl) = self.local_readline {
             if matches!(
                 msg,
                 AnsiExtMessage::HistorySync { .. }
                     | AnsiExtMessage::CompletionCacheUpdate { .. }
                     | AnsiExtMessage::ShellHookHello { .. }
+                    | AnsiExtMessage::ShellAssistStatus { .. }
             ) {
                 rl.set_server_confirmed(true);
             }
-            rl.apply_server_message_with_render(msg)
+            rl.apply_server_message_action(msg, clear_local_on_fallback)
         } else {
-            Vec::new()
+            Default::default()
         };
-        if !pending_render.is_empty() {
-            self.write_local_readline_render(&pending_render)?;
+        if !action.local_render.is_empty() {
+            self.write_local_readline_render(&action.local_render)?;
         }
-        Ok(())
+        Ok(action.wire_bytes)
     }
 
     async fn handle_nested_server_ack(&mut self, msg: AnsiExtMessage) {
@@ -1529,8 +1592,10 @@ async fn send_prefetch_hint(
 ) {
     let (prefix, is_filepath, max_candidates, max_depth) = match hint {
         PrefetchHint::PrefixCommands { prefix, .. } => (prefix, false, 10u16, 1u8),
-        PrefetchHint::Subcommands { prefix, level, .. } => (prefix, false, 200u16, level.clamp(1, 2)),
-        PrefetchHint::FilePath { prefix, .. } => (prefix, true, 200u16, 1u8),
+        PrefetchHint::Subcommands { prefix, level, .. } => {
+            (prefix, false, 1000u16, level.clamp(1, 2))
+        }
+        PrefetchHint::FilePath { prefix, .. } => (prefix, true, 1000u16, 1u8),
     };
     let _ = writer
         .send_shell_assist_prefetch(prefix, is_filepath, max_candidates, max_depth)
@@ -1540,7 +1605,10 @@ async fn send_prefetch_hint(
 enum OxIoOutcome {
     Exited(i32),
     UserDisconnect,
-    ReconnectNeeded { retry_after: Option<Duration> },
+    ReconnectNeeded {
+        retry_after: Option<Duration>,
+        reason: Option<String>,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1673,11 +1741,15 @@ async fn run_ox_quic_session_with_reconnect(
             OxIoOutcome::UserDisconnect => {
                 return Ok(EXIT_CODE_ERROR);
             }
-            OxIoOutcome::ReconnectNeeded { retry_after } => {
+            OxIoOutcome::ReconnectNeeded {
+                retry_after,
+                reason,
+            } => {
                 if !opts.persist_session {
-                    return Err(OxError::Transport(
-                        "connection lost (session persistence disabled)".into(),
-                    ));
+                    let detail = reason.as_deref().unwrap_or("connection lost");
+                    return Err(OxError::Transport(format!(
+                        "{detail} (session persistence disabled; enable via --persist or `PersistSession yes`)"
+                    )));
                 }
 
                 // Seamless auto-reconnect loop with forward-secret single-use 0-RTT ResumeSession!
@@ -1917,6 +1989,17 @@ async fn drive_ox_session_once(
     let mut ack_interval = tokio::time::interval(Duration::from_millis(200));
     ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_sent_ack: u64 = *last_acked_offset;
+    let mut pending_tab_armed = false;
+    let pending_tab_sleep = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(pending_tab_sleep);
+
+    let describe_disconnect = |err: Option<&OxError>| -> Option<String> {
+        if let Some(close) = client.connection().close_reason() {
+            Some(format!("QUIC connection closed: {close}"))
+        } else {
+            err.map(|e| format!("session stream error: {e}"))
+        }
+    };
 
     loop {
         tokio::select! {
@@ -1927,6 +2010,7 @@ async fn drive_ox_session_once(
                 if res.is_ok() && let Some(retry_ms) = *restart_rx.borrow() {
                     return Ok(OxIoOutcome::ReconnectNeeded {
                         retry_after: Some(Duration::from_millis(u64::from(retry_ms))),
+                        reason: Some("server requested graceful restart".into()),
                     });
                 }
             }
@@ -1945,7 +2029,27 @@ async fn drive_ox_session_once(
                         }
                         if writer.send_screen_diff_control(true, true).await.is_ok() {
                             enhance.screen_diff_active = true;
+                            if let Some(ref mut rl) = enhance.local_readline {
+                                rl.set_screen_diff_active(true);
+                            }
                         }
+                    }
+                }
+            }
+
+            // Bounded fallback timer for pending Tab completion: if server prefetch has not
+            // resolved within 150 ms, immediately hand the line + Tab off to remote Bash!
+            _ = &mut pending_tab_sleep, if pending_tab_armed => {
+                pending_tab_armed = false;
+                let fallback_wire = enhance.fallback_pending_tab_to_remote()?;
+                if !fallback_wire.is_empty() {
+                    let seq = *next_input_seq;
+                    *next_input_seq = next_input_seq.saturating_add(1);
+                    if let Err(err) = writer.send_input(seq, fallback_wire).await {
+                        return Ok(OxIoOutcome::ReconnectNeeded {
+                            retry_after: None,
+                            reason: describe_disconnect(Some(&err)),
+                        });
                     }
                 }
             }
@@ -2017,7 +2121,20 @@ async fn drive_ox_session_once(
                                 payload
                             };
                             if let Some(ext_msg) = decode_shell_assist_payload(&raw) {
-                                enhance.on_shell_assist_message(&ext_msg)?;
+                                let fallback_wire = enhance.on_shell_assist_message(&ext_msg)?;
+                                if !enhance.has_pending_tab() {
+                                    pending_tab_armed = false;
+                                }
+                                if !fallback_wire.is_empty() {
+                                    let seq = *next_input_seq;
+                                    *next_input_seq = next_input_seq.saturating_add(1);
+                                    if let Err(err) = writer.send_input(seq, fallback_wire).await {
+                                        return Ok(OxIoOutcome::ReconnectNeeded {
+                                            retry_after: None,
+                                            reason: describe_disconnect(Some(&err)),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -2033,14 +2150,20 @@ async fn drive_ox_session_once(
                     Some(Ok(Some(_))) => {}
                     Some(Ok(None)) | None => {
                         if client.connection().close_reason().is_some() && opts.persist_session {
-                            return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                            return Ok(OxIoOutcome::ReconnectNeeded {
+                                retry_after: None,
+                                reason: describe_disconnect(None),
+                            });
                         }
                         return Ok(OxIoOutcome::Exited(0));
                     }
                     Some(Err(e)) => {
-                        debug!(error = %e, "OxQuic session stream error");
+                        debug!(error = %e, close_reason = ?client.connection().close_reason(), "OxQuic session stream error");
                         if opts.persist_session {
-                            return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                            return Ok(OxIoOutcome::ReconnectNeeded {
+                                retry_after: None,
+                                reason: describe_disconnect(Some(&e)),
+                            });
                         }
                         return Err(e);
                     }
@@ -2057,8 +2180,11 @@ async fn drive_ox_session_once(
                     ChaffFrame::Data { payload, .. } => {
                         let seq = *next_input_seq;
                         *next_input_seq = next_input_seq.saturating_add(1);
-                        if writer.send_input(seq, payload).await.is_err() {
-                            return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                        if let Err(err) = writer.send_input(seq, payload).await {
+                            return Ok(OxIoOutcome::ReconnectNeeded {
+                                retry_after: None,
+                                reason: describe_disconnect(Some(&err)),
+                            });
                         }
                     }
                     ChaffFrame::Chaff { padding } => {
@@ -2124,6 +2250,15 @@ async fn drive_ox_session_once(
                                             if let Some(hint) = prefetch_hint {
                                                 send_prefetch_hint(&mut writer, hint).await;
                                             }
+                                            if enhance.has_pending_tab() {
+                                                pending_tab_armed = true;
+                                                pending_tab_sleep.as_mut().reset(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_millis(150),
+                                                );
+                                            } else {
+                                                pending_tab_armed = false;
+                                            }
                                         }
 
                                         if !handled_by_readline
@@ -2148,9 +2283,10 @@ async fn drive_ox_session_once(
                                             } else {
                                                 let seq = *next_input_seq;
                                                 *next_input_seq = next_input_seq.saturating_add(1);
-                                                if writer.send_input(seq, wire_data).await.is_err() {
+                                                if let Err(err) = writer.send_input(seq, wire_data).await {
                                                     return Ok(OxIoOutcome::ReconnectNeeded {
                                                         retry_after: None,
+                                                        reason: describe_disconnect(Some(&err)),
                                                     });
                                                 }
                                             }
@@ -2190,8 +2326,11 @@ async fn drive_ox_session_once(
                         } else {
                             let seq = *next_input_seq;
                             *next_input_seq = next_input_seq.saturating_add(1);
-                            if writer.send_input(seq, bytes).await.is_err() {
-                                return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                            if let Err(err) = writer.send_input(seq, bytes).await {
+                                return Ok(OxIoOutcome::ReconnectNeeded {
+                                    retry_after: None,
+                                    reason: describe_disconnect(Some(&err)),
+                                });
                             }
                         }
                     }
@@ -2803,8 +2942,18 @@ async fn run_no_command_loop(
                 let Some(mut backoff) = reconnect_delay else {
                     continue;
                 };
-                if !resolved.persist_session {
-                    return Err(OxError::Transport("QUIC connection closed".into()));
+                let effective_persist_n = if resolved.persist_session_explicit {
+                    resolved.persist_session
+                } else {
+                    true
+                };
+                if !effective_persist_n {
+                    let close = ox
+                        .connection()
+                        .close_reason()
+                        .map(|r| format!("QUIC connection closed: {r}"))
+                        .unwrap_or_else(|| "QUIC connection closed".into());
+                    return Err(OxError::Transport(close));
                 }
 
                 // Auto-reconnect in `-N` forwarding mode and re-establish all forwards.

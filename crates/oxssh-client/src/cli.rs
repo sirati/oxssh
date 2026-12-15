@@ -210,6 +210,8 @@ pub struct CliArgs {
     pub udpmux_links: Option<usize>,
     /// `--quic-port <PORT>`
     pub quic_port: Option<u16>,
+    /// `--persist` / `--no-persist`
+    pub persist_session: Option<bool>,
     /// `--attach <NAME>`
     pub attach: Option<String>,
     /// `--list-sessions`
@@ -556,6 +558,14 @@ impl CliArgs {
             "no-nested-passthrough" => {
                 reject_inline(inline_val)?;
                 self.nested_terminal_passthrough = Some(false);
+            }
+            "persist" => {
+                reject_inline(inline_val)?;
+                self.persist_session = Some(true);
+            }
+            "no-persist" => {
+                reject_inline(inline_val)?;
+                self.persist_session = Some(false);
             }
             "multipath" => {
                 let v = take_value(inline_val, idx)?;
@@ -934,7 +944,7 @@ impl CliArgs {
             quic_port: self.quic_port,
             udpmux_links: self.udpmux_links,
             redundancy_mode: self.redundancy,
-            persist_session: None,
+            persist_session: self.persist_session,
             restore_session: self.attach.as_ref().map(|s| Some(s.clone())),
             zero_rtt: if self.no_zero_rtt { Some(false) } else { None },
             url_path: self.url_path.clone(),

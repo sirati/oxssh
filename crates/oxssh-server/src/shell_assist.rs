@@ -19,7 +19,7 @@
 //! - **Instant yield on user input**: any inbound `SessionInput` immediately aborts any
 //!   in-flight `PtyShellProber` step and emits cleanup bytes before forwarding the keystroke.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,7 +31,7 @@ use oxssh_session::{SessionAttachment, decompress_output, maybe_compress_output}
 use oxssh_shell::{
     AnsiExtMessage, AnsiExtStreamParser, BandwidthTier, CompletionCandidate,
     DEFAULT_HOOK_RECENT_HISTORY, MAX_ANSI_FRAME_BYTES, NestedRelayAction, NestedRelayState,
-    PrefetchHint, ProbeAction, ProbeConfig, PtyShellProber, ShellKind, TrustedShellCommand,
+    ProbeAction, ProbeConfig, PtyShellProber, ShellKind, TrustedShellCommand,
     build_trusted_command_inventory_command, build_trusted_completion_command,
     build_trusted_history_command, detect_viewport_in_snapshot, effective_history_limit,
     encode_apc_frame, inspect_prompt, looks_like_filepath_list, looks_like_filepath_token,
@@ -53,7 +53,13 @@ const TRUSTED_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 const TRUSTED_HELPER_MAX_STDOUT: usize = 256 * 1024;
 
 /// Maximum top completion candidates returned per prefetch request.
-const MAX_PREFETCH_CANDIDATES: usize = 200;
+const MAX_PREFETCH_CANDIDATES: usize = 1000;
+
+/// Minimum interval (ms) between background foreground-process checks on PTY output.
+const FG_CHECK_MIN_INTERVAL_MS: u64 = 100;
+
+/// Cooldown (ms) before an identical `(cwd, prefix)` prefetch key may be re-evaluated.
+const PREFETCH_DEDUP_TTL_MS: u64 = 3_000;
 
 /// Maximum top likely commands proactively prefetched while typing the first word.
 const MAX_PROACTIVE_PREFIX_COMMANDS: usize = 10;
@@ -198,7 +204,10 @@ pub struct ShellAssistController {
     verified_hook_binary: Option<(ShellKind, PathBuf)>,
     hook_cwd: Option<PathBuf>,
     full_hook_history_fetched: bool,
-    prefetched_keys: HashSet<(Option<PathBuf>, String)>,
+    prefetched_keys: HashMap<(Option<PathBuf>, String), u64>,
+    last_host_shell_active: Option<bool>,
+    last_fg_cwd: Option<PathBuf>,
+    last_fg_check_ms: u64,
     history_commands: Vec<String>,
     known_commands: Vec<String>,
     async_msg_tx: mpsc::Sender<AnsiExtMessage>,
@@ -263,7 +272,10 @@ impl ShellAssistController {
             verified_hook_binary: None,
             hook_cwd: None,
             full_hook_history_fetched: false,
-            prefetched_keys: HashSet::new(),
+            prefetched_keys: HashMap::new(),
+            last_host_shell_active: None,
+            last_fg_cwd: None,
+            last_fg_check_ms: 0,
             history_commands: Vec::new(),
             known_commands: Vec::new(),
             async_msg_tx,
@@ -472,10 +484,60 @@ impl ShellAssistController {
     }
 
     fn record_prefetched_key(&mut self, cwd: Option<PathBuf>, prefix: String) -> bool {
+        let now = self.now_ms();
+        let key = (cwd, prefix);
+        if let Some(&prev_ms) = self.prefetched_keys.get(&key)
+            && now.saturating_sub(prev_ms) < PREFETCH_DEDUP_TTL_MS
+        {
+            return false;
+        }
         if self.prefetched_keys.len() >= MAX_PREFETCH_DEDUP_KEYS {
             self.prefetched_keys.clear();
         }
-        self.prefetched_keys.insert((cwd, prefix))
+        self.prefetched_keys.insert(key, now);
+        true
+    }
+
+    /// Inspect the PTY's live foreground process and notify the client whenever
+    /// ownership transitions between a trusted host `bash`/`zsh` (or opted-in nested
+    /// OxSSH relay) and another program (such as `ssh`, `vim`, `btop`, `gpu-run`, `docker`).
+    pub async fn sync_foreground_shell_status(
+        &mut self,
+        att: &SessionAttachment,
+        force: bool,
+    ) -> ShellAssistOutputs {
+        let mut out = ShellAssistOutputs::default();
+        if !self.is_shell_assist_enabled() {
+            return out;
+        }
+        let now = self.now_ms();
+        if !force
+            && self.last_host_shell_active.is_some()
+            && now.saturating_sub(self.last_fg_check_ms) < FG_CHECK_MIN_INTERVAL_MS
+        {
+            return out;
+        }
+        self.last_fg_check_ms = now;
+
+        let (active, shell, cwd) = if self.nested_relay.is_relay_active() {
+            (true, ShellKind::Unknown, None)
+        } else if let Some((shell, _bin, cwd)) = self.resolve_trusted_host_shell(att).await {
+            (true, shell, cwd)
+        } else {
+            (false, ShellKind::Unknown, None)
+        };
+
+        if active && cwd.is_some() && cwd != self.last_fg_cwd {
+            self.last_fg_cwd = cwd;
+            self.prefetched_keys.clear();
+        }
+
+        if self.last_host_shell_active != Some(active) {
+            self.last_host_shell_active = Some(active);
+            out.upstream_messages
+                .push(AnsiExtMessage::ShellAssistStatus { active, shell });
+        }
+        out
     }
 
     /// Handle raw PTY bytes captured while probe suppression is active so `PtyShellProber`
@@ -585,7 +647,15 @@ impl ShellAssistController {
         self.initial_probe_started = true;
 
         // Fast zero-PTY-pollution path for trusted host bash/zsh!
-        if let Some((shell, canonical, _cwd)) = self.resolve_trusted_host_shell(att).await {
+        if let Some((shell, canonical, cwd)) = self.resolve_trusted_host_shell(att).await {
+            self.last_fg_cwd = cwd;
+            if self.last_host_shell_active != Some(true) {
+                self.last_host_shell_active = Some(true);
+                out.upstream_messages.push(AnsiExtMessage::ShellAssistStatus {
+                    active: true,
+                    shell,
+                });
+            }
             let limit = effective_history_limit(self.bandwidth_tier, self.max_history);
             if let Ok(hist_cmd) = build_trusted_history_command(shell, &canonical, None, limit) {
                 spawn_trusted_history_task(
@@ -616,14 +686,14 @@ impl ShellAssistController {
             return out;
         }
 
-        // Fallback for containers / VMs / nested SSH: output-suppressed PTY prober.
-        seed_mirror_from_snapshot(&mut self.mirror, &snap);
-        self.mirror_has_output = true;
-
-        let actions = self.prober.begin_initial_probe(&self.mirror, self.now_ms());
-        self.apply_probe_actions(actions, &mut out);
-        if self.prober.is_probing() {
-            out.set_probe_suppression = Some(true);
+        // Foreground process is NOT a trusted host shell (e.g. `ssh`, container, or TUI):
+        // suspend LocalReadline cleanly rather than injecting unsolicited keystrokes into the PTY!
+        if !self.nested_relay.is_relay_active() && self.last_host_shell_active != Some(false) {
+            self.last_host_shell_active = Some(false);
+            out.upstream_messages.push(AnsiExtMessage::ShellAssistStatus {
+                active: false,
+                shell: ShellKind::Unknown,
+            });
         }
         out
     }
@@ -684,6 +754,17 @@ impl ShellAssistController {
         // Prefer root-verified out-of-band shell helper (hook OR live host foreground shell)
         // so typing NEVER injects probe characters into the user's live PTY!
         if let Some((shell, bin_path, cwd)) = self.resolve_trusted_host_shell(att).await {
+            if cwd.is_some() && cwd != self.last_fg_cwd {
+                self.last_fg_cwd = cwd.clone();
+                self.prefetched_keys.clear();
+            }
+            if self.last_host_shell_active != Some(true) {
+                self.last_host_shell_active = Some(true);
+                out.upstream_messages.push(AnsiExtMessage::ShellAssistStatus {
+                    active: true,
+                    shell,
+                });
+            }
             if !prefix.contains(' ') && !is_path_query {
                 // First-word typing: proactively prefetch level-1 subcommand completions for
                 // the top likely commands matching `prefix` so pressing Space+Tab is instant!
@@ -769,27 +850,40 @@ impl ShellAssistController {
                     warn!(
                         error = %err,
                         binary = %bin_path.display(),
-                        "trusted shell completion helper rejected; falling back to PTY prober"
+                        "trusted shell completion helper rejected; letting client fall back to remote shell"
                     );
+                    out.upstream_messages
+                        .push(AnsiExtMessage::CompletionCacheUpdate {
+                            prefix,
+                            level: clamped_level,
+                            is_filepath: is_path_query,
+                            candidates: Vec::new(),
+                            exhausted: true,
+                        });
+                    return out;
                 }
             }
         }
 
-        // Fallback (containers / VMs / nested SSH): queue bounded output-suppressed PTY probe.
-        let hint = build_prefetch_hint(prefix, is_path_query, clamped_level);
-        self.prober.enqueue_prefetch(hint);
-
-        if !self.prober.is_probing()
-            && let Ok(Some(snap)) = att.snapshot_terminal().await
-            && inspect_prompt(&snap).safe_to_probe
-        {
-            seed_mirror_from_snapshot(&mut self.mirror, &snap);
-            self.mirror_has_output = true;
-            let actions = self.prober.pump_next_probe(&self.mirror);
-            self.apply_probe_actions(actions, &mut out);
-            if self.prober.is_probing() {
-                out.set_probe_suppression = Some(true);
+        // Foreground process is NOT a trusted host shell (e.g. nested `ssh hetzner1`, `docker`,
+        // `vim`, `btop`): NEVER inject `\t\t` probes into the live PTY! Tell the client to
+        // suspend LocalReadline and hand off any pending Tab directly to the remote program.
+        if !self.nested_relay.is_relay_active() {
+            if self.last_host_shell_active != Some(false) {
+                self.last_host_shell_active = Some(false);
+                out.upstream_messages.push(AnsiExtMessage::ShellAssistStatus {
+                    active: false,
+                    shell: ShellKind::Unknown,
+                });
             }
+            out.upstream_messages
+                .push(AnsiExtMessage::CompletionCacheUpdate {
+                    prefix,
+                    level: clamped_level,
+                    is_filepath: is_path_query,
+                    candidates: Vec::new(),
+                    exhausted: true,
+                });
         }
         out
     }
@@ -929,7 +1023,8 @@ impl ShellAssistController {
             }
             AnsiExtMessage::ServerAck { .. }
             | AnsiExtMessage::ViewportResolved { .. }
-            | AnsiExtMessage::ShellHookRequestFull { .. } => {
+            | AnsiExtMessage::ShellHookRequestFull { .. }
+            | AnsiExtMessage::ShellAssistStatus { .. } => {
                 // Server-to-inner messages are not forwarded upstream.
             }
         }
@@ -968,34 +1063,6 @@ fn apply_nested_relay_action(action: NestedRelayAction, out: &mut ShellAssistOut
         }
     }
     out.upstream_messages.extend(action.forward_upstream);
-}
-
-fn build_prefetch_hint(prefix: String, is_filepath: bool, level: u8) -> PrefetchHint {
-    if is_filepath {
-        let token = prefix
-            .split_whitespace()
-            .last()
-            .unwrap_or(&prefix)
-            .to_owned();
-        return PrefetchHint::FilePath { prefix, token };
-    }
-    if prefix.contains(' ') {
-        let mut parts = prefix.split_whitespace();
-        let program = parts.next().unwrap_or("").to_owned();
-        let subcommand = parts.next().map(ToOwned::to_owned);
-        if !program.is_empty() {
-            return PrefetchHint::Subcommands {
-                program,
-                subcommand,
-                prefix,
-                level: level.clamp(1, MAX_SUBCOMMAND_DEPTH),
-            };
-        }
-    }
-    PrefetchHint::PrefixCommands {
-        prefix,
-        top_commands: Vec::new(),
-    }
 }
 
 fn clamp_u16(v: u32) -> u16 {
@@ -1121,6 +1188,9 @@ async fn run_trusted_helper_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .env("HISTFILE", "/dev/null")
+        .env("HISTFILESIZE", "0")
+        .env("SAVEHIST", "0")
         .kill_on_drop(true);
     if let Some(home) = user_home_dir {
         cmd.env("HOME", home);

@@ -13,7 +13,7 @@
 //!
 //! Zero locks are used anywhere in this module.
 
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -111,6 +111,19 @@ pub fn current_network_fingerprint() -> [u8; 32] {
     linux_routes::hash_proc_routes(&mut hasher);
 
     *hasher.finalize().as_bytes()
+}
+
+/// Query the kernel routing table for the preferred local source IP used to reach `remote`
+/// via a non-transmitting UDP `connect()`. Zero packets leave the host.
+pub fn probe_route_local_ip(remote: SocketAddr) -> Option<IpAddr> {
+    let bind_addr = if remote.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(remote).ok()?;
+    Some(sock.local_addr().ok()?.ip())
 }
 
 fn probe_udp_local_ip(bind_addr: &str, remote_addr: &str) -> Option<IpAddr> {
@@ -215,6 +228,25 @@ mod unix_ifaddrs {
         }
     }
 
+    /// Returns `true` for volatile virtual, P2P, or link-management interfaces
+    /// (such as macOS AirDrop `awdl0`, `llw0`, `ap1`, `anpi*`, `bridge*`) whose
+    /// background state changes must NOT trigger QUIC socket migration.
+    pub(super) fn is_volatile_interface_name(name: &str) -> bool {
+        const IGNORED_PREFIXES: &[&str] = &[
+            "awdl", "llw", "ap", "anpi", "bridge", "gif", "stf", "nan", "pktap", "XHC", "veth",
+            "docker", "br-", "virbr",
+        ];
+        IGNORED_PREFIXES.iter().any(|p| name.starts_with(p))
+    }
+
+    /// Returns `true` for link-local IPv6 (`fe80::/10`) or IPv4 APIPA (`169.254.0.0/16`).
+    pub(super) fn is_volatile_link_local(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+            IpAddr::V4(v4) => v4.is_link_local(),
+        }
+    }
+
     #[allow(unsafe_code)]
     pub(super) fn hash_interface_addresses(hasher: &mut blake3::Hasher) {
         let mut head: *mut libc::ifaddrs = ptr::null_mut();
@@ -224,6 +256,7 @@ mod unix_ifaddrs {
         }
         let _guard = IfAddrsGuard(head);
 
+        let stable_flag_mask = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
         let mut entries: Vec<(String, u32, IpAddr)> = Vec::new();
         let mut cursor = head;
         while !cursor.is_null() {
@@ -254,11 +287,18 @@ mod unix_ifaddrs {
                 _ => continue,
             };
 
+            if is_volatile_link_local(ip) {
+                continue;
+            }
+
             // SAFETY: `ifa_name` was checked non-null and is NUL-terminated by `getifaddrs`.
             let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
                 .to_string_lossy()
                 .into_owned();
-            entries.push((name, flags, ip));
+            if is_volatile_interface_name(&name) {
+                continue;
+            }
+            entries.push((name, flags & stable_flag_mask, ip));
         }
 
         entries.sort_by(|a, b| {
@@ -325,5 +365,25 @@ wlan0\t00000000\t0200A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         // Generation counter remains valid and drops cleanly without panicking.
         let _gen = *rx.borrow();
         drop(rx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn volatile_macos_and_link_local_interfaces_are_ignored() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        assert!(unix_ifaddrs::is_volatile_interface_name("awdl0"));
+        assert!(unix_ifaddrs::is_volatile_interface_name("llw0"));
+        assert!(unix_ifaddrs::is_volatile_interface_name("ap1"));
+        assert!(unix_ifaddrs::is_volatile_interface_name("bridge0"));
+        assert!(!unix_ifaddrs::is_volatile_interface_name("en0"));
+        assert!(!unix_ifaddrs::is_volatile_interface_name("utun6"));
+        assert!(!unix_ifaddrs::is_volatile_interface_name("tailscale0"));
+
+        assert!(unix_ifaddrs::is_volatile_link_local(IpAddr::V6(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4)
+        )));
+        assert!(!unix_ifaddrs::is_volatile_link_local(IpAddr::V4(
+            Ipv4Addr::new(100, 110, 132, 92)
+        )));
     }
 }

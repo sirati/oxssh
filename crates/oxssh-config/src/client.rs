@@ -760,10 +760,14 @@ pub struct ResolvedHostConfig {
     pub redundancy_mode: RedundancyMode,
     /// OxSSH `PersistSession`.
     pub persist_session: bool,
+    /// `true` when `PersistSession` was explicitly configured (via config, `-o`, or CLI).
+    pub persist_session_explicit: bool,
     /// OxSSH `RestoreSession` (session ID, name, or `"auto"`).
     pub restore_session: Option<String>,
     /// OxSSH `ZeroRtt`.
     pub zero_rtt: bool,
+    /// `true` when `ZeroRtt` was explicitly configured (via config, `-o`, or `--no-zero-rtt`).
+    pub zero_rtt_explicit: bool,
     /// OxSSH `UrlPath` (SSH3 HTTP/3 endpoint path).
     pub url_path: String,
     /// OxSSH opt-in `ScreenDiff` (`no` default | `auto` | `yes`).
@@ -2008,8 +2012,10 @@ impl PartialClientConfig {
             quic_port: self.quic_port,
             udpmux_links: self.udpmux_links.unwrap_or(DEFAULT_UDPMUX_LINKS),
             redundancy_mode: self.redundancy_mode.unwrap_or_default(),
+            persist_session_explicit: self.persist_session.is_some(),
             persist_session: self.persist_session.unwrap_or(false),
             restore_session: self.restore_session.flatten(),
+            zero_rtt_explicit: self.zero_rtt.is_some(),
             zero_rtt: self.zero_rtt.unwrap_or(false),
             url_path: self
                 .url_path

@@ -19,6 +19,7 @@ use crate::motion::{
     MotionDiffFrame, MotionWorkspace, apply_block_copies, detect_block_copies_with_workspace,
     tier1_heckel_vertical_scroll_bands,
 };
+use crate::passthrough::AnsiPassthroughExtractor;
 use crate::snapshot::{
     CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor, TerminalMirror, TerminalModes,
 };
@@ -54,6 +55,7 @@ struct VerticalScrollBand {
 /// block-motion frames on [`Self::render_motion_frame`].
 pub struct ScreenDiffEngine {
     mirror: TerminalMirror,
+    passthrough: AnsiPassthroughExtractor,
     last_sent: Option<ScreenSnapshot>,
     last_row_hashes: Vec<u64>,
     saved_primary_sent: Option<ScreenSnapshot>,
@@ -74,6 +76,7 @@ impl ScreenDiffEngine {
     pub fn new(size: WindowSize) -> Self {
         Self {
             mirror: TerminalMirror::new(size),
+            passthrough: AnsiPassthroughExtractor::new(),
             last_sent: None,
             last_row_hashes: Vec::new(),
             saved_primary_sent: None,
@@ -104,12 +107,14 @@ impl ScreenDiffEngine {
         self.synchronized_output
     }
 
-    /// Feed raw PTY output bytes into the internal terminal mirror.
+    /// Feed raw PTY output bytes into the internal terminal mirror and streaming
+    /// escape-sequence passthrough extractor.
     pub fn feed_pty_output(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.mirror.feed(bytes);
+        self.passthrough.feed(bytes);
         self.dirty_bytes_since_emit = self.dirty_bytes_since_emit.saturating_add(bytes.len());
         self.raw_bytes_in = self.raw_bytes_in.saturating_add(bytes.len() as u64);
     }
@@ -189,18 +194,28 @@ impl ScreenDiffEngine {
         if !self.needs_clear {
             if let Some(prev) = &self.last_sent {
                 if *prev == current {
-                    return None;
+                    let pt = self.passthrough.take_pending();
+                    if pt.is_empty() {
+                        return None;
+                    }
+                    self.diff_bytes_out = self.diff_bytes_out.saturating_add(pt.len() as u64);
+                    return Some(pt);
                 }
             } else if current == ScreenSnapshot::blank(current.cols, current.rows) {
                 self.last_sent = Some(current);
-                return None;
+                let pt = self.passthrough.take_pending();
+                if pt.is_empty() {
+                    return None;
+                }
+                self.diff_bytes_out = self.diff_bytes_out.saturating_add(pt.len() as u64);
+                return Some(pt);
             }
         }
 
         let cols = current.cols;
         let rows = current.rows;
 
-        let out = match self.last_sent.take() {
+        let mut out = match self.last_sent.take() {
             Some(prev) if !self.needs_clear && prev.cols == cols && prev.rows == rows => {
                 let saved_ref = self.saved_primary_sent.as_ref();
                 let rendered = render_ansi_diff_between(
@@ -244,6 +259,11 @@ impl ScreenDiffEngine {
             }
         };
 
+        let passthrough = self.passthrough.take_pending();
+        if !passthrough.is_empty() {
+            out.extend_from_slice(&passthrough);
+        }
+
         self.diff_bytes_out = self.diff_bytes_out.saturating_add(out.len() as u64);
         self.last_row_hashes = current.compute_row_hashes();
         self.last_sent = Some(current);
@@ -267,19 +287,50 @@ impl ScreenDiffEngine {
         if !self.needs_clear {
             if let Some(prev) = &self.last_sent {
                 if *prev == current {
-                    return None;
+                    let passthrough_ansi = self.passthrough.take_pending();
+                    if passthrough_ansi.is_empty() {
+                        return None;
+                    }
+                    let frame = MotionDiffFrame {
+                        full_resync: false,
+                        cols: current.cols,
+                        rows: current.rows,
+                        is_alt_screen: current.alt_screen,
+                        block_copies: Vec::new(),
+                        residual_ansi: Vec::new(),
+                        passthrough_ansi,
+                    };
+                    self.diff_bytes_out =
+                        self.diff_bytes_out.saturating_add(frame.encoded_len() as u64);
+                    return Some(frame);
                 }
             } else if current == ScreenSnapshot::blank(current.cols, current.rows) {
                 self.last_row_hashes = current.compute_row_hashes();
+                let passthrough_ansi = self.passthrough.take_pending();
+                if passthrough_ansi.is_empty() {
+                    self.last_sent = Some(current);
+                    return None;
+                }
+                let frame = MotionDiffFrame {
+                    full_resync: true,
+                    cols: current.cols,
+                    rows: current.rows,
+                    is_alt_screen: current.alt_screen,
+                    block_copies: Vec::new(),
+                    residual_ansi: Vec::new(),
+                    passthrough_ansi,
+                };
+                self.diff_bytes_out =
+                    self.diff_bytes_out.saturating_add(frame.encoded_len() as u64);
                 self.last_sent = Some(current);
-                return None;
+                return Some(frame);
             }
         }
 
         let cols = current.cols;
         let rows = current.rows;
 
-        let frame = match self.last_sent.take() {
+        let mut frame = match self.last_sent.take() {
             Some(prev) if !self.needs_clear && prev.cols == cols && prev.rows == rows => {
                 if prev.alt_screen != current.alt_screen {
                     let residual_ansi = render_ansi_diff_between(
@@ -302,6 +353,7 @@ impl ScreenDiffEngine {
                         is_alt_screen: current.alt_screen,
                         block_copies: Vec::new(),
                         residual_ansi,
+                        passthrough_ansi: Vec::new(),
                     }
                 } else {
                     let (ops, total_est_savings) =
@@ -317,6 +369,7 @@ impl ScreenDiffEngine {
                             is_alt_screen: current.alt_screen,
                             block_copies: Vec::new(),
                             residual_ansi: plain_ansi,
+                            passthrough_ansi: Vec::new(),
                         }
                     } else {
                         let after_copies = apply_block_copies(&prev, &ops);
@@ -335,6 +388,7 @@ impl ScreenDiffEngine {
                             is_alt_screen: current.alt_screen,
                             block_copies: ops,
                             residual_ansi,
+                            passthrough_ansi: Vec::new(),
                         };
 
                         // Fast RDO cost guard: decisively large savings (>= 128 B) commit directly;
@@ -351,6 +405,7 @@ impl ScreenDiffEngine {
                                 is_alt_screen: current.alt_screen,
                                 block_copies: Vec::new(),
                                 residual_ansi: plain_ansi,
+                                passthrough_ansi: Vec::new(),
                             };
                             if motion_frame.encoded_len() < plain_frame.encoded_len() {
                                 motion_frame
@@ -378,8 +433,15 @@ impl ScreenDiffEngine {
                     is_alt_screen: current.alt_screen,
                     block_copies: Vec::new(),
                     residual_ansi,
+                    passthrough_ansi: Vec::new(),
                 }
             }
+        };
+
+        frame.passthrough_ansi = if frame.full_resync {
+            self.passthrough.render_resync_and_take_pending()
+        } else {
+            self.passthrough.take_pending()
         };
 
         let wire_len = frame.encoded_len();
@@ -389,10 +451,37 @@ impl ScreenDiffEngine {
         Some(frame)
     }
 
+    /// Render a complete self-contained full-resync [`MotionDiffFrame`] including
+    /// all active custom modes and any queued passthrough escape sequences.
+    pub fn render_full_resync_motion_frame(&mut self) -> MotionDiffFrame {
+        let prev_sync = self.synchronized_output;
+        self.synchronized_output = false;
+        let residual_ansi = self.render_full_resync_inner(0, false);
+        self.synchronized_output = prev_sync;
+        let passthrough_ansi = self.passthrough.render_resync_and_take_pending();
+        MotionDiffFrame {
+            full_resync: true,
+            cols: self.mirror.cols(),
+            rows: self.mirror.rows(),
+            is_alt_screen: self.mirror.is_alt_screen(),
+            block_copies: Vec::new(),
+            residual_ansi,
+            passthrough_ansi,
+        }
+    }
+
     /// Render a complete self-contained resync stream (optionally prepending up to
     /// `include_scrollback_lines` of scrollback history above the viewport) for
     /// seamless client reconnects after outages or ring buffer truncation.
     pub fn render_full_resync(&mut self, include_scrollback_lines: usize) -> Vec<u8> {
+        self.render_full_resync_inner(include_scrollback_lines, true)
+    }
+
+    fn render_full_resync_inner(
+        &mut self,
+        include_scrollback_lines: usize,
+        include_passthrough: bool,
+    ) -> Vec<u8> {
         let current = self.mirror.snapshot();
         self.dirty_bytes_since_emit = 0;
         self.needs_clear = false;
@@ -478,6 +567,13 @@ impl ScreenDiffEngine {
 
         if self.synchronized_output {
             out.extend_from_slice(SYNC_OUTPUT_END);
+        }
+
+        if include_passthrough {
+            let pt = self.passthrough.render_resync_and_take_pending();
+            if !pt.is_empty() {
+                out.extend_from_slice(&pt);
+            }
         }
 
         self.diff_bytes_out = self.diff_bytes_out.saturating_add(out.len() as u64);
