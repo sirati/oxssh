@@ -41,7 +41,7 @@ use oxssh_core::{
 };
 use oxssh_crypto::{
     ClientTlsOptions, HostKeyPolicy, HostKeyPromptCallback, KnownHostsStore, SealedSpearheadBatch,
-    VerifiedServerHost, append_known_host, build_client_tls_config, load_private_key,
+    VerifiedServerHost, append_known_host, build_client_tls_config_with_pq, load_private_key,
 };
 use oxssh_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_client_config, flaky_endpoint_config,
@@ -1243,15 +1243,18 @@ async fn dial_quic_tls_only(
     }
 
     let sock = AdaptiveRedundancySocket::bind(local_bind, red_cfg)?;
-    let (client_tls, mut verified_rx) = build_client_tls_config(ClientTlsOptions {
-        target_host: params.host.clone(),
-        target_port: params.effective_quic_port(),
-        known_hosts: params.known_hosts.clone(),
-        policy: params.host_key_policy,
-        prompt_callback: params.quic_host_key_prompt.clone(),
-        alpn_protocols,
-        enable_zero_rtt: true,
-    })?;
+    let (client_tls, mut verified_rx) = build_client_tls_config_with_pq(
+        ClientTlsOptions {
+            target_host: params.host.clone(),
+            target_port: params.effective_quic_port(),
+            known_hosts: params.known_hosts.clone(),
+            policy: params.host_key_policy,
+            prompt_callback: params.quic_host_key_prompt.clone(),
+            alpn_protocols,
+            enable_zero_rtt: true,
+        },
+        params.require_post_quantum,
+    )?;
 
     let transport = Arc::new(flaky_transport_config(
         params.enable_bbr,
@@ -1592,15 +1595,18 @@ async fn connect_quic_over_mux_pool(
         _ => vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()],
     };
 
-    let (client_tls, mut verified_rx) = build_client_tls_config(ClientTlsOptions {
-        target_host: params.host.clone(),
-        target_port: params.effective_quic_port(),
-        known_hosts: params.known_hosts.clone(),
-        policy: params.host_key_policy,
-        prompt_callback: params.quic_host_key_prompt.clone(),
-        alpn_protocols: alpns,
-        enable_zero_rtt: true,
-    })?;
+    let (client_tls, mut verified_rx) = build_client_tls_config_with_pq(
+        ClientTlsOptions {
+            target_host: params.host.clone(),
+            target_port: params.effective_quic_port(),
+            known_hosts: params.known_hosts.clone(),
+            policy: params.host_key_policy,
+            prompt_callback: params.quic_host_key_prompt.clone(),
+            alpn_protocols: alpns,
+            enable_zero_rtt: true,
+        },
+        params.require_post_quantum,
+    )?;
 
     let transport = Arc::new(flaky_transport_config(
         params.enable_bbr,

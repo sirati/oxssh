@@ -256,11 +256,16 @@ impl RunningServer {
                 addr,
                 Arc::clone(&primary_host_key),
                 Some(ox_cfg.clone()),
-                Some(ssh3_cfg.clone()),
+                if options.config.ssh3_enabled {
+                    Some(ssh3_cfg.clone())
+                } else {
+                    None
+                },
                 Some(ssh2_cfg.clone()),
             );
             dual_cfg.udp_enabled = options.config.udp_enabled;
             dual_cfg.tcp_enabled = options.config.tcp_enabled;
+            dual_cfg.require_post_quantum = options.config.require_post_quantum;
             dual_cfg.stateless_reset_key_dir = Some(options.data_dir.clone());
             dual_cfg.ddos = ddos_cfg.clone();
             dual_cfg.quic_handshake_timeout =
@@ -831,6 +836,7 @@ impl OxServerRuntime {
                             session_id,
                             replay_from_offset: att.replay_from_offset(),
                             truncated: att.truncated(),
+                            last_input_seq: att.last_input_seq().unwrap_or(0),
                         },
                     )
                     .await
@@ -3314,10 +3320,14 @@ pub async fn run_privsep_net_child(
     drop_to_privsep_user(&config.privsep_user)?;
 
     let host_info = privsep.host_public_info().await?;
+    let mut alpns = vec![ALPN_OXSSH_V1.to_vec()];
+    if config.ssh3_enabled {
+        alpns.push(ALPN_HTTP3.to_vec());
+    }
     let server_tls = build_privsep_server_tls_config(
         &privsep,
         &ServerTlsOptions {
-            alpn_protocols: vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()],
+            alpn_protocols: alpns,
             server_names: vec!["localhost".to_owned()],
             enable_zero_rtt: true,
         },
@@ -3800,7 +3810,7 @@ async fn handle_privsep_ox_connection(
                                     require_ipc: true,
                                     session_id: Some(sid),
                                     resume_secret: Some(secret.clone()),
-                                    idle_timeout_secs: 3600,
+                                    idle_timeout_secs: oxssh_core::limits::DEFAULT_SESSION_TIMEOUT_SECS,
                                     ring_capacity: DEFAULT_SESSION_RING_BYTES,
                                 })
                                 .await;

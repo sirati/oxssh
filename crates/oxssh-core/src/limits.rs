@@ -42,8 +42,11 @@ pub const MAX_REDUNDANCY_FACTOR: u8 = 3;
 /// Default ring buffer capacity per detached session (2 MiB).
 pub const DEFAULT_SESSION_RING_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default session idle survival duration after disconnect (1 hour).
-pub const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 3600;
+/// Default session idle survival duration after disconnect (`0` = never time out).
+///
+/// Server operators can set a finite `SessionTimeout` / `session_timeout_secs` in
+/// `oxsshd.toml` to reclaim detached sessions after a bounded idle window.
+pub const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 0;
 
 /// Maximum unauthenticated concurrent startups (server DDoS cap).
 pub const DEFAULT_MAX_STARTUPS: usize = 64;

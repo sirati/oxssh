@@ -1012,7 +1012,7 @@ impl SessionHolder {
     }
 
     fn idle_deadline(&self) -> Option<Instant> {
-        if self.attached.is_some() {
+        if self.attached.is_some() || self.config.idle_timeout.is_zero() {
             return None;
         }
         self.detached_since.map(|since| since + self.config.idle_timeout)
@@ -3967,6 +3967,32 @@ mod tests {
         })
         .await
         .expect("holder and socket must clean up on idle timeout");
+
+        // Verify `idle_timeout == Duration::ZERO` means NEVER expire while detached!
+        let inf_cfg = SessionConfig::new("infinite-persist")
+            .expect("cfg inf")
+            .with_idle_timeout(Duration::ZERO);
+        let inf_secret = inf_cfg.resume_secret.clone();
+        let inf_holder = SessionHolder::spawn(
+            inf_cfg,
+            SessionCommand::PipedShell {
+                command: "sleep 30".to_owned(),
+                env: Vec::new(),
+                cwd: None,
+            },
+        )
+        .expect("create infinite session");
+        let att_inf = inf_holder
+            .resume(inf_secret.clone(), 0)
+            .await
+            .expect("attach inf");
+        att_inf.detach().await.expect("detach inf");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let att_inf2 = inf_holder
+            .resume(inf_secret, 0)
+            .await
+            .expect("zero idle_timeout session must never expire while detached");
+        att_inf2.terminate().await.expect("terminate inf");
 
         // Test 2: PTY signal delivery (`TERM`) cleanly terminates running child.
         let sig_cfg = SessionConfig::new("sig-test")

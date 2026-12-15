@@ -89,6 +89,11 @@ use crate::forwards::{
     X11ForwardConfig, format_active_forwards, run_stdio_forward, start_agent_forwarding,
     start_tunnel_forwarding, start_x11_forwarding,
 };
+use crate::macos_restore::{
+    TerminalSessionRestoreRecord, current_terminal_session_id, install_macos_reconnect,
+    load_terminal_session_record, remove_terminal_session_record, save_terminal_session_record,
+    strip_restore_args, uninstall_macos_reconnect, unix_timestamp_secs,
+};
 
 /// Environment variable carrying the temporary readiness file path used by safe `-f` backgrounding.
 pub const BG_READY_PATH_ENV: &str = "OXSSH_BG_READY_PATH";
@@ -391,6 +396,42 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         return Ok(0);
     }
 
+    if args.install_macos_reconnect {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oxssh"));
+        let report = install_macos_reconnect(&exe)?;
+        println!(
+            "Installed macOS Terminal.app / iTerm2 auto-reconnect hook: {}",
+            report.hook_script_path.display()
+        );
+        println!("Session manifests directory: {}", report.sessions_dir.display());
+        for p in &report.modified_rc_files {
+            println!("Updated shell startup file: {}", p.display());
+        }
+        if report.terminal_defaults_updated {
+            println!("Enabled com.apple.Terminal NSQuitAlwaysKeepsWindows=true");
+        }
+        for note in &report.manual_snippets {
+            println!("Note: {note}");
+        }
+        return Ok(0);
+    }
+
+    if args.uninstall_macos_reconnect {
+        let removed = uninstall_macos_reconnect()?;
+        if removed.is_empty() {
+            println!("No macOS auto-reconnect hook files were installed.");
+        } else {
+            for p in removed {
+                println!("Cleaned: {}", p.display());
+            }
+        }
+        return Ok(0);
+    }
+
+    if args.restore_terminal_session {
+        return run_restore_terminal_session().await;
+    }
+
     if let Some(ref query) = args.query_option {
         return run_query_option(query);
     }
@@ -584,13 +625,25 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
     };
 
     // Establish authenticated connection via HandshakeRacer (direct, ProxyJump, or ProxyCommand).
-    let (raced, base_params, jump_specs) = connect_with_config(
+    let (raced, base_params, jump_specs) = match connect_with_config(
         &args,
         &resolved,
         initial_zero_rtt,
         initial_fs_batch.as_ref(),
     )
-    .await?;
+    .await
+    {
+        Ok(conn) => conn,
+        Err(OxError::Io(ref e))
+            if e.kind() == io::ErrorKind::Interrupted && args.wait_for_network =>
+        {
+            if let Some(tid) = current_terminal_session_id() {
+                remove_terminal_session_record(&tid);
+            }
+            return Ok(0);
+        }
+        Err(e) => return Err(e),
+    };
     let transport = ClientTransport::from(raced);
 
     if let Some(ox) = transport.as_ox_quic() {
@@ -928,14 +981,10 @@ async fn connect_with_config(
                 JumpConnectSpec::new(hop_params).with_udpmux_links(resolved.udpmux_links),
             );
         }
-
-        let conn =
-            HandshakeRacer::connect_with_proxy_jump(&jump_specs, params.clone()).await?;
-        return Ok((conn, params, jump_specs));
     }
 
     // Handle `ProxyCommand` if configured (and no `ProxyJump`).
-    if let Some(ref proxy_cmd) = resolved.proxy_command {
+    if jump_specs.is_empty() && let Some(ref proxy_cmd) = resolved.proxy_command {
         let stream = spawn_proxy_command(proxy_cmd)?;
         let mut ssh2_cfg = Ssh2ClientConfig::from_resolved(resolved)?;
         load_oxssh_known_hosts_from(
@@ -962,21 +1011,93 @@ async fn connect_with_config(
         return Ok((RacedConnection::Ssh2(ssh2), params, jump_specs));
     }
 
-    // Direct connection with `ConnectionAttempts` retry support.
+    // Direct connection with `ConnectionAttempts` retry support (and optional
+    // `--wait-for-network` loop for macOS post-reboot reconnect while Wi-Fi /
+    // Tailscale / SSH agent unlock are still initializing).
     let attempts = resolved.connection_attempts.max(1);
-    let mut last_err = None;
-    for attempt in 1..=attempts {
-        match HandshakeRacer::connect(params.clone()).await {
-            Ok(conn) => return Ok((conn, params, jump_specs)),
+    let mut attempt: u32 = 0;
+    let mut wait_backoff = Duration::from_millis(500);
+    let mut notified_waiting = false;
+    let mut notified_agent_wait = false;
+
+    loop {
+        attempt = attempt.saturating_add(1);
+        let connect_fut = async {
+            if jump_specs.is_empty() {
+                HandshakeRacer::connect(params.clone()).await
+            } else {
+                HandshakeRacer::connect_with_proxy_jump(&jump_specs, params.clone()).await
+            }
+        };
+        let res = if args.wait_for_network {
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = write_local_stderr(b"\r\n[oxssh: restore cancelled]\r\n");
+                    return Err(OxError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "restore cancelled",
+                    )));
+                }
+                r = connect_fut => r,
+            }
+        } else {
+            connect_fut.await
+        };
+
+        match res {
+            Ok(conn) => {
+                if notified_waiting {
+                    let msg = format!("\r\n[oxssh: reconnected to {}]\r\n", resolved.original_host);
+                    let _ = write_local_stderr(msg.as_bytes());
+                }
+                return Ok((conn, params, jump_specs));
+            }
             Err(e) => {
-                // Do not retry fatal auth/hostkey failures.
-                if matches!(e, OxError::AuthFailed(_) | OxError::HostKeyMismatch(_))
-                    || attempt == attempts
-                {
+                if matches!(e, OxError::HostKeyMismatch(_) | OxError::Config(_)) {
+                    return Err(e);
+                }
+                if args.wait_for_network {
+                    if matches!(e, OxError::AuthFailed(_)) && !notified_agent_wait {
+                        let msg = format!(
+                            "\r\n[oxssh: waiting for SSH agent / 1Password unlock to restore {} (Ctrl-C to cancel)...]\r\n",
+                            resolved.original_host
+                        );
+                        let _ = write_local_stderr(msg.as_bytes());
+                        notified_waiting = true;
+                        notified_agent_wait = true;
+                    } else if !notified_waiting {
+                        let msg = format!(
+                            "\r\n[oxssh: restoring session on {} (waiting for network; Ctrl-C to cancel)...]\r\n",
+                            resolved.original_host
+                        );
+                        let _ = write_local_stderr(msg.as_bytes());
+                        notified_waiting = true;
+                    }
+                    debug!(attempt, error = %e, "waiting for network/auth during terminal session restore");
+                    params.prebuilt_zero_rtt_envelope = None;
+                    params.forward_secret_zero_rtt_envelopes = None;
+                    params.handshake_id = None;
+                    tokio::select! {
+                        biased;
+                        _ = tokio::signal::ctrl_c() => {
+                            let _ = write_local_stderr(b"\r\n[oxssh: restore cancelled]\r\n");
+                            return Err(OxError::Io(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "restore cancelled",
+                            )));
+                        }
+                        _ = tokio::time::sleep(wait_backoff) => {}
+                    }
+                    wait_backoff = (wait_backoff * 2).min(Duration::from_secs(3));
+                    continue;
+                }
+
+                // Standard non-waiting mode: do not retry fatal auth failures.
+                if matches!(e, OxError::AuthFailed(_)) || attempt >= attempts {
                     return Err(e);
                 }
                 warn!(attempt, attempts, error = %e, "connection attempt failed; retrying");
-                last_err = Some(e);
                 // Clear any single-use 0-RTT override on retry so a burned challenge is never reused.
                 params.prebuilt_zero_rtt_envelope = None;
                 params.forward_secret_zero_rtt_envelopes = None;
@@ -985,8 +1106,6 @@ async fn connect_with_config(
             }
         }
     }
-
-    Err(last_err.unwrap_or_else(|| OxError::Transport("connection failed".into())))
 }
 
 /// Returns `true` when `path` is a sentinel disabling a `known_hosts` file
@@ -1605,6 +1724,9 @@ async fn send_prefetch_hint(
 enum OxIoOutcome {
     Exited(i32),
     UserDisconnect,
+    /// Local terminal detached (SIGHUP, SIGTERM, or revoked PTY on macOS reboot/quit):
+    /// leave the remote persistent session running and preserve per-tab restore metadata!
+    LocalDetached,
     ReconnectNeeded {
         retry_after: Option<Duration>,
         reason: Option<String>,
@@ -1634,40 +1756,85 @@ async fn run_ox_quic_session_with_reconnect(
         });
 
     // Open a new session or attach/resume an existing persistent session.
-    let (session_id, resume_secret, mut session_stream, is_resumed) =
+    let (session_id, resume_secret, mut session_stream, is_resumed, initial_last_input_seq) =
         if let Some(ref saved) = opts.saved_attach {
             match client
                 .resume_session(saved.session_id, saved.resume_secret.clone(), 0)
                 .await
             {
-                Ok((_info, stream)) => (saved.session_id, saved.resume_secret.clone(), stream, true),
+                Ok((info, stream)) => (
+                    saved.session_id,
+                    saved.resume_secret.clone(),
+                    stream,
+                    true,
+                    info.last_input_seq,
+                ),
                 Err(e) => {
                     warn!(error = %e, "could not resume saved session; opening a new persistent session");
                     let (sid, secret, stream) = client
                         .open_session(opts.attach_name.clone(), opts.persist_session)
                         .await?;
-                    (sid, secret, stream, false)
+                    (sid, secret, stream, false, 0)
                 }
             }
         } else {
             let (sid, secret, stream) = client
                 .open_session(opts.attach_name.clone(), opts.persist_session)
                 .await?;
-            (sid, secret, stream, false)
+            (sid, secret, stream, false, 0)
         };
 
-    // Persist session resume metadata locally (0600) so future `--attach` can resume in 0-RTT.
-    if opts.persist_session {
+    let term_session_id = if opts.persist_session && opts.allocate_pty {
+        current_terminal_session_id()
+    } else {
+        None
+    };
+    let clean_restore_args = strip_restore_args(&args.raw_argv);
+    let current_exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("oxssh"));
+    let current_cwd = std::env::current_dir().ok();
+
+    let persist_all_metadata = |sid: SessionId,
+                                secret: &ResumeSecret,
+                                x25519_pub: Option<[u8; 32]>,
+                                fp: Option<&str>| {
+        if !opts.persist_session {
+            return;
+        }
         save_session_record(&SavedSessionRecord {
             host: opts.host.clone(),
             quic_port: opts.quic_port,
-            session_id,
+            session_id: sid,
             name: opts.attach_name.clone(),
-            resume_secret: resume_secret.clone(),
-            server_x25519_pub,
-            host_key_fingerprint: host_key_fingerprint.clone(),
+            resume_secret: secret.clone(),
+            server_x25519_pub: x25519_pub,
+            host_key_fingerprint: fp.map(str::to_owned),
         });
-    }
+        if let Some(ref tid) = term_session_id {
+            save_terminal_session_record(&TerminalSessionRestoreRecord {
+                term_session_id: tid.clone(),
+                host: opts.host.clone(),
+                quic_port: opts.quic_port,
+                session_id: sid,
+                name: opts.attach_name.clone(),
+                resume_secret: secret.clone(),
+                server_x25519_pub: x25519_pub,
+                host_key_fingerprint: fp.map(str::to_owned),
+                oxssh_bin: current_exe_path.clone(),
+                args: clean_restore_args.clone(),
+                cwd: current_cwd.clone(),
+                updated_at_secs: unix_timestamp_secs(),
+            });
+        }
+    };
+
+    // Persist session resume metadata locally (0600) so future `--attach` & macOS reboot
+    // restore can resume in 0-RTT.
+    persist_all_metadata(
+        session_id,
+        &resume_secret,
+        server_x25519_pub,
+        host_key_fingerprint.as_deref(),
+    );
 
     let initial_size = if opts.allocate_pty {
         local_window_size().unwrap_or_default()
@@ -1708,7 +1875,7 @@ async fn run_ox_quic_session_with_reconnect(
 
     let mut escape_proc = EscapeProcessor::new(opts.escape_char);
     let mut last_acked_offset: u64 = 0;
-    let mut next_input_seq: u64 = 1;
+    let mut next_input_seq: u64 = initial_last_input_seq.saturating_add(1);
     let mut stdin_eof_sent = opts.stdin_null;
 
     if opts.stdin_null {
@@ -1736,10 +1903,21 @@ async fn run_ox_quic_session_with_reconnect(
                 if opts.persist_session {
                     remove_saved_session(&opts.host, opts.quic_port, session_id);
                 }
+                if let Some(ref tid) = term_session_id {
+                    remove_terminal_session_record(tid);
+                }
                 return Ok(code);
             }
             OxIoOutcome::UserDisconnect => {
+                if let Some(ref tid) = term_session_id {
+                    remove_terminal_session_record(tid);
+                }
                 return Ok(EXIT_CODE_ERROR);
+            }
+            OxIoOutcome::LocalDetached => {
+                // macOS reboot / Terminal.app quit / SIGHUP / SIGTERM / revoked TTY:
+                // keep remote persistent session alive and keep per-tab restore manifest intact!
+                return Ok(0);
             }
             OxIoOutcome::ReconnectNeeded {
                 retry_after,
@@ -1832,6 +2010,8 @@ async fn run_ox_quic_session_with_reconnect(
                                 .await
                             {
                                 Ok((resumed_info, stream)) => {
+                                    next_input_seq = next_input_seq
+                                        .max(resumed_info.last_input_seq.saturating_add(1));
                                     if resumed_info.truncated {
                                         let _ = write_local_stderr(
                                             b"\r\n[oxssh: reconnected; some output exceeded server replay buffer]\r\n",
@@ -1876,17 +2056,12 @@ async fn run_ox_quic_session_with_reconnect(
                     spawn_zero_rtt_vault_replenish(client.clone(), resolved.clone());
                 }
 
-                if opts.persist_session {
-                    save_session_record(&SavedSessionRecord {
-                        host: opts.host.clone(),
-                        quic_port: opts.quic_port,
-                        session_id,
-                        name: opts.attach_name.clone(),
-                        resume_secret: resume_secret.clone(),
-                        server_x25519_pub,
-                        host_key_fingerprint: host_key_fingerprint.clone(),
-                    });
-                }
+                persist_all_metadata(
+                    session_id,
+                    &resume_secret,
+                    server_x25519_pub,
+                    host_key_fingerprint.as_deref(),
+                );
 
                 // Swap transport atomically across netmon, ControlMaster, and all active forwards!
                 let new_transport = ClientTransport::OxQuic(client.clone());
@@ -1993,6 +2168,12 @@ async fn drive_ox_session_once(
     let pending_tab_sleep = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(pending_tab_sleep);
 
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
     let describe_disconnect = |err: Option<&OxError>| -> Option<String> {
         if let Some(close) = client.connection().close_reason() {
             Some(format!("QUIC connection closed: {close}"))
@@ -2002,8 +2183,47 @@ async fn drive_ox_session_once(
     };
 
     loop {
+        #[cfg(unix)]
+        let sighup_fut = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let sighup_fut = std::future::pending::<()>();
+
+        #[cfg(unix)]
+        let sigterm_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let sigterm_fut = std::future::pending::<()>();
+
         tokio::select! {
             biased;
+
+            // SIGHUP / SIGTERM (e.g. macOS Terminal.app quit or system reboot):
+            // detach cleanly so persistent remote session & reboot restore manifest survive!
+            _ = sighup_fut => {
+                if opts.persist_session {
+                    return Ok(OxIoOutcome::LocalDetached);
+                }
+                return Ok(OxIoOutcome::UserDisconnect);
+            }
+            _ = sigterm_fut => {
+                if opts.persist_session {
+                    return Ok(OxIoOutcome::LocalDetached);
+                }
+                return Ok(OxIoOutcome::UserDisconnect);
+            }
 
             // Server GracefulRestartNotice -> trigger clean reconnect!
             res = restart_rx.changed() => {
@@ -2146,6 +2366,12 @@ async fn drive_ox_session_once(
                     }
                     Some(Ok(Some(OxMessage::ExitSignal { signal, .. }))) => {
                         return Ok(OxIoOutcome::Exited(signal_exit_code(&signal)));
+                    }
+                    Some(Ok(Some(OxMessage::ErrorNotice { code, message }))) => {
+                        let _ = write_local_stderr(
+                            format!("oxssh: server error ({code}): {message}\r\n").as_bytes(),
+                        );
+                        return Ok(OxIoOutcome::Exited(EXIT_CODE_ERROR));
                     }
                     Some(Ok(Some(_))) => {}
                     Some(Ok(None)) | None => {
@@ -2333,6 +2559,15 @@ async fn drive_ox_session_once(
                                 });
                             }
                         }
+                    }
+                    Some(StdinChunk::TtyRevoked) => {
+                        if opts.allocate_pty && opts.persist_session {
+                            // Local PTY revoked (e.g. macOS Terminal.app quit/reboot):
+                            // detach cleanly without closing the remote shell!
+                            return Ok(OxIoOutcome::LocalDetached);
+                        }
+                        *stdin_eof_sent = true;
+                        let _ = writer.finish();
                     }
                     Some(StdinChunk::Eof) | None => {
                         *stdin_eof_sent = true;
@@ -2549,7 +2784,7 @@ async fn run_ssh2_session(
                             return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
                         }
                     }
-                    Some(StdinChunk::Eof) | None => {
+                    Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
                         stdin_eof_sent = true;
                         let _ = writer.eof().await;
                     }
@@ -2741,7 +2976,7 @@ async fn run_ssh3_session(
                             return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
                         }
                     }
-                    Some(StdinChunk::Eof) | None => {
+                    Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
                         stdin_eof_sent = true;
                         let _ = writer.send_eof().await;
                     }
@@ -2887,7 +3122,7 @@ async fn run_mux_slave_session(
                             return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
                         }
                     }
-                    Some(StdinChunk::Eof) | None => {
+                    Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
                         stdin_eof_sent = true;
                         let _ = writer.send_stdin_eof().await;
                     }
@@ -3327,6 +3562,7 @@ async fn open_mux_backend_session(
 enum StdinChunk {
     Data(Vec<u8>),
     Eof,
+    TtyRevoked,
 }
 
 fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
@@ -3349,7 +3585,7 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        let _ = tx.blocking_send(StdinChunk::Eof);
+                        let _ = tx.blocking_send(StdinChunk::TtyRevoked);
                         break;
                     }
                 }
@@ -3436,7 +3672,7 @@ async fn handle_escape_command_line(
                         }
                     }
                 }
-                StdinChunk::Eof => break,
+                StdinChunk::Eof | StdinChunk::TtyRevoked => break,
             }
         }
     }
@@ -3756,13 +3992,58 @@ struct SavedSessionRecord {
     host_key_fingerprint: Option<String>,
 }
 
+/// Automatic macOS Terminal.app / iTerm2 tab restore handler (`--restore-terminal-session`).
+async fn run_restore_terminal_session() -> Result<i32> {
+    let Some(tid) = current_terminal_session_id() else {
+        return Ok(0);
+    };
+    let Some(record) = load_terminal_session_record(&tid) else {
+        return Ok(0);
+    };
+
+    // Ensure the persistent `client_sessions.json` also contains this record so 0-RTT
+    // ResumeSession lookup via `--attach <session_id>` always hits immediately.
+    save_session_record(&SavedSessionRecord {
+        host: record.host.clone(),
+        quic_port: record.quic_port,
+        session_id: record.session_id,
+        name: record.name.clone(),
+        resume_secret: record.resume_secret.clone(),
+        server_x25519_pub: record.server_x25519_pub,
+        host_key_fingerprint: record.host_key_fingerprint.clone(),
+    });
+
+    let mut restore_argv = strip_restore_args(&record.args);
+    // Insert `--wait-for-network` and `--attach <sid>` BEFORE positional destination/command
+    // so CLI option parsing always accepts them even if trailing args existed.
+    let mut final_argv = Vec::with_capacity(restore_argv.len() + 3);
+    final_argv.push("--wait-for-network".to_owned());
+    final_argv.push("--attach".to_owned());
+    final_argv.push(record.session_id.to_string());
+    final_argv.append(&mut restore_argv);
+
+    let mut parsed = CliArgs::parse_from(final_argv)?;
+    // Preserve clean user args so subsequent reboots also keep the exact original flags.
+    parsed.raw_argv = strip_restore_args(&record.args);
+    Box::pin(run_cli(parsed)).await
+}
+
 fn saved_sessions_file_path() -> PathBuf {
+    // Store in persistent `config_dir()` (survives reboots on macOS/Linux/Windows).
+    paths::config_dir().join("client_sessions.json")
+}
+
+fn legacy_saved_sessions_file_path() -> PathBuf {
     paths::runtime_dir().join("client_sessions.json")
 }
 
 fn load_all_saved_sessions() -> Vec<SavedSessionRecord> {
     let path = saved_sessions_file_path();
-    let Ok(bytes) = std::fs::read(&path) else {
+    if let Ok(bytes) = std::fs::read(&path) {
+        return serde_json::from_slice(&bytes).unwrap_or_default();
+    }
+    let legacy = legacy_saved_sessions_file_path();
+    let Ok(bytes) = std::fs::read(&legacy) else {
         return Vec::new();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()

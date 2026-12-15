@@ -75,6 +75,24 @@ pub fn default_alpn_protocols() -> Vec<Vec<u8>> {
     vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()]
 }
 
+/// Build the `aws-lc-rs`-backed `rustls::CryptoProvider` with ONLY post-quantum hybrid
+/// key-exchange groups (`X25519MLKEM768`, `SECP256R1MLKEM768`, `SECP384R1MLKEM1024`) and
+/// TLS 1.3 cipher suites (no classical-only fallback).
+pub fn pq_only_crypto_provider() -> Arc<CryptoProvider> {
+    let mut provider = rustls_aws_lc::default_provider();
+    provider.kx_groups = vec![
+        rustls_aws_lc::kx_group::X25519MLKEM768,
+        rustls_aws_lc::kx_group::SECP256R1MLKEM768,
+        rustls_aws_lc::kx_group::SECP384R1MLKEM1024,
+    ];
+    provider.cipher_suites = vec![
+        rustls_aws_lc::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls_aws_lc::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        rustls_aws_lc::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    Arc::new(provider)
+}
+
 /// Build the `aws-lc-rs`-backed `rustls::CryptoProvider` with post-quantum hybrid
 /// `X25519MLKEM768` preferred first, followed by PQ/classical fallbacks and TLS 1.3 cipher suites.
 pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
@@ -290,8 +308,22 @@ pub fn build_server_tls_config(
     host_key: &HostKeyPair,
     options: &ServerTlsOptions,
 ) -> Result<ServerConfig> {
+    build_server_tls_config_with_pq(host_key, options, false)
+}
+
+/// Like [`build_server_tls_config`], enforcing post-quantum-only hybrid key-exchange groups
+/// when `require_post_quantum` is `true`.
+pub fn build_server_tls_config_with_pq(
+    host_key: &HostKeyPair,
+    options: &ServerTlsOptions,
+    require_post_quantum: bool,
+) -> Result<ServerConfig> {
     let (cert_der, key_der) = generate_host_bound_tls_cert(host_key, &options.server_names)?;
-    let provider = pq_crypto_provider();
+    let provider = if require_post_quantum {
+        pq_only_crypto_provider()
+    } else {
+        pq_crypto_provider()
+    };
 
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -319,7 +351,20 @@ pub fn build_server_tls_config(
 pub fn build_client_tls_config(
     options: ClientTlsOptions,
 ) -> Result<(ClientConfig, mpsc::UnboundedReceiver<VerifiedServerHost>)> {
-    let provider = pq_crypto_provider();
+    build_client_tls_config_with_pq(options, false)
+}
+
+/// Like [`build_client_tls_config`], enforcing post-quantum-only hybrid key-exchange groups
+/// when `require_post_quantum` is `true`.
+pub fn build_client_tls_config_with_pq(
+    options: ClientTlsOptions,
+    require_post_quantum: bool,
+) -> Result<(ClientConfig, mpsc::UnboundedReceiver<VerifiedServerHost>)> {
+    let provider = if require_post_quantum {
+        pq_only_crypto_provider()
+    } else {
+        pq_crypto_provider()
+    };
     let (tx, rx) = mpsc::unbounded_channel();
 
     let verifier = Arc::new(OxsshServerCertVerifier {

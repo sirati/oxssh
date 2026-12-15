@@ -154,6 +154,14 @@ if [ -n "${BASH_VERSION:-}" ] && [[ $- == *i* ]]; then
       PROMPT_COMMAND="_oxssh_prompt_hook"
     fi
   fi
+
+  # Optional macOS Terminal.app / iTerm2 automatic reboot reconnect hook (local client tabs only).
+  if [ -n "${TERM_SESSION_ID:-}${ITERM_SESSION_ID:-}" ] && [ -z "${SSH_CONNECTION:-}" ]; then
+    for _ox_hook in "$HOME/Library/Application Support/oxssh/macos-terminal-reconnect.sh" "$HOME/.config/oxssh/macos-terminal-reconnect.sh"; do
+      if [ -r "$_ox_hook" ]; then . "$_ox_hook"; break; fi
+    done
+    unset _ox_hook
+  fi
 fi
 "#;
 
@@ -266,6 +274,14 @@ if [ -n "${ZSH_VERSION:-}" ] && [[ -o interactive ]]; then
   }
 
   autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd _oxssh_prompt_hook
+
+  # Optional macOS Terminal.app / iTerm2 automatic reboot reconnect hook (local client tabs only).
+  if [ -n "${TERM_SESSION_ID:-}${ITERM_SESSION_ID:-}" ] && [ -z "${SSH_CONNECTION:-}" ]; then
+    for _ox_hook in "$HOME/Library/Application Support/oxssh/macos-terminal-reconnect.sh" "$HOME/.config/oxssh/macos-terminal-reconnect.sh"; do
+      if [ -r "$_ox_hook" ]; then . "$_ox_hook"; break; fi
+    done
+    unset _ox_hook
+  fi
 fi
 "#;
 

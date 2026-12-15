@@ -197,6 +197,7 @@ pub enum OxMessage {
         session_id: SessionId,
         replay_from_offset: u64,
         truncated: bool,
+        last_input_seq: u64,
     },
     SessionData {
         offset: u64,

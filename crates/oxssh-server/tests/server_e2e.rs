@@ -334,7 +334,8 @@ async fn test2_single_port_serves_quic_ssh2_ssh3_and_qmux_simultaneously() {
     let host_key = HostKeyPair::generate_ed25519("quad-proto-host").unwrap();
     let user_key = gen_ed25519_key();
 
-    let cfg = base_test_server_config();
+    let mut cfg = base_test_server_config();
+    cfg.ssh3_enabled = true;
     let server = RunningServer::start(make_server_options(
         cfg,
         host_key,

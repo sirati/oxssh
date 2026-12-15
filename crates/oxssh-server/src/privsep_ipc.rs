@@ -1425,7 +1425,7 @@ async fn spawn_session_in_parent(
         name: req.name,
         command_label: label,
         ring_capacity,
-        idle_timeout: Duration::from_secs(req.idle_timeout_secs.max(10)),
+        idle_timeout: effective_session_idle_timeout(req.idle_timeout_secs),
         ipc_dir: if use_ipc {
             Some(cfg.sessions_dir.clone())
         } else {
@@ -1588,7 +1588,7 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
         name: spec.name,
         command_label: label,
         ring_capacity: spec.ring_capacity.max(64 * 1024),
-        idle_timeout: Duration::from_secs(spec.idle_timeout_secs.max(10)),
+        idle_timeout: effective_session_idle_timeout(spec.idle_timeout_secs),
         ipc_dir: Some(sessions_dir.to_path_buf()),
         expected_peer_uid: spec.expected_peer_uid,
     };
@@ -1780,6 +1780,19 @@ fn encode_der_octet_string(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Convert configured `session_timeout_secs` into a [`SessionHolder`] idle timeout.
+///
+/// `0` explicitly disables detached session expiry (`Duration::ZERO` = infinite).
+/// Non-zero finite values are clamped to at least 10 seconds so brief network blips
+/// never kill a detached session prematurely.
+fn effective_session_idle_timeout(secs: u64) -> Duration {
+    if secs == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(secs.max(10))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1884,5 +1897,12 @@ mod tests {
 
         drop(child_client);
         parent_task.await.unwrap();
+    }
+
+    #[test]
+    fn zero_session_timeout_stays_infinite_and_finite_clamps_to_minimum() {
+        assert_eq!(effective_session_idle_timeout(0), Duration::ZERO);
+        assert_eq!(effective_session_idle_timeout(3), Duration::from_secs(10));
+        assert_eq!(effective_session_idle_timeout(3600), Duration::from_secs(3600));
     }
 }

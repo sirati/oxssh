@@ -244,6 +244,16 @@ pub struct CliArgs {
     pub alt_hostnames: Vec<String>,
     /// `oxssh shell-init <bash|zsh>` or `--shell-init <bash|zsh>`
     pub shell_init: Option<ShellInitKind>,
+    /// `--restore-terminal-session` (macOS Terminal.app / iTerm2 automatic reboot reconnect)
+    pub restore_terminal_session: bool,
+    /// `--wait-for-network` (keep retrying initial connect until network/agent is ready; Ctrl-C cancels)
+    pub wait_for_network: bool,
+    /// `--install-macos-reconnect`
+    pub install_macos_reconnect: bool,
+    /// `--uninstall-macos-reconnect`
+    pub uninstall_macos_reconnect: bool,
+    /// Exact original CLI arguments (excluding `argv[0]`) preserved for reboot session restoration.
+    pub raw_argv: Vec<String>,
 }
 
 impl CliArgs {
@@ -260,7 +270,10 @@ impl CliArgs {
         S: Into<String>,
     {
         let argv: Vec<String> = iter.into_iter().map(Into::into).collect();
-        let mut args = Self::default();
+        let mut args = Self {
+            raw_argv: argv.clone(),
+            ..Self::default()
+        };
 
         // Handle top-level helper subcommand: `oxssh shell-init <bash|zsh>`.
         if argv.first().map(String::as_str) == Some("shell-init") {
@@ -326,11 +339,14 @@ impl CliArgs {
             idx += 1;
         }
 
-        // Validate that a destination is present unless an early-exit informational flag is set.
+        // Validate that a destination is present unless an early-exit informational or restore flag is set.
         if !args.print_version
             && !args.print_help
             && args.query_option.is_none()
             && args.shell_init.is_none()
+            && !args.restore_terminal_session
+            && !args.install_macos_reconnect
+            && !args.uninstall_macos_reconnect
             && args.host.is_none()
         {
             return Err(OxError::Config(
@@ -566,6 +582,22 @@ impl CliArgs {
             "no-persist" => {
                 reject_inline(inline_val)?;
                 self.persist_session = Some(false);
+            }
+            "restore-terminal-session" => {
+                reject_inline(inline_val)?;
+                self.restore_terminal_session = true;
+            }
+            "wait-for-network" => {
+                reject_inline(inline_val)?;
+                self.wait_for_network = true;
+            }
+            "install-macos-reconnect" => {
+                reject_inline(inline_val)?;
+                self.install_macos_reconnect = true;
+            }
+            "uninstall-macos-reconnect" => {
+                reject_inline(inline_val)?;
+                self.uninstall_macos_reconnect = true;
             }
             "multipath" => {
                 let v = take_value(inline_val, idx)?;
@@ -1192,6 +1224,8 @@ usage: oxssh [-46AaCfGgMNnqsTtVvXxY] [-B bind_interface] [-b bind_address]
              [--[no-]shell-assist] [--shell-assist-max-history N]
              [--[no-]nested-passthrough] [--multipath auto|no|fastest|split]
              [--alt-host TARGET ...] [--shell-init bash|zsh]
+             [--[no-]persist] [--wait-for-network] [--restore-terminal-session]
+             [--install-macos-reconnect] [--uninstall-macos-reconnect]
              [user@]hostname [command [argument ...]]
        oxssh shell-init <bash|zsh>"
     )

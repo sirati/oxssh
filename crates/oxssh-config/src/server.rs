@@ -699,6 +699,7 @@ pub struct ServerConfig {
     pub zero_rtt_sibling_window_ms: u64,
     pub zero_rtt_challenge_pool_size: usize,
     pub require_post_quantum: bool,
+    pub ssh3_enabled: bool,
     pub ssh3_url_path: String,
     pub privsep_user: String,
     // Table / array-of-tables fields last for TOML serialization compatibility.
@@ -772,6 +773,7 @@ impl Default for ServerConfig {
             zero_rtt_sibling_window_ms: DEFAULT_ZERO_RTT_SIBLING_WINDOW_MS,
             zero_rtt_challenge_pool_size: DEFAULT_ZERO_RTT_CHALLENGE_POOL_SIZE,
             require_post_quantum: false,
+            ssh3_enabled: false,
             ssh3_url_path: DEFAULT_SERVER_SSH3_URL_PATH.into(),
             privsep_user: "_oxssh".into(),
             match_blocks: Vec::new(),
@@ -831,6 +833,7 @@ pub struct EffectiveServerConfig {
     pub zero_rtt_sibling_window_ms: u64,
     pub zero_rtt_challenge_pool_size: usize,
     pub require_post_quantum: bool,
+    pub ssh3_enabled: bool,
     pub ssh3_url_path: String,
     pub privsep_user: String,
     /// Whether this login is permitted by `DenyUsers`, `AllowUsers`, `DenyGroups`,
@@ -1441,6 +1444,7 @@ impl ServerConfig {
             zero_rtt_sibling_window_ms: self.zero_rtt_sibling_window_ms,
             zero_rtt_challenge_pool_size: self.zero_rtt_challenge_pool_size,
             require_post_quantum: self.require_post_quantum,
+            ssh3_enabled: self.ssh3_enabled,
             ssh3_url_path: self.ssh3_url_path.clone(),
             privsep_user: self.privsep_user.clone(),
             login_allowed: true,
@@ -1703,6 +1707,7 @@ impl EffectiveServerConfig {
             "requirepostquantum {}\n",
             yn(self.require_post_quantum)
         ));
+        out.push_str(&format!("ssh3enabled {}\n", yn(self.ssh3_enabled)));
         out.push_str(&format!("ssh3urlpath {}\n", self.ssh3_url_path));
         out.push_str(&format!("privsepuser {}\n", self.privsep_user));
 
@@ -2051,6 +2056,7 @@ struct GlobalSetFlags {
     zero_rtt_sibling_window_ms: bool,
     zero_rtt_challenge_pool_size: bool,
     require_post_quantum: bool,
+    ssh3_enabled: bool,
     ssh3_url_path: bool,
     privsep_user: bool,
 }
@@ -2519,6 +2525,12 @@ impl SshdConfigParser {
                 if !self.global_set.require_post_quantum {
                     self.cfg.require_post_quantum = parse_bool_option(&first()?)?;
                     self.global_set.require_post_quantum = true;
+                }
+            }
+            "ssh3enabled" => {
+                if !self.global_set.ssh3_enabled {
+                    self.cfg.ssh3_enabled = parse_bool_option(&first()?)?;
+                    self.global_set.ssh3_enabled = true;
                 }
             }
             "ssh3urlpath" => {

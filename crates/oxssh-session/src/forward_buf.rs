@@ -238,13 +238,20 @@ impl ReconnectableStreamBuffer {
     }
 
     /// Returns `true` if the stream has been disconnected for at least `idle_timeout`.
+    /// `Duration::ZERO` disables disconnected idle expiry.
     pub fn is_expired(&self, now: Instant) -> bool {
+        if self.config.idle_timeout.is_zero() {
+            return false;
+        }
         self.disconnected_since
             .is_some_and(|since| now.saturating_duration_since(since) >= self.config.idle_timeout)
     }
 
-    /// Remaining duration before disconnected idle expiry, or `None` if connected.
+    /// Remaining duration before disconnected idle expiry, or `None` if connected or infinite.
     pub fn time_until_expiry(&self, now: Instant) -> Option<Duration> {
+        if self.config.idle_timeout.is_zero() {
+            return None;
+        }
         self.disconnected_since.map(|since| {
             let elapsed = now.saturating_duration_since(since);
             self.config.idle_timeout.saturating_sub(elapsed)

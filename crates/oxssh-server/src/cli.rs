@@ -416,6 +416,7 @@ pub fn apply_cli_option(cfg: &mut ServerConfig, spec: &str) -> Result<()> {
         }
         "sessiontimeout" => cfg.session_timeout_secs = parse_ssh_duration(first()?)?,
         "requirepostquantum" => cfg.require_post_quantum = parse_bool(first()?)?,
+        "ssh3enabled" => cfg.ssh3_enabled = parse_bool(first()?)?,
         "ssh3urlpath" => cfg.ssh3_url_path = first()?.to_owned(),
         "privsepuser" => cfg.privsep_user = first()?.to_owned(),
         other => {

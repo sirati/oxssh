@@ -23,7 +23,8 @@ use oxssh_core::{
     ALPN_HTTP3, ALPN_OXSSH_V1, OxError, Result, TCP_MAGIC_QMUX, TCP_MAGIC_SSH2,
 };
 use oxssh_crypto::{
-    HostKeyPair, ServerTlsOptions, build_server_tls_config, load_or_create_stateless_reset_key,
+    HostKeyPair, ServerTlsOptions, build_server_tls_config_with_pq,
+    load_or_create_stateless_reset_key,
 };
 use oxssh_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
@@ -86,6 +87,8 @@ pub struct DualServerConfig {
     pub quic_keepalive_secs: u64,
     /// Bounded event channel depth for `OxServerEvent` / `Ssh3ServerEvent` / `Ssh2ServerEvent`.
     pub event_queue_depth: usize,
+    /// Require post-quantum hybrid key exchange on QUIC TLS 1.3 (`X25519MLKEM768` / ML-KEM).
+    pub require_post_quantum: bool,
 }
 
 impl std::fmt::Debug for DualServerConfig {
@@ -141,6 +144,7 @@ impl DualServerConfig {
             quic_idle_timeout_secs: 120,
             quic_keepalive_secs: 15,
             event_queue_depth: 512,
+            require_post_quantum: false,
         }
     }
 }
@@ -238,13 +242,14 @@ impl DualServer {
             let mut ep_cfg = flaky_endpoint_config();
             ep_cfg.reset_key(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &reset_key)));
 
-            let server_tls = build_server_tls_config(
+            let server_tls = build_server_tls_config_with_pq(
                 &config.host_key,
                 &ServerTlsOptions {
                     alpn_protocols: config.alpn_protocols.clone(),
                     server_names: config.tls_server_names.clone(),
                     enable_zero_rtt: true,
                 },
+                config.require_post_quantum,
             )?;
             let transport = Arc::new(flaky_transport_config(
                 config.enable_bbr,

@@ -868,6 +868,7 @@ pub struct SessionResumedInfo {
     pub session_id: SessionId,
     pub replay_from_offset: u64,
     pub truncated: bool,
+    pub last_input_seq: u64,
 }
 
 /// Write half of a split [`OxSessionStream`].
@@ -2858,11 +2859,13 @@ impl OxQuicClient {
                 session_id,
                 replay_from_offset,
                 truncated,
+                last_input_seq,
             } => Ok((
                 SessionResumedInfo {
                     session_id,
                     replay_from_offset,
                     truncated,
+                    last_input_seq,
                 },
                 OxSessionStream::new(send, recv),
             )),

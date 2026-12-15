@@ -11,7 +11,16 @@
 pub mod cli;
 pub mod escape;
 pub mod forwards;
+pub mod macos_restore;
 pub mod runner;
+
+pub use macos_restore::{
+    MacosInstallReport, TerminalSessionRestoreRecord, current_terminal_session_id,
+    generate_macos_reconnect_hook, install_macos_reconnect, install_macos_reconnect_in,
+    load_terminal_session_record, macos_reconnect_hook_path, remove_terminal_session_record,
+    sanitize_terminal_session_id, save_terminal_session_record, strip_restore_args,
+    terminal_sessions_dir, uninstall_macos_reconnect, uninstall_macos_reconnect_in,
+};
 
 pub use cli::{
     CliArgs, ControlCommand, ShellInitKind, VERSION_STRING, format_usage, parse_destination,

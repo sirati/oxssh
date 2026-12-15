@@ -2,9 +2,14 @@
 
 use std::path::PathBuf;
 
+/// Current user's home directory (`~` on Unix, `%USERPROFILE%` on Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
 /// User `~/.ssh` directory on Unix and `%USERPROFILE%\.ssh` on Windows.
 pub fn ssh_dir() -> PathBuf {
-    dirs::home_dir()
+    home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".ssh")
 }
