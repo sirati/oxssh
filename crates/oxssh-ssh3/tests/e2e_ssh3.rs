@@ -565,7 +565,8 @@ async fn e2e_direct_tcp_and_direct_udp_and_proxy_jump_udp() {
 #[tokio::test]
 async fn e2e_basic_password_and_oidc_bearer_auth() {
     let mut server_cfg = Ssh3ServerConfig::with_url_path("/alt-auth");
-    server_cfg.password_verifier = Some(Arc::new(|user, pass| user == "ops" && pass == "s3cr3t!"));
+    server_cfg.password_verifier =
+        Some(Arc::new(|user, pass, _peer_ip| user == "ops" && pass == "s3cr3t!"));
     server_cfg.oidc_verifier = Some(Arc::new(|token, _conv_id| {
         if token == "valid-oidc-jwt-token" {
             Ok("oidc-alice".to_owned())

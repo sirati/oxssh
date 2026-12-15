@@ -276,7 +276,7 @@ impl Ssh2ClientConfig {
             .entries()
             .iter()
             .any(|e| e.marker == KnownHostMarker::CertAuthority);
-        let base_pref = preferred_algorithms(false, has_ca);
+        let base_pref = preferred_algorithms(resolved.require_post_quantum, has_ca);
         let preferred = apply_compat_overrides(base_pref, &resolved.compat_options)?;
 
         let forward_agent = match &resolved.forward_agent {
@@ -299,6 +299,7 @@ impl Ssh2ClientConfig {
         cfg.known_hosts_write_path = write_path;
         cfg.hash_known_hosts = resolved.hash_known_hosts;
         cfg.preferred = Some(preferred);
+        cfg.require_post_quantum = resolved.require_post_quantum;
         cfg.connect_timeout = Duration::from_secs(resolved.connect_timeout_secs.unwrap_or(30));
         cfg.keepalive_interval = if resolved.server_alive_interval_secs > 0 {
             Some(Duration::from_secs(resolved.server_alive_interval_secs))

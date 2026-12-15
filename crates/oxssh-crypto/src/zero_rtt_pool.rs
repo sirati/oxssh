@@ -68,8 +68,9 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::keys::{
-    HostKeyPair, parse_openssh_pubkey, sign_ecdsa_aws_lc, ssh_fingerprint_sha256,
-    validate_private_key, validate_public_key, verify_ecdsa_aws_lc, write_file_atomic,
+    HostKeyPair, ct_eq_sha256, dummy_ed25519_public_key, parse_openssh_pubkey, sign_ecdsa_aws_lc,
+    ssh_fingerprint_sha256, validate_private_key, validate_public_key, verify_ecdsa_aws_lc,
+    write_file_atomic,
 };
 
 /// Wire format version for forward-secret challenge-pool 0-RTT envelopes.
@@ -1609,18 +1610,55 @@ impl ServerChallengePool {
         }
     }
 
+    fn run_dummy_inner_and_sig_work(
+        &self,
+        envelope: &ForwardSecretZeroRttEnvelope,
+        dh_static: &[u8; 32],
+    ) {
+        const DUMMY_EPH_PRIV: [u8; 32] = [0x37u8; 32];
+        const DUMMY_CHALLENGE_SECRET: [u8; 32] = [0x53u8; 32];
+        let _ = std::hint::black_box(open_forward_secret_zero_rtt_inner(
+            envelope,
+            dh_static,
+            &DUMMY_EPH_PRIV,
+            &DUMMY_CHALLENGE_SECRET,
+        ));
+        self.run_dummy_sig_work();
+    }
+
+    fn run_dummy_sig_work(&self) {
+        let dummy_pk = dummy_ed25519_public_key();
+        let dummy_intent = ZeroRttIntent::FreshConnect {
+            public_key_openssh: String::new(),
+            signature_blob: Vec::new(),
+            initial_command: None,
+            pty: None,
+        };
+        let _ = std::hint::black_box(verify_zero_rtt_challenge_proof(
+            &dummy_pk,
+            &[0u8; 16],
+            &HandshakeId([0u8; 16]),
+            &self.host_key_fingerprint,
+            "dummy",
+            &dummy_intent,
+            &[0xA5u8; 64],
+        ));
+    }
+
     fn handle_verify(&mut self, envelope_bytes: &[u8]) -> Result<ChallengeVerifyOutcome> {
         let Ok(envelope) = ForwardSecretZeroRttEnvelope::from_bytes(envelope_bytes) else {
+            self.run_dummy_sig_work();
             return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
         };
 
         let Ok((shard_id, blinded_tag, dh_static)) =
             open_forward_secret_zero_rtt_outer(&envelope, &self.server_host_x25519_secret)
         else {
+            self.run_dummy_inner_and_sig_work(&envelope, &[0x11u8; 32]);
             return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
         };
 
-        // O(1) shard lookup + constant-time 64-bit blinded tag match across the tiny shard list.
+        // O(1) shard lookup + constant-time 64-bit blinded tag match across the full shard list.
         let matched_id = self.shards.get(&shard_id).and_then(|bucket| {
             let mut found = None;
             for cid in bucket {
@@ -1637,45 +1675,41 @@ impl ServerChallengePool {
             found
         });
         let Some(challenge_id) = matched_id else {
+            // Execute dummy X25519 + AEAD decrypt + dummy Ed25519 verify so unmatched tags match
+            // active-record compute work.
+            self.run_dummy_inner_and_sig_work(&envelope, &dh_static);
             return Ok(ChallengeVerifyOutcome::UnknownOrBurned);
         };
 
-        // Check presence and immediate sibling-window expiry before touching secrets.
-        let expired_claimed = match self.records.get(&challenge_id) {
-            None => return Ok(ChallengeVerifyOutcome::UnknownOrBurned),
-            Some(rec) => matches!(
-                rec.state,
-                ChallengeState::Claimed { claimed_at, .. }
-                    if claimed_at.elapsed() > self.config.sibling_window
-            ),
-        };
-        if expired_claimed {
-            // Immediately zeroize & burn expired claimed record and remove it from its shard.
-            if self.remove_record(&challenge_id) {
-                self.total_burned = self.total_burned.saturating_add(1);
-            }
-            return Ok(ChallengeVerifyOutcome::ReplayRejected);
-        }
-
-        // Decrypt inner forward-secret body before transitioning state (protects Unused challenges
-        // against unauthenticated garbage). Note: inner AAD binds `version || eph_pk || outer_ct`.
-        let (body, username, pubkey_str, pubkey_fp) = {
-            let rec = self
-                .records
-                .get(&challenge_id)
-                .expect("record verified present above");
+        // Decrypt inner forward-secret body, verify `client_device_proof`, compare username and
+        // handshake_id in constant time, and verify the live SSH signature BEFORE checking
+        // `expired_claimed` or applying any state transitions.
+        let (
+            body,
+            username,
+            pubkey_str,
+            pubkey_fp,
+            username_ok,
+            proof_ok,
+            sig_ok,
+            expired_claimed,
+            handshake_id_ok,
+        ) = {
+            let Some(rec) = self.records.get(&challenge_id) else {
+                self.run_dummy_inner_and_sig_work(&envelope, &dh_static);
+                return Ok(ChallengeVerifyOutcome::UnknownOrBurned);
+            };
             let Ok(body) = open_forward_secret_zero_rtt_inner(
                 &envelope,
                 &dh_static,
                 &rec.server_eph_x25519_priv,
                 &rec.challenge_secret,
             ) else {
+                self.run_dummy_sig_work();
                 return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
             };
 
-            if body.username != rec.username {
-                return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
-            }
+            let username_ok = ct_eq_sha256(body.username.as_bytes(), rec.username.as_bytes());
 
             let expected_proof = compute_client_device_proof(
                 &rec.client_device_binding,
@@ -1683,12 +1717,25 @@ impl ServerChallengePool {
                 body.attempt_idx,
                 &challenge_id,
             );
-            if verify_slices_are_equal(&body.client_device_proof, &expected_proof).is_err() {
-                return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
-            }
+            let proof_ok = verify_slices_are_equal(&body.client_device_proof, &expected_proof).is_ok();
+
+            let (expired_claimed, handshake_id_ok) = match rec.state {
+                ChallengeState::Unused => (
+                    false,
+                    verify_slices_are_equal(&body.handshake_id.0, &body.handshake_id.0).is_ok(),
+                ),
+                ChallengeState::Claimed {
+                    handshake_id: existing,
+                    claimed_at,
+                    ..
+                } => (
+                    claimed_at.elapsed() > self.config.sibling_window,
+                    verify_slices_are_equal(&body.handshake_id.0, &existing.0).is_ok(),
+                ),
+            };
 
             // Mandatory live SSH private key proof verification (binding `body.intent` too!).
-            if verify_zero_rtt_challenge_proof(
+            let sig_ok = verify_zero_rtt_challenge_proof(
                 &rec.client_ssh_pubkey,
                 &challenge_id,
                 &body.handshake_id,
@@ -1697,9 +1744,9 @@ impl ServerChallengePool {
                 &body.intent,
                 &body.ssh_signature,
             )
-            .is_err()
-            {
-                return Ok(ChallengeVerifyOutcome::InvalidClientSignature);
+            .is_ok();
+            if !sig_ok && body.ssh_signature.len() < 64 {
+                self.run_dummy_sig_work();
             }
 
             (
@@ -1707,8 +1754,28 @@ impl ServerChallengePool {
                 rec.username.clone(),
                 rec.client_ssh_pubkey_openssh.clone(),
                 rec.ssh_pubkey_fingerprint.clone(),
+                username_ok,
+                proof_ok,
+                sig_ok,
+                expired_claimed,
+                handshake_id_ok,
             )
         };
+
+        if expired_claimed {
+            // Immediately zeroize & burn expired claimed record and remove it from its shard.
+            if self.remove_record(&challenge_id) {
+                self.total_burned = self.total_burned.saturating_add(1);
+            }
+            return Ok(ChallengeVerifyOutcome::ReplayRejected);
+        }
+
+        if !(username_ok & proof_ok) {
+            return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
+        }
+        if !sig_ok {
+            return Ok(ChallengeVerifyOutcome::InvalidClientSignature);
+        }
 
         // State machine transition using full 256-bit attempt bitmask (`attempt_idx = 0..=255`).
         let word_idx = (body.attempt_idx >> 6) as usize;
@@ -1741,9 +1808,9 @@ impl ServerChallengePool {
                 })
             }
             ChallengeState::Claimed {
-                handshake_id: existing,
                 seen_attempts_mask,
                 claimed_at,
+                ..
             } => {
                 if claimed_at.elapsed() > self.config.sibling_window {
                     if self.remove_record(&challenge_id) {
@@ -1751,7 +1818,7 @@ impl ServerChallengePool {
                     }
                     return Ok(ChallengeVerifyOutcome::ReplayRejected);
                 }
-                if body.handshake_id != *existing || (seen_attempts_mask[word_idx] & bit) != 0 {
+                if !handshake_id_ok || (seen_attempts_mask[word_idx] & bit) != 0 {
                     return Ok(ChallengeVerifyOutcome::ReplayRejected);
                 }
                 seen_attempts_mask[word_idx] |= bit;

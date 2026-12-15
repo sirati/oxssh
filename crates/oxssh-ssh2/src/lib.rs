@@ -41,7 +41,7 @@ pub use server::{
     AuthorizedKeysResolver, ChannelOpenAcceptor, ConnectionId, DEFAULT_SERVER_ID,
     KbdInteractiveStep, KbdInteractiveVerifier, PasswordVerifier, PubkeyAuthSource,
     SessionRequestReply, Ssh2Server, Ssh2ServerAuth, Ssh2ServerBackend, Ssh2ServerConfig,
-    Ssh2ServerEvent, Ssh2ServerHandler, Ssh2ServerSession, TcpipForwardReply,
+    Ssh2ServerEvent, Ssh2ServerHandler, Ssh2ServerSession, TcpipForwardReply, UserGroupsResolver,
     default_authorized_permissions,
 };
 pub use stream::{GuardedAsyncWrite, OwnedChannelRead, PrefixedStream, map_russh_error, split_channel_boxed};

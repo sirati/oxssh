@@ -30,7 +30,7 @@ use rand::RngCore;
 use ssh_encoding::{Decode, Decoder, Encode, Mpint, MpintRef};
 use ssh_key::certificate::CertType;
 use ssh_key::getrandom::SysRng;
-use ssh_key::private::{EcdsaKeypair, KeypairData};
+use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData};
 use ssh_key::public::{EcdsaPublicKey, KeyData, RsaPublicKey};
 use ssh_key::rand_core::UnwrapErr;
 use ssh_key::{Algorithm, Certificate, EcdsaCurve, HashAlg, LineEnding, PrivateKey, PublicKey, Signature, SshSig};
@@ -503,6 +503,57 @@ pub fn sign_tls_binding(
 ) -> Result<Vec<u8>> {
     let transcript = build_tls_binding_transcript(exporter_secret, host_key_fp, username)?;
     sign_domain_message(privkey, AUTH_BINDING_DOMAIN, &transcript)
+}
+
+/// Return a deterministic valid Ed25519 public key used on rejected/parse-error auth paths so
+/// cryptographic signature verification work executes uniformly.
+pub fn dummy_ed25519_public_key() -> PublicKey {
+    let kp = Ed25519Keypair::from_seed(&[0x42u8; 32]);
+    PublicKey::from(kp.public)
+}
+
+/// Return a validly framed `SSHSIG` blob matching [`dummy_ed25519_public_key`] and
+/// `AUTH_BINDING_DOMAIN` with a deliberately invalid 64-byte Ed25519 signature so
+/// [`verify_tls_binding`] executes full Ed25519 verification before failing.
+pub fn dummy_tls_binding_signature() -> Vec<u8> {
+    let pk = dummy_ed25519_public_key();
+    let sig = Signature::new(Algorithm::Ed25519, vec![0xA5u8; 64])
+        .expect("64-byte Ed25519 dummy signature is structurally valid");
+    SshSig::new(
+        pk.key_data().clone(),
+        AUTH_BINDING_DOMAIN,
+        HashAlg::Sha512,
+        sig,
+    )
+    .expect("dummy TLS binding SSHSIG construction")
+    .encode_vec()
+    .expect("dummy TLS binding SSHSIG encoding")
+}
+
+/// Return a validly framed `SSHSIG` blob matching [`dummy_ed25519_public_key`] and
+/// `ZERO_RTT_FRESH_DOMAIN` with a deliberately invalid 64-byte Ed25519 signature so
+/// [`verify_zero_rtt_fresh`] executes full Ed25519 verification before failing.
+pub fn dummy_zero_rtt_fresh_signature() -> Vec<u8> {
+    let pk = dummy_ed25519_public_key();
+    let sig = Signature::new(Algorithm::Ed25519, vec![0x5Au8; 64])
+        .expect("64-byte Ed25519 dummy signature is structurally valid");
+    SshSig::new(
+        pk.key_data().clone(),
+        ZERO_RTT_FRESH_DOMAIN,
+        HashAlg::Sha512,
+        sig,
+    )
+    .expect("dummy 0-RTT fresh SSHSIG construction")
+    .encode_vec()
+    .expect("dummy 0-RTT fresh SSHSIG encoding")
+}
+
+/// Constant-time equality for arbitrary-length byte slices using SHA-256 digests and
+/// `aws_lc_rs::constant_time::verify_slices_are_equal` (hides slice length differences).
+pub fn ct_eq_sha256(a: &[u8], b: &[u8]) -> bool {
+    let da = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, a);
+    let db = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+    aws_lc_rs::constant_time::verify_slices_are_equal(da.as_ref(), db.as_ref()).is_ok()
 }
 
 /// Verify a TLS-exporter authentication binding signature against `pubkey`.

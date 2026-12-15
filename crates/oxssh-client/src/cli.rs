@@ -989,6 +989,7 @@ impl CliArgs {
             nested_terminal_passthrough: self.nested_terminal_passthrough,
             alt_hostnames: self.alt_hostnames.clone(),
             multipath: self.multipath,
+            require_post_quantum: None,
         }
     }
 

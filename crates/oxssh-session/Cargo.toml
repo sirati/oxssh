@@ -12,6 +12,7 @@ oxssh-core.workspace = true
 oxssh-proto.workspace = true
 oxssh-platform.workspace = true
 oxssh-term.workspace = true
+aws-lc-rs.workspace = true
 tokio.workspace = true
 bytes.workspace = true
 serde.workspace = true

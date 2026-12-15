@@ -28,7 +28,8 @@ use oxssh_core::{
     ALPN_HTTP3, MAX_FRAME_BYTES, MAX_UDP_DATAGRAM_BYTES, MAX_WIRE_STRING_BYTES, OxError, Result,
 };
 use oxssh_crypto::{
-    AuthorizedKeysVerifier, AuthorizedPermissions, validate_private_key, validate_public_key,
+    AuthorizedKeysVerifier, AuthorizedPermissions, ct_eq_sha256, dummy_ed25519_public_key,
+    validate_private_key, validate_public_key,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1511,6 +1512,28 @@ pub fn verify_ssh3_jwt_at(
     Ok(claims)
 }
 
+/// Maximum number of `authorized_keys` entries verified in a bounded constant-time JWT scan
+/// before stopping post-match continuation (prevents CPU DoS on huge files while hiding match
+/// position on normal files).
+const MAX_SSH3_JWT_CT_KEY_SCAN: usize = 64;
+
+/// Execute a dummy Ed25519 signature verification via `aws-lc-rs` so rejected/empty-key SSH3 JWT
+/// paths perform matching cryptographic work.
+pub(crate) fn run_dummy_ed25519_jws_verify(token: &str) {
+    let dummy_pk = dummy_ed25519_public_key();
+    if let Some(ed) = dummy_pk.key_data().ed25519() {
+        let input = if token.is_empty() {
+            b"oxssh-ssh3-dummy.payload".as_slice()
+        } else {
+            token.as_bytes()
+        };
+        let dummy_sig = [0xA5u8; 64];
+        let _ = std::hint::black_box(
+            UnparsedPublicKey::new(&ED25519, ed.as_ref()).verify(input, &dummy_sig),
+        );
+    }
+}
+
 /// Verify a conversation-bound SSH3 JWT against an [`AuthorizedKeysVerifier`], enforcing
 /// key algorithm policy, revocation (`RevokedKeys` / KRL), `from=`, and `expiry-time=`.
 pub fn verify_ssh3_jwt_against_authorized_keys(
@@ -1522,12 +1545,18 @@ pub fn verify_ssh3_jwt_against_authorized_keys(
     clock_skew_secs: u64,
     max_lifetime_secs: u64,
 ) -> Result<VerifiedSsh3Jwt> {
+    let mut matched: Option<VerifiedSsh3Jwt> = None;
     let mut last_err: Option<OxError> = None;
+    let mut verified_count = 0usize;
 
     for entry in verifier.entries() {
         if entry.options.cert_authority {
             continue;
         }
+        if matched.is_some() && verified_count >= MAX_SSH3_JWT_CT_KEY_SCAN {
+            break;
+        }
+        verified_count += 1;
         match verify_ssh3_jwt_at(
             token,
             &entry.public_key,
@@ -1541,12 +1570,14 @@ pub fn verify_ssh3_jwt_against_authorized_keys(
                 let username = claims.effective_username().to_owned();
                 match verifier.authorize_at(&username, &entry.public_key, peer_ip, now_unix) {
                     Ok(permissions) => {
-                        return Ok(VerifiedSsh3Jwt {
-                            username,
-                            public_key: entry.public_key.clone(),
-                            permissions,
-                            claims,
-                        });
+                        if matched.is_none() {
+                            matched = Some(VerifiedSsh3Jwt {
+                                username,
+                                public_key: entry.public_key.clone(),
+                                permissions,
+                                claims,
+                            });
+                        }
                     }
                     Err(e) => last_err = Some(e),
                 }
@@ -1556,6 +1587,14 @@ pub fn verify_ssh3_jwt_against_authorized_keys(
                 last_err = Some(e);
             }
         }
+    }
+
+    if verified_count == 0 {
+        run_dummy_ed25519_jws_verify(token);
+    }
+
+    if let Some(verified) = matched {
+        return Ok(verified);
     }
 
     Err(last_err.unwrap_or_else(|| {
@@ -1572,14 +1611,7 @@ fn decode_conversation_id_claim(encoded: &str) -> Result<Vec<u8>> {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    ct_eq_sha256(a, b)
 }
 
 fn jwt_algorithm_for_private_key(private_key: &PrivateKey) -> Result<Ssh3JwtAlgorithm> {

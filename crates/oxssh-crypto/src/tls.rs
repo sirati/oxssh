@@ -1171,4 +1171,79 @@ mod tests {
         assert_eq!(verified.verify_result, HostVerifyResult::Unknown);
         assert!(verified.should_persist);
     }
+
+    #[test]
+    fn require_post_quantum_enforces_pq_only_tls_and_rejects_classical_only_client() {
+        let host = HostKeyPair::generate_ed25519("pq-strict.example").unwrap();
+        let server_opts = ServerTlsOptions {
+            alpn_protocols: vec![ALPN_OXSSH_V1.to_vec()],
+            server_names: vec!["pq-strict.example".into()],
+            enable_zero_rtt: false,
+        };
+        let pq_only_server =
+            Arc::new(build_server_tls_config_with_pq(&host, &server_opts, true).unwrap());
+
+        // 1. Classical-only TLS 1.3 client (X25519/P-256/P-384 only, no ML-KEM) MUST fail!
+        let mut classical_provider = rustls_aws_lc::default_provider();
+        classical_provider.kx_groups = vec![
+            rustls_aws_lc::kx_group::X25519,
+            rustls_aws_lc::kx_group::SECP256R1,
+            rustls_aws_lc::kx_group::SECP384R1,
+        ];
+        let classical_provider = Arc::new(classical_provider);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let classical_verifier = Arc::new(OxsshServerCertVerifier {
+            target_host: "pq-strict.example".into(),
+            target_port: 22,
+            known_hosts: KnownHostsStore::new(),
+            policy: HostKeyPolicy::AcceptNew,
+            prompt_callback: None,
+            verified_tx: tx,
+            supported_algs: classical_provider.signature_verification_algorithms,
+        });
+        let mut classical_client_cfg = ClientConfig::builder_with_provider(classical_provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(classical_verifier)
+            .with_no_client_auth();
+        classical_client_cfg.alpn_protocols = vec![ALPN_OXSSH_V1.to_vec()];
+
+        let mut c_classic = ClientConnection::new(
+            Arc::new(classical_client_cfg),
+            ServerName::try_from("pq-strict.example".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut s_classic = ServerConnection::new(pq_only_server.clone()).unwrap();
+        assert!(
+            drive_tls_handshake(&mut c_classic, &mut s_classic).is_err(),
+            "PQ-only TLS 1.3 server must reject classical-only client"
+        );
+
+        // 2. PQ-only client (`require_post_quantum = true`) MUST succeed and negotiate PQ hybrid KEX!
+        let (pq_client_cfg, mut rx_pq) = build_client_tls_config_with_pq(
+            ClientTlsOptions {
+                target_host: "pq-strict.example".into(),
+                target_port: 22,
+                known_hosts: KnownHostsStore::new(),
+                policy: HostKeyPolicy::AcceptNew,
+                prompt_callback: None,
+                alpn_protocols: vec![ALPN_OXSSH_V1.to_vec()],
+                enable_zero_rtt: false,
+            },
+            true,
+        )
+        .unwrap();
+        let mut c_pq = ClientConnection::new(
+            Arc::new(pq_client_cfg),
+            ServerName::try_from("pq-strict.example".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut s_pq = ServerConnection::new(pq_only_server).unwrap();
+        drive_tls_handshake(&mut c_pq, &mut s_pq).unwrap();
+        let kx = c_pq.negotiated_key_exchange_group().expect("kx group");
+        assert_eq!(kx.name(), rustls::NamedGroup::X25519MLKEM768);
+        let verified = rx_pq.try_recv().unwrap();
+        assert_eq!(verified.fingerprint_sha256, host.fingerprint_sha256());
+    }
 }
