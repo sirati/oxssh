@@ -1,0 +1,55 @@
+//! Hard safety and DoS bounds enforced across every wire parser and queue.
+
+/// ALPN identifier for the native OxSSH QUIC protocol.
+pub const ALPN_OXSSH_V1: &[u8] = b"oxssh/1";
+
+/// ALPN identifier for HTTP/3 / SSH3 interoperability.
+pub const ALPN_HTTP3: &[u8] = b"h3";
+
+/// TCP stream magic prefix for in-process 20-link `oxssh-udpmux` tunnels.
+pub const TCP_MAGIC_QMUX: &[u8; 4] = b"QMUX";
+
+/// TCP stream magic prefix for standard SSHv2.
+pub const TCP_MAGIC_SSH2: &[u8; 4] = b"SSH-";
+
+/// Default OxSSH dual-stack (UDP + TCP) port when running standalone.
+pub const DEFAULT_OXSSH_PORT: u16 = 22;
+
+/// Maximum single control/protocol frame size (4 MiB). Prevents peer-controlled OOM.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum SSH string / wire field allocation (1 MiB).
+pub const MAX_WIRE_STRING_BYTES: usize = 1024 * 1024;
+
+/// Maximum single UDP datagram payload size.
+pub const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
+
+/// Maximum safe single-segment datagram budget before fragmentation.
+pub const DEFAULT_SAFE_DATAGRAM_MTU: usize = 1200;
+
+/// Maximum 0-RTT pre-encrypted handshake envelope size (16 KiB).
+pub const MAX_ZERO_RTT_TOKEN_BYTES: usize = 16 * 1024;
+
+/// Allowed clock skew / replay window for 0-RTT tokens in milliseconds (+/- 30s).
+pub const ZERO_RTT_REPLAY_WINDOW_MS: u64 = 30_000;
+
+/// Default number of parallel TCP connections for `oxssh-udpmux` ProxyJump emulation.
+pub const DEFAULT_UDPMUX_LINKS: usize = 20;
+
+/// Maximum adaptive packet duplication factor on high-loss links.
+pub const MAX_REDUNDANCY_FACTOR: u8 = 3;
+
+/// Default ring buffer capacity per detached session (2 MiB).
+pub const DEFAULT_SESSION_RING_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default session idle survival duration after disconnect (1 hour).
+pub const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 3600;
+
+/// Maximum unauthenticated concurrent startups (server DDoS cap).
+pub const DEFAULT_MAX_STARTUPS: usize = 64;
+
+/// Maximum unauthenticated concurrent startups per single IP (or IPv6 /64).
+pub const DEFAULT_MAX_STARTUPS_PER_IP: usize = 8;
+
+/// Maximum open channels per authenticated connection.
+pub const DEFAULT_MAX_CHANNELS_PER_CONN: usize = 512;

@@ -1,0 +1,4327 @@
+//! Unified lock-free `OxServerRuntime` and `RunningServer` wiring `DualServer`
+//! (`OxQuicServer` + `Ssh2Server` + `Ssh3ServerHandler` + `MuxServerBridge` + `DdosActor`),
+//! `SessionRegistryHandle` (with restart survival discovery), `InternalSftpServer`,
+//! all forwarding handlers, live `SIGHUP` config reload, and `GracefulRestartNotice`.
+//!
+//! Zero locks (`Mutex`/`RwLock`), zero `unsafe` code.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::hmac;
+use bytes::Bytes;
+use oxssh_config::{EffectiveServerConfig, PermitRootLogin, ServerConfig};
+use oxssh_core::{
+    ALPN_HTTP3, ALPN_OXSSH_V1, DEFAULT_MAX_CHANNELS_PER_CONN, DEFAULT_SESSION_RING_BYTES,
+    OxError, Result, ResumeSecret, SessionId, StreamPriority, WindowSize, actor::ask,
+};
+use oxssh_crypto::{
+    AuthorizedPermissions, HostKeyPair, ServerChallengePool, ServerChallengePoolConfig,
+    ServerChallengePoolHandle, ServerTlsOptions, load_or_create_stateless_reset_key,
+};
+use oxssh_flaky::{
+    AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
+    flaky_transport_config,
+};
+use oxssh_platform::{PtyCommand, spawn_pty};
+use oxssh_proto::{
+    AuthMethodPayload, Capabilities, DedupOutcome, OXSSH_PROTO_VERSION, OxMessage, SessionSummary,
+    ZeroRttIntent, read_message, write_message,
+};
+use oxssh_session::{
+    InternalSftpServer, SessionAttachment, SessionEvent, SessionRegistryHandle, SftpConfig,
+    generate_resume_secret, generate_session_id,
+};
+use oxssh_shell::BandwidthTier;
+use oxssh_ssh2::{
+    ConnectionId, KbdInteractiveStep, PubkeyAuthSource, SessionRequestReply, Ssh2ServerAuth,
+    Ssh2ServerConfig, Ssh2ServerEvent, default_authorized_permissions,
+};
+use oxssh_ssh3::{
+    AuthenticatedConversation, Ssh3ChannelMessage, Ssh3ChannelRequest, Ssh3ServerConfig,
+    Ssh3ServerEvent, Ssh3ServerHandler, Ssh3ServerSession,
+};
+use oxssh_transport::{
+    DdosConfig, DdosHandle, DualServer, DualServerConfig, DualServerSenders,
+    OXSSH_APP_ERR_AUTH_FAILED, OXSSH_APP_ERR_DUPLICATE, OXSSH_APP_ERR_PROTOCOL,
+    OXSSH_APP_ERR_REPLAY, OxConnectionId, OxKbdStep, OxMultipathHub, OxQuicServerConfig,
+    OxServerAuth, OxServerConnectionHandle, OxServerEvent, StartupPermit, export_oxssh_auth_secret,
+    negotiated_alpn, now_unix_ms,
+};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::auth::{
+    ServerAuthOverrides, UserAccountSummary, enforce_root_forced_command_policy,
+    expand_server_path_tokens, resolve_authorized_keys_sync, verify_password_sync,
+};
+use crate::forwarding::{
+    ConnectionForwardState, ForwardingPolicy, handle_ox_agent_forward,
+    handle_ox_reverse_tcp_cancel, handle_ox_reverse_tcp_listen, handle_ox_reverse_udp_cancel,
+    handle_ox_reverse_udp_listen, handle_ox_streamlocal_cancel, handle_ox_streamlocal_listen,
+    handle_ox_x11_forward, handle_ssh2_agent_forward, handle_ssh2_reverse_tcp_cancel,
+    handle_ssh2_reverse_tcp_listen, handle_ssh2_streamlocal_cancel,
+    handle_ssh2_streamlocal_listen, handle_ssh2_x11_forward, handle_ssh3_agent_forward,
+    spawn_ox_direct_tcp, spawn_ox_direct_udp, spawn_ox_streamlocal_open, spawn_ox_tunnel_open,
+    spawn_ssh2_direct_streamlocal, spawn_ssh2_direct_tcp, spawn_ssh3_direct_tcp,
+    spawn_ssh3_direct_udp,
+};
+use crate::privsep_ipc::{
+    InProcessPrivsepConfig, PrivsepAuthHandle, PrivsepAuthMethod, SpawnCommandSpec, SpawnPtySpec,
+    SpawnSessionRequest, build_privsep_server_tls_config, drop_to_privsep_user,
+};
+use crate::shell_assist::{
+    DEFAULT_IDLE_PROBE_DELAY, ShellAssistController, ShellAssistOutputs, ShellAssistSessionConfig,
+    decode_shell_assist_payload, encode_shell_assist_payload,
+};
+
+/// Minimum chunk size before zstd compression is attempted on `oxssh/1` session output.
+const ZSTD_MIN_COMPRESS_BYTES: usize = 512;
+/// TTL for stashed 0-RTT verified session resume attachments before expiry.
+const PENDING_RESUME_TTL: Duration = Duration::from_secs(30);
+
+/// Options for starting an in-process or standalone [`RunningServer`].
+#[derive(Clone)]
+pub struct RunningServerOptions {
+    pub config: ServerConfig,
+    pub host_keys: Vec<HostKeyPair>,
+    pub data_dir: PathBuf,
+    pub sessions_dir: PathBuf,
+    pub single_user: bool,
+    pub strict_modes: bool,
+    pub use_subprocess_holders: bool,
+    pub holder_executable: Option<PathBuf>,
+    pub auth_overrides: ServerAuthOverrides,
+}
+
+impl RunningServerOptions {
+    /// Convenience constructor for a single host key with sensible defaults.
+    pub fn new(
+        config: ServerConfig,
+        host_key: HostKeyPair,
+        data_dir: PathBuf,
+        sessions_dir: PathBuf,
+    ) -> Self {
+        Self {
+            config,
+            host_keys: vec![host_key],
+            data_dir,
+            sessions_dir,
+            single_user: false,
+            strict_modes: true,
+            use_subprocess_holders: false,
+            holder_executable: None,
+            auth_overrides: ServerAuthOverrides::default(),
+        }
+    }
+}
+
+enum RuntimeControlCmd {
+    BroadcastGracefulRestart {
+        retry_after_ms: u32,
+        reply: oneshot::Sender<usize>,
+    },
+    ActiveOxConnCount {
+        reply: oneshot::Sender<usize>,
+    },
+    Shutdown,
+}
+
+/// Live handle to a running `oxsshd` server instance (serving QUIC `oxssh/1` + SSH3 `h3` +
+/// SSHv2 `SSH-2.0` + `QMUX` simultaneously on configured UDP+TCP addresses).
+pub struct RunningServer {
+    dual_servers: Vec<DualServer>,
+    listen_addrs: Vec<SocketAddr>,
+    host_key: Arc<HostKeyPair>,
+    sessions: SessionRegistryHandle,
+    multipath_hub: OxMultipathHub,
+    challenge_pool: ServerChallengePoolHandle,
+    config_tx: watch::Sender<Arc<ServerConfig>>,
+    privsep: PrivsepAuthHandle,
+    runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
+    runtime_task: Option<JoinHandle<()>>,
+    sessions_dir: PathBuf,
+}
+
+impl RunningServer {
+    /// Start a complete `oxsshd` server with [`RunningServerOptions`].
+    pub async fn start(options: RunningServerOptions) -> Result<Self> {
+        options.config.validate()?;
+        if options.host_keys.is_empty() {
+            return Err(OxError::Config(
+                "RunningServer requires at least one host key".into(),
+            ));
+        }
+
+        oxssh_platform::create_private_dir(&options.data_dir)?;
+        oxssh_platform::create_private_dir(&options.sessions_dir)?;
+
+        let primary_host_key = Arc::new(options.host_keys[0].clone());
+        let (config_tx, config_rx) = watch::channel(Arc::new(options.config.clone()));
+
+        let privsep = PrivsepAuthHandle::in_process(InProcessPrivsepConfig {
+            host_key: Arc::clone(&primary_host_key),
+            config_rx: config_rx.clone(),
+            sessions_dir: options.sessions_dir.clone(),
+            single_user: options.single_user,
+            strict_modes: options.strict_modes,
+            use_subprocess_holders: options.use_subprocess_holders,
+            holder_executable: options.holder_executable.clone(),
+            overrides: options.auth_overrides.clone(),
+        });
+
+        // Discover any surviving detached `--session-holder` sessions from prior runs!
+        let sessions = SessionRegistryHandle::spawn();
+        match sessions
+            .discover_surviving_sessions(&options.sessions_dir)
+            .await
+        {
+            Ok(found) if !found.is_empty() => {
+                info!(
+                    count = found.len(),
+                    dir = %options.sessions_dir.display(),
+                    "rediscovered surviving persistent sessions"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "surviving session discovery returned error");
+            }
+        }
+
+        let (ox_quic_tx, ox_quic_rx) = mpsc::channel::<OxServerEvent>(512);
+        let (ssh3_tx, ssh3_rx) = mpsc::channel::<Ssh3ServerEvent>(512);
+        let (ssh2_tx, ssh2_rx) = mpsc::channel::<Ssh2ServerEvent>(512);
+        let senders = DualServerSenders {
+            ox_quic_tx,
+            ssh3_tx,
+            ssh2_tx,
+        };
+
+        // ONE shared lock-free multipath hub across all `listen_addrs` listeners so dual-stack
+        // IPv6 + IPv4 sibling connections bond into the exact same multipath group table.
+        let multipath_hub = OxMultipathHub::spawn_default();
+
+        // RAM-only forward-secret single-use 0-RTT challenge pool so `server_eph_sk` and
+        // `challenge_secret` never hit CoW APFS/Btrfs/ZFS SSD blocks or snapshots.
+        let challenge_pool = ServerChallengePool::spawn(
+            &primary_host_key,
+            ServerChallengePoolConfig {
+                data_dir: None,
+                sibling_window: Duration::from_millis(options.config.zero_rtt_sibling_window_ms),
+                ..ServerChallengePoolConfig::default()
+            },
+        )?;
+
+        let banner_text = read_banner_file(options.config.banner.as_deref());
+        let ox_cfg = build_ox_quic_server_config(
+            Arc::clone(&primary_host_key),
+            privsep.clone(),
+            &options.config,
+            banner_text.clone(),
+            multipath_hub.clone(),
+            challenge_pool.clone(),
+        );
+        let ssh2_cfg = build_ssh2_server_config(
+            &options.host_keys,
+            privsep.clone(),
+            &options.config,
+            banner_text,
+        );
+        let ssh3_cfg = build_ssh3_server_config(
+            config_rx.clone(),
+            options.auth_overrides.clone(),
+            options.single_user,
+            options.strict_modes,
+        );
+
+        let ddos_cfg = DdosConfig::from_server_config(&options.config);
+        let listen_order = order_listen_addrs(&options.config.listen_addrs);
+        let mut dual_servers = Vec::new();
+        let mut bound_addrs = Vec::new();
+        let mut last_bind_err: Option<OxError> = None;
+
+        for addr in listen_order {
+            let mut dual_cfg = DualServerConfig::new(
+                addr,
+                Arc::clone(&primary_host_key),
+                Some(ox_cfg.clone()),
+                Some(ssh3_cfg.clone()),
+                Some(ssh2_cfg.clone()),
+            );
+            dual_cfg.udp_enabled = options.config.udp_enabled;
+            dual_cfg.tcp_enabled = options.config.tcp_enabled;
+            dual_cfg.stateless_reset_key_dir = Some(options.data_dir.clone());
+            dual_cfg.ddos = ddos_cfg.clone();
+            dual_cfg.quic_handshake_timeout =
+                Duration::from_secs(options.config.login_grace_time_secs.clamp(5, 120));
+
+            match DualServer::start_with_senders(dual_cfg, senders.clone()).await {
+                Ok(srv) => {
+                    bound_addrs.push(srv.local_addr());
+                    dual_servers.push(srv);
+                }
+                Err(err) => {
+                    // When both `[::]:P` (dual-stack) and `0.0.0.0:P` are configured, the second
+                    // may fail with AddrInUse because the dual-stack IPv6 socket already covers IPv4.
+                    if !dual_servers.is_empty()
+                        && matches!(&err, OxError::Io(io_e) if io_e.kind() == std::io::ErrorKind::AddrInUse)
+                    {
+                        debug!(%addr, error = %err, "skipping overlapping dual-stack listen address");
+                        continue;
+                    }
+                    last_bind_err = Some(err);
+                }
+            }
+        }
+
+        if dual_servers.is_empty() {
+            return Err(last_bind_err.unwrap_or_else(|| {
+                OxError::Transport("failed to bind any configured listen_addrs".into())
+            }));
+        }
+
+        let (runtime_ctrl_tx, runtime_ctrl_rx) = mpsc::channel::<RuntimeControlCmd>(64);
+        let runtime = OxServerRuntime::new(
+            config_rx,
+            privsep.clone(),
+            sessions.clone(),
+            options.sessions_dir.clone(),
+            bound_addrs.clone(),
+            options.single_user,
+        );
+        let runtime_task = tokio::spawn(runtime.run(
+            ox_quic_rx,
+            ssh3_rx,
+            ssh2_rx,
+            runtime_ctrl_rx,
+        ));
+
+        Ok(Self {
+            dual_servers,
+            listen_addrs: bound_addrs,
+            host_key: primary_host_key,
+            sessions,
+            multipath_hub,
+            challenge_pool,
+            config_tx,
+            privsep,
+            runtime_ctrl_tx,
+            runtime_task: Some(runtime_task),
+            sessions_dir: options.sessions_dir,
+        })
+    }
+
+    /// Convenience starter using a single host key and default options.
+    pub async fn start_simple(
+        config: ServerConfig,
+        host_key: HostKeyPair,
+        data_dir: PathBuf,
+        sessions_dir: PathBuf,
+    ) -> Result<Self> {
+        Self::start(RunningServerOptions::new(
+            config,
+            host_key,
+            data_dir,
+            sessions_dir,
+        ))
+        .await
+    }
+
+    /// Primary bound address (`listen_addrs[0]`).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listen_addrs[0]
+    }
+
+    /// Primary bound UDP address if UDP is enabled.
+    pub fn udp_addr(&self) -> Option<SocketAddr> {
+        self.dual_servers.first().and_then(DualServer::udp_addr)
+    }
+
+    /// Primary bound TCP address if TCP is enabled.
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.dual_servers.first().and_then(DualServer::tcp_addr)
+    }
+
+    /// All bound listening addresses.
+    pub fn listen_addrs(&self) -> &[SocketAddr] {
+        &self.listen_addrs
+    }
+
+    /// Primary server SSH host key pair.
+    pub fn host_key(&self) -> &Arc<HostKeyPair> {
+        &self.host_key
+    }
+
+    /// Lock-free handle to the server's session registry.
+    pub fn sessions(&self) -> &SessionRegistryHandle {
+        &self.sessions
+    }
+
+    /// Shared lock-free multipath hub across all bound listeners.
+    pub fn multipath_hub(&self) -> &OxMultipathHub {
+        &self.multipath_hub
+    }
+
+    /// Lock-free handle to the host-key-bound forward-secret 0-RTT challenge pool actor.
+    pub fn challenge_pool(&self) -> &ServerChallengePoolHandle {
+        &self.challenge_pool
+    }
+
+    /// Primary listener's DDoS / anti-replay actor handle.
+    pub fn ddos(&self) -> &DdosHandle {
+        self.dual_servers[0].ddos()
+    }
+
+    /// Subscribe to live-reloaded `ServerConfig` snapshots (zero locks).
+    pub fn config_rx(&self) -> watch::Receiver<Arc<ServerConfig>> {
+        self.config_tx.subscribe()
+    }
+
+    /// Access the privilege-separated authentication/session handle.
+    pub fn privsep(&self) -> &PrivsepAuthHandle {
+        &self.privsep
+    }
+
+    /// Directory where detached session-holder IPC sockets live.
+    pub fn sessions_dir(&self) -> &Path {
+        &self.sessions_dir
+    }
+
+    /// Live-reload server configuration (used on Unix `SIGHUP`) via `watch::Sender<Arc<ServerConfig>>`
+    /// with zero locks and without dropping active sessions.
+    pub fn reload_config(&self, new_config: ServerConfig) -> Result<()> {
+        new_config.validate()?;
+        self.config_tx.send_replace(Arc::new(new_config));
+        info!("live-reloaded oxsshd ServerConfig without dropping active sessions");
+        Ok(())
+    }
+
+    /// Broadcast `OxMessage::GracefulRestartNotice { retry_after_ms }` to all active QUIC clients.
+    pub async fn broadcast_graceful_restart(&self, retry_after_ms: u32) -> Result<usize> {
+        ask(&self.runtime_ctrl_tx, |reply| {
+            RuntimeControlCmd::BroadcastGracefulRestart {
+                retry_after_ms,
+                reply,
+            }
+        })
+        .await
+    }
+
+    /// Count currently connected `oxssh/1` QUIC clients.
+    pub async fn active_quic_connections(&self) -> Result<usize> {
+        ask(&self.runtime_ctrl_tx, |reply| {
+            RuntimeControlCmd::ActiveOxConnCount { reply }
+        })
+        .await
+    }
+
+    /// Perform a graceful restart shutdown:
+    /// 1. Broadcast `GracefulRestartNotice { retry_after_ms }` to every connected QUIC client.
+    /// 2. Allow a brief flush window so clients receive the notice before transport close.
+    /// 3. Shut down all `DualServer` listeners and the backend actor WITHOUT killing detached
+    ///    persistent `SessionHolder` sessions so a successor `oxsshd` rediscovers and resumes them!
+    pub async fn graceful_restart(self, retry_after_ms: u32) -> Result<()> {
+        let notified = self
+            .broadcast_graceful_restart(retry_after_ms)
+            .await
+            .unwrap_or(0);
+        if notified > 0 {
+            info!(
+                notified,
+                retry_after_ms, "broadcasted GracefulRestartNotice to active QUIC clients"
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        self.shutdown().await;
+        Ok(())
+    }
+
+    /// Shut down listeners and backend runtime cleanly (persistent detached sessions survive).
+    pub async fn shutdown(mut self) {
+        let _ = self.runtime_ctrl_tx.send(RuntimeControlCmd::Shutdown).await;
+        for srv in self.dual_servers.drain(..) {
+            srv.shutdown().await;
+        }
+        if let Some(task) = self.runtime_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+        let _ = self.challenge_pool.shutdown().await;
+    }
+}
+
+// ============================================================================
+// Single-Owner Lock-Free Backend Actor (`OxServerRuntime`)
+// ============================================================================
+
+struct OxConnEntry {
+    conn: OxServerConnectionHandle,
+    effective: EffectiveServerConfig,
+    account: UserAccountSummary,
+    forwards: ConnectionForwardState,
+}
+
+enum Ssh2ChannelCtrl {
+    Resize(WindowSize),
+    Signal(String),
+    Eof,
+    Close,
+}
+
+#[derive(Default)]
+struct Ssh2ChannelState {
+    pty: Option<SpawnPtySpec>,
+    env: Vec<(String, String)>,
+    stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ctrl_tx: Option<mpsc::Sender<Ssh2ChannelCtrl>>,
+}
+
+struct Ssh2ConnEntry {
+    user: String,
+    peer_addr: Option<SocketAddr>,
+    permissions: AuthorizedPermissions,
+    effective: EffectiveServerConfig,
+    account: UserAccountSummary,
+    session_handle: oxssh_ssh2::russh::server::Handle,
+    forwards: ConnectionForwardState,
+    channels: HashMap<oxssh_ssh2::russh::ChannelId, Ssh2ChannelState>,
+}
+
+struct Ssh3ConnEntry {
+    #[allow(dead_code)]
+    conv: AuthenticatedConversation,
+    effective: EffectiveServerConfig,
+    account: UserAccountSummary,
+    permissions: AuthorizedPermissions,
+    forwards: ConnectionForwardState,
+}
+
+struct PendingResumeEntry {
+    username: String,
+    secret_digest: [u8; 32],
+    last_acked_offset: u64,
+    attachment: SessionAttachment,
+    created_at: Instant,
+}
+
+/// Unified single-owner lock-free runtime orchestrating QUIC (`oxssh/1`), SSHv2, and SSH3 events.
+pub struct OxServerRuntime {
+    config_rx: watch::Receiver<Arc<ServerConfig>>,
+    privsep: PrivsepAuthHandle,
+    sessions: SessionRegistryHandle,
+    sessions_dir: PathBuf,
+    server_addrs: Vec<SocketAddr>,
+    single_user: bool,
+    ox_conns: HashMap<OxConnectionId, OxConnEntry>,
+    ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
+    ssh3_conns: HashMap<u64, Ssh3ConnEntry>,
+    session_owners: HashMap<SessionId, String>,
+    pending_resumes: HashMap<SessionId, PendingResumeEntry>,
+}
+
+impl OxServerRuntime {
+    pub fn new(
+        config_rx: watch::Receiver<Arc<ServerConfig>>,
+        privsep: PrivsepAuthHandle,
+        sessions: SessionRegistryHandle,
+        sessions_dir: PathBuf,
+        server_addrs: Vec<SocketAddr>,
+        single_user: bool,
+    ) -> Self {
+        Self {
+            config_rx,
+            privsep,
+            sessions,
+            sessions_dir,
+            server_addrs,
+            single_user,
+            ox_conns: HashMap::new(),
+            ssh2_conns: HashMap::new(),
+            ssh3_conns: HashMap::new(),
+            session_owners: HashMap::new(),
+            pending_resumes: HashMap::new(),
+        }
+    }
+
+    async fn run(
+        mut self,
+        mut ox_rx: mpsc::Receiver<OxServerEvent>,
+        mut ssh3_rx: mpsc::Receiver<Ssh3ServerEvent>,
+        mut ssh2_rx: mpsc::Receiver<Ssh2ServerEvent>,
+        mut ctrl_rx: mpsc::Receiver<RuntimeControlCmd>,
+    ) {
+        let mut sweep = tokio::time::interval(Duration::from_secs(10));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut ox_closed = false;
+        let mut ssh3_closed = false;
+        let mut ssh2_closed = false;
+
+        loop {
+            if ox_closed && ssh3_closed && ssh2_closed {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(RuntimeControlCmd::BroadcastGracefulRestart { retry_after_ms, reply }) => {
+                            let mut sent = 0usize;
+                            for entry in self.ox_conns.values() {
+                                if entry.conn.send_graceful_restart(retry_after_ms).await.is_ok() {
+                                    sent += 1;
+                                }
+                            }
+                            let _ = reply.send(sent);
+                        }
+                        Some(RuntimeControlCmd::ActiveOxConnCount { reply }) => {
+                            let _ = reply.send(self.ox_conns.len());
+                        }
+                        Some(RuntimeControlCmd::Shutdown) | None => break,
+                    }
+                }
+
+                ev = ox_rx.recv(), if !ox_closed => {
+                    match ev {
+                        Some(event) => self.handle_ox_event(event).await,
+                        None => ox_closed = true,
+                    }
+                }
+
+                ev = ssh2_rx.recv(), if !ssh2_closed => {
+                    match ev {
+                        Some(event) => self.handle_ssh2_event(event).await,
+                        None => ssh2_closed = true,
+                    }
+                }
+
+                ev = ssh3_rx.recv(), if !ssh3_closed => {
+                    match ev {
+                        Some(event) => self.handle_ssh3_event(event).await,
+                        None => ssh3_closed = true,
+                    }
+                }
+
+                _ = sweep.tick() => {
+                    let now = Instant::now();
+                    self.pending_resumes
+                        .retain(|_, entry| now.duration_since(entry.created_at) < PENDING_RESUME_TTL);
+                }
+            }
+        }
+
+        // Release connection forwarders cleanly while leaving detached persistent sessions alive.
+        self.ox_conns.clear();
+        self.ssh2_conns.clear();
+        self.ssh3_conns.clear();
+        self.pending_resumes.clear();
+    }
+
+    fn primary_server_addr(&self) -> SocketAddr {
+        self.server_addrs
+            .first()
+            .copied()
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 22))
+    }
+
+    // ------------------------------------------------------------------------
+    // Native `oxssh/1` QUIC Event Dispatch
+    // ------------------------------------------------------------------------
+
+    async fn handle_ox_event(&mut self, event: OxServerEvent) {
+        match event {
+            OxServerEvent::ZeroRttResumeCheck {
+                username,
+                peer_addr,
+                session_id,
+                resume_secret,
+                last_acked_offset,
+                reply,
+            } => {
+                let outcome = self
+                    .verify_and_stash_resume(
+                        &username,
+                        peer_addr.ip(),
+                        session_id,
+                        resume_secret,
+                        last_acked_offset,
+                    )
+                    .await;
+                let _ = reply.send(outcome);
+            }
+            OxServerEvent::Authenticated {
+                conn,
+                zero_rtt_fresh: _,
+                resumed_session: _,
+            } => {
+                let max_conns = self.config_rx.borrow().max_connections;
+                if max_conns > 0 && self.ox_conns.len() + self.ssh2_conns.len() + self.ssh3_conns.len() >= max_conns {
+                    conn.close(b"max connections reached");
+                    return;
+                }
+                let policy = self
+                    .privsep
+                    .get_effective_policy(&conn.username, conn.peer_addr.ip())
+                    .await;
+                let (effective, account) = match policy {
+                    Ok(bundle) => (bundle.effective, bundle.account),
+                    Err(err) => {
+                        warn!(user = %conn.username, error = %err, "policy lookup failed after auth");
+                        conn.close(b"policy lookup failed");
+                        return;
+                    }
+                };
+                if !effective.login_allowed {
+                    conn.close(b"login not allowed");
+                    return;
+                }
+                self.ox_conns.insert(
+                    conn.conn_id,
+                    OxConnEntry {
+                        conn,
+                        effective,
+                        account,
+                        forwards: ConnectionForwardState::default(),
+                    },
+                );
+            }
+            OxServerEvent::SessionOpen {
+                conn,
+                name,
+                persist,
+                send,
+                recv,
+            } => {
+                let Some(entry) = self.ox_conns.get(&conn.conn_id) else {
+                    let mut s = send;
+                    let _ = write_message(
+                        &mut s,
+                        &OxMessage::ErrorNotice {
+                            code: 403,
+                            message: "connection not authenticated".into(),
+                        },
+                    )
+                    .await;
+                    let _ = s.finish();
+                    return;
+                };
+
+                let session_id = match generate_session_id() {
+                    Ok(id) => id,
+                    Err(_) => return,
+                };
+                let resume_secret = match generate_resume_secret() {
+                    Ok(sec) => sec,
+                    Err(_) => return,
+                };
+                if persist {
+                    self.session_owners
+                        .insert(session_id, conn.username.clone());
+                }
+
+                let ctx = OxSessionLaunchContext {
+                    conn,
+                    effective: entry.effective.clone(),
+                    account: entry.account.clone(),
+                    agent_sock: entry.forwards.agent_socket_path().map(Path::to_path_buf),
+                    x11_display: entry.forwards.x11_display().map(ToOwned::to_owned),
+                    server_addr: self.primary_server_addr(),
+                    privsep: self.privsep.clone(),
+                    sessions: self.sessions.clone(),
+                    sessions_dir: self.sessions_dir.clone(),
+                    session_id,
+                    resume_secret,
+                    name,
+                    persist,
+                };
+                tokio::spawn(drive_ox_session_open(ctx, send, recv));
+            }
+            OxServerEvent::SessionResume {
+                conn,
+                session_id,
+                resume_secret,
+                last_acked_offset,
+                mut send,
+                recv,
+            } => {
+                // Check ownership if tracked.
+                if !self.single_user
+                    && let Some(owner) = self.session_owners.get(&session_id)
+                    && owner != &conn.username
+                {
+                    let _ = write_message(
+                        &mut send,
+                        &OxMessage::ErrorNotice {
+                            code: 403,
+                            message: "session belongs to another user".into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+
+                let secret_digest = hash_resume_secret(&resume_secret);
+                let stashed = match self.pending_resumes.get(&session_id) {
+                    Some(p)
+                        if p.username == conn.username
+                            && p.last_acked_offset == last_acked_offset
+                            && ct_eq_32(&p.secret_digest, &secret_digest) =>
+                    {
+                        self.pending_resumes.remove(&session_id).map(|p| p.attachment)
+                    }
+                    _ => None,
+                };
+
+                let sessions = self.sessions.clone();
+                let sessions_dir = self.sessions_dir.clone();
+                let account_opt = self.ox_conns.get(&conn.conn_id).map(|e| e.account.clone());
+                let bw_tier = connection_bandwidth_tier(&conn);
+                let caps = conn.capabilities;
+
+                tokio::spawn(async move {
+                    let attachment = match stashed {
+                        Some(att) => Ok(att),
+                        None => match sessions
+                            .resume(session_id, resume_secret.clone(), last_acked_offset)
+                            .await
+                        {
+                            Ok(att) => Ok(att),
+                            Err(OxError::SessionNotFound(_)) => {
+                                let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
+                                sessions
+                                    .resume(session_id, resume_secret, last_acked_offset)
+                                    .await
+                            }
+                            Err(e) => Err(e),
+                        },
+                    };
+
+                    let mut att = match attachment {
+                        Ok(a) => a,
+                        Err(err) => {
+                            let _ = write_message(
+                                &mut send,
+                                &OxMessage::ErrorNotice {
+                                    code: 404,
+                                    message: err.to_string(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            return;
+                        }
+                    };
+
+                    if write_message(
+                        &mut send,
+                        &OxMessage::SessionResumed {
+                            session_id,
+                            replay_from_offset: att.replay_from_offset(),
+                            truncated: att.truncated(),
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+
+                    // Opt-in double-sided ScreenDiff on PTY session resume: skip raw ring replay
+                    // and request a crisp full_resync MotionDiffFrame immediately. When
+                    // `caps.screen_diff == false` (default), preserve 100% raw byte-exact replay.
+                    let initial_snap = att.snapshot_terminal().await.ok().flatten();
+                    let is_pty = initial_snap.is_some();
+                    let initial_size = initial_snap
+                        .as_ref()
+                        .map(|s| WindowSize {
+                            cols: u32::from(s.cols),
+                            rows: u32::from(s.rows),
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        })
+                        .unwrap_or_default();
+
+                    if is_pty && caps.screen_diff {
+                        let _ = att.take_replay_chunks();
+                        let _ = att.set_screen_diff(true, true).await;
+                    }
+
+                    let assist_cfg = ShellAssistSessionConfig {
+                        is_pty,
+                        initial_size,
+                        shell_assist_enabled: is_pty && caps.shell_assist,
+                        nested_passthrough_enabled: is_pty && caps.nested_passthrough,
+                        max_history: 1000,
+                        default_cwd: account_opt.as_ref().and_then(default_cwd),
+                        user_home_dir: account_opt.as_ref().map(|a| a.home_dir.clone()),
+                        user_uid: account_opt.as_ref().map(|a| a.uid),
+                        user_gid: account_opt.as_ref().map(|a| a.gid),
+                        enable_zstd: caps.zstd_compression,
+                        bandwidth_tier: bw_tier,
+                    };
+
+                    bridge_ox_session_attachment_shifted(
+                        att,
+                        send,
+                        recv,
+                        caps.zstd_compression,
+                        true,
+                        0,
+                        ShellAssistController::new(assist_cfg),
+                    )
+                    .await;
+                });
+            }
+            OxServerEvent::SessionList { conn, reply } => {
+                let sessions = self.sessions.clone();
+                let sessions_dir = self.sessions_dir.clone();
+                let owners = self.session_owners.clone();
+                let user = conn.username.clone();
+                let single_user = self.single_user;
+                tokio::spawn(async move {
+                    let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
+                    let list = sessions.list_sessions().await.unwrap_or_default();
+                    let filtered: Vec<SessionSummary> = list
+                        .into_iter()
+                        .filter(|s| {
+                            single_user
+                                || owners
+                                    .get(&s.session_id)
+                                    .is_none_or(|owner| owner == &user)
+                        })
+                        .collect();
+                    let _ = reply.send(filtered);
+                });
+            }
+            OxServerEvent::SessionEnd { conn, session_id } => {
+                if !self.single_user
+                    && let Some(owner) = self.session_owners.get(&session_id)
+                    && owner != &conn.username
+                {
+                    return;
+                }
+                self.session_owners.remove(&session_id);
+                self.pending_resumes.remove(&session_id);
+                let sessions = self.sessions.clone();
+                tokio::spawn(async move {
+                    let _ = sessions.terminate(session_id).await;
+                });
+            }
+            OxServerEvent::DirectTcpOpen {
+                conn,
+                target_host,
+                target_port,
+                recv,
+                responder,
+                ..
+            }
+            | OxServerEvent::StdioForwardOpen {
+                conn,
+                target_host,
+                target_port,
+                recv,
+                responder,
+            } => {
+                if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+                    spawn_ox_direct_tcp(pol, target_host, target_port, recv, responder);
+                } else {
+                    tokio::spawn(async move {
+                        responder.reject("not authenticated").await;
+                    });
+                }
+            }
+            OxServerEvent::ReverseTcpListen {
+                conn,
+                bind_host,
+                bind_port,
+                reply,
+            } => {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    let perms = conn.permissions.clone();
+                    let pol = ForwardingPolicy::new(&entry.effective, &perms);
+                    handle_ox_reverse_tcp_listen(
+                        pol,
+                        &mut entry.forwards,
+                        conn,
+                        bind_host,
+                        bind_port,
+                    )
+                    .await
+                } else {
+                    oxssh_transport::OxControlReply::reject("not authenticated")
+                };
+                let _ = reply.send(res);
+            }
+            OxServerEvent::ReverseTcpCancel {
+                conn,
+                bind_host,
+                bind_port,
+                reply,
+            } => {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    handle_ox_reverse_tcp_cancel(&mut entry.forwards, &bind_host, bind_port)
+                } else {
+                    oxssh_transport::OxControlReply::reject("not authenticated")
+                };
+                let _ = reply.send(res);
+            }
+            OxServerEvent::DirectUdpOpen {
+                conn,
+                target_host,
+                target_port,
+                responder,
+                ..
+            }
+            | OxServerEvent::ProxyJumpUdpOpen {
+                conn,
+                target_host,
+                target_port,
+                responder,
+                ..
+            } => {
+                if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+                    spawn_ox_direct_udp(pol, target_host, target_port, responder);
+                } else {
+                    tokio::spawn(async move {
+                        responder.reject("not authenticated").await;
+                    });
+                }
+            }
+            OxServerEvent::ReverseUdpListen {
+                conn,
+                channel_id,
+                bind_host,
+                bind_port,
+                responder,
+            } => {
+                if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+                    handle_ox_reverse_udp_listen(
+                        pol,
+                        &mut entry.forwards,
+                        channel_id,
+                        bind_host,
+                        bind_port,
+                        responder,
+                    )
+                    .await;
+                } else {
+                    responder.reject("not authenticated").await;
+                }
+            }
+            OxServerEvent::ReverseUdpCancel {
+                conn,
+                channel_id,
+                reply,
+            } => {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    handle_ox_reverse_udp_cancel(&mut entry.forwards, channel_id)
+                } else {
+                    oxssh_transport::OxControlReply::reject("not authenticated")
+                };
+                let _ = reply.send(res);
+            }
+            OxServerEvent::StreamLocalOpen {
+                conn,
+                socket_path,
+                recv,
+                responder,
+            } => {
+                if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+                    spawn_ox_streamlocal_open(pol, socket_path, recv, responder);
+                } else {
+                    tokio::spawn(async move {
+                        responder.reject("not authenticated").await;
+                    });
+                }
+            }
+            OxServerEvent::StreamLocalListen {
+                conn,
+                socket_path,
+                bind_mask,
+                unlink,
+                reply,
+            } => {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    let perms = conn.permissions.clone();
+                    let pol = ForwardingPolicy::new(&entry.effective, &perms);
+                    handle_ox_streamlocal_listen(
+                        pol,
+                        &mut entry.forwards,
+                        conn,
+                        socket_path,
+                        bind_mask,
+                        unlink,
+                    )
+                } else {
+                    oxssh_transport::OxControlReply::reject("not authenticated")
+                };
+                let _ = reply.send(res);
+            }
+            OxServerEvent::StreamLocalCancel {
+                conn,
+                socket_path,
+                reply,
+            } => {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    handle_ox_streamlocal_cancel(&mut entry.forwards, &socket_path)
+                } else {
+                    oxssh_transport::OxControlReply::reject("not authenticated")
+                };
+                let _ = reply.send(res);
+            }
+            OxServerEvent::AgentForwardRequest { conn, reply } => {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    let perms = conn.permissions.clone();
+                    let pol = ForwardingPolicy::new(&entry.effective, &perms);
+                    let uid = entry.account.uid;
+                    handle_ox_agent_forward(pol, &mut entry.forwards, conn, uid)
+                } else {
+                    oxssh_transport::OxControlReply::reject("not authenticated")
+                };
+                let _ = reply.send(res);
+            }
+            OxServerEvent::X11ForwardRequest {
+                conn,
+                single_connection,
+                auth_protocol,
+                auth_cookie,
+                screen_number,
+                reply,
+            } => {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                    let perms = conn.permissions.clone();
+                    let pol = ForwardingPolicy::new(&entry.effective, &perms);
+                    handle_ox_x11_forward(
+                        pol,
+                        &mut entry.forwards,
+                        conn,
+                        single_connection,
+                        auth_protocol,
+                        auth_cookie,
+                        screen_number,
+                    )
+                    .await
+                } else {
+                    oxssh_transport::OxControlReply::reject("not authenticated")
+                };
+                let _ = reply.send(res);
+            }
+            OxServerEvent::TunnelOpen {
+                conn,
+                mode,
+                unit,
+                recv,
+                responder,
+            } => {
+                if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+                    spawn_ox_tunnel_open(pol, mode, unit, recv, responder);
+                } else {
+                    tokio::spawn(async move {
+                        responder.reject("not authenticated").await;
+                    });
+                }
+            }
+            OxServerEvent::Disconnected { conn_id, .. } => {
+                self.ox_conns.remove(&conn_id);
+            }
+        }
+    }
+
+    async fn verify_and_stash_resume(
+        &mut self,
+        username: &str,
+        peer_ip: IpAddr,
+        session_id: SessionId,
+        resume_secret: ResumeSecret,
+        last_acked_offset: u64,
+    ) -> Option<AuthorizedPermissions> {
+        let policy = self.privsep.get_effective_policy(username, peer_ip).await.ok()?;
+        if !policy.effective.login_allowed {
+            return None;
+        }
+        if !self.single_user
+            && let Some(owner) = self.session_owners.get(&session_id)
+            && owner != username
+        {
+            return None;
+        }
+
+        let att = match self
+            .sessions
+            .resume(session_id, resume_secret.clone(), last_acked_offset)
+            .await
+        {
+            Ok(a) => a,
+            Err(OxError::SessionNotFound(_)) => {
+                let _ = self
+                    .sessions
+                    .discover_surviving_sessions(&self.sessions_dir)
+                    .await;
+                self.sessions
+                    .resume(session_id, resume_secret.clone(), last_acked_offset)
+                    .await
+                    .ok()?
+            }
+            Err(_) => return None,
+        };
+
+        let digest = hash_resume_secret(&resume_secret);
+        self.pending_resumes.insert(
+            session_id,
+            PendingResumeEntry {
+                username: username.to_owned(),
+                secret_digest: digest,
+                last_acked_offset,
+                attachment: att,
+                created_at: Instant::now(),
+            },
+        );
+        self.session_owners
+            .entry(session_id)
+            .or_insert_with(|| username.to_owned());
+
+        Some(default_authorized_permissions())
+    }
+
+    // ------------------------------------------------------------------------
+    // SSHv2 (`russh`) Event Dispatch
+    // ------------------------------------------------------------------------
+
+    async fn handle_ssh2_event(&mut self, event: Ssh2ServerEvent) {
+        match event {
+            Ssh2ServerEvent::Authenticated {
+                conn_id,
+                user,
+                peer_addr,
+                permissions,
+                effective_policy,
+                session_handle,
+                ..
+            } => {
+                let peer_ip = peer_addr
+                    .map(|a| a.ip())
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let Ok(bundle) = self.privsep.get_effective_policy(&user, peer_ip).await else {
+                    return;
+                };
+                let effective = effective_policy
+                    .map(|b| *b)
+                    .unwrap_or(bundle.effective);
+                if !effective.login_allowed
+                    || enforce_root_forced_command_policy(&user, &effective, &permissions).is_err()
+                {
+                    let _ = session_handle
+                        .disconnect(
+                            oxssh_ssh2::russh::Disconnect::NoMoreAuthMethodsAvailable,
+                            "login denied by server policy".into(),
+                            "en".into(),
+                        )
+                        .await;
+                    return;
+                }
+                self.ssh2_conns.insert(
+                    conn_id,
+                    Ssh2ConnEntry {
+                        user,
+                        peer_addr,
+                        permissions,
+                        effective,
+                        account: bundle.account,
+                        session_handle,
+                        forwards: ConnectionForwardState::default(),
+                        channels: HashMap::new(),
+                    },
+                );
+            }
+            Ssh2ServerEvent::SessionOpened {
+                conn_id,
+                channel_id,
+                reply,
+                ..
+            } => {
+                if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                    if entry.channels.len() >= entry.effective.max_sessions.max(1) {
+                        let _ = reply.send(Err(
+                            oxssh_ssh2::ChannelOpenFailure::ResourceShortage,
+                        ));
+                        return;
+                    }
+                    entry.channels.insert(channel_id, Ssh2ChannelState::default());
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(
+                        oxssh_ssh2::ChannelOpenFailure::AdministrativelyProhibited,
+                    ));
+                }
+            }
+            Ssh2ServerEvent::PtyRequest {
+                conn_id,
+                channel_id,
+                term,
+                window,
+                reply,
+                ..
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id)
+                    && entry.effective.permit_tty
+                    && entry.permissions.allow_pty
+                    && let Some(ch) = entry.channels.get_mut(&channel_id)
+                {
+                    ch.pty = Some(SpawnPtySpec { term, size: window });
+                    true
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::EnvRequest {
+                conn_id,
+                channel_id,
+                name,
+                value,
+                reply,
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id)
+                    && entry.effective.is_env_accepted(&name)
+                    && let Some(ch) = entry.channels.get_mut(&channel_id)
+                {
+                    ch.env.push((name, value));
+                    true
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::WindowChangeRequest {
+                conn_id,
+                channel_id,
+                window,
+                reply,
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get(&conn_id)
+                    && let Some(ch) = entry.channels.get(&channel_id)
+                    && let Some(ref ctrl) = ch.ctrl_tx
+                {
+                    ctrl.try_send(Ssh2ChannelCtrl::Resize(window)).is_ok()
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::Signal {
+                conn_id,
+                channel_id,
+                signal,
+            } => {
+                if let Some(entry) = self.ssh2_conns.get(&conn_id)
+                    && let Some(ch) = entry.channels.get(&channel_id)
+                    && let Some(ref ctrl) = ch.ctrl_tx
+                {
+                    let _ = ctrl.try_send(Ssh2ChannelCtrl::Signal(format!("{signal:?}")));
+                }
+            }
+            Ssh2ServerEvent::AgentRequest {
+                conn_id,
+                session_handle,
+                reply,
+                ..
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    let uid = entry.account.uid;
+                    handle_ssh2_agent_forward(pol, &mut entry.forwards, session_handle, uid)
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::X11Request {
+                conn_id,
+                single_connection,
+                auth_protocol,
+                auth_cookie,
+                screen_number,
+                reply,
+                ..
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    let sh = entry.session_handle.clone();
+                    handle_ssh2_x11_forward(
+                        pol,
+                        &mut entry.forwards,
+                        sh,
+                        single_connection,
+                        auth_protocol,
+                        auth_cookie,
+                        screen_number,
+                    )
+                    .await
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::SubsystemRequest {
+                conn_id,
+                channel_id,
+                name,
+                channel,
+                reply,
+                ..
+            } => {
+                let Some(entry) = self.ssh2_conns.get(&conn_id) else {
+                    let _ = reply.send(SessionRequestReply::Reject);
+                    return;
+                };
+                let Some(ch) = channel else {
+                    let _ = reply.send(SessionRequestReply::Reject);
+                    return;
+                };
+                let forced = effective_force_command(&entry.effective, &entry.permissions);
+                let target_cmd = if let Some(fc) = forced {
+                    fc.to_owned()
+                } else if let Some(sub_cmd) = entry.effective.subsystems.get(&name) {
+                    sub_cmd.clone()
+                } else {
+                    let _ = reply.send(SessionRequestReply::Reject);
+                    return;
+                };
+
+                if is_internal_sftp_command(&target_cmd) {
+                    match build_internal_sftp_server(&target_cmd, &entry.effective, &entry.account) {
+                        Ok(sftp) => {
+                            let _ = reply.send(SessionRequestReply::AcceptStream);
+                            let stream = ch.into_stream();
+                            tokio::spawn(async move {
+                                if let Err(err) = sftp.serve(stream).await {
+                                    debug!(error = %err, "SSH2 internal-sftp ended");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed initializing internal-sftp for SSH2");
+                            let _ = reply.send(SessionRequestReply::Reject);
+                        }
+                    }
+                } else {
+                    let env = build_session_env(
+                        &entry.effective,
+                        &entry.permissions,
+                        &entry.account,
+                        entry.peer_addr,
+                        self.primary_server_addr(),
+                        entry.forwards.agent_socket_path(),
+                        entry.forwards.x11_display(),
+                        None,
+                        entry
+                            .channels
+                            .get(&channel_id)
+                            .map(|c| c.env.as_slice())
+                            .unwrap_or(&[]),
+                        Some(&name),
+                    );
+                    let cwd = default_cwd(&entry.account);
+                    let _ = reply.send(SessionRequestReply::AcceptStream);
+                    let stream = ch.into_stream();
+                    tokio::spawn(async move {
+                        let _ = run_external_subsystem_stream(&target_cmd, env, cwd, stream).await;
+                    });
+                }
+            }
+            Ssh2ServerEvent::ShellRequest {
+                conn_id,
+                channel_id,
+                session_handle,
+                channel,
+                reply,
+            } => {
+                self.start_ssh2_command(conn_id, channel_id, None, session_handle, channel, reply)
+                    .await;
+            }
+            Ssh2ServerEvent::ExecRequest {
+                conn_id,
+                channel_id,
+                command,
+                session_handle,
+                channel,
+                reply,
+            } => {
+                let cmd_str = String::from_utf8_lossy(&command).into_owned();
+                self.start_ssh2_command(
+                    conn_id,
+                    channel_id,
+                    Some(cmd_str),
+                    session_handle,
+                    channel,
+                    reply,
+                )
+                .await;
+            }
+            Ssh2ServerEvent::ChannelData {
+                conn_id,
+                channel_id,
+                data,
+            } => {
+                if let Some(entry) = self.ssh2_conns.get(&conn_id)
+                    && let Some(ch) = entry.channels.get(&channel_id)
+                    && let Some(ref stdin_tx) = ch.stdin_tx
+                {
+                    let _ = stdin_tx.send(data.to_vec()).await;
+                }
+            }
+            Ssh2ServerEvent::ChannelEof {
+                conn_id,
+                channel_id,
+            } => {
+                if let Some(entry) = self.ssh2_conns.get_mut(&conn_id)
+                    && let Some(ch) = entry.channels.get_mut(&channel_id)
+                {
+                    ch.stdin_tx = None;
+                    if let Some(ref ctrl) = ch.ctrl_tx {
+                        let _ = ctrl.try_send(Ssh2ChannelCtrl::Eof);
+                    }
+                }
+            }
+            Ssh2ServerEvent::ChannelClose {
+                conn_id,
+                channel_id,
+            } => {
+                if let Some(entry) = self.ssh2_conns.get_mut(&conn_id)
+                    && let Some(ch) = entry.channels.remove(&channel_id)
+                    && let Some(ctrl) = ch.ctrl_tx
+                {
+                    let _ = ctrl.try_send(Ssh2ChannelCtrl::Close);
+                }
+            }
+            Ssh2ServerEvent::DirectTcpipOpen {
+                conn_id,
+                host_to_connect,
+                port_to_connect,
+                channel,
+                acceptor,
+                ..
+            } => {
+                if let Some(entry) = self.ssh2_conns.get(&conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    spawn_ssh2_direct_tcp(
+                        pol,
+                        host_to_connect,
+                        port_to_connect,
+                        channel,
+                        acceptor,
+                    );
+                } else {
+                    tokio::spawn(async move {
+                        acceptor
+                            .reject(oxssh_ssh2::ChannelOpenFailure::AdministrativelyProhibited)
+                            .await;
+                    });
+                }
+            }
+            Ssh2ServerEvent::DirectStreamLocalOpen {
+                conn_id,
+                socket_path,
+                channel,
+                acceptor,
+                ..
+            } => {
+                if let Some(entry) = self.ssh2_conns.get(&conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    spawn_ssh2_direct_streamlocal(pol, socket_path, channel, acceptor);
+                } else {
+                    tokio::spawn(async move {
+                        acceptor
+                            .reject(oxssh_ssh2::ChannelOpenFailure::AdministrativelyProhibited)
+                            .await;
+                    });
+                }
+            }
+            Ssh2ServerEvent::TcpipForward {
+                conn_id,
+                address,
+                port,
+                session_handle,
+                reply,
+            } => {
+                let res = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    handle_ssh2_reverse_tcp_listen(
+                        pol,
+                        &mut entry.forwards,
+                        address,
+                        port,
+                        session_handle,
+                    )
+                    .await
+                } else {
+                    oxssh_ssh2::TcpipForwardReply::Rejected
+                };
+                let _ = reply.send(res);
+            }
+            Ssh2ServerEvent::CancelTcpipForward {
+                conn_id,
+                address,
+                port,
+                reply,
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                    handle_ssh2_reverse_tcp_cancel(&mut entry.forwards, &address, port)
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::StreamLocalForward {
+                conn_id,
+                socket_path,
+                session_handle,
+                reply,
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    handle_ssh2_streamlocal_listen(
+                        pol,
+                        &mut entry.forwards,
+                        socket_path,
+                        session_handle,
+                    )
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::CancelStreamLocalForward {
+                conn_id,
+                socket_path,
+                reply,
+            } => {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                    handle_ssh2_streamlocal_cancel(&mut entry.forwards, &socket_path)
+                } else {
+                    false
+                };
+                let _ = reply.send(ok);
+            }
+            Ssh2ServerEvent::Disconnected { conn_id, .. } => {
+                self.ssh2_conns.remove(&conn_id);
+            }
+            Ssh2ServerEvent::ChannelExtendedData { .. } => {}
+        }
+    }
+
+    async fn start_ssh2_command(
+        &mut self,
+        conn_id: ConnectionId,
+        channel_id: oxssh_ssh2::russh::ChannelId,
+        requested_exec: Option<String>,
+        session_handle: oxssh_ssh2::russh::server::Handle,
+        channel: Option<oxssh_ssh2::russh::Channel<oxssh_ssh2::russh::server::Msg>>,
+        reply: oneshot::Sender<SessionRequestReply>,
+    ) {
+        let server_addr = self.primary_server_addr();
+        let Some(entry) = self.ssh2_conns.get_mut(&conn_id) else {
+            let _ = reply.send(SessionRequestReply::Reject);
+            return;
+        };
+        let forced = effective_force_command(&entry.effective, &entry.permissions).map(ToOwned::to_owned);
+        if entry.user == "root"
+            && entry.effective.permit_root_login == PermitRootLogin::ForcedCommandsOnly
+            && forced.is_none()
+        {
+            let _ = reply.send(SessionRequestReply::Reject);
+            return;
+        }
+
+        // Handle `ForceCommand internal-sftp ...` directly on raw stream.
+        if let Some(ref fc) = forced
+            && is_internal_sftp_command(fc)
+        {
+            let Some(ch) = channel else {
+                let _ = reply.send(SessionRequestReply::Reject);
+                return;
+            };
+            match build_internal_sftp_server(fc, &entry.effective, &entry.account) {
+                Ok(sftp) => {
+                    let _ = reply.send(SessionRequestReply::AcceptStream);
+                    let stream = ch.into_stream();
+                    tokio::spawn(async move {
+                        let _ = sftp.serve(stream).await;
+                    });
+                }
+                Err(_) => {
+                    let _ = reply.send(SessionRequestReply::Reject);
+                }
+            }
+            return;
+        }
+
+        let Some(ch_state) = entry.channels.get_mut(&channel_id) else {
+            let _ = reply.send(SessionRequestReply::Reject);
+            return;
+        };
+
+        let is_shell = requested_exec.is_none() && forced.is_none();
+        let pty_spec = ch_state.pty.clone();
+        let env = build_session_env(
+            &entry.effective,
+            &entry.permissions,
+            &entry.account,
+            entry.peer_addr,
+            server_addr,
+            entry.forwards.agent_socket_path(),
+            entry.forwards.x11_display(),
+            pty_spec.as_ref().map(|p| p.term.as_str()),
+            &ch_state.env,
+            if forced.is_some() {
+                requested_exec.as_deref()
+            } else {
+                None
+            },
+        );
+        let cwd = default_cwd(&entry.account);
+        let effective_cmd = forced.or(requested_exec);
+        let print_motd = is_shell && entry.effective.print_motd;
+        let user_drop = if oxssh_platform::current_euid() == 0 && entry.account.uid != 0 {
+            Some(entry.account.to_user_identity())
+        } else {
+            None
+        };
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Ssh2ChannelCtrl>(32);
+        ch_state.stdin_tx = Some(stdin_tx);
+        ch_state.ctrl_tx = Some(ctrl_tx);
+
+        let _ = reply.send(SessionRequestReply::AcceptEvents);
+
+        tokio::spawn(async move {
+            if print_motd && let Some(motd) = read_motd_bytes() {
+                let _ = session_handle.data(channel_id, Bytes::from(motd)).await;
+            }
+
+            if let Some(pty) = pty_spec {
+                let pty_cmd = match effective_cmd {
+                    Some(cmd) => PtyCommand::Command(cmd),
+                    None => PtyCommand::Shell(None),
+                };
+                let Ok(async_pty) = spawn_pty(pty_cmd, &env, cwd.as_deref(), pty.size, user_drop)
+                else {
+                    let _ = session_handle.exit_status_request(channel_id, 127).await;
+                    let _ = session_handle.eof(channel_id).await;
+                    let _ = session_handle.close(channel_id).await;
+                    return;
+                };
+                let (pty_in, mut pty_out, pty_ctrl) = async_pty.into_parts();
+                let mut exit_rx = pty_ctrl.wait_exit();
+
+                let mut stdin_open = true;
+                let mut exit_code: Option<i32> = None;
+
+                loop {
+                    tokio::select! {
+                        data = stdin_rx.recv(), if stdin_open => {
+                            match data {
+                                Some(bytes) => {
+                                    if pty_in.send(bytes).await.is_err() {
+                                        stdin_open = false;
+                                    }
+                                }
+                                None => stdin_open = false,
+                            }
+                        }
+                        ctrl = ctrl_rx.recv() => {
+                            match ctrl {
+                                Some(Ssh2ChannelCtrl::Resize(ws)) => {
+                                    let _ = pty_ctrl.resize(ws).await;
+                                }
+                                Some(Ssh2ChannelCtrl::Signal(sig)) => {
+                                    let _ = pty_ctrl.send_signal(&sig).await;
+                                }
+                                Some(Ssh2ChannelCtrl::Eof) => stdin_open = false,
+                                Some(Ssh2ChannelCtrl::Close) | None => {
+                                    let _ = pty_ctrl.shutdown().await;
+                                    break;
+                                }
+                            }
+                        }
+                        out = pty_out.recv() => {
+                            match out {
+                                Some(bytes) => {
+                                    if session_handle.data(channel_id, Bytes::from(bytes)).await.is_err() {
+                                        let _ = pty_ctrl.shutdown().await;
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        code = &mut exit_rx, if exit_code.is_none() => {
+                            exit_code = Some(code.unwrap_or(-1));
+                            // Brief drain of remaining PTY output before closing.
+                            let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+                            while let Ok(Some(bytes)) = tokio::time::timeout_at(drain_deadline, pty_out.recv()).await {
+                                let _ = session_handle.data(channel_id, Bytes::from(bytes)).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                let code = match exit_code {
+                    Some(c) => c,
+                    None => tokio::time::timeout(Duration::from_secs(1), exit_rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(0),
+                };
+                let _ = session_handle
+                    .exit_status_request(channel_id, code.max(0) as u32)
+                    .await;
+                let _ = session_handle.eof(channel_id).await;
+                let _ = session_handle.close(channel_id).await;
+            } else {
+                let mut child = match spawn_piped_command(effective_cmd.as_deref(), &env, cwd.as_deref()) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        let _ = session_handle.exit_status_request(channel_id, 127).await;
+                        let _ = session_handle.eof(channel_id).await;
+                        let _ = session_handle.close(channel_id).await;
+                        return;
+                    }
+                };
+
+                let child_stdin = child.stdin.take();
+                let child_stdout = child.stdout.take();
+                let child_stderr = child.stderr.take();
+
+                if let Some(mut c_in) = child_stdin {
+                    tokio::spawn(async move {
+                        while let Some(bytes) = stdin_rx.recv().await {
+                            if c_in.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                            let _ = c_in.flush().await;
+                        }
+                        let _ = c_in.shutdown().await;
+                    });
+                }
+
+                let sh_out = session_handle.clone();
+                let out_task = tokio::spawn(async move {
+                    if let Some(mut c_out) = child_stdout {
+                        let mut buf = vec![0u8; 8192];
+                        while let Ok(n) = c_out.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if sh_out
+                                .data(channel_id, Bytes::copy_from_slice(&buf[..n]))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let sh_err = session_handle.clone();
+                let err_task = tokio::spawn(async move {
+                    if let Some(mut c_err) = child_stderr {
+                        let mut buf = vec![0u8; 8192];
+                        while let Ok(n) = c_err.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if sh_err
+                                .extended_data(channel_id, 1, Bytes::copy_from_slice(&buf[..n]))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let exit_code = loop {
+                    tokio::select! {
+                        status = child.wait() => {
+                            break status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                        }
+                        ctrl = ctrl_rx.recv() => {
+                            match ctrl {
+                                Some(Ssh2ChannelCtrl::Signal(_)) | Some(Ssh2ChannelCtrl::Close) => {
+                                    let _ = child.kill().await;
+                                    break child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+                                }
+                                Some(Ssh2ChannelCtrl::Resize(_)) | Some(Ssh2ChannelCtrl::Eof) => {}
+                                None => {
+                                    break child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let _ = out_task.await;
+                let _ = err_task.await;
+                let _ = session_handle
+                    .exit_status_request(channel_id, exit_code.max(0) as u32)
+                    .await;
+                let _ = session_handle.eof(channel_id).await;
+                let _ = session_handle.close(channel_id).await;
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // SSH3 (`h3`) Event Dispatch
+    // ------------------------------------------------------------------------
+
+    async fn handle_ssh3_event(&mut self, event: Ssh3ServerEvent) {
+        match event {
+            Ssh3ServerEvent::ConversationEstablished(conv) => {
+                let Ok(bundle) = self
+                    .privsep
+                    .get_effective_policy(&conv.username, conv.peer_addr.ip())
+                    .await
+                else {
+                    return;
+                };
+                if !bundle.effective.login_allowed {
+                    return;
+                }
+                let perms = conv
+                    .permissions
+                    .clone()
+                    .unwrap_or_else(default_authorized_permissions);
+                self.ssh3_conns.insert(
+                    conv.conversation_control_stream_id,
+                    Ssh3ConnEntry {
+                        conv,
+                        effective: bundle.effective,
+                        account: bundle.account,
+                        permissions: perms,
+                        forwards: ConnectionForwardState::default(),
+                    },
+                );
+            }
+            Ssh3ServerEvent::ConversationClosed {
+                conversation_control_stream_id,
+                ..
+            } => {
+                self.ssh3_conns.remove(&conversation_control_stream_id);
+            }
+            Ssh3ServerEvent::SessionOpened {
+                conversation,
+                session,
+            } => {
+                let Some(entry) = self
+                    .ssh3_conns
+                    .get(&conversation.conversation_control_stream_id)
+                else {
+                    return;
+                };
+                let effective = entry.effective.clone();
+                let account = entry.account.clone();
+                let permissions = entry.permissions.clone();
+                let agent_sock = entry.forwards.agent_socket_path().map(Path::to_path_buf);
+                let x11_display = entry.forwards.x11_display().map(ToOwned::to_owned);
+                let server_addr = self.primary_server_addr();
+                tokio::spawn(drive_ssh3_session(
+                    conversation,
+                    session,
+                    effective,
+                    account,
+                    permissions,
+                    agent_sock,
+                    x11_display,
+                    server_addr,
+                ));
+            }
+            Ssh3ServerEvent::DirectTcpOpened {
+                conversation,
+                target_host,
+                target_port,
+                stream,
+                ..
+            } => {
+                if let Some(entry) = self
+                    .ssh3_conns
+                    .get(&conversation.conversation_control_stream_id)
+                {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    spawn_ssh3_direct_tcp(pol, target_host, target_port, stream);
+                }
+            }
+            Ssh3ServerEvent::DirectUdpOpened {
+                conversation,
+                target_host,
+                target_port,
+                channel,
+                ..
+            } => {
+                if let Some(entry) = self
+                    .ssh3_conns
+                    .get(&conversation.conversation_control_stream_id)
+                {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    spawn_ssh3_direct_udp(pol, target_host, target_port, channel);
+                }
+            }
+            Ssh3ServerEvent::AuthAgentOpened {
+                conversation,
+                stream: _,
+            } => {
+                if let Some(entry) = self
+                    .ssh3_conns
+                    .get_mut(&conversation.conversation_control_stream_id)
+                {
+                    let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
+                    let uid = entry.account.uid;
+                    let _ = handle_ssh3_agent_forward(pol, &mut entry.forwards, conversation, uid);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// `oxssh/1` Session Stream Driver (Shell, Exec, PTY, Persistent Holder, SFTP)
+// ============================================================================
+
+struct OxSessionLaunchContext {
+    conn: OxServerConnectionHandle,
+    effective: EffectiveServerConfig,
+    account: UserAccountSummary,
+    agent_sock: Option<PathBuf>,
+    x11_display: Option<String>,
+    server_addr: SocketAddr,
+    privsep: PrivsepAuthHandle,
+    sessions: SessionRegistryHandle,
+    sessions_dir: PathBuf,
+    session_id: SessionId,
+    resume_secret: ResumeSecret,
+    name: Option<String>,
+    persist: bool,
+}
+
+async fn drive_ox_session_open(
+    ctx: OxSessionLaunchContext,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) {
+    if write_message(
+        &mut send,
+        &OxMessage::SessionOpened {
+            session_id: ctx.session_id,
+            resume_secret: ctx.resume_secret.clone(),
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let mut pty_spec: Option<SpawnPtySpec> = None;
+    let mut client_env: Vec<(String, String)> = Vec::new();
+    let mut pre_screen_diff: Option<(bool, bool)> = None;
+    let mut pre_shell_assist: Option<(bool, bool, u32)> = None;
+
+    enum LaunchAction {
+        Shell,
+        Exec(String),
+        Subsystem(String),
+    }
+
+    let action = loop {
+        match read_message(&mut recv).await {
+            Ok(OxMessage::EnvRequest { key, value }) => {
+                if ctx.effective.is_env_accepted(&key) {
+                    client_env.push((key, value));
+                }
+            }
+            Ok(OxMessage::PtyRequest { term, size, .. }) => {
+                if ctx.effective.permit_tty && ctx.conn.permissions.allow_pty {
+                    pty_spec = Some(SpawnPtySpec { term, size });
+                } else {
+                    let _ = write_message(
+                        &mut send,
+                        &OxMessage::ErrorNotice {
+                            code: 403,
+                            message: "PTY allocation is disabled by policy".into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+            }
+            Ok(OxMessage::ScreenDiffControl {
+                enabled,
+                request_full_resync,
+            }) => {
+                pre_screen_diff = Some((enabled, request_full_resync));
+            }
+            Ok(OxMessage::ShellAssistConfig {
+                enabled,
+                nested_passthrough,
+                max_history,
+            }) => {
+                pre_shell_assist = Some((enabled, nested_passthrough, max_history));
+            }
+            Ok(OxMessage::ShellRequest) => break LaunchAction::Shell,
+            Ok(OxMessage::ExecRequest { command }) => break LaunchAction::Exec(command),
+            Ok(OxMessage::SubsystemRequest { name }) => break LaunchAction::Subsystem(name),
+            Ok(other) => {
+                debug!(?other, "unexpected message before session start");
+            }
+            Err(_) => return,
+        }
+    };
+
+    let forced = effective_force_command(&ctx.effective, &ctx.conn.permissions).map(ToOwned::to_owned);
+    if ctx.conn.username == "root"
+        && ctx.effective.permit_root_login == PermitRootLogin::ForcedCommandsOnly
+        && forced.is_none()
+    {
+        let _ = write_message(
+            &mut send,
+            &OxMessage::ErrorNotice {
+                code: 403,
+                message: "root login requires a forced command".into(),
+            },
+        )
+        .await;
+        let _ = send.finish();
+        return;
+    }
+
+    // 1. Subsystems (or `ForceCommand internal-sftp ...`)
+    match &action {
+        LaunchAction::Subsystem(name) => {
+            let sub_cmd = if let Some(ref fc) = forced {
+                fc.clone()
+            } else if let Some(cmd) = ctx.effective.subsystems.get(name) {
+                cmd.clone()
+            } else {
+                let _ = write_message(
+                    &mut send,
+                    &OxMessage::ErrorNotice {
+                        code: 404,
+                        message: format!("unknown subsystem '{name}'"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                return;
+            };
+
+            if is_internal_sftp_command(&sub_cmd) {
+                let _ = send.set_priority(StreamPriority::Bulk.as_i32());
+                match build_internal_sftp_server(&sub_cmd, &ctx.effective, &ctx.account) {
+                    Ok(sftp) => {
+                        if let Err(err) = sftp.serve_split(recv, send).await {
+                            debug!(error = %err, "oxssh/1 internal-sftp ended");
+                        }
+                    }
+                    Err(err) => {
+                        let _ = write_message(
+                            &mut send,
+                            &OxMessage::ErrorNotice {
+                                code: 500,
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                    }
+                }
+                return;
+            }
+
+            let env = build_session_env(
+                &ctx.effective,
+                &ctx.conn.permissions,
+                &ctx.account,
+                Some(ctx.conn.peer_addr),
+                ctx.server_addr,
+                ctx.agent_sock.as_deref(),
+                ctx.x11_display.as_deref(),
+                None,
+                &client_env,
+                Some(name),
+            );
+            let cwd = default_cwd(&ctx.account);
+            let stream = oxssh_transport::OxByteStream::new(send, recv);
+            let _ = run_external_subsystem_stream(&sub_cmd, env, cwd, stream).await;
+            return;
+        }
+        _ => {
+            if let Some(ref fc) = forced
+                && is_internal_sftp_command(fc)
+            {
+                let _ = send.set_priority(StreamPriority::Bulk.as_i32());
+                if let Ok(sftp) = build_internal_sftp_server(fc, &ctx.effective, &ctx.account) {
+                    let _ = sftp.serve_split(recv, send).await;
+                }
+                return;
+            }
+        }
+    }
+
+    let original_cmd = match &action {
+        LaunchAction::Exec(cmd) => Some(cmd.as_str()),
+        _ => None,
+    };
+    let is_interactive_shell = matches!(action, LaunchAction::Shell) && forced.is_none();
+
+    let env = build_session_env(
+        &ctx.effective,
+        &ctx.conn.permissions,
+        &ctx.account,
+        Some(ctx.conn.peer_addr),
+        ctx.server_addr,
+        ctx.agent_sock.as_deref(),
+        ctx.x11_display.as_deref(),
+        pty_spec.as_ref().map(|p| p.term.as_str()),
+        &client_env,
+        if forced.is_some() { original_cmd } else { None },
+    );
+    let cwd = default_cwd(&ctx.account);
+
+    let spawn_cmd = match (forced, action) {
+        (Some(fc), _) => SpawnCommandSpec::Command(fc),
+        (None, LaunchAction::Shell) => SpawnCommandSpec::Shell(None),
+        (None, LaunchAction::Exec(cmd)) => SpawnCommandSpec::Command(cmd),
+        (None, LaunchAction::Subsystem(_)) => unreachable!(),
+    };
+
+    // Fast path for non-persistent non-PTY `exec`: direct piped process so client EOF cleanly
+    // closes child stdin (essential for `cat`, `git-receive-pack`, `scp`, etc.).
+    if !ctx.persist && pty_spec.is_none() {
+        let cmd_str = match &spawn_cmd {
+            SpawnCommandSpec::Command(c) => Some(c.as_str()),
+            SpawnCommandSpec::Shell(_) => None,
+            SpawnCommandSpec::Exec { .. } => None,
+        };
+        run_ephemeral_ox_piped_exec(
+            cmd_str,
+            &env,
+            cwd.as_deref(),
+            send,
+            recv,
+            ctx.conn.capabilities.zstd_compression,
+        )
+        .await;
+        return;
+    }
+
+    let is_pty = pty_spec.is_some();
+    let initial_size = pty_spec
+        .as_ref()
+        .map(|p| p.size)
+        .unwrap_or_default();
+
+    // Persistent sessions (and PTY shells) run inside a `SessionHolder` (with IPC socket in
+    // `sessions_dir` when `persist == true`) via `PrivsepAuthHandle::spawn_session`!
+    let spawned = match ctx
+        .privsep
+        .spawn_session(SpawnSessionRequest {
+            username: ctx.conn.username.clone(),
+            name: ctx.name,
+            command: spawn_cmd,
+            pty: pty_spec,
+            env,
+            cwd: cwd.clone(),
+            persist: ctx.persist,
+            require_ipc: false,
+            session_id: Some(ctx.session_id),
+            resume_secret: Some(ctx.resume_secret.clone()),
+            idle_timeout_secs: ctx.effective.session_timeout_secs,
+            ring_capacity: DEFAULT_SESSION_RING_BYTES,
+        })
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = write_message(
+                &mut send,
+                &OxMessage::ErrorNotice {
+                    code: 500,
+                    message: format!("failed spawning session: {err}"),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        }
+    };
+
+    if let Some(local_handle) = spawned.local_handle {
+        if let Err(err) = ctx.sessions.register_local(local_handle).await {
+            let _ = write_message(
+                &mut send,
+                &OxMessage::ErrorNotice {
+                    code: 500,
+                    message: format!("failed registering session: {err}"),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        }
+    } else if spawned.ipc_path.is_some() || ctx.persist {
+        // Detached `--session-holder` or privsep parent IPC holder: discover and register its IPC socket!
+        let _ = ctx
+            .sessions
+            .discover_surviving_sessions(&ctx.sessions_dir)
+            .await;
+    }
+
+    let att = match ctx
+        .sessions
+        .resume(spawned.session_id, spawned.resume_secret, 0)
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = write_message(
+                &mut send,
+                &OxMessage::ErrorNotice {
+                    code: 500,
+                    message: format!("failed attaching to spawned session: {err}"),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        }
+    };
+
+    // Opt-in double-sided ScreenDiff: strictly dormant when client leaves `screen_diff == false`.
+    let mut screen_diff_enabled = false;
+    if is_pty {
+        if let Some((enabled, full_resync)) = pre_screen_diff {
+            if att.set_screen_diff(enabled, full_resync).await.is_ok() {
+                screen_diff_enabled = enabled;
+            }
+        } else if ctx.conn.capabilities.screen_diff
+            && att.set_screen_diff(true, false).await.is_ok()
+        {
+            screen_diff_enabled = true;
+        }
+    }
+
+    // Emit `/etc/motd` on non-persistent interactive shells without disturbing persistent ring
+    // offsets or opt-in `screen_diff` streams.
+    let mut offset_shift = 0u64;
+    if is_interactive_shell
+        && !ctx.persist
+        && !screen_diff_enabled
+        && ctx.effective.print_motd
+        && let Some(motd) = read_motd_bytes()
+    {
+        offset_shift = motd.len() as u64;
+        let _ = write_message(
+            &mut send,
+            &OxMessage::SessionData {
+                offset: 0,
+                is_stderr: false,
+                compressed_zstd: false,
+                payload: motd,
+            },
+        )
+        .await;
+    }
+
+    let (shell_assist_enabled, nested_passthrough_enabled, max_history) =
+        if let Some((enabled, nested, max_h)) = pre_shell_assist {
+            (enabled, nested, (max_h as usize).max(1))
+        } else {
+            (
+                ctx.conn.capabilities.shell_assist,
+                ctx.conn.capabilities.nested_passthrough,
+                1000,
+            )
+        };
+    let assist_cfg = ShellAssistSessionConfig {
+        is_pty,
+        initial_size,
+        shell_assist_enabled: is_pty && shell_assist_enabled,
+        nested_passthrough_enabled: is_pty && nested_passthrough_enabled,
+        max_history,
+        default_cwd: cwd,
+        user_home_dir: Some(ctx.account.home_dir.clone()),
+        user_uid: Some(ctx.account.uid),
+        user_gid: Some(ctx.account.gid),
+        enable_zstd: ctx.conn.capabilities.zstd_compression,
+        bandwidth_tier: connection_bandwidth_tier(&ctx.conn),
+    };
+
+    bridge_ox_session_attachment_shifted(
+        att,
+        send,
+        recv,
+        ctx.conn.capabilities.zstd_compression,
+        ctx.persist,
+        offset_shift,
+        ShellAssistController::new(assist_cfg),
+    )
+    .await;
+}
+
+async fn bridge_ox_session_attachment(
+    att: SessionAttachment,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    enable_zstd: bool,
+    persist: bool,
+) {
+    bridge_ox_session_attachment_shifted(
+        att,
+        send,
+        recv,
+        enable_zstd,
+        persist,
+        0,
+        ShellAssistController::new(ShellAssistSessionConfig::default()),
+    )
+    .await;
+}
+
+async fn dispatch_shell_assist_outputs(
+    out: ShellAssistOutputs,
+    att: &SessionAttachment,
+    send: &mut quinn::SendStream,
+    enable_zstd: bool,
+    settle_armed: &mut bool,
+    mut settle_sleep: Pin<&mut tokio::time::Sleep>,
+) -> bool {
+    for raw in out.pty_writes {
+        let _ = att.send_raw_pty_input(raw).await;
+    }
+    for msg in out.upstream_messages {
+        match encode_shell_assist_payload(&msg, enable_zstd) {
+            Ok(wire) => {
+                if write_message(send, &wire).await.is_err() {
+                    return false;
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed encoding ShellAssistPayload");
+            }
+        }
+    }
+    if out.cancel_settle_timer {
+        *settle_armed = false;
+    }
+    if let Some(delay) = out.arm_settle_timer {
+        *settle_armed = true;
+        settle_sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+    }
+    true
+}
+
+async fn bridge_ox_session_attachment_shifted(
+    mut att: SessionAttachment,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    enable_zstd: bool,
+    persist: bool,
+    offset_shift: u64,
+    mut assist: ShellAssistController,
+) {
+    let (in_tx, mut in_rx) = mpsc::channel::<OxMessage>(128);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(msg) = read_message(&mut recv).await {
+            if in_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut settle_armed = false;
+    let settle_sleep = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(settle_sleep);
+
+    let mut idle_probe_armed = assist.should_schedule_idle_probe();
+    let idle_probe_sleep = tokio::time::sleep(if idle_probe_armed {
+        DEFAULT_IDLE_PROBE_DELAY
+    } else {
+        Duration::from_secs(3600)
+    });
+    tokio::pin!(idle_probe_sleep);
+
+    let mut client_eof = false;
+    loop {
+        tokio::select! {
+            biased;
+            ev = att.next_event() => {
+                match ev {
+                    Some(SessionEvent::Data(mut chunk)) => {
+                        if !chunk.is_stderr && assist.is_active() {
+                            let mut out = assist.handle_pty_output(&chunk.payload, &att).await;
+                            let clean = std::mem::take(&mut out.clean_pty_bytes);
+                            if !clean.is_empty() {
+                                chunk.offset = chunk.offset.saturating_add(offset_shift);
+                                chunk.payload = clean;
+                                let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
+                                if write_message(&mut send, &msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if !dispatch_shell_assist_outputs(
+                                out,
+                                &att,
+                                &mut send,
+                                enable_zstd,
+                                &mut settle_armed,
+                                settle_sleep.as_mut(),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            if assist.should_schedule_idle_probe() {
+                                idle_probe_armed = true;
+                                idle_probe_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + DEFAULT_IDLE_PROBE_DELAY);
+                            }
+                        } else {
+                            // Dormant default fast path: 100% raw byte-exact passthrough!
+                            chunk.offset = chunk.offset.saturating_add(offset_shift);
+                            let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
+                            if write_message(&mut send, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(SessionEvent::ScreenDiff(mut chunk)) => {
+                        chunk.offset = chunk.offset.saturating_add(offset_shift);
+                        let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
+                        if write_message(&mut send, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(SessionEvent::ExitStatus(code)) => {
+                        let _ = write_message(&mut send, &OxMessage::ExitStatus { code }).await;
+                        let _ = send.finish();
+                        break;
+                    }
+                    Some(SessionEvent::TakenOver) => {
+                        let _ = write_message(
+                            &mut send,
+                            &OxMessage::ErrorNotice {
+                                code: 409,
+                                message: "session taken over by another client".into(),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        break;
+                    }
+                    Some(SessionEvent::BackpressureDetached) => {
+                        let _ = send.finish();
+                        break;
+                    }
+                    Some(SessionEvent::Terminated) | None => {
+                        let _ = send.finish();
+                        break;
+                    }
+                }
+            }
+            maybe_async = assist.recv_async_message(), if assist.is_active() => {
+                if let Some(msg) = maybe_async {
+                    match encode_shell_assist_payload(&msg, enable_zstd) {
+                        Ok(wire) => {
+                            if write_message(&mut send, &wire).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed encoding async ShellAssistPayload");
+                        }
+                    }
+                }
+            }
+            maybe_in = in_rx.recv(), if !client_eof => {
+                match maybe_in {
+                    Some(OxMessage::SessionInput { seq, payload }) => {
+                        if assist.is_probing() {
+                            let out = assist.handle_user_input();
+                            if !dispatch_shell_assist_outputs(
+                                out,
+                                &att,
+                                &mut send,
+                                enable_zstd,
+                                &mut settle_armed,
+                                settle_sleep.as_mut(),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        if idle_probe_armed {
+                            idle_probe_armed = false;
+                        }
+                        let _ = att.send_input(seq, payload).await;
+                    }
+                    Some(OxMessage::SessionAck { acked_offset }) => {
+                        let _ = att.send_ack(acked_offset.saturating_sub(offset_shift)).await;
+                    }
+                    Some(OxMessage::WindowChange { size }) => {
+                        let _ = att.resize(size).await;
+                        assist.handle_resize(size);
+                    }
+                    Some(OxMessage::SignalRequest { signal }) => {
+                        let _ = att.send_signal(&signal).await;
+                    }
+                    Some(OxMessage::ScreenDiffControl {
+                        enabled,
+                        request_full_resync,
+                    }) => {
+                        if enabled {
+                            let _ = att.take_replay_chunks();
+                        }
+                        if let Err(err) = att.set_screen_diff(enabled, request_full_resync).await {
+                            debug!(error = %err, "ScreenDiffControl ignored");
+                        }
+                    }
+                    Some(OxMessage::ShellAssistConfig {
+                        enabled,
+                        nested_passthrough,
+                        max_history,
+                    }) => {
+                        let mut out = assist.handle_config(enabled, nested_passthrough, max_history);
+                        let flushed = std::mem::take(&mut out.clean_pty_bytes);
+                        if !flushed.is_empty() {
+                            let msg = OxMessage::SessionData {
+                                offset: offset_shift,
+                                is_stderr: false,
+                                compressed_zstd: false,
+                                payload: flushed,
+                            };
+                            if write_message(&mut send, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        if !dispatch_shell_assist_outputs(
+                            out,
+                            &att,
+                            &mut send,
+                            enable_zstd,
+                            &mut settle_armed,
+                            settle_sleep.as_mut(),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        if assist.should_schedule_idle_probe() {
+                            idle_probe_armed = true;
+                            idle_probe_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + DEFAULT_IDLE_PROBE_DELAY);
+                        } else {
+                            idle_probe_armed = false;
+                        }
+                    }
+                    Some(OxMessage::ShellAssistPrefetch {
+                        prefix,
+                        is_filepath,
+                        max_candidates,
+                        max_depth,
+                    }) => {
+                        let out = assist
+                            .handle_prefetch(prefix, is_filepath, max_candidates, max_depth, &att)
+                            .await;
+                        if !dispatch_shell_assist_outputs(
+                            out,
+                            &att,
+                            &mut send,
+                            enable_zstd,
+                            &mut settle_armed,
+                            settle_sleep.as_mut(),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(msg @ OxMessage::ShellAssistPayload { .. }) => {
+                        if let Ok(Some(inner)) = decode_shell_assist_payload(&msg) {
+                            assist.handle_inbound_client_payload(inner);
+                        }
+                    }
+                    Some(OxMessage::SessionEnd { .. }) => {
+                        let _ = att.terminate().await;
+                        reader_task.abort();
+                        let _ = send.finish();
+                        return;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Client finished its send stream (stdin EOF); keep draining output until exit!
+                        client_eof = true;
+                    }
+                }
+            }
+            _ = &mut settle_sleep, if settle_armed => {
+                settle_armed = false;
+                let out = assist.handle_probe_settle(&att).await;
+                if !dispatch_shell_assist_outputs(
+                    out,
+                    &att,
+                    &mut send,
+                    enable_zstd,
+                    &mut settle_armed,
+                    settle_sleep.as_mut(),
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            _ = &mut idle_probe_sleep, if idle_probe_armed => {
+                idle_probe_armed = false;
+                let out = assist.handle_idle_probe_tick(&att).await;
+                if !dispatch_shell_assist_outputs(
+                    out,
+                    &att,
+                    &mut send,
+                    enable_zstd,
+                    &mut settle_armed,
+                    settle_sleep.as_mut(),
+                )
+                .await
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
+    if !persist {
+        let _ = att.terminate().await;
+    } else {
+        // Explicit detach leaves the SessionHolder + child running with OutputRingBuffer intact!
+        let _ = att.detach().await;
+    }
+}
+
+async fn run_ephemeral_ox_piped_exec(
+    cmd: Option<&str>,
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    enable_zstd: bool,
+) {
+    let mut child = match spawn_piped_command(cmd, env, cwd) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = write_message(
+                &mut send,
+                &OxMessage::ErrorNotice {
+                    code: 500,
+                    message: format!("failed spawning command: {err}"),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        }
+    };
+
+    let mut child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let (out_tx, mut out_rx) = mpsc::channel::<(bool, Vec<u8>)>(128);
+    if let Some(mut c_out) = child_stdout {
+        let tx = out_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            while let Ok(n) = c_out.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if tx.send((false, buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(mut c_err) = child_stderr {
+        let tx = out_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            while let Ok(n) = c_err.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if tx.send((true, buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(out_tx);
+
+    let (in_tx, mut in_rx) = mpsc::channel::<OxMessage>(128);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(msg) = read_message(&mut recv).await {
+            if in_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut offset = 0u64;
+    let mut last_seq: Option<u64> = None;
+    let mut stdin_eof = false;
+    let mut out_eof = false;
+    let mut exit_code: Option<i32> = None;
+
+    while !out_eof || exit_code.is_none() {
+        tokio::select! {
+            biased;
+            maybe_out = out_rx.recv(), if !out_eof => {
+                match maybe_out {
+                    Some((is_stderr, data)) => {
+                        let len = data.len() as u64;
+                        let chunk = oxssh_session::SessionDataChunk {
+                            offset,
+                            is_stderr,
+                            payload: data,
+                        };
+                        offset += len;
+                        let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
+                        if write_message(&mut send, &msg).await.is_err() {
+                            let _ = child.kill().await;
+                            break;
+                        }
+                    }
+                    None => out_eof = true,
+                }
+            }
+            maybe_in = in_rx.recv(), if !stdin_eof => {
+                match maybe_in {
+                    Some(OxMessage::SessionInput { seq, payload }) => {
+                        if last_seq.is_some_and(|l| seq <= l) {
+                            continue;
+                        }
+                        last_seq = Some(seq);
+                        if let Some(ref mut sin) = child_stdin {
+                            if sin.write_all(&payload).await.is_err() {
+                                child_stdin = None;
+                            } else {
+                                let _ = sin.flush().await;
+                            }
+                        }
+                    }
+                    Some(OxMessage::SignalRequest { .. }) => {
+                        let _ = child.start_kill();
+                    }
+                    Some(_) => {}
+                    None => {
+                        stdin_eof = true;
+                        if let Some(mut sin) = child_stdin.take() {
+                            let _ = sin.shutdown().await;
+                        }
+                    }
+                }
+            }
+            status = child.wait(), if exit_code.is_none() => {
+                exit_code = Some(status.ok().and_then(|s| s.code()).unwrap_or(-1));
+            }
+        }
+    }
+
+    reader_task.abort();
+    let _ = write_message(
+        &mut send,
+        &OxMessage::ExitStatus {
+            code: exit_code.unwrap_or(0),
+        },
+    )
+    .await;
+    let _ = send.finish();
+}
+
+// ============================================================================
+// SSH3 (`h3`) Session Driver
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_ssh3_session(
+    conv: AuthenticatedConversation,
+    mut session: Ssh3ServerSession,
+    effective: EffectiveServerConfig,
+    account: UserAccountSummary,
+    permissions: AuthorizedPermissions,
+    agent_sock: Option<PathBuf>,
+    x11_display: Option<String>,
+    server_addr: SocketAddr,
+) {
+    let mut pty_spec: Option<SpawnPtySpec> = None;
+    let mut client_env: Vec<(String, String)> = Vec::new();
+
+    enum Ssh3Launch {
+        Shell,
+        Exec(String),
+        Subsystem(String),
+    }
+
+    let launch = loop {
+        match session.recv_message().await {
+            Ok(Some(Ssh3ChannelMessage::Request { request, .. })) => match request {
+                Ssh3ChannelRequest::Env { name, value } => {
+                    if effective.is_env_accepted(&name) {
+                        client_env.push((name, value));
+                    }
+                }
+                Ssh3ChannelRequest::PtyReq {
+                    term,
+                    cols,
+                    rows,
+                    pixel_width,
+                    pixel_height,
+                    ..
+                } => {
+                    if effective.permit_tty && permissions.allow_pty {
+                        pty_spec = Some(SpawnPtySpec {
+                            term,
+                            size: WindowSize {
+                                cols,
+                                rows,
+                                pixel_width,
+                                pixel_height,
+                            },
+                        });
+                    }
+                }
+                Ssh3ChannelRequest::Shell => break Ssh3Launch::Shell,
+                Ssh3ChannelRequest::Exec { command } => break Ssh3Launch::Exec(command),
+                Ssh3ChannelRequest::Subsystem { name } => break Ssh3Launch::Subsystem(name),
+                _ => {}
+            },
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return,
+        }
+    };
+
+    let forced = effective_force_command(&effective, &permissions).map(ToOwned::to_owned);
+    if conv.username == "root"
+        && effective.permit_root_login == PermitRootLogin::ForcedCommandsOnly
+        && forced.is_none()
+    {
+        let _ = session.send_exit_status(126).await;
+        let _ = session.finish();
+        return;
+    }
+
+    // Subsystem / `ForceCommand internal-sftp`
+    if let Ssh3Launch::Subsystem(ref name) = launch {
+        let sub_cmd = match forced.clone().or_else(|| effective.subsystems.get(name).cloned()) {
+            Some(c) => c,
+            None => {
+                let _ = session.send_exit_status(127).await;
+                let _ = session.finish();
+                return;
+            }
+        };
+        if is_internal_sftp_command(&sub_cmd) {
+            if let Ok(sftp) = build_internal_sftp_server(&sub_cmd, &effective, &account) {
+                let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                let sftp_task = tokio::spawn(async move {
+                    let _ = sftp.serve(server_side).await;
+                });
+                bridge_ssh3_session_to_duplex(session, client_side).await;
+                let _ = sftp_task.await;
+            }
+            return;
+        }
+    }
+
+    let original_cmd = match &launch {
+        Ssh3Launch::Exec(c) => Some(c.as_str()),
+        Ssh3Launch::Subsystem(n) => Some(n.as_str()),
+        Ssh3Launch::Shell => None,
+    };
+    let is_shell = matches!(launch, Ssh3Launch::Shell) && forced.is_none();
+    let env = build_session_env(
+        &effective,
+        &permissions,
+        &account,
+        Some(conv.peer_addr),
+        server_addr,
+        agent_sock.as_deref(),
+        x11_display.as_deref(),
+        pty_spec.as_ref().map(|p| p.term.as_str()),
+        &client_env,
+        if forced.is_some() { original_cmd } else { None },
+    );
+    let cwd = default_cwd(&account);
+    let effective_cmd = match (forced, launch) {
+        (Some(fc), _) => Some(fc),
+        (None, Ssh3Launch::Exec(c)) => Some(c),
+        (None, Ssh3Launch::Subsystem(n)) => effective.subsystems.get(&n).cloned(),
+        (None, Ssh3Launch::Shell) => None,
+    };
+
+    let (mut writer, mut reader) = session.split();
+    if is_shell && effective.print_motd && let Some(motd) = read_motd_bytes() {
+        let _ = writer.send_stdout(Bytes::from(motd)).await;
+    }
+
+    if let Some(pty) = pty_spec {
+        let user_drop = if oxssh_platform::current_euid() == 0 && account.uid != 0 {
+            Some(account.to_user_identity())
+        } else {
+            None
+        };
+        let pty_cmd = match effective_cmd {
+            Some(c) => PtyCommand::Command(c),
+            None => PtyCommand::Shell(None),
+        };
+        let Ok(async_pty) = spawn_pty(pty_cmd, &env, cwd.as_deref(), pty.size, user_drop) else {
+            let _ = writer.send_exit_status(127).await;
+            let _ = writer.finish();
+            return;
+        };
+        let (pty_in, mut pty_out, pty_ctrl) = async_pty.into_parts();
+        let mut exit_rx = pty_ctrl.wait_exit();
+
+        let (in_tx, mut in_rx) = mpsc::channel::<Ssh3ChannelMessage>(128);
+        let r_task = tokio::spawn(async move {
+            while let Ok(Some(msg)) = reader.recv_message().await {
+                if in_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut exit_code: Option<i32> = None;
+        let mut client_eof = false;
+        loop {
+            tokio::select! {
+                out = pty_out.recv() => {
+                    match out {
+                        Some(bytes) => {
+                            if writer.send_stdout(Bytes::from(bytes)).await.is_err() {
+                                let _ = pty_ctrl.shutdown().await;
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                msg = in_rx.recv(), if !client_eof => {
+                    match msg {
+                        Some(Ssh3ChannelMessage::Data(d)) => {
+                            let _ = pty_in.send(d.to_vec()).await;
+                        }
+                        Some(Ssh3ChannelMessage::Request { request: Ssh3ChannelRequest::WindowChange { cols, rows, pixel_width, pixel_height }, .. }) => {
+                            let _ = pty_ctrl.resize(WindowSize { cols, rows, pixel_width, pixel_height }).await;
+                        }
+                        Some(Ssh3ChannelMessage::Request { request: Ssh3ChannelRequest::Signal { signal_name }, .. }) => {
+                            let _ = pty_ctrl.send_signal(&signal_name).await;
+                        }
+                        Some(_) => {}
+                        None => client_eof = true,
+                    }
+                }
+                code = &mut exit_rx, if exit_code.is_none() => {
+                    exit_code = Some(code.unwrap_or(-1));
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+                    while let Ok(Some(bytes)) = tokio::time::timeout_at(deadline, pty_out.recv()).await {
+                        let _ = writer.send_stdout(Bytes::from(bytes)).await;
+                    }
+                    break;
+                }
+            }
+        }
+        r_task.abort();
+        let code = exit_code.unwrap_or(0).max(0) as u32;
+        let _ = writer.send_exit_status(code).await;
+        let _ = writer.finish();
+    } else {
+        let mut child = match spawn_piped_command(effective_cmd.as_deref(), &env, cwd.as_deref()) {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = writer.send_exit_status(127).await;
+                let _ = writer.finish();
+                return;
+            }
+        };
+        let mut c_in = child.stdin.take();
+        let c_out = child.stdout.take();
+        let c_err = child.stderr.take();
+
+        let (out_tx, mut out_rx) = mpsc::channel::<(bool, Vec<u8>)>(128);
+        if let Some(mut stdout) = c_out {
+            let tx = out_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                while let Ok(n) = stdout.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx.send((false, buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        if let Some(mut stderr) = c_err {
+            let tx = out_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx.send((true, buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(out_tx);
+
+        let (in_tx, mut in_rx) = mpsc::channel::<Ssh3ChannelMessage>(128);
+        let r_task = tokio::spawn(async move {
+            while let Ok(Some(msg)) = reader.recv_message().await {
+                if in_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut out_eof = false;
+        let mut in_eof = false;
+        let mut exit_code: Option<i32> = None;
+
+        while !out_eof || exit_code.is_none() {
+            tokio::select! {
+                maybe_out = out_rx.recv(), if !out_eof => {
+                    match maybe_out {
+                        Some((false, bytes)) => {
+                            if writer.send_stdout(Bytes::from(bytes)).await.is_err() {
+                                let _ = child.kill().await;
+                                break;
+                            }
+                        }
+                        Some((true, bytes)) => {
+                            if writer.send_stderr(Bytes::from(bytes)).await.is_err() {
+                                let _ = child.kill().await;
+                                break;
+                            }
+                        }
+                        None => out_eof = true,
+                    }
+                }
+                maybe_in = in_rx.recv(), if !in_eof => {
+                    match maybe_in {
+                        Some(Ssh3ChannelMessage::Data(d)) => {
+                            if let Some(ref mut sin) = c_in {
+                                if sin.write_all(&d).await.is_err() {
+                                    c_in = None;
+                                } else {
+                                    let _ = sin.flush().await;
+                                }
+                            }
+                        }
+                        Some(Ssh3ChannelMessage::Request { request: Ssh3ChannelRequest::Signal { .. }, .. }) => {
+                            let _ = child.start_kill();
+                        }
+                        Some(_) => {}
+                        None => {
+                            in_eof = true;
+                            if let Some(mut sin) = c_in.take() {
+                                let _ = sin.shutdown().await;
+                            }
+                        }
+                    }
+                }
+                status = child.wait(), if exit_code.is_none() => {
+                    exit_code = Some(status.ok().and_then(|s| s.code()).unwrap_or(-1));
+                }
+            }
+        }
+        r_task.abort();
+        let code = exit_code.unwrap_or(0).max(0) as u32;
+        let _ = writer.send_exit_status(code).await;
+        let _ = writer.finish();
+    }
+}
+
+async fn bridge_ssh3_session_to_duplex(
+    session: Ssh3ServerSession,
+    mut duplex: tokio::io::DuplexStream,
+) {
+    let (mut writer, mut reader) = session.split();
+    let (in_tx, mut in_rx) = mpsc::channel::<Bytes>(128);
+    let r_task = tokio::spawn(async move {
+        while let Ok(Some(msg)) = reader.recv_message().await {
+            if let Ssh3ChannelMessage::Data(d) = msg
+                && in_tx.send(d).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut read_buf = vec![0u8; 16 * 1024];
+    let mut in_eof = false;
+    loop {
+        tokio::select! {
+            n = duplex.read(&mut read_buf) => {
+                match n {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if writer.send_stdout(Bytes::copy_from_slice(&read_buf[..n])).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            maybe_in = in_rx.recv(), if !in_eof => {
+                match maybe_in {
+                    Some(d) => {
+                        if duplex.write_all(&d).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        in_eof = true;
+                        let _ = duplex.shutdown().await;
+                    }
+                }
+            }
+        }
+    }
+    r_task.abort();
+    let _ = writer.send_exit_status(0).await;
+    let _ = writer.finish();
+}
+
+// ============================================================================
+// Unprivileged `--privsep-net-child` Runtime (ZERO SSH host private key!)
+// ============================================================================
+
+/// Run the unprivileged network parser child (`--privsep-net-child`).
+///
+/// Drops privileges to `config.privsep_user` BEFORE binding/processing any untrusted packets,
+/// generates an ephemeral TLS certificate signed by the privileged parent via
+/// `PrivsepRequest::SignHostTranscript`, and delegates all 0-RTT unsealing, authentication,
+/// and session spawning strictly over `privsep` IPC.
+pub async fn run_privsep_net_child(
+    config: ServerConfig,
+    data_dir: PathBuf,
+    sessions_dir: PathBuf,
+    privsep: PrivsepAuthHandle,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<Vec<SocketAddr>> {
+    config.validate()?;
+
+    // 1. Drop to unprivileged privsep user BEFORE binding/parsing untrusted packets!
+    drop_to_privsep_user(&config.privsep_user)?;
+
+    let host_info = privsep.host_public_info().await?;
+    let server_tls = build_privsep_server_tls_config(
+        &privsep,
+        &ServerTlsOptions {
+            alpn_protocols: vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()],
+            server_names: vec!["localhost".to_owned()],
+            enable_zero_rtt: true,
+        },
+    )
+    .await?;
+
+    let reset_key = load_or_create_stateless_reset_key(&data_dir).unwrap_or_else(|_| {
+        let mut k = [0u8; 64];
+        rand::rng().fill_bytes(&mut k);
+        k
+    });
+
+    let mut ep_cfg = flaky_endpoint_config();
+    ep_cfg.reset_key(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &reset_key)));
+    let transport = Arc::new(flaky_transport_config(true, 120, 15));
+    let quic_srv_cfg = build_server_config(server_tls, transport)?;
+
+    let ddos = DdosHandle::spawn(DdosConfig::from_server_config(&config));
+    let sessions = SessionRegistryHandle::spawn();
+    let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
+
+    let (config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
+    let _keep_cfg_tx = config_tx;
+
+    let (ox_tx, ox_rx) = mpsc::channel::<OxServerEvent>(512);
+    let (ssh3_tx, ssh3_rx) = mpsc::channel::<Ssh3ServerEvent>(512);
+    let (_ssh2_tx, ssh2_rx) = mpsc::channel::<Ssh2ServerEvent>(16);
+    let (_ctrl_tx, ctrl_rx) = mpsc::channel::<RuntimeControlCmd>(32);
+
+    let mut bound_addrs = Vec::new();
+    let mut endpoints = Vec::new();
+    for addr in order_listen_addrs(&config.listen_addrs) {
+        if let Ok(udp_sock) = AdaptiveRedundancySocket::bind(addr, RedundancyConfig::server()) {
+            let local = udp_sock.local_addr().unwrap_or(addr);
+            let ep = quinn::Endpoint::new_with_abstract_socket(
+                ep_cfg.clone(),
+                Some(quic_srv_cfg.clone()),
+                Arc::clone(&udp_sock) as Arc<dyn quinn::AsyncUdpSocket>,
+                Arc::new(quinn::TokioRuntime),
+            )?;
+            bound_addrs.push(local);
+            endpoints.push(ep);
+        }
+    }
+    if endpoints.is_empty() {
+        return Err(OxError::Transport(
+            "privsep net child failed to bind any UDP address".into(),
+        ));
+    }
+
+    let runtime = OxServerRuntime::new(
+        config_rx,
+        privsep.clone(),
+        sessions.clone(),
+        sessions_dir,
+        bound_addrs.clone(),
+        false,
+    );
+    let runtime_task = tokio::spawn(runtime.run(ox_rx, ssh3_rx, ssh2_rx, ctrl_rx));
+
+    let next_conn_id = Arc::new(AtomicU64::new(1));
+    let banner = read_banner_file(config.banner.as_deref());
+    let ssh3_handler = Ssh3ServerHandler::new(Ssh3ServerConfig::with_url_path(&config.ssh3_url_path));
+
+    let mut accept_tasks = Vec::new();
+    for ep in endpoints.clone() {
+        let ddos_c = ddos.clone();
+        let privsep_c = privsep.clone();
+        let sessions_c = sessions.clone();
+        let host_info_c = host_info.clone();
+        let ox_tx_c = ox_tx.clone();
+        let ssh3_tx_c = ssh3_tx.clone();
+        let ssh3_h = ssh3_handler.clone();
+        let conn_ids = Arc::clone(&next_conn_id);
+        let banner_c = banner.clone();
+        let max_auth = config.max_auth_tries;
+        let grace = Duration::from_secs(config.login_grace_time_secs.clamp(5, 120));
+        let mut stop_rx = shutdown_rx.clone();
+
+        accept_tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_inc = ep.accept() => {
+                        let Some(incoming) = maybe_inc else { break; };
+                        let peer_addr = incoming.remote_address();
+                        let peer_ip = peer_addr.ip();
+                        if matches!(ddos_c.is_blocked(peer_ip).await, Ok(Some(_))) {
+                            incoming.ignore();
+                            continue;
+                        }
+                        if ddos_c.should_require_quic_retry()
+                            && !incoming.remote_address_validated()
+                            && incoming.may_retry()
+                        {
+                            let _ = incoming.retry();
+                            continue;
+                        }
+                        let Ok(permit) = ddos_c.try_acquire_startup(peer_ip).await else {
+                            incoming.refuse();
+                            continue;
+                        };
+
+                        let ddos_i = ddos_c.clone();
+                        let privsep_i = privsep_c.clone();
+                        let sessions_i = sessions_c.clone();
+                        let host_i = host_info_c.clone();
+                        let ox_i = ox_tx_c.clone();
+                        let ssh3_i = ssh3_tx_c.clone();
+                        let ssh3_hi = ssh3_h.clone();
+                        let cid = OxConnectionId(conn_ids.fetch_add(1, Ordering::Relaxed));
+                        let b_i = banner_c.clone();
+
+                        tokio::spawn(async move {
+                            let Ok(connecting) = incoming.accept() else { return; };
+                            let Ok(Ok(conn)) = tokio::time::timeout(grace, connecting).await else {
+                                let _ = ddos_i.record_grace_timeout(peer_ip).await;
+                                return;
+                            };
+                            match negotiated_alpn(&conn).as_deref() {
+                                Some(a) if a == ALPN_OXSSH_V1 => {
+                                    let _ = handle_privsep_ox_connection(
+                                        cid,
+                                        conn,
+                                        ddos_i,
+                                        permit,
+                                        privsep_i,
+                                        sessions_i,
+                                        host_i,
+                                        b_i,
+                                        max_auth,
+                                        grace,
+                                        ox_i,
+                                    )
+                                    .await;
+                                }
+                                Some(a) if a == ALPN_HTTP3 => {
+                                    permit.release();
+                                    let _ = ssh3_hi.handle_connection(conn, ssh3_i).await;
+                                }
+                                _ => {
+                                    let _ = ddos_i.record_no_auth(peer_ip).await;
+                                    conn.close(
+                                        quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                                        b"unsupported ALPN",
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    // Wait for shutdown signal.
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+    }
+    for ep in endpoints {
+        ep.close(0u32.into(), b"privsep child shutdown");
+    }
+    for t in accept_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+    drop(ox_tx);
+    drop(ssh3_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), runtime_task).await;
+    ddos.shutdown().await;
+    Ok(bound_addrs)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_privsep_ox_connection(
+    _conn_id: OxConnectionId,
+    conn: quinn::Connection,
+    ddos: DdosHandle,
+    permit: StartupPermit,
+    privsep: PrivsepAuthHandle,
+    sessions: SessionRegistryHandle,
+    host_info: crate::privsep_ipc::HostPublicInfo,
+    banner: Option<String>,
+    max_auth_tries: usize,
+    login_grace: Duration,
+    event_tx: mpsc::Sender<OxServerEvent>,
+) -> Result<()> {
+    let peer_addr = conn.remote_address();
+    let peer_ip = peer_addr.ip();
+
+    let auth_fut = async {
+        let (mut ctrl_send, mut ctrl_recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| OxError::Transport(e.to_string()))?;
+        let _ = ctrl_send.set_priority(StreamPriority::Control.as_i32());
+
+        let OxMessage::ClientHello {
+            version,
+            handshake_id,
+            attempt_idx,
+            username,
+            capabilities: client_caps,
+            zero_rtt,
+        } = read_message(&mut ctrl_recv).await?
+        else {
+            let _ = ddos.record_no_auth(peer_ip).await;
+            return Err(OxError::Protocol("expected ClientHello".into()));
+        };
+
+        if version != OXSSH_PROTO_VERSION {
+            return Err(OxError::Protocol("unsupported version".into()));
+        }
+
+        let now_ms = now_unix_ms();
+        let negotiated_caps = client_caps.intersect(Capabilities::all());
+
+        // 0-RTT unsealing runs strictly in privileged parent via IPC!
+        if let Some(env) = zero_rtt {
+            let pt = privsep.unseal_zero_rtt(env).await?;
+            let dedup = ddos
+                .check_and_record_handshake(pt.handshake_id, pt.attempt_idx, pt.timestamp_ms, now_ms)
+                .await?;
+            match dedup {
+                DedupOutcome::AcceptFirst => {}
+                DedupOutcome::BenignDuplicate { .. } => {
+                    conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_DUPLICATE), b"duplicate");
+                    return Err(OxError::DuplicateHandshake);
+                }
+                DedupOutcome::ReplayAttack | DedupOutcome::ExpiredTimestamp => {
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_REPLAY), b"replay");
+                    return Err(OxError::ReplayRejected("0-RTT replay".into()));
+                }
+            }
+            if let ZeroRttIntent::FreshConnect {
+                public_key_openssh,
+                signature_blob,
+                ..
+            } = pt.intent
+            {
+                let out = privsep
+                    .verify_auth(
+                        &username,
+                        peer_addr,
+                        PrivsepAuthMethod::ZeroRttFresh {
+                            public_key_openssh,
+                            signature_blob,
+                            handshake_id: pt.handshake_id,
+                            attempt_idx: pt.attempt_idx,
+                            timestamp_ms: pt.timestamp_ms,
+                            client_nonce: pt.client_nonce,
+                        },
+                    )
+                    .await?;
+                if out.accepted {
+                    write_message(
+                        &mut ctrl_send,
+                        &OxMessage::ServerHello {
+                            version: OXSSH_PROTO_VERSION,
+                            accepted: true,
+                            duplicate_winner: false,
+                            capabilities: negotiated_caps,
+                            server_time_ms: now_ms,
+                            banner: banner.clone(),
+                            resumed_session: None,
+                        },
+                    )
+                    .await?;
+                    write_message(
+                        &mut ctrl_send,
+                        &OxMessage::AuthResult {
+                            ok: true,
+                            key_accepted_probe: false,
+                            message: out.message,
+                            server_x25519_pub: Some(host_info.x25519_public_bytes),
+                        },
+                    )
+                    .await?;
+                    let perms: AuthorizedPermissions = out
+                        .permissions
+                        .map(Into::into)
+                        .unwrap_or_else(default_authorized_permissions);
+                    return Ok((username, perms, ctrl_send, ctrl_recv));
+                }
+            }
+        } else {
+            let dedup = ddos
+                .check_and_record_handshake(handshake_id, attempt_idx, now_ms, now_ms)
+                .await?;
+            if !matches!(dedup, DedupOutcome::AcceptFirst) {
+                conn.close(quinn::VarInt::from_u32(OXSSH_APP_ERR_DUPLICATE), b"duplicate");
+                return Err(OxError::DuplicateHandshake);
+            }
+        }
+
+        write_message(
+            &mut ctrl_send,
+            &OxMessage::ServerHello {
+                version: OXSSH_PROTO_VERSION,
+                accepted: true,
+                duplicate_winner: false,
+                capabilities: negotiated_caps,
+                server_time_ms: now_ms,
+                banner: banner.clone(),
+                resumed_session: None,
+            },
+        )
+        .await?;
+
+        let exporter_secret = export_oxssh_auth_secret(&conn)?;
+        let mut failed = 0usize;
+        loop {
+            let OxMessage::AuthRequest {
+                username: req_user,
+                method,
+            } = read_message(&mut ctrl_recv).await?
+            else {
+                return Err(OxError::Protocol("expected AuthRequest".into()));
+            };
+            let user = if req_user.is_empty() {
+                username.clone()
+            } else {
+                req_user
+            };
+
+            let privsep_method = match method {
+                AuthMethodPayload::PublicKeyProbe {
+                    public_key_openssh,
+                    certificate_openssh,
+                } => PrivsepAuthMethod::PublicKeyProbe {
+                    public_key_openssh,
+                    certificate_openssh,
+                },
+                AuthMethodPayload::PublicKey {
+                    public_key_openssh,
+                    certificate_openssh,
+                    signature_blob,
+                } => PrivsepAuthMethod::PublicKey {
+                    public_key_openssh,
+                    certificate_openssh,
+                    signature_blob,
+                    exporter_secret,
+                },
+                AuthMethodPayload::Password { password } => {
+                    PrivsepAuthMethod::Password { password }
+                }
+                AuthMethodPayload::KeyboardInteractiveResponse { responses } => {
+                    PrivsepAuthMethod::KeyboardInteractive { responses }
+                }
+                AuthMethodPayload::SessionResume { .. } => {
+                    failed += 1;
+                    write_message(
+                        &mut ctrl_send,
+                        &OxMessage::AuthResult {
+                            ok: false,
+                            key_accepted_probe: false,
+                            message: "use 0-RTT or pubkey auth".into(),
+                            server_x25519_pub: None,
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+
+            let out = privsep.verify_auth(&user, peer_addr, privsep_method).await?;
+            if out.accepted {
+                write_message(
+                    &mut ctrl_send,
+                    &OxMessage::AuthResult {
+                        ok: true,
+                        key_accepted_probe: false,
+                        message: out.message,
+                        server_x25519_pub: Some(host_info.x25519_public_bytes),
+                    },
+                )
+                .await?;
+                let perms: AuthorizedPermissions = out
+                    .permissions
+                    .map(Into::into)
+                    .unwrap_or_else(default_authorized_permissions);
+                return Ok((user, perms, ctrl_send, ctrl_recv));
+            }
+            if let Some(ch) = out.challenge {
+                write_message(
+                    &mut ctrl_send,
+                    &OxMessage::AuthChallenge {
+                        name: ch.name,
+                        instruction: ch.instruction,
+                        prompts: ch.prompts,
+                    },
+                )
+                .await?;
+                continue;
+            }
+            if !out.probe_ok {
+                failed += 1;
+                let _ = ddos.record_auth_fail(peer_ip).await;
+            }
+            write_message(
+                &mut ctrl_send,
+                &OxMessage::AuthResult {
+                    ok: false,
+                    key_accepted_probe: out.probe_ok,
+                    message: out.message,
+                    server_x25519_pub: None,
+                },
+            )
+            .await?;
+
+            if failed >= max_auth_tries {
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                    b"too many auth tries",
+                );
+                return Err(OxError::AuthFailed("too many auth tries".into()));
+            }
+        }
+    };
+
+    let (username, _perms, mut ctrl_send, mut ctrl_recv) =
+        match tokio::time::timeout(login_grace, auth_fut).await {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let _ = ddos.record_grace_timeout(peer_ip).await;
+                return Err(OxError::Timeout("login grace expired".into()));
+            }
+        };
+
+    permit.release();
+    let _ = event_tx;
+
+    // Minimal post-auth control + session loop for privsep child (`Ping`, `SessionOpen` -> parent `SpawnSession`).
+    loop {
+        tokio::select! {
+            msg = read_message(&mut ctrl_recv) => {
+                match msg {
+                    Ok(OxMessage::Ping { id, sent_ms }) => {
+                        let _ = write_message(&mut ctrl_send, &OxMessage::Pong { id, sent_ms }).await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            bi = conn.accept_bi() => {
+                let Ok((mut send, mut recv)) = bi else { break; };
+                let privsep_c = privsep.clone();
+                let sessions_c = sessions.clone();
+                let user_c = username.clone();
+                tokio::spawn(async move {
+                    if let Ok(OxMessage::SessionOpen { name, persist }) = read_message(&mut recv).await {
+                        let Ok(sid) = generate_session_id() else { return; };
+                        let Ok(secret) = generate_resume_secret() else { return; };
+                        if write_message(&mut send, &OxMessage::SessionOpened {
+                            session_id: sid,
+                            resume_secret: secret.clone(),
+                        }).await.is_err() {
+                            return;
+                        }
+                        if let Ok(OxMessage::ExecRequest { command }) = read_message(&mut recv).await {
+                            let res = privsep_c
+                                .spawn_session(SpawnSessionRequest {
+                                    username: user_c,
+                                    name,
+                                    command: SpawnCommandSpec::Command(command),
+                                    pty: None,
+                                    env: Vec::new(),
+                                    cwd: None,
+                                    persist,
+                                    require_ipc: true,
+                                    session_id: Some(sid),
+                                    resume_secret: Some(secret.clone()),
+                                    idle_timeout_secs: 3600,
+                                    ring_capacity: DEFAULT_SESSION_RING_BYTES,
+                                })
+                                .await;
+                            if let Ok(spawned) = res {
+                                if let Some(h) = spawned.local_handle {
+                                    let _ = sessions_c.register_local(h).await;
+                                } else if let Some(dir) = spawned.ipc_path.as_ref().and_then(|p| p.parent()) {
+                                    let _ = sessions_c.discover_surviving_sessions(dir).await;
+                                }
+                                if let Ok(att) = sessions_c.resume(spawned.session_id, spawned.resume_secret, 0).await {
+                                    bridge_ox_session_attachment(att, send, recv, false, persist).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Server Config Builders & Policy Helpers
+// ============================================================================
+
+fn connection_bandwidth_tier(conn: &OxServerConnectionHandle) -> BandwidthTier {
+    let stats = conn.connection().stats().path;
+    let rtt_ms = stats.rtt.as_millis().min(u128::from(u32::MAX)) as u32;
+    let loss_ppm = stats
+        .lost_packets
+        .saturating_mul(1_000_000)
+        .checked_div(stats.sent_packets)
+        .unwrap_or(0)
+        .min(1_000_000) as u32;
+    BandwidthTier::from_metrics(rtt_ms, loss_ppm)
+}
+
+fn build_ox_quic_server_config(
+    host_key: Arc<HostKeyPair>,
+    privsep: PrivsepAuthHandle,
+    cfg: &ServerConfig,
+    banner: Option<String>,
+    multipath_hub: OxMultipathHub,
+    challenge_pool: ServerChallengePoolHandle,
+) -> OxQuicServerConfig {
+    let p_keys = privsep.clone();
+    let resolver: oxssh_transport::OxAuthorizedKeysResolver = Arc::new(move |user, peer_ip| {
+        let p = p_keys.clone();
+        Box::pin(async move {
+            let (verifier, _eff) = p.resolve_authorized_keys(user, peer_ip).await?;
+            Ok(verifier)
+        })
+    });
+
+    let p_pass = privsep.clone();
+    let pass_verifier: oxssh_transport::OxPasswordVerifier =
+        Arc::new(move |user, password, peer_ip| {
+            let p = p_pass.clone();
+            Box::pin(async move {
+                let out = p
+                    .verify_auth(
+                        user,
+                        SocketAddr::new(peer_ip, 0),
+                        PrivsepAuthMethod::Password {
+                            password: (*password).clone(),
+                        },
+                    )
+                    .await?;
+                if out.accepted {
+                    Ok(Some(
+                        out.permissions
+                            .map(Into::into)
+                            .unwrap_or_else(default_authorized_permissions),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            })
+        });
+
+    let p_kbd = privsep;
+    let kbd_verifier: oxssh_transport::OxKbdInteractiveVerifier =
+        Arc::new(move |user, peer_ip, responses| {
+            let p = p_kbd.clone();
+            Box::pin(async move {
+                let out = p
+                    .verify_auth(
+                        user,
+                        SocketAddr::new(peer_ip, 0),
+                        PrivsepAuthMethod::KeyboardInteractive { responses },
+                    )
+                    .await?;
+                if out.accepted {
+                    Ok(OxKbdStep::Accept(
+                        out.permissions
+                            .map(Into::into)
+                            .unwrap_or_else(default_authorized_permissions),
+                    ))
+                } else if let Some(ch) = out.challenge {
+                    Ok(OxKbdStep::Challenge {
+                        name: ch.name,
+                        instruction: ch.instruction,
+                        prompts: ch.prompts,
+                    })
+                } else {
+                    Ok(OxKbdStep::Reject)
+                }
+            })
+        });
+
+    let auth = OxServerAuth::dynamic_authorized_keys(resolver)
+        .with_password_verifier(pass_verifier)
+        .with_kbd_interactive_verifier(kbd_verifier);
+
+    let mut ox_cfg = OxQuicServerConfig::new(host_key, auth)
+        .with_multipath_hub(multipath_hub)
+        .with_challenge_pool(challenge_pool)
+        .with_zero_rtt_challenge_pool_size(cfg.zero_rtt_challenge_pool_size);
+    ox_cfg.banner = banner;
+    ox_cfg.max_auth_tries = cfg.max_auth_tries;
+    ox_cfg.login_grace_time = Duration::from_secs(cfg.login_grace_time_secs.clamp(5, 600));
+    ox_cfg.max_channels_per_conn = DEFAULT_MAX_CHANNELS_PER_CONN;
+    ox_cfg
+}
+
+fn build_ssh2_server_config(
+    host_keys: &[HostKeyPair],
+    privsep: PrivsepAuthHandle,
+    cfg: &ServerConfig,
+    banner: Option<String>,
+) -> Ssh2ServerConfig {
+    let p_keys = privsep.clone();
+    let resolver: oxssh_ssh2::AuthorizedKeysResolver = Arc::new(move |user, peer_ip| {
+        let p = p_keys.clone();
+        Box::pin(async move {
+            let (verifier, _eff) = p.resolve_authorized_keys(user, peer_ip).await?;
+            Ok(verifier)
+        })
+    });
+
+    let mut auth = Ssh2ServerAuth {
+        pubkey: PubkeyAuthSource::Dynamic {
+            resolver,
+            may_have_cas: true,
+        },
+        password: None,
+        kbd_interactive: None,
+        allow_none: false,
+    };
+
+    if cfg.password_authentication {
+        let p_pass = privsep.clone();
+        auth = auth.with_password_verifier(Arc::new(move |user, password, peer_ip| {
+            let p = p_pass.clone();
+            Box::pin(async move {
+                let out = p
+                    .verify_auth(
+                        user,
+                        SocketAddr::new(peer_ip, 0),
+                        PrivsepAuthMethod::Password {
+                            password: (*password).clone(),
+                        },
+                    )
+                    .await?;
+                if out.accepted {
+                    Ok(Some(
+                        out.permissions
+                            .map(Into::into)
+                            .unwrap_or_else(default_authorized_permissions),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            })
+        }));
+    }
+
+    if cfg.kbd_interactive_authentication {
+        let p_kbd = privsep;
+        auth = auth.with_kbd_interactive_verifier(Arc::new(
+            move |user, _submethods, peer_ip, responses| {
+                let p = p_kbd.clone();
+                Box::pin(async move {
+                    let out = p
+                        .verify_auth(
+                            user,
+                            SocketAddr::new(peer_ip, 0),
+                            PrivsepAuthMethod::KeyboardInteractive {
+                                responses: responses.unwrap_or_default(),
+                            },
+                        )
+                        .await?;
+                    if out.accepted {
+                        Ok(KbdInteractiveStep::Accept(
+                            out.permissions
+                                .map(Into::into)
+                                .unwrap_or_else(default_authorized_permissions),
+                        ))
+                    } else if let Some(ch) = out.challenge {
+                        Ok(KbdInteractiveStep::Prompt {
+                            name: ch.name,
+                            instructions: ch.instruction,
+                            prompts: ch.prompts,
+                        })
+                    } else {
+                        Ok(KbdInteractiveStep::Reject)
+                    }
+                })
+            },
+        ));
+    }
+
+    let mut ssh2_cfg = Ssh2ServerConfig::from_host_key_pair(&host_keys[0], auth);
+    for extra in &host_keys[1..] {
+        ssh2_cfg = ssh2_cfg.with_host_key_pair(extra);
+    }
+    ssh2_cfg.banner = banner;
+    ssh2_cfg = ssh2_cfg.with_server_policy(Arc::new(cfg.clone()));
+    ssh2_cfg
+}
+
+fn build_ssh3_server_config(
+    config_rx: watch::Receiver<Arc<ServerConfig>>,
+    overrides: ServerAuthOverrides,
+    single_user: bool,
+    strict_modes: bool,
+) -> Ssh3ServerConfig {
+    let cur = config_rx.borrow().clone();
+    let mut ssh3_cfg = Ssh3ServerConfig::with_url_path(&cur.ssh3_url_path);
+
+    let cfg_rx_k = config_rx.clone();
+    let ov_k = overrides.clone();
+    ssh3_cfg.authorized_keys_for_user = Some(Arc::new(move |user: &str| {
+        let cfg = cfg_rx_k.borrow().clone();
+        resolve_authorized_keys_sync(
+            &cfg,
+            &ov_k,
+            user,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            single_user,
+            strict_modes,
+        )
+    }));
+
+    if cur.password_authentication || overrides.sync_password_verifier.is_some() {
+        let cfg_rx_p = config_rx;
+        let ov_p = overrides;
+        ssh3_cfg.password_verifier = Some(Arc::new(move |user: &str, pass: &str| {
+            let cfg = cfg_rx_p.borrow().clone();
+            verify_password_sync(
+                &cfg,
+                &ov_p,
+                user,
+                pass,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                single_user,
+            )
+        }));
+    }
+
+    ssh3_cfg
+}
+
+fn order_listen_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(addrs.len());
+    // Put IPv6 wildcard `[::]` before IPv4 wildcard `0.0.0.0` so dual-stack binds cleanly first.
+    for &a in addrs {
+        if a.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    for &a in addrs {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
+fn read_banner_file(path: Option<&Path>) -> Option<String> {
+    let p = path?;
+    if p.to_string_lossy().eq_ignore_ascii_case("none") {
+        return None;
+    }
+    std::fs::read_to_string(p).ok()
+}
+
+fn read_motd_bytes() -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        std::fs::read("/etc/motd")
+            .ok()
+            .filter(|b| !b.is_empty())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn effective_force_command<'a>(
+    eff: &'a EffectiveServerConfig,
+    perms: &'a AuthorizedPermissions,
+) -> Option<&'a str> {
+    eff.force_command
+        .as_deref()
+        .or(perms.force_command.as_deref())
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+}
+
+fn is_internal_sftp_command(cmd: &str) -> bool {
+    cmd.split_whitespace()
+        .next()
+        .is_some_and(|first| first == "internal-sftp")
+}
+
+/// Parse OpenSSH `internal-sftp` flags (`-R`, `-d <dir>`, `-u <octal_umask>`) combined with
+/// `ChrootDirectory` (`root_jail`) to build an [`InternalSftpServer`].
+pub fn build_internal_sftp_server(
+    cmd: &str,
+    eff: &EffectiveServerConfig,
+    account: &UserAccountSummary,
+) -> Result<InternalSftpServer> {
+    let mut read_only = false;
+    let mut start_dir_arg: Option<PathBuf> = None;
+    let mut umask: Option<u32> = None;
+
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let mut i = 1usize; // skip "internal-sftp"
+    while i < tokens.len() {
+        match tokens[i] {
+            "-R" => read_only = true,
+            "-d" => {
+                if let Some(&dir) = tokens.get(i + 1) {
+                    start_dir_arg = Some(expand_server_path_tokens(dir, account));
+                    i += 1;
+                }
+            }
+            "-u" => {
+                if let Some(&mask_str) = tokens.get(i + 1) {
+                    umask = u32::from_str_radix(mask_str.trim(), 8).ok();
+                    i += 1;
+                }
+            }
+            "-l" | "-f" | "-p" | "-P" | "-m" => {
+                // Consume flag argument safely.
+                i += 1;
+            }
+            "-e" | "-q" => {}
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let root_jail = eff.chroot_directory.as_ref().and_then(|p| {
+        let s = p.to_string_lossy();
+        if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(expand_server_path_tokens(&s, account))
+        }
+    });
+
+    let start_dir = match (&root_jail, start_dir_arg) {
+        (Some(jail), Some(rel)) => {
+            let rel_str = rel.to_string_lossy();
+            let trimmed = rel_str.trim_start_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                jail.clone()
+            } else {
+                jail.join(trimmed)
+            }
+        }
+        (Some(jail), None) => jail.clone(),
+        (None, Some(dir)) => dir,
+        (None, None) => {
+            if account.home_dir.is_dir() {
+                account.home_dir.clone()
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+            }
+        }
+    };
+
+    let mut cfg = SftpConfig::new(start_dir).with_read_only(read_only);
+    if let Some(jail) = root_jail {
+        cfg = cfg.with_root_jail(jail);
+    }
+    if let Some(mask) = umask {
+        cfg = cfg.with_umask(mask);
+    }
+    InternalSftpServer::new(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_env(
+    eff: &EffectiveServerConfig,
+    perms: &AuthorizedPermissions,
+    account: &UserAccountSummary,
+    peer_addr: Option<SocketAddr>,
+    server_addr: SocketAddr,
+    agent_sock: Option<&Path>,
+    x11_display: Option<&str>,
+    pty_term: Option<&str>,
+    accepted_client_env: &[(String, String)],
+    ssh_original_command: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+
+    if let Some(peer) = peer_addr {
+        map.insert(
+            "SSH_CONNECTION".to_owned(),
+            format!(
+                "{} {} {} {}",
+                peer.ip(),
+                peer.port(),
+                server_addr.ip(),
+                server_addr.port()
+            ),
+        );
+        map.insert(
+            "SSH_CLIENT".to_owned(),
+            format!("{} {} {}", peer.ip(), peer.port(), server_addr.port()),
+        );
+    }
+    map.insert("USER".to_owned(), account.username.clone());
+    map.insert("LOGNAME".to_owned(), account.username.clone());
+    map.insert(
+        "HOME".to_owned(),
+        account.home_dir.to_string_lossy().into_owned(),
+    );
+    if let Some(term) = pty_term {
+        let t = if term.is_empty() {
+            "xterm-256color"
+        } else {
+            term
+        };
+        map.insert("TERM".to_owned(), t.to_owned());
+    }
+    if let Some(sock) = agent_sock {
+        map.insert(
+            "SSH_AUTH_SOCK".to_owned(),
+            sock.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(disp) = x11_display {
+        map.insert("DISPLAY".to_owned(), disp.to_owned());
+    }
+    // Client-supplied env vars (already filtered by `AcceptEnv`).
+    for (k, v) in accepted_client_env {
+        map.insert(k.clone(), v.clone());
+    }
+    // `authorized_keys` `environment="KEY=VAL"`.
+    for (k, v) in &perms.environment {
+        map.insert(k.clone(), v.clone());
+    }
+    // Server `SetEnv` overrides.
+    for (k, v) in &eff.set_env {
+        map.insert(k.clone(), v.clone());
+    }
+    if let Some(orig) = ssh_original_command {
+        map.insert("SSH_ORIGINAL_COMMAND".to_owned(), orig.to_owned());
+    }
+
+    map.into_iter().collect()
+}
+
+fn default_cwd(account: &UserAccountSummary) -> Option<PathBuf> {
+    if account.home_dir.is_dir() {
+        Some(account.home_dir.clone())
+    } else {
+        None
+    }
+}
+
+fn spawn_piped_command(
+    command: Option<&str>,
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+) -> Result<tokio::process::Child> {
+    #[cfg(unix)]
+    let mut c = match command {
+        Some(cmdline) => {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", cmdline]);
+            cmd
+        }
+        None => Command::new("/bin/sh"),
+    };
+    #[cfg(windows)]
+    let mut c = {
+        let shell = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let mut cmd = Command::new(shell);
+        if let Some(cmdline) = command {
+            cmd.args(["/C", cmdline]);
+        }
+        cmd
+    };
+
+    c.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = cwd {
+        c.current_dir(dir);
+    }
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    Ok(c.spawn()?)
+}
+
+async fn run_external_subsystem_stream<S>(
+    cmd_line: &str,
+    env: Vec<(String, String)>,
+    cwd: Option<PathBuf>,
+    mut stream: S,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut child = spawn_piped_command(Some(cmd_line), &env, cwd.as_deref())?;
+    let mut c_in = child
+        .stdin
+        .take()
+        .ok_or_else(|| OxError::Io(std::io::Error::other("subsystem stdin missing")))?;
+    let mut c_out = child
+        .stdout
+        .take()
+        .ok_or_else(|| OxError::Io(std::io::Error::other("subsystem stdout missing")))?;
+
+    let mut s_buf = vec![0u8; 16 * 1024];
+    let mut c_buf = vec![0u8; 16 * 1024];
+    let mut s_eof = false;
+    let mut c_eof = false;
+
+    while !c_eof {
+        tokio::select! {
+            r = stream.read(&mut s_buf), if !s_eof => {
+                match r {
+                    Ok(0) | Err(_) => {
+                        s_eof = true;
+                        let _ = c_in.shutdown().await;
+                    }
+                    Ok(n) => {
+                        if c_in.write_all(&s_buf[..n]).await.is_err() {
+                            s_eof = true;
+                        }
+                    }
+                }
+            }
+            r = c_out.read(&mut c_buf) => {
+                match r {
+                    Ok(0) | Err(_) => c_eof = true,
+                    Ok(n) => {
+                        if stream.write_all(&c_buf[..n]).await.is_err() {
+                            let _ = child.kill().await;
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                }
+            }
+        }
+    }
+    let _ = stream.shutdown().await;
+    let _ = child.wait().await;
+    Ok(())
+}
+
+fn hash_resume_secret(secret: &ResumeSecret) -> [u8; 32] {
+    Sha256::digest(secret.0).into()
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}

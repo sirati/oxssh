@@ -1,0 +1,731 @@
+//! OpenSSH-compatible `oxsshd` CLI parsing, `-o` directive overrides,
+//! configuration validation (`-t`), and effective configuration dumping (`-T -C ...`).
+//!
+//! Zero locks, zero `unsafe` code.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use clap::{ArgAction, Parser};
+use oxssh_config::{
+    AllowForwarding, MaxStartups, PenaltyConfig, PermitRootLogin, PermitTunnel, ServerConfig,
+    ServerGatewayPorts, parse_ssh_duration, parse_sshd_connection_spec,
+};
+use oxssh_core::{OxError, Result, paths};
+use oxssh_crypto::{HostKeyPair, RevokedKeys, parse_openssh_certificate, parse_openssh_pubkey};
+use oxssh_platform::UserIdentity;
+
+/// OxSSH server daemon (`oxsshd`) CLI arguments with OpenSSH `sshd` flag compatibility.
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "oxsshd",
+    version,
+    about = "OxSSH dual-stack QUIC / SSH3 / SSHv2 server daemon",
+    disable_help_flag = true
+)]
+pub struct OxsshdCli {
+    /// Print help information and exit.
+    #[arg(long = "help", action = ArgAction::Help)]
+    pub help: Option<bool>,
+
+    /// Path to server configuration file (`oxsshd.toml` or OpenSSH `sshd_config`).
+    #[arg(short = 'f', value_name = "CONFIG")]
+    pub config_file: Option<PathBuf>,
+
+    /// Port(s) to listen on (overrides `Port` / `listen_addrs` ports). Repeatable.
+    #[arg(short = 'p', value_name = "PORT")]
+    pub ports: Vec<u16>,
+
+    /// Run in foreground and do not detach/daemonize.
+    #[arg(short = 'D')]
+    pub no_daemon: bool,
+
+    /// Write diagnostic logs to standard error instead of syslog/default sink.
+    #[arg(short = 'e')]
+    pub log_stderr: bool,
+
+    /// Debug mode / increase log verbosity (repeatable: `-d`, `-dd`, `-ddd`).
+    #[arg(short = 'd', action = ArgAction::Count)]
+    pub debug: u8,
+
+    /// Increase log verbosity (repeatable: `-v`, `-vv`, `-vvv`).
+    #[arg(short = 'v', action = ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Test configuration validity and host keys, then exit.
+    #[arg(short = 't')]
+    pub test_config: bool,
+
+    /// Extended test mode: check configuration, dump effective configuration, and exit.
+    #[arg(short = 'T')]
+    pub extended_test: bool,
+
+    /// Connection parameters for `-T` (`user=...,addr=...,group=...`).
+    #[arg(short = 'C', value_name = "CONNECTION_SPEC")]
+    pub connection_spec: Option<String>,
+
+    /// Host private key file(s) (overrides configured `HostKey` / `host_keys`). Repeatable.
+    #[arg(short = 'h', value_name = "HOST_KEY_FILE")]
+    pub host_keys: Vec<PathBuf>,
+
+    /// OpenSSH-style `Option=Value` configuration override. Repeatable.
+    #[arg(short = 'o', value_name = "OPTION")]
+    pub options: Vec<String>,
+
+    /// Run unprivileged for the current user only (single-user daemon mode).
+    #[arg(long = "single-user")]
+    pub single_user: bool,
+
+    /// Run in-process without two-process privilege separation (for unprivileged/embedded/test runs).
+    #[arg(long = "no-privsep")]
+    pub no_privsep: bool,
+
+    /// Listen on UDP (QUIC `oxssh/1` + `h3`) only; disable TCP listener.
+    #[arg(long = "udp-only", conflicts_with = "tcp_only")]
+    pub udp_only: bool,
+
+    /// Listen on TCP (`SSH-2.0` + `QMUX`) only; disable UDP listener.
+    #[arg(long = "tcp-only", conflicts_with = "udp_only")]
+    pub tcp_only: bool,
+
+    /// Directory for persistent server state (stateless reset key, auto-generated host keys).
+    #[arg(long = "data-dir", value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Directory for detached per-session IPC sockets (`<session_id>.sock`).
+    #[arg(long = "sessions-dir", value_name = "DIR")]
+    pub sessions_dir: Option<PathBuf>,
+
+    /// Internal subprocess role: unprivileged network/QUIC/SSH parser child process.
+    #[arg(long = "privsep-net-child", hide = true)]
+    pub privsep_net_child: bool,
+
+    /// Internal subprocess role: detached per-session user holder surviving `oxsshd` restarts.
+    #[arg(long = "session-holder", hide = true)]
+    pub session_holder: bool,
+}
+
+impl OxsshdCli {
+    /// Effective verbosity count combining `-d` and `-v`.
+    pub fn verbosity(&self) -> u8 {
+        self.debug.saturating_add(self.verbose)
+    }
+
+    /// True if `-D` or `-d` is set (matching OpenSSH `sshd`, where `-d` implies foreground).
+    pub fn run_in_foreground(&self) -> bool {
+        self.no_daemon || self.debug > 0 || self.single_user
+    }
+}
+
+/// Resolve the persistent server data directory (`quic_stateless_reset.key`, auto host keys).
+pub fn resolve_data_dir(cli: &OxsshdCli) -> PathBuf {
+    if let Some(ref dir) = cli.data_dir {
+        return dir.clone();
+    }
+    if cli.single_user || oxssh_platform::current_euid() != 0 {
+        paths::config_dir().join("server")
+    } else {
+        paths::system_server_dir()
+    }
+}
+
+/// Resolve the detached session-holder IPC socket directory.
+pub fn resolve_sessions_dir(cli: &OxsshdCli) -> PathBuf {
+    if let Some(ref dir) = cli.sessions_dir {
+        return dir.clone();
+    }
+    if cli.single_user || oxssh_platform::current_euid() != 0 {
+        oxssh_session::default_sessions_dir()
+    } else {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/run/oxssh/sessions")
+        }
+        #[cfg(windows)]
+        {
+            paths::system_server_dir().join("sessions")
+        }
+    }
+}
+
+/// Load `ServerConfig` from `-f` (or default search locations) and apply all CLI overrides.
+pub fn load_and_apply_config(cli: &OxsshdCli) -> Result<ServerConfig> {
+    let mut cfg = match &cli.config_file {
+        Some(path) => ServerConfig::load_file(path)?,
+        None => ServerConfig::load_default()?,
+    };
+
+    // Apply `-o Option=Value` overrides first (in CLI order).
+    for opt in &cli.options {
+        apply_cli_option(&mut cfg, opt)?;
+    }
+
+    // Apply explicit `-h <host_key>` overrides.
+    if !cli.host_keys.is_empty() {
+        cfg.host_keys = cli.host_keys.clone();
+    }
+
+    // Apply explicit `-p <port>` overrides across the configured listen IPs.
+    if !cli.ports.is_empty() {
+        let mut unique_ips: Vec<IpAddr> = Vec::new();
+        for addr in &cfg.listen_addrs {
+            if !unique_ips.contains(&addr.ip()) {
+                unique_ips.push(addr.ip());
+            }
+        }
+        if unique_ips.is_empty() {
+            unique_ips.push(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            unique_ips.push(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        }
+        let mut new_addrs = Vec::with_capacity(unique_ips.len() * cli.ports.len());
+        for &port in &cli.ports {
+            for &ip in &unique_ips {
+                let sa = SocketAddr::new(ip, port);
+                if !new_addrs.contains(&sa) {
+                    new_addrs.push(sa);
+                }
+            }
+        }
+        cfg.listen_addrs = new_addrs;
+    }
+
+    if cli.udp_only {
+        cfg.udp_enabled = true;
+        cfg.tcp_enabled = false;
+    } else if cli.tcp_only {
+        cfg.udp_enabled = false;
+        cfg.tcp_enabled = true;
+    }
+
+    if cli.single_user
+        && let Ok(me) = UserIdentity::current()
+        && cfg.allow_users.is_empty()
+    {
+        cfg.allow_users = vec![me.username];
+    }
+
+    Ok(cfg)
+}
+
+/// Apply a single OpenSSH-style `-o Option=Value` or `-o "Option Value"` override onto `cfg`.
+pub fn apply_cli_option(cfg: &mut ServerConfig, spec: &str) -> Result<()> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(OxError::Config("empty -o option".into()));
+    }
+
+    let (raw_key, raw_val) = split_option_pair(trimmed).ok_or_else(|| {
+        OxError::Config(format!(
+            "invalid -o option '{trimmed}': expected Key=Value or 'Key Value'"
+        ))
+    })?;
+    let key = raw_key.trim().to_ascii_lowercase();
+    let val = unquote(raw_val.trim());
+    let tokens: Vec<String> = split_tokens(&val);
+    let first = || -> Result<&str> {
+        tokens
+            .first()
+            .map(String::as_str)
+            .ok_or_else(|| OxError::Config(format!("missing value for -o {raw_key}")))
+    };
+
+    match key.as_str() {
+        "port" => {
+            let port: u16 = first()?
+                .parse()
+                .map_err(|_| OxError::Config(format!("invalid Port '{val}'")))?;
+            let mut ips: Vec<IpAddr> = Vec::new();
+            for a in &cfg.listen_addrs {
+                if !ips.contains(&a.ip()) {
+                    ips.push(a.ip());
+                }
+            }
+            if ips.is_empty() {
+                ips.push(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            }
+            cfg.listen_addrs = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+        }
+        "listenaddress" => {
+            let sa = parse_listen_addr(first()?, cfg.listen_addrs.first().map(|a| a.port()).unwrap_or(22))?;
+            cfg.listen_addrs = vec![sa];
+        }
+        "udpenabled" => cfg.udp_enabled = parse_bool(first()?)?,
+        "tcpenabled" => cfg.tcp_enabled = parse_bool(first()?)?,
+        "hostkey" => cfg.host_keys.push(PathBuf::from(val)),
+        "hostcertificate" => cfg.host_certificates.push(PathBuf::from(val)),
+        "trustedusercakeys" => {
+            cfg.trusted_user_ca_keys = if val.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        "revokedkeys" => {
+            cfg.revoked_keys = if val.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        "authorizedkeysfile" => {
+            if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+                cfg.authorized_keys_files.clear();
+            } else {
+                cfg.authorized_keys_files = tokens;
+            }
+        }
+        "authorizedkeyscommand" => {
+            cfg.authorized_keys_command = if val.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(val)
+            };
+        }
+        "authorizedkeyscommanduser" => {
+            cfg.authorized_keys_command_user = if val.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(val)
+            };
+        }
+        "allowusers" => cfg.allow_users = tokens,
+        "denyusers" => cfg.deny_users = tokens,
+        "allowgroups" => cfg.allow_groups = tokens,
+        "denygroups" => cfg.deny_groups = tokens,
+        "permitrootlogin" => cfg.permit_root_login = PermitRootLogin::parse_str(first()?)?,
+        "passwordauthentication" => cfg.password_authentication = parse_bool(first()?)?,
+        "pubkeyauthentication" => cfg.pubkey_authentication = parse_bool(first()?)?,
+        "kbdinteractiveauthentication" | "challengeresponseauthentication" => {
+            cfg.kbd_interactive_authentication = parse_bool(first()?)?;
+        }
+        "usepam" => cfg.use_pam = parse_bool(first()?)?,
+        "allowtcpforwarding" => cfg.allow_tcp_forwarding = AllowForwarding::parse_str(first()?)?,
+        "allowudpforwarding" => cfg.allow_udp_forwarding = AllowForwarding::parse_str(first()?)?,
+        "allowstreamlocalforwarding" => {
+            cfg.allow_stream_local_forwarding = AllowForwarding::parse_str(first()?)?;
+        }
+        "allowagentforwarding" => cfg.allow_agent_forwarding = parse_bool(first()?)?,
+        "gatewayports" => cfg.gateway_ports = ServerGatewayPorts::parse_str(first()?)?,
+        "x11forwarding" => cfg.x11_forwarding = parse_bool(first()?)?,
+        "x11displayoffset" => {
+            cfg.x11_display_offset = first()?
+                .parse()
+                .map_err(|_| OxError::Config(format!("invalid X11DisplayOffset '{val}'")))?;
+        }
+        "x11uselocalhost" => cfg.x11_use_localhost = parse_bool(first()?)?,
+        "permittunnel" => cfg.permit_tunnel = PermitTunnel::parse_str(first()?)?,
+        "permittty" => cfg.permit_tty = parse_bool(first()?)?,
+        "permitopen" => cfg.permit_open = tokens,
+        "permitlisten" => cfg.permit_listen = tokens,
+        "disableforwarding" => cfg.disable_forwarding = parse_bool(first()?)?,
+        "forcecommand" => {
+            cfg.force_command = if val.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(val)
+            };
+        }
+        "chrootdirectory" => {
+            cfg.chroot_directory = if val.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        "banner" => {
+            cfg.banner = if val.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        "printmotd" => cfg.print_motd = parse_bool(first()?)?,
+        "acceptenv" => {
+            if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+                cfg.accept_env.clear();
+            } else {
+                cfg.accept_env.extend(tokens);
+            }
+        }
+        "setenv" => {
+            for tok in tokens {
+                if tok.eq_ignore_ascii_case("none") {
+                    cfg.set_env.clear();
+                } else if let Some((k, v)) = tok.split_once('=') {
+                    cfg.set_env.insert(k.to_owned(), v.to_owned());
+                } else {
+                    return Err(OxError::Config(format!(
+                        "invalid SetEnv entry '{tok}': expected KEY=VALUE"
+                    )));
+                }
+            }
+        }
+        "subsystem" => {
+            let mut parts = val.splitn(2, char::is_whitespace);
+            let name = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OxError::Config("Subsystem missing name".into()))?;
+            let cmd = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| OxError::Config("Subsystem missing command".into()))?;
+            cfg.subsystems.insert(name.to_owned(), cmd.to_owned());
+        }
+        "maxstartups" => cfg.max_startups = MaxStartups::parse_str(first()?)?,
+        "persourcemaxstartups" => {
+            cfg.max_startups_per_ip = first()?
+                .parse()
+                .map_err(|_| OxError::Config(format!("invalid PerSourceMaxStartups '{val}'")))?;
+        }
+        "maxconnections" => {
+            cfg.max_connections = first()?
+                .parse()
+                .map_err(|_| OxError::Config(format!("invalid MaxConnections '{val}'")))?;
+        }
+        "maxsessions" => {
+            cfg.max_sessions = first()?
+                .parse()
+                .map_err(|_| OxError::Config(format!("invalid MaxSessions '{val}'")))?;
+        }
+        "maxauthtries" => {
+            cfg.max_auth_tries = first()?
+                .parse()
+                .map_err(|_| OxError::Config(format!("invalid MaxAuthTries '{val}'")))?;
+        }
+        "logingracetime" => cfg.login_grace_time_secs = parse_ssh_duration(first()?)?,
+        "persourcepenalties" => {
+            cfg.per_source_penalties = PenaltyConfig::parse_sshd_tokens(&tokens)?;
+        }
+        "persourcepenaltyexemptlist" => {
+            if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+                cfg.per_source_penalty_exempt_list.clear();
+            } else {
+                cfg.per_source_penalty_exempt_list = tokens
+                    .into_iter()
+                    .flat_map(|t| {
+                        t.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+            }
+        }
+        "sessiontimeout" => cfg.session_timeout_secs = parse_ssh_duration(first()?)?,
+        "requirepostquantum" => cfg.require_post_quantum = parse_bool(first()?)?,
+        "ssh3urlpath" => cfg.ssh3_url_path = first()?.to_owned(),
+        "privsepuser" => cfg.privsep_user = first()?.to_owned(),
+        other => {
+            return Err(OxError::Config(format!(
+                "unsupported -o option '{other}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate server config and configured host keys / certs / CAs / KRL (`oxsshd -t`).
+pub fn run_test_mode(cli: &OxsshdCli) -> Result<()> {
+    let cfg = load_and_apply_config(cli)?;
+    cfg.validate()?;
+    validate_crypto_files(&cfg)?;
+    Ok(())
+}
+
+/// Load, validate, and dump effective server configuration (`oxsshd -T` / `oxsshd -T -C ...`).
+pub fn run_dump_effective_mode(cli: &OxsshdCli) -> Result<String> {
+    let cfg = load_and_apply_config(cli)?;
+    cfg.validate()?;
+
+    if let Some(ref spec) = cli.connection_spec {
+        let mut ctx = parse_sshd_connection_spec(spec)?;
+        if ctx.groups.is_empty() && !ctx.user.is_empty() {
+            ctx.groups = crate::auth::lookup_user_group_names(&ctx.user);
+        }
+        let group_refs: Vec<&str> = ctx.groups.iter().map(String::as_str).collect();
+        let eff = cfg.resolve_for_login(&ctx.user, &group_refs, ctx.addr);
+        Ok(eff.dump_effective())
+    } else {
+        Ok(cfg.dump_effective())
+    }
+}
+
+/// Load and validate all configured host keys (and optional host certificates, CA keys, and KRL).
+pub fn load_host_keys(cfg: &ServerConfig, auto_generate_dir: Option<&Path>) -> Result<Vec<HostKeyPair>> {
+    let mut keys = Vec::new();
+    let mut loaded_certs = Vec::new();
+
+    for cert_path in &cfg.host_certificates {
+        let text = std::fs::read_to_string(cert_path).map_err(|e| {
+            OxError::Config(format!(
+                "failed to read host certificate '{}': {e}",
+                cert_path.display()
+            ))
+        })?;
+        loaded_certs.push(parse_openssh_certificate(&text)?);
+    }
+
+    for key_path in &cfg.host_keys {
+        if key_path.exists() {
+            let mut kp = HostKeyPair::load(key_path, None)?;
+            if let Some(cert) = loaded_certs
+                .iter()
+                .find(|c| c.public_key() == kp.public_key().key_data())
+            {
+                kp = kp.with_host_certificate(cert.clone())?;
+            }
+            keys.push(kp);
+        } else if let Some(gen_dir) = auto_generate_dir {
+            let target = if key_path.parent().is_some_and(|p| p.exists()) {
+                key_path.clone()
+            } else {
+                gen_dir.join("ssh_host_ed25519_key")
+            };
+            let kp = HostKeyPair::load_or_generate(&target)?;
+            keys.push(kp);
+        } else {
+            return Err(OxError::Config(format!(
+                "host key '{}' does not exist",
+                key_path.display()
+            )));
+        }
+    }
+
+    if keys.is_empty() {
+        if let Some(gen_dir) = auto_generate_dir {
+            let target = gen_dir.join("ssh_host_ed25519_key");
+            keys.push(HostKeyPair::load_or_generate(&target)?);
+        } else {
+            return Err(OxError::Config("no host keys configured".into()));
+        }
+    }
+
+    Ok(keys)
+}
+
+fn validate_crypto_files(cfg: &ServerConfig) -> Result<()> {
+    let _keys = load_host_keys(cfg, None)?;
+
+    if let Some(ref ca_path) = cfg.trusted_user_ca_keys {
+        let text = std::fs::read_to_string(ca_path).map_err(|e| {
+            OxError::Config(format!(
+                "failed to read TrustedUserCAKeys '{}': {e}",
+                ca_path.display()
+            ))
+        })?;
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let pk = parse_openssh_pubkey(trimmed).map_err(|e| {
+                OxError::Config(format!(
+                    "invalid CA key in '{}' line {}: {e}",
+                    ca_path.display(),
+                    idx + 1
+                ))
+            })?;
+            if pk.key_data().is_certificate() {
+                return Err(OxError::Config(format!(
+                    "TrustedUserCAKeys '{}' line {} contains a certificate instead of a raw CA public key",
+                    ca_path.display(),
+                    idx + 1
+                )));
+            }
+        }
+    }
+
+    if let Some(ref revoked_path) = cfg.revoked_keys {
+        RevokedKeys::from_file(revoked_path).map_err(|e| {
+            OxError::Config(format!(
+                "invalid RevokedKeys '{}': {e}",
+                revoked_path.display()
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+fn split_option_pair(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            let key = &s[..i];
+            let mut rest = &s[i + 1..];
+            if b != b'=' {
+                rest = rest.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    rest = after_eq;
+                }
+            }
+            if !key.is_empty() {
+                return Some((key, rest));
+            }
+        }
+    }
+    None
+}
+
+fn unquote(s: &str) -> String {
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        s[1..s.len() - 1].to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn split_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut quote_char = '"';
+    for ch in s.chars() {
+        if in_quotes {
+            if ch == quote_char {
+                in_quotes = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quotes = true;
+            quote_char = ch;
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_bool(s: &str) -> Result<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => Ok(true),
+        "no" | "false" | "0" | "off" => Ok(false),
+        other => Err(OxError::Config(format!(
+            "invalid boolean value '{other}': expected yes|no"
+        ))),
+    }
+}
+
+fn parse_listen_addr(s: &str, default_port: u16) -> Result<SocketAddr> {
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    let clean = s.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    if s == "*" {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), default_port));
+    }
+    Err(OxError::Config(format!("invalid ListenAddress '{s}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_openssh_flags_and_h_host_key() {
+        let cli = OxsshdCli::try_parse_from([
+            "oxsshd",
+            "-f",
+            "/tmp/oxsshd.toml",
+            "-p",
+            "2222",
+            "-D",
+            "-e",
+            "-dd",
+            "-h",
+            "/tmp/host_ed25519",
+            "-o",
+            "PermitRootLogin=no",
+            "-o",
+            "PasswordAuthentication=yes",
+            "--no-privsep",
+        ])
+        .expect("parse CLI");
+
+        assert_eq!(cli.config_file, Some(PathBuf::from("/tmp/oxsshd.toml")));
+        assert_eq!(cli.ports, vec![2222]);
+        assert!(cli.no_daemon);
+        assert!(cli.log_stderr);
+        assert_eq!(cli.debug, 2);
+        assert_eq!(cli.host_keys, vec![PathBuf::from("/tmp/host_ed25519")]);
+        assert_eq!(cli.options.len(), 2);
+        assert!(cli.no_privsep);
+    }
+
+    #[test]
+    fn cli_option_overrides_apply_cleanly() {
+        let mut cfg = ServerConfig::default();
+        apply_cli_option(&mut cfg, "PermitRootLogin=no").unwrap();
+        apply_cli_option(&mut cfg, "PasswordAuthentication yes").unwrap();
+        apply_cli_option(&mut cfg, "AllowTcpForwarding=local").unwrap();
+        apply_cli_option(&mut cfg, "GatewayPorts=clientspecified").unwrap();
+        apply_cli_option(&mut cfg, "X11Forwarding=yes").unwrap();
+        apply_cli_option(&mut cfg, "PermitTunnel=point-to-point").unwrap();
+        apply_cli_option(&mut cfg, "ForceCommand=internal-sftp -R").unwrap();
+        apply_cli_option(&mut cfg, "MaxAuthTries=4").unwrap();
+
+        assert_eq!(cfg.permit_root_login, PermitRootLogin::No);
+        assert!(cfg.password_authentication);
+        assert_eq!(cfg.allow_tcp_forwarding, AllowForwarding::Local);
+        assert_eq!(cfg.gateway_ports, ServerGatewayPorts::ClientSpecified);
+        assert!(cfg.x11_forwarding);
+        assert_eq!(cfg.permit_tunnel, PermitTunnel::PointToPoint);
+        assert_eq!(cfg.force_command.as_deref(), Some("internal-sftp -R"));
+        assert_eq!(cfg.max_auth_tries, 4);
+    }
+
+    #[test]
+    fn cli_dump_effective_with_match_block() {
+        let dir = std::env::temp_dir().join(format!("oxssh-cli-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("oxsshd.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+listen_addrs = ["127.0.0.1:2222"]
+allow_tcp_forwarding = "yes"
+x11_forwarding = false
+
+[[match]]
+user = "alice"
+address = "127.0.0.1"
+allow_tcp_forwarding = "local"
+x11_forwarding = true
+force_command = "internal-sftp"
+"#,
+        )
+        .unwrap();
+
+        let cli = OxsshdCli::try_parse_from([
+            "oxsshd",
+            "-f",
+            cfg_path.to_str().unwrap(),
+            "-T",
+            "-C",
+            "user=alice,addr=127.0.0.1",
+        ])
+        .unwrap();
+
+        let dumped = run_dump_effective_mode(&cli).unwrap();
+        assert!(dumped.contains("allowtcpforwarding local\n"));
+        assert!(dumped.contains("x11forwarding yes\n"));
+        assert!(dumped.contains("forcecommand internal-sftp\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

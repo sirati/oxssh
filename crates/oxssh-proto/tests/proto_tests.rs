@@ -1,0 +1,191 @@
+//! Integration tests for `oxssh-proto`: bounded framing, 0-RTT sealing/unsealing,
+//! anti-replay + dual-UDP deduplication, and redundancy envelope.
+
+use oxssh_core::{HandshakeId, ResumeSecret, SessionId};
+use oxssh_proto::*;
+
+#[test]
+fn message_roundtrip_and_dos_cap() {
+    let msg = OxMessage::ClientHello {
+        version: OXSSH_PROTO_VERSION,
+        handshake_id: HandshakeId([0xAA; 16]),
+        attempt_idx: 1,
+        username: "alice".into(),
+        capabilities: Capabilities::all(),
+        zero_rtt: None,
+    };
+    let encoded = encode_message(&msg).unwrap();
+    let decoded: OxMessage = decode_payload(&encoded[FRAME_HEADER_LEN..]).unwrap();
+    assert_eq!(msg, decoded);
+
+    // Malicious huge varint length must fail cleanly without allocating gigabytes.
+    let evil_buf = [0x01, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    assert!(decode_payload::<String>(&evil_buf).is_err());
+}
+
+#[test]
+fn zero_rtt_seal_open_and_tamper_rejection() {
+    let server_sk = [0x42u8; 32];
+    let server_pk = *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(server_sk)).as_bytes();
+
+    let pt = ZeroRttPlaintext {
+        handshake_id: HandshakeId([7u8; 16]),
+        attempt_idx: 0,
+        timestamp_ms: 1_700_000_000_000,
+        client_nonce: [9u8; 16],
+        username: "bob".into(),
+        intent: ZeroRttIntent::ResumeSession {
+            session_id: SessionId([1u8; 16]),
+            resume_secret: ResumeSecret([2u8; 32]),
+            last_acked_offset: 12_345,
+        },
+    };
+    let mut env = seal_zero_rtt(&pt, &server_pk).unwrap();
+    let opened = open_zero_rtt(&env, &server_sk).unwrap();
+    assert_eq!(opened, pt);
+
+    // Tampering attempt_idx in AAD must break authentication.
+    env.attempt_idx = 1;
+    assert!(open_zero_rtt(&env, &server_sk).is_err());
+}
+
+#[tokio::test]
+async fn dual_udp_replay_dedup_actor() {
+    let replay = ReplayHandle::spawn(30_000, 1024);
+    let hid = HandshakeId([0x55; 16]);
+    let now = 1_700_000_050_000u64;
+
+    // UDP socket 0 arrives first -> AcceptFirst
+    assert_eq!(
+        replay.check_and_record(hid, 0, now - 100, now).await.unwrap(),
+        DedupOutcome::AcceptFirst
+    );
+    // Sibling UDP socket 1 arrives 5ms later -> BenignDuplicate (NOT an attack!)
+    assert_eq!(
+        replay.check_and_record(hid, 1, now - 100, now + 5).await.unwrap(),
+        DedupOutcome::BenignDuplicate { winning_attempt: 0 }
+    );
+    // Replay of attempt 0 -> ReplayAttack!
+    assert_eq!(
+        replay.check_and_record(hid, 0, now - 100, now + 10).await.unwrap(),
+        DedupOutcome::ReplayAttack
+    );
+    // Replay of attempt 1 -> ReplayAttack!
+    assert_eq!(
+        replay.check_and_record(hid, 1, now - 100, now + 15).await.unwrap(),
+        DedupOutcome::ReplayAttack
+    );
+    // Expired timestamp -> ExpiredTimestamp!
+    let hid2 = HandshakeId([0x66; 16]);
+    assert_eq!(
+        replay.check_and_record(hid2, 0, now - 60_000, now).await.unwrap(),
+        DedupOutcome::ExpiredTimestamp
+    );
+}
+
+#[test]
+fn capabilities_opt_in_defaults_and_extended_messages_roundtrip() {
+    let client = Capabilities::client_default();
+    let server = Capabilities::all();
+    assert!(!client.screen_diff);
+    assert!(!client.shell_assist);
+    assert!(!client.nested_passthrough);
+    assert!(client.multipath);
+    assert!(server.screen_diff);
+    assert!(server.shell_assist);
+    assert!(server.nested_passthrough);
+
+    let negotiated = client.intersect(server);
+    assert!(!negotiated.screen_diff);
+    assert!(!negotiated.shell_assist);
+    assert!(!negotiated.nested_passthrough);
+    assert!(negotiated.multipath);
+
+    let samples = vec![
+        OxMessage::ScreenDiffFrame {
+            offset: 4096,
+            generation: 7,
+            full_resync: true,
+            compressed_zstd: false,
+            ansi_diff: b"\x1b[2J\x1b[Hhi".to_vec(),
+        },
+        OxMessage::ScreenDiffControl {
+            enabled: true,
+            request_full_resync: true,
+        },
+        OxMessage::ShellAssistConfig {
+            enabled: true,
+            nested_passthrough: true,
+            max_history: 2000,
+        },
+        OxMessage::ShellAssistPayload {
+            compressed_zstd: false,
+            payload: b"{\"kind\":\"history\"}".to_vec(),
+        },
+        OxMessage::ShellAssistPrefetch {
+            prefix: "git ch".into(),
+            is_filepath: false,
+            max_candidates: 10,
+            max_depth: 2,
+        },
+        OxMessage::MultipathGroupRequest {
+            handshake_id: HandshakeId([0x11; 16]),
+        },
+        OxMessage::MultipathGroupGrant {
+            group_id: [0x22; 16],
+            group_secret: [0x33; 32],
+            primary_path_id: 1,
+        },
+        OxMessage::MultipathJoin {
+            handshake_id: HandshakeId([0x11; 16]),
+            group_id: [0x22; 16],
+            path_id: 2,
+            attempt_idx: 1,
+            timestamp_ms: 1_700_000_000_123,
+            join_mac: [0x44; 32],
+        },
+        OxMessage::MultipathJoinAck {
+            accepted: true,
+            group_id: [0x22; 16],
+            path_id: 2,
+            active_paths: 2,
+            message: "ok".into(),
+        },
+        OxMessage::MultipathStripe {
+            group_id: [0x22; 16],
+            stripe_seq: 42,
+            stream_id: 3,
+            flags: 1,
+            payload: b"chunk".to_vec(),
+        },
+        OxMessage::MultipathStripeAck {
+            group_id: [0x22; 16],
+            acked_seq: 42,
+            missing_seqs: vec![40, 41],
+            path_id: 2,
+            observed_rtt_us: 8_500,
+        },
+        OxMessage::ZeroRttDeviceRegister {
+            client_device_binding: [0x55; 32],
+            requested_count: 16,
+        },
+        OxMessage::ZeroRttChallengeReplenish {
+            host_key_fingerprint: "SHA256:testfp".into(),
+            challenges: vec![IssuedChallengeWire {
+                challenge_id: [0x66; 16],
+                challenge_secret: [0x77; 32],
+                server_eph_x25519_pub: [0x88; 32],
+            }],
+        },
+        OxMessage::ZeroRttChallengeHello {
+            version: OXSSH_PROTO_VERSION,
+            capabilities: Capabilities::client_default(),
+            envelope: vec![0x99; 210],
+        },
+    ];
+    for msg in samples {
+        let encoded = encode_message(&msg).unwrap();
+        let decoded: OxMessage = decode_payload(&encoded[FRAME_HEADER_LEN..]).unwrap();
+        assert_eq!(msg, decoded);
+    }
+}

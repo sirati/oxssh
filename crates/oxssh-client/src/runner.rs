@@ -1,0 +1,4158 @@
+//! End-to-end OxSSH client session orchestrator (`ClientRunner`).
+//!
+//! Coordinates:
+//! - Host configuration resolution (`oxssh_config::ClientConfigLoader`, `-G`, `-V`, `-Q`)
+//! - Connectivity & QUIC/TCP diagnostics (`--doctor`)
+//! - `ControlMaster` / `ControlPath` / `ControlPersist` slave & master flows (`oxssh_mux`)
+//! - Dual-UDP + TCP handshake racing and all 4 `ProxyJump` topologies (`oxssh_transport`)
+//! - `ProxyCommand` stdio subprocess transport
+//! - Automatic QUIC socket migration on IP/interface changes (`oxssh_platform::netmon`)
+//! - Seamless 0-RTT `OxQuic` auto-reconnect on network drops & `GracefulRestartNotice`
+//! - Keystroke timing obfuscation (`oxssh_crypto::KeystrokeChaffScheduler`)
+//! - Interactive raw-mode PTY sessions (`EscapeProcessor`, `SIGWINCH`, `~C`, `~#`, `~^Z`)
+//!   and binary-clean piped non-PTY sessions (`-T`, remote commands, `sftp`, `scp`, `rsync`, `git`)
+//! - `-N` no-command forwarding mode and safe `-f` backgrounding handshake
+//!
+//! Zero locks (`Mutex` / `RwLock` never used), zero `unsafe` code.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, IsTerminal, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use oxssh_config::{
+    AddressFamily, ControlMaster, ControlPersist as ConfigControlPersist, EscapeChar, ForwardAgent,
+    MultipathMode, ObscureKeystrokeTiming, PredictiveEchoConfigMode, RequestTty,
+    ResolvedHostConfig, ScreenDiffMode, SessionType, TunnelOption, format_forward_spec,
+    format_ssh_G, match_wildcard,
+};
+use oxssh_core::{
+    ForwardSpec, MAX_FRAME_BYTES, OxError, Result, ResumeSecret, SessionId, TunnelMode, WindowSize,
+    paths,
+};
+use oxssh_crypto::{
+    ChaffConfig, ChaffFrame, ClientChallengeVault, DEFAULT_CHAFF_INTERVAL, HostKeyPromptCallback,
+    IssuedChallenge, KeystrokeChaffScheduler, SealedSpearheadBatch, load_private_key,
+    zero_rtt_challenge_agent_sign_data,
+};
+use oxssh_mux::{
+    ActiveForwardInfo, BackendCmd, BackendSessionIo, ChannelMuxBackend, ControlClient,
+    ControlMasterActor, ControlMasterConfig, ControlMasterHandle,
+    ControlPersist as MuxControlPersist, MasterCheckInfo, MuxServerFrame, OpenSessionRequest,
+    PtySpec, SessionInputEvent, SessionOutputEvent,
+};
+use oxssh_platform::agent::connect_local_agent;
+use oxssh_platform::netmon::spawn_network_change_watcher;
+use oxssh_platform::privsep::{check_private_key_modes, detach_daemon_session};
+use oxssh_platform::pty::{RawModeGuard, local_window_size};
+use oxssh_proto::{OxMessage, SessionSummary, ZeroRttIntent};
+use oxssh_session::{decompress_output, parse_session_id_hex};
+use oxssh_shell::{
+    ANSI_EXT_PROTOCOL_VERSION, AnsiExtMessage, AnsiExtStreamParser, LocalReadline,
+    LocalReadlineConfig, PrefetchHint, decode_apc_frame, encode_apc_frame,
+    encode_tmux_passthrough_frame, generate_bash_init, generate_zsh_init, render_discovery_grid,
+    render_discovery_grid_restore,
+};
+use oxssh_ssh2::{
+    AgentConnectSpec, HostKeyPromptFn, KbdInteractiveCallback, PassphraseCallback,
+    PasswordCallback, SessionChannelEvent, Ssh2Client, Ssh2ClientConfig, connect_agent_client,
+    kex::{OXSSH_CIPHER_ORDER, OXSSH_KEX_ORDER, OXSSH_KEY_ORDER, OXSSH_MAC_ORDER},
+};
+use oxssh_ssh3::{Ssh3Client, Ssh3SessionEvent};
+use oxssh_term::{
+    ClientScreenDecoder, LocalEchoPredictor, PredictiveEchoMode, TerminalMirror,
+};
+use oxssh_transport::{
+    ConnectParams, HandshakeRacer, JumpConnectSpec, OxQuicClient, OxSessionStream,
+    RacedConnection, ZeroRttClientIntent, ZeroRttClientSpec, peer_host_key_binding,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
+
+use crate::cli::{CliArgs, ControlCommand, ShellInitKind, VERSION_STRING, format_usage};
+use crate::escape::{
+    EscapeCommand, EscapeEvent, EscapeProcessor, format_command_line_help, format_escape_help,
+    parse_escape_command,
+};
+use crate::forwards::{
+    ClientTransport, ForwardOptions, ForwardRegistryActor, ForwardRegistryHandle,
+    X11ForwardConfig, format_active_forwards, run_stdio_forward, start_agent_forwarding,
+    start_tunnel_forwarding, start_x11_forwarding,
+};
+
+/// Environment variable carrying the temporary readiness file path used by safe `-f` backgrounding.
+pub const BG_READY_PATH_ENV: &str = "OXSSH_BG_READY_PATH";
+
+/// OpenSSH exit status returned on transport, authentication, or configuration errors.
+pub const EXIT_CODE_ERROR: i32 = 255;
+
+/// Output returned by [`execute_control_command`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlCommandOutput {
+    Check(MasterCheckInfo),
+    ExitSent,
+    StopSent,
+    ForwardsAdded(Vec<ActiveForwardInfo>),
+    ForwardsCancelled(usize),
+}
+
+/// Connectivity & protocol diagnostic report produced by `--doctor`.
+#[derive(Debug, Clone)]
+pub struct DoctorReport {
+    pub host: String,
+    pub port: u16,
+    pub quic_port: u16,
+    pub resolved_addrs: Vec<SocketAddr>,
+    pub dns_latency: Option<Duration>,
+    pub tcp_reachable: bool,
+    pub tcp_rtt: Option<Duration>,
+    pub ssh_banner: Option<String>,
+    pub udp_bind_ok: bool,
+    pub quic_probe_note: String,
+    pub agent_available: bool,
+    pub identity_checks: Vec<(PathBuf, String)>,
+    pub multipath: MultipathMode,
+    pub alt_hostnames: Vec<String>,
+    pub screen_diff: ScreenDiffMode,
+    pub predictive_echo: PredictiveEchoConfigMode,
+    pub shell_assist: bool,
+    pub nested_terminal_passthrough: bool,
+    pub zero_rtt_vault_backend: String,
+}
+
+impl DoctorReport {
+    /// Format a human-readable diagnostic summary.
+    pub fn format_report(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("OxSSH Doctor — {}\n", VERSION_STRING));
+        out.push_str(&format!(
+            "Target: {} (TCP port {}, QUIC/UDP port {})\n",
+            self.host, self.port, self.quic_port
+        ));
+
+        match self.dns_latency {
+            Some(lat) => {
+                let addrs: Vec<String> = self.resolved_addrs.iter().map(ToString::to_string).collect();
+                out.push_str(&format!(
+                    "[OK]   DNS resolution ({:.1} ms): {}\n",
+                    lat.as_secs_f64() * 1000.0,
+                    addrs.join(", ")
+                ));
+            }
+            None => {
+                out.push_str("[FAIL] DNS resolution failed\n");
+            }
+        }
+
+        if self.tcp_reachable {
+            let rtt_str = self
+                .tcp_rtt
+                .map(|d| format!("{:.1} ms", d.as_secs_f64() * 1000.0))
+                .unwrap_or_else(|| "n/a".into());
+            let banner = self.ssh_banner.as_deref().unwrap_or("(no banner)");
+            out.push_str(&format!("[OK]   TCP:{port} reachable ({rtt_str}) banner={banner}\n", port = self.port));
+        } else {
+            out.push_str(&format!("[FAIL] TCP:{} unreachable\n", self.port));
+        }
+
+        let udp_tag = if self.udp_bind_ok { "[OK]  " } else { "[WARN]" };
+        out.push_str(&format!(
+            "{udp_tag} UDP/QUIC:{port} — {note}\n",
+            port = self.quic_port,
+            note = self.quic_probe_note
+        ));
+
+        let agent_tag = if self.agent_available { "[OK]  " } else { "[INFO]" };
+        out.push_str(&format!(
+            "{agent_tag} SSH agent: {}\n",
+            if self.agent_available {
+                "reachable"
+            } else {
+                "not available"
+            }
+        ));
+
+        for (path, status) in &self.identity_checks {
+            out.push_str(&format!("       Identity {}: {status}\n", path.display()));
+        }
+
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        out.push_str(&format!(
+            "[INFO] Multipath: {}{}\n",
+            self.multipath,
+            if self.alt_hostnames.is_empty() {
+                String::new()
+            } else {
+                format!(" (alt hosts: {})", self.alt_hostnames.join(", "))
+            }
+        ));
+        out.push_str(&format!(
+            "[INFO] ScreenDiff: {}, PredictiveEcho: {}, ShellAssist: {}, NestedTerminalPassthrough: {}\n",
+            self.screen_diff,
+            self.predictive_echo,
+            yn(self.shell_assist),
+            yn(self.nested_terminal_passthrough)
+        ));
+        out.push_str(&format!(
+            "[INFO] 0-RTT Challenge Vault backend: {}\n",
+            self.zero_rtt_vault_backend
+        ));
+
+        out
+    }
+}
+
+/// Top-level OxSSH client runner.
+pub struct ClientRunner;
+
+impl ClientRunner {
+    /// Execute a full OxSSH client invocation from parsed [`CliArgs`], returning the process exit code.
+    pub async fn run(args: CliArgs) -> Result<i32> {
+        run_cli(args).await
+    }
+}
+
+/// Execute a ControlMaster `-O <cmd>` command against `control_path`.
+pub async fn execute_control_command(
+    control_path: &Path,
+    cmd: ControlCommand,
+    forwards: &[ForwardSpec],
+) -> Result<ControlCommandOutput> {
+    let client = ControlClient::new(control_path);
+    match cmd {
+        ControlCommand::Check => {
+            let info = client.check().await?;
+            Ok(ControlCommandOutput::Check(info))
+        }
+        ControlCommand::Exit => {
+            client.exit().await?;
+            Ok(ControlCommandOutput::ExitSent)
+        }
+        ControlCommand::Stop => {
+            client.stop().await?;
+            Ok(ControlCommandOutput::StopSent)
+        }
+        ControlCommand::Forward => {
+            let mut added = Vec::with_capacity(forwards.len());
+            for spec in forwards {
+                let info = client.add_forward(spec.clone()).await?;
+                added.push(info);
+            }
+            Ok(ControlCommandOutput::ForwardsAdded(added))
+        }
+        ControlCommand::Cancel => {
+            let mut count = 0usize;
+            for spec in forwards {
+                client.cancel_forward(spec.clone()).await?;
+                count += 1;
+            }
+            Ok(ControlCommandOutput::ForwardsCancelled(count))
+        }
+    }
+}
+
+/// Run non-destructive connectivity, banner, UDP/QUIC, agent, and identity key diagnostics (`--doctor`).
+pub async fn run_doctor(resolved: &ResolvedHostConfig) -> DoctorReport {
+    let host = resolved.hostname.clone();
+    let port = resolved.port;
+    let quic_port = resolved.effective_quic_port();
+
+    let t_dns = Instant::now();
+    let resolved_addrs: Vec<SocketAddr> = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => filter_addrs_by_family(addrs.collect(), resolved.address_family),
+        _ => Vec::new(),
+    };
+    let dns_latency = (!resolved_addrs.is_empty()).then(|| t_dns.elapsed());
+
+    let mut tcp_reachable = false;
+    let mut tcp_rtt = None;
+    let mut ssh_banner = None;
+
+    if let Some(&addr) = resolved_addrs.first() {
+        let t_tcp = Instant::now();
+        if let Ok(Ok(mut stream)) =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await
+        {
+            tcp_reachable = true;
+            tcp_rtt = Some(t_tcp.elapsed());
+            let mut buf = [0u8; 256];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
+                && n > 0
+            {
+                let line = String::from_utf8_lossy(&buf[..n]);
+                ssh_banner = line.lines().next().map(|l| l.trim().to_owned());
+            }
+        }
+    }
+
+    let (udp_bind_ok, quic_probe_note) = match resolved_addrs.first() {
+        Some(&first_addr) => {
+            let quic_addr = SocketAddr::new(first_addr.ip(), quic_port);
+            let bind_addr = if quic_addr.is_ipv6() {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            match UdpSocket::bind(bind_addr).await {
+                Ok(sock) => {
+                    let local = sock.local_addr().ok();
+                    let note = match sock.connect(quic_addr).await {
+                        Ok(()) => format!(
+                            "local UDP socket bound ({:?}) and routed to {quic_addr} (ALPN: oxssh/1, h3)",
+                            local.map(|a| a.to_string()).unwrap_or_default()
+                        ),
+                        Err(e) => format!("local UDP route to {quic_addr} failed: {e}"),
+                    };
+                    (true, note)
+                }
+                Err(e) => (false, format!("UDP socket bind failed: {e}")),
+            }
+        }
+        None => (false, "skipped (DNS failed)".to_owned()),
+    };
+
+    let agent_available = connect_local_agent(None).await.is_ok();
+
+    let uid = oxssh_platform::privsep::current_uid();
+    let mut identity_checks = Vec::new();
+    for id_path in &resolved.identity_files {
+        let status = if !id_path.exists() {
+            "not found".to_owned()
+        } else {
+            match check_private_key_modes(id_path, uid) {
+                Ok(()) => "present (permissions OK)".to_owned(),
+                Err(e) => format!("present (PERMISSION WARNING: {e})"),
+            }
+        };
+        identity_checks.push((id_path.clone(), status));
+    }
+
+    let zero_rtt_vault_backend = match ClientChallengeVault::open_default(paths::config_dir()) {
+        Ok(v) => v.backend_name().to_owned(),
+        Err(e) => format!("unavailable ({e})"),
+    };
+
+    DoctorReport {
+        host,
+        port,
+        quic_port,
+        resolved_addrs,
+        dns_latency,
+        tcp_reachable,
+        tcp_rtt,
+        ssh_banner,
+        udp_bind_ok,
+        quic_probe_note,
+        agent_available,
+        identity_checks,
+        multipath: resolved.multipath,
+        alt_hostnames: resolved.alt_hostnames.clone(),
+        screen_diff: resolved.screen_diff,
+        predictive_echo: resolved.predictive_echo,
+        shell_assist: resolved.shell_assist,
+        nested_terminal_passthrough: resolved.nested_terminal_passthrough,
+        zero_rtt_vault_backend,
+    }
+}
+
+/// Main async entry point for [`ClientRunner`].
+pub async fn run_cli(args: CliArgs) -> Result<i32> {
+    if args.print_version {
+        eprintln!("{VERSION_STRING}");
+        return Ok(0);
+    }
+
+    if args.print_help {
+        println!("{}", format_usage());
+        return Ok(0);
+    }
+
+    if let Some(shell_kind) = args.shell_init {
+        match shell_kind {
+            ShellInitKind::Bash => print!("{}", generate_bash_init()),
+            ShellInitKind::Zsh => print!("{}", generate_zsh_init()),
+        }
+        return Ok(0);
+    }
+
+    if let Some(ref query) = args.query_option {
+        return run_query_option(query);
+    }
+
+    let resolved = args.resolve_config()?;
+    if resolved.refuse_connection {
+        return Err(OxError::PermissionDenied(format!(
+            "connection to '{}' refused by RefuseConnection configuration",
+            resolved.original_host
+        )));
+    }
+
+    if args.print_config {
+        print!("{}", format_ssh_G(&resolved));
+        return Ok(0);
+    }
+
+    if args.doctor {
+        let report = run_doctor(&resolved).await;
+        print!("{}", report.format_report());
+        return Ok(if report.tcp_reachable || report.udp_bind_ok {
+            0
+        } else {
+            1
+        });
+    }
+
+    // Handle `-O check|forward|cancel|exit|stop` against an existing ControlMaster.
+    if let Some(ctl_cmd) = args.control_command {
+        let ctl_path = resolved.control_path.as_deref().ok_or_else(|| {
+            OxError::Config("ControlPath is not configured (use -S <path> or ControlPath)".into())
+        })?;
+        let mut forwards = Vec::new();
+        if !args.local_forwards.is_empty()
+            || !args.remote_forwards.is_empty()
+            || !args.dynamic_forwards.is_empty()
+        {
+            forwards.extend(args.local_forwards.iter().cloned());
+            forwards.extend(args.remote_forwards.iter().cloned());
+            forwards.extend(args.dynamic_forwards.iter().cloned());
+        } else {
+            forwards.extend(resolved.local_forwards.iter().cloned());
+            forwards.extend(resolved.remote_forwards.iter().cloned());
+            forwards.extend(resolved.dynamic_forwards.iter().cloned());
+        }
+
+        let output = execute_control_command(ctl_path, ctl_cmd, &forwards).await?;
+        match output {
+            ControlCommandOutput::Check(info) => {
+                eprintln!(
+                    "Master running (pid={}, sessions={}, forwards={})",
+                    info.master_pid, info.active_sessions, info.forwards
+                );
+            }
+            ControlCommandOutput::ExitSent => eprintln!("Exit request sent."),
+            ControlCommandOutput::StopSent => eprintln!("Stop listening request sent."),
+            ControlCommandOutput::ForwardsAdded(list) => {
+                for item in list {
+                    eprintln!(
+                        "Forward #{} established ({} -> {})",
+                        item.id,
+                        format_forward_spec(&item.spec),
+                        item.bound_addr
+                    );
+                }
+            }
+            ControlCommandOutput::ForwardsCancelled(n) => {
+                eprintln!("Cancelled {n} forward(s).");
+            }
+        }
+        return Ok(0);
+    }
+
+    let effective_command = args
+        .remote_command_string()
+        .or_else(|| resolved.remote_command.clone());
+
+    if resolved.fork_after_authentication
+        && resolved.session_type != SessionType::None
+        && effective_command.is_none()
+        && resolved.stdio_forward.is_none()
+    {
+        return Err(OxError::Config(
+            "Cannot fork into background without a command to execute.".into(),
+        ));
+    }
+
+    let stdin_is_tty = io::stdin().is_terminal();
+    let allocate_pty = decide_allocate_pty(
+        resolved.request_tty,
+        stdin_is_tty,
+        effective_command.is_some(),
+        resolved.session_type,
+        resolved.stdin_null,
+    );
+
+    // Try reusing an existing ControlMaster if configured and applicable.
+    let can_use_existing_master = matches!(
+        resolved.control_master,
+        ControlMaster::No | ControlMaster::Auto | ControlMaster::AutoAsk
+    ) && resolved.stdio_forward.is_none()
+        && resolved.tunnel == TunnelOption::No
+        && !args.list_sessions
+        && args.end_session.is_none()
+        && args.attach.is_none();
+
+    if can_use_existing_master && let Some(ref ctl_path) = resolved.control_path {
+        let ctl_client = ControlClient::new(ctl_path);
+        if ctl_client.check().await.is_ok() {
+            debug!(control_path = %ctl_path.display(), "reusing active ControlMaster");
+            // Apply any CLI-supplied forwards to the running master.
+            for spec in args
+                .local_forwards
+                .iter()
+                .chain(args.remote_forwards.iter())
+                .chain(args.dynamic_forwards.iter())
+            {
+                if let Err(e) = ctl_client.add_forward(spec.clone()).await {
+                    if resolved.exit_on_forward_failure {
+                        return Err(e);
+                    }
+                    warn!(error = %e, "ControlMaster forward failed");
+                }
+            }
+            if resolved.session_type == SessionType::None {
+                notify_bg_ready_and_detach(resolved.fork_after_authentication);
+                return Ok(0);
+            }
+            let pty = if allocate_pty {
+                let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
+                let size = local_window_size().unwrap_or_default();
+                Some(PtySpec::new(term, size))
+            } else {
+                None
+            };
+            let env_vars = collect_forwarded_env(&resolved);
+            let req = OpenSessionRequest {
+                command: effective_command.clone(),
+                pty,
+                env: env_vars,
+                forward_agent: !matches!(resolved.forward_agent, ForwardAgent::No),
+            };
+            notify_bg_ready_and_detach(resolved.fork_after_authentication);
+            return run_mux_slave_session(
+                ctl_client,
+                req,
+                allocate_pty,
+                resolved.escape_char,
+                resolved.stdin_null,
+            )
+            .await;
+        }
+    }
+
+    // Prepare optional 0-RTT ResumeSession hint if `--attach` matches a locally saved session.
+    let saved_attach = args
+        .attach
+        .as_deref()
+        .or(resolved.restore_session.as_deref())
+        .and_then(|name| load_saved_session(&resolved.hostname, resolved.effective_quic_port(), name));
+
+    let initial_fs_batch = if resolved.zero_rtt
+        && let Some(ref saved) = saved_attach
+        && let Some(ref fp) = saved.host_key_fingerprint
+    {
+        let intent = ZeroRttIntent::ResumeSession {
+            session_id: saved.session_id,
+            resume_secret: saved.resume_secret.clone(),
+            last_acked_offset: 0,
+        };
+        try_seal_forward_secret_zero_rtt(fp, &resolved.user, &intent, 4, &resolved).await
+    } else {
+        None
+    };
+
+    let initial_zero_rtt = if resolved.zero_rtt
+        && initial_fs_batch.is_none()
+        && let Some(ref saved) = saved_attach
+        && let Some(pub_key) = saved.server_x25519_pub
+    {
+        Some(ZeroRttClientSpec {
+            server_x25519_pub: pub_key,
+            intent: ZeroRttClientIntent::ResumeSession {
+                session_id: saved.session_id,
+                resume_secret: saved.resume_secret.clone(),
+                last_acked_offset: 0,
+            },
+        })
+    } else {
+        None
+    };
+
+    // Establish authenticated connection via HandshakeRacer (direct, ProxyJump, or ProxyCommand).
+    let (raced, base_params, jump_specs) = connect_with_config(
+        &args,
+        &resolved,
+        initial_zero_rtt,
+        initial_fs_batch.as_ref(),
+    )
+    .await?;
+    let transport = ClientTransport::from(raced);
+
+    if let Some(ox) = transport.as_ox_quic() {
+        let bonded = ox.bonded_path_count();
+        if bonded > 1 {
+            info!(bonded_paths = bonded, "multipath bonded QUIC paths active");
+        }
+        if resolved.zero_rtt {
+            spawn_zero_rtt_vault_replenish(ox.clone(), resolved.clone());
+        }
+    }
+
+    if !resolved.batch_mode && resolved.log_level != oxssh_config::LogLevel::Quiet {
+        if let Some(ox) = transport.as_ox_quic()
+            && let Some(banner) = ox.server_banner()
+            && !banner.is_empty()
+        {
+            eprint!("{banner}");
+        } else if let Some(s2) = transport.as_ssh2()
+            && let Some(banner) = s2.auth_banner()
+            && !banner.is_empty()
+        {
+            eprint!("{banner}");
+        }
+    }
+
+    // Handle OxSSH persistent session management subcommands (`--list-sessions`, `--end-session`).
+    if args.list_sessions {
+        let Some(ox) = transport.as_ox_quic() else {
+            return Err(OxError::Unsupported(
+                "--list-sessions requires a native oxssh/1 QUIC server".into(),
+            ));
+        };
+        let sessions = ox.list_sessions().await?;
+        print!("{}", format_session_table(&sessions));
+        transport.close();
+        return Ok(0);
+    }
+
+    if let Some(ref target_name) = args.end_session {
+        let Some(ox) = transport.as_ox_quic() else {
+            return Err(OxError::Unsupported(
+                "--end-session requires a native oxssh/1 QUIC server".into(),
+            ));
+        };
+        let sessions = ox.list_sessions().await?;
+        let sid = resolve_session_id_by_name_or_hex(target_name, &sessions)?;
+        ox.end_session(sid).await?;
+        remove_saved_session(&resolved.hostname, resolved.effective_quic_port(), sid);
+        eprintln!("Ended session {sid}.");
+        transport.close();
+        return Ok(0);
+    }
+
+    // Handle `-W host:port` stdio forwarding.
+    if let Some(ForwardSpec::Stdio {
+        target_host,
+        target_port,
+    }) = resolved.stdio_forward
+    {
+        run_stdio_forward(&transport, &target_host, target_port).await?;
+        transport.close();
+        return Ok(0);
+    }
+
+    // Spawn ForwardRegistryActor and establish configured `-L`, `-R`, `-D` forwards.
+    let fwd_opts = ForwardOptions {
+        stream_local_bind_mask: resolved.stream_local_bind_mask,
+        stream_local_bind_unlink: resolved.stream_local_bind_unlink,
+        ..ForwardOptions::default()
+    };
+    let forward_registry = ForwardRegistryActor::spawn(transport.clone(), fwd_opts);
+    let (aux_stop_tx, aux_stop_rx) = watch::channel(false);
+
+    if !resolved.clear_all_forwardings {
+        for spec in resolved
+            .local_forwards
+            .iter()
+            .chain(resolved.remote_forwards.iter())
+            .chain(resolved.dynamic_forwards.iter())
+        {
+            match forward_registry.add_forward(spec.clone()).await {
+                Ok(entry) => {
+                    info!(
+                        id = entry.id,
+                        bound = %entry.bound_addr,
+                        spec = %format_forward_spec(&entry.spec),
+                        "forwarding active"
+                    );
+                }
+                Err(e) => {
+                    if resolved.exit_on_forward_failure {
+                        let _ = forward_registry.shutdown().await;
+                        transport.close();
+                        return Err(e);
+                    }
+                    warn!(spec = %format_forward_spec(spec), error = %e, "forward setup failed");
+                }
+            }
+        }
+    }
+
+    // Agent forwarding (`-A`).
+    let agent_override = match &resolved.forward_agent {
+        ForwardAgent::No => None,
+        ForwardAgent::Yes => Some(None),
+        ForwardAgent::Path(p) => Some(Some(p.clone())),
+        ForwardAgent::EnvVar(var) => Some(std::env::var_os(var).map(PathBuf::from)),
+    };
+    let agent_enabled = agent_override.is_some();
+    if let Some(ref override_path) = agent_override
+        && let Err(e) =
+            start_agent_forwarding(&transport, override_path.clone(), aux_stop_rx.clone()).await
+    {
+        warn!(error = %e, "agent forwarding setup failed");
+    }
+
+    // X11 forwarding (`-X` / `-Y`).
+    let x11_config = if resolved.forward_x11 {
+        match X11ForwardConfig::from_env(false) {
+            Ok(cfg) => {
+                if let Err(e) = start_x11_forwarding(&transport, &cfg, aux_stop_rx.clone()).await {
+                    warn!(error = %e, "X11 forwarding setup failed");
+                    None
+                } else {
+                    Some(cfg)
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "X11 forwarding disabled: DISPLAY unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // TUN/TAP VPN device forwarding (`-w`).
+    if resolved.tunnel != TunnelOption::No {
+        let mode = match resolved.tunnel {
+            TunnelOption::Ethernet => TunnelMode::Ethernet,
+            TunnelOption::Yes | TunnelOption::PointToPoint | TunnelOption::No => {
+                TunnelMode::PointToPoint
+            }
+        };
+        let iface = start_tunnel_forwarding(
+            &transport,
+            mode,
+            resolved.tunnel_device.local,
+            resolved.tunnel_device.remote,
+            aux_stop_rx.clone(),
+        )
+        .await?;
+        info!(interface = %iface, ?mode, "TUN/TAP tunnel established");
+    }
+
+    // Transport watch channel shared by network-change migration and ControlMaster backend.
+    let (transport_watch_tx, transport_watch_rx) = watch::channel(transport.clone());
+
+    // Wire automatic QUIC socket migration on IP/interface changes via `oxssh_platform::netmon`.
+    if transport.as_ox_quic().is_some() {
+        spawn_netmon_migration_task(
+            transport_watch_rx.clone(),
+            base_params.local_bind_addr,
+            aux_stop_rx.clone(),
+        );
+    }
+
+    // Start in-process ControlMasterActor if requested (`ControlMaster=yes|ask|auto|autoask`).
+    let want_control_master = matches!(
+        resolved.control_master,
+        ControlMaster::Yes | ControlMaster::Ask | ControlMaster::Auto | ControlMaster::AutoAsk
+    );
+    let mut master_handle: Option<ControlMasterHandle> = None;
+    let mut master_join = None;
+
+    if want_control_master && let Some(ref ctl_path) = resolved.control_path {
+        let (backend, backend_rx) = ChannelMuxBackend::channel(128);
+        spawn_transport_mux_backend(
+            backend_rx,
+            transport_watch_rx.clone(),
+            forward_registry.clone(),
+        );
+        let mux_cfg = ControlMasterConfig::new(ctl_path, map_control_persist(resolved.control_persist))
+            .with_primary_attached(resolved.session_type != SessionType::None);
+        match ControlMasterActor::spawn(mux_cfg, backend).await {
+            Ok((handle, join)) => {
+                info!(control_path = %ctl_path.display(), "ControlMaster listening");
+                master_handle = Some(handle);
+                master_join = Some(join);
+            }
+            Err(e) => {
+                warn!(control_path = %ctl_path.display(), error = %e, "failed to start ControlMaster");
+            }
+        }
+    }
+
+    // Execute LocalCommand if permitted.
+    if resolved.permit_local_command
+        && let Some(ref local_cmd) = resolved.local_command
+    {
+        spawn_local_command(local_cmd);
+    }
+
+    // Notify `-f` background supervisor that auth & forwards succeeded, then detach!
+    notify_bg_ready_and_detach(resolved.fork_after_authentication);
+
+    // Run either `-N` (no remote command) or the primary remote session!
+    let exit_code = if resolved.session_type == SessionType::None {
+        run_no_command_loop(
+            &args,
+            &resolved,
+            base_params,
+            jump_specs,
+            transport_watch_tx.clone(),
+            forward_registry.clone(),
+            master_handle.as_mut(),
+        )
+        .await?
+    } else {
+        let env_vars = collect_forwarded_env(&resolved);
+        let session_opts = PrimarySessionOptions {
+            command: effective_command,
+            is_subsystem: resolved.session_type == SessionType::Subsystem,
+            allocate_pty,
+            stdin_null: resolved.stdin_null,
+            escape_char: resolved.escape_char,
+            obscure_keystroke_timing: resolved.obscure_keystroke_timing,
+            env_vars,
+            forward_agent: agent_enabled,
+            agent_override: agent_override.flatten(),
+            x11: x11_config,
+            persist_session: resolved.persist_session,
+            attach_name: args.attach.clone().or_else(|| resolved.restore_session.clone()),
+            saved_attach,
+            zero_rtt: resolved.zero_rtt,
+            host: resolved.hostname.clone(),
+            quic_port: resolved.effective_quic_port(),
+            screen_diff: resolved.screen_diff,
+            predictive_echo: resolved.predictive_echo,
+            predict_underline: resolved.predict_underline,
+            predict_threshold_ms: resolved.predict_threshold_ms,
+            shell_assist: resolved.shell_assist,
+            shell_assist_max_history: resolved.shell_assist_max_history,
+            nested_terminal_passthrough: resolved.nested_terminal_passthrough,
+        };
+
+        match transport_watch_rx.borrow().clone() {
+            ClientTransport::OxQuic(ox_client) => {
+                run_ox_quic_session_with_reconnect(
+                    ox_client,
+                    &args,
+                    &resolved,
+                    base_params,
+                    jump_specs,
+                    session_opts,
+                    forward_registry.clone(),
+                    transport_watch_tx.clone(),
+                    aux_stop_rx.clone(),
+                )
+                .await?
+            }
+            ClientTransport::Ssh2(ssh2_client) => {
+                run_ssh2_session(ssh2_client, session_opts, forward_registry.clone()).await?
+            }
+            ClientTransport::Ssh3(ssh3_client) => {
+                run_ssh3_session(ssh3_client, session_opts, forward_registry.clone()).await?
+            }
+        }
+    };
+
+    // If acting as ControlMaster, detach primary session and wait for ControlPersist / slaves.
+    if let Some(mut handle) = master_handle {
+        let _ = handle.detach_primary().await;
+        if handle.is_running() {
+            let reason = handle.wait_exit().await;
+            debug!(?reason, "ControlMaster exited");
+        }
+    }
+    if let Some(join) = master_join {
+        let _ = join.await;
+    }
+
+    let _ = aux_stop_tx.send(true);
+    let _ = forward_registry.shutdown().await;
+    transport_watch_rx.borrow().close();
+    Ok(exit_code)
+}
+
+// ============================================================================
+// Connection Establishment (Direct, ProxyJump, ProxyCommand)
+// ============================================================================
+
+async fn connect_with_config(
+    args: &CliArgs,
+    resolved: &ResolvedHostConfig,
+    zero_rtt: Option<ZeroRttClientSpec>,
+    forward_secret_batch: Option<&SealedSpearheadBatch>,
+) -> Result<(RacedConnection, ConnectParams, Vec<JumpConnectSpec>)> {
+    let mut params = build_connect_params(resolved, zero_rtt)?;
+    if let Some(batch) = forward_secret_batch {
+        params.set_forward_secret_zero_rtt(batch);
+    }
+
+    // Resolve ProxyJump hops via `ClientConfigLoader` if configured.
+    let mut jump_specs = Vec::new();
+    if !resolved.proxy_jump.is_empty() {
+        for hop in &resolved.proxy_jump {
+            let mut hop_loader = oxssh_config::ClientConfigLoader::new();
+            if let Some(ref cfg_file) = args.config_file {
+                hop_loader = hop_loader.with_config_file(cfg_file);
+            }
+            let mut hop_overrides = oxssh_config::CliOverrides::default();
+            if let Some(ref u) = hop.user {
+                hop_overrides.user = Some(u.clone());
+            }
+            if let Some(p) = hop.port {
+                hop_overrides.port = Some(p);
+            }
+            let hop_resolved = hop_loader
+                .with_cli_overrides(hop_overrides)
+                .resolve(&hop.host)?;
+            let hop_params = build_connect_params(&hop_resolved, None)?;
+            jump_specs.push(
+                JumpConnectSpec::new(hop_params).with_udpmux_links(resolved.udpmux_links),
+            );
+        }
+
+        let conn =
+            HandshakeRacer::connect_with_proxy_jump(&jump_specs, params.clone()).await?;
+        return Ok((conn, params, jump_specs));
+    }
+
+    // Handle `ProxyCommand` if configured (and no `ProxyJump`).
+    if let Some(ref proxy_cmd) = resolved.proxy_command {
+        let stream = spawn_proxy_command(proxy_cmd)?;
+        let mut ssh2_cfg = Ssh2ClientConfig::from_resolved(resolved)?;
+        load_oxssh_known_hosts_from(
+            &mut ssh2_cfg.known_hosts,
+            resolved,
+            &paths::oxssh_known_hosts(),
+        )?;
+        if ssh2_cfg
+            .known_hosts
+            .entries()
+            .iter()
+            .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority)
+        {
+            let base_pref = oxssh_ssh2::preferred_algorithms(false, true);
+            ssh2_cfg.preferred = Some(oxssh_ssh2::apply_compat_overrides(
+                base_pref,
+                &resolved.compat_options,
+            )?);
+        }
+        ssh2_cfg.host_key_prompt = params.ssh2_host_key_prompt.clone();
+        let ssh2_auth = params.auth.to_ssh2_auth_config();
+        let (ssh2, _auth_summary) =
+            Ssh2Client::connect_stream_and_authenticate(stream, ssh2_cfg, &ssh2_auth).await?;
+        return Ok((RacedConnection::Ssh2(ssh2), params, jump_specs));
+    }
+
+    // Direct connection with `ConnectionAttempts` retry support.
+    let attempts = resolved.connection_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 1..=attempts {
+        match HandshakeRacer::connect(params.clone()).await {
+            Ok(conn) => return Ok((conn, params, jump_specs)),
+            Err(e) => {
+                // Do not retry fatal auth/hostkey failures.
+                if matches!(e, OxError::AuthFailed(_) | OxError::HostKeyMismatch(_))
+                    || attempt == attempts
+                {
+                    return Err(e);
+                }
+                warn!(attempt, attempts, error = %e, "connection attempt failed; retrying");
+                last_err = Some(e);
+                // Clear any single-use 0-RTT override on retry so a burned challenge is never reused.
+                params.prebuilt_zero_rtt_envelope = None;
+                params.forward_secret_zero_rtt_envelopes = None;
+                params.handshake_id = None;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| OxError::Transport("connection failed".into())))
+}
+
+/// Returns `true` when `path` is a sentinel disabling a `known_hosts` file
+/// (`/dev/null`, `none`, or Windows `NUL`).
+fn is_disabled_known_hosts_path(path: &Path) -> bool {
+    path == Path::new("/dev/null")
+        || path.as_os_str().eq_ignore_ascii_case("none")
+        || path.as_os_str().eq_ignore_ascii_case("nul")
+}
+
+/// Returns `true` when OxSSH's own `known_hosts` file (`~/.config/oxssh/known_hosts`) should be
+/// loaded in addition to `UserKnownHostsFile` / `GlobalKnownHostsFile`.
+///
+/// Suppressed only when the user explicitly disabled user `known_hosts` loading via
+/// `-o UserKnownHostsFile=/dev/null` or `-o UserKnownHostsFile=none`.
+fn should_load_oxssh_known_hosts(resolved: &ResolvedHostConfig) -> bool {
+    if resolved.user_known_hosts_files.is_empty() {
+        return false;
+    }
+    !resolved
+        .user_known_hosts_files
+        .iter()
+        .all(|p| is_disabled_known_hosts_path(p))
+}
+
+/// Append entries from `oxssh_known_hosts_path` into `store` unless user `known_hosts` files
+/// were explicitly disabled (e.g. `-o UserKnownHostsFile=/dev/null`) or the path was already
+/// included in `UserKnownHostsFile` / `GlobalKnownHostsFile`.
+pub fn load_oxssh_known_hosts_from(
+    store: &mut oxssh_crypto::KnownHostsStore,
+    resolved: &ResolvedHostConfig,
+    oxssh_known_hosts_path: &Path,
+) -> Result<()> {
+    if !should_load_oxssh_known_hosts(resolved) {
+        return Ok(());
+    }
+    if resolved
+        .user_known_hosts_files
+        .iter()
+        .chain(resolved.global_known_hosts_files.iter())
+        .any(|p| p == oxssh_known_hosts_path)
+    {
+        return Ok(());
+    }
+    store.load_file(oxssh_known_hosts_path)?;
+    Ok(())
+}
+
+/// Load a [`oxssh_crypto::KnownHostsStore`] from `resolved`'s `UserKnownHostsFile` and
+/// `GlobalKnownHostsFile`, ALWAYS also loading [`oxssh_core::paths::oxssh_known_hosts`]
+/// (`~/.config/oxssh/known_hosts`) unless user `known_hosts` was explicitly disabled
+/// (`-o UserKnownHostsFile=/dev/null` or `none`).
+pub fn load_known_hosts_store(
+    resolved: &ResolvedHostConfig,
+) -> Result<oxssh_crypto::KnownHostsStore> {
+    load_known_hosts_store_with_oxssh_path(resolved, &paths::oxssh_known_hosts())
+}
+
+/// Variant of [`load_known_hosts_store`] taking an explicit `oxssh_known_hosts_path`
+/// (useful for hermetic testing without mutating process environment variables).
+pub fn load_known_hosts_store_with_oxssh_path(
+    resolved: &ResolvedHostConfig,
+    oxssh_known_hosts_path: &Path,
+) -> Result<oxssh_crypto::KnownHostsStore> {
+    let mut store = oxssh_crypto::KnownHostsStore::new();
+    for p in &resolved.user_known_hosts_files {
+        if !is_disabled_known_hosts_path(p) {
+            store.load_file(p)?;
+        }
+    }
+    for p in &resolved.global_known_hosts_files {
+        if !is_disabled_known_hosts_path(p) {
+            store.load_file(p)?;
+        }
+    }
+    load_oxssh_known_hosts_from(&mut store, resolved, oxssh_known_hosts_path)?;
+    Ok(store)
+}
+
+fn build_connect_params(
+    resolved: &ResolvedHostConfig,
+    zero_rtt: Option<ZeroRttClientSpec>,
+) -> Result<ConnectParams> {
+    let mut params = ConnectParams::from_resolved(resolved)?;
+    load_oxssh_known_hosts_from(
+        &mut params.known_hosts,
+        resolved,
+        &paths::oxssh_known_hosts(),
+    )?;
+    params.zero_rtt = zero_rtt;
+
+    if !resolved.batch_mode {
+        params.quic_host_key_prompt = Some(make_quic_host_key_prompt());
+        params.ssh2_host_key_prompt = Some(make_ssh2_host_key_prompt());
+        params.auth.password_provider = Some(make_password_callback());
+        params.auth.passphrase_provider = Some(make_passphrase_callback());
+        params.auth.kbd_interactive_handler = Some(make_kbd_interactive_callback());
+    }
+    Ok(params)
+}
+
+// ============================================================================
+// Network Change Watcher -> Proactive QUIC Connection Migration
+// ============================================================================
+
+fn spawn_netmon_migration_task(
+    transport_rx: watch::Receiver<ClientTransport>,
+    local_bind_addr: Option<SocketAddr>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut net_rx = spawn_network_change_watcher();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                changed = net_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let generation = *net_rx.borrow();
+                    let current = transport_rx.borrow().clone();
+                    if let ClientTransport::OxQuic(ox) = current {
+                        let target_is_v6 = ox.connection().remote_address().is_ipv6();
+                        let new_bind = local_bind_addr.unwrap_or_else(|| {
+                            if target_is_v6 {
+                                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                            } else {
+                                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                            }
+                        });
+                        match ox.migrate_local_socket(new_bind).await {
+                            Ok(new_local) => {
+                                info!(
+                                    generation,
+                                    new_local_addr = %new_local,
+                                    "migrated QUIC socket after network interface/route change"
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    generation,
+                                    error = %e,
+                                    "QUIC local socket migration failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+// ============================================================================
+// Primary Session Drivers (OxQuic + Seamless Reconnect, SSH2, SSH3, Mux Slave)
+// ============================================================================
+
+struct PrimarySessionOptions {
+    command: Option<String>,
+    is_subsystem: bool,
+    allocate_pty: bool,
+    stdin_null: bool,
+    escape_char: EscapeChar,
+    obscure_keystroke_timing: ObscureKeystrokeTiming,
+    env_vars: Vec<(String, String)>,
+    forward_agent: bool,
+    agent_override: Option<PathBuf>,
+    x11: Option<X11ForwardConfig>,
+    persist_session: bool,
+    attach_name: Option<String>,
+    saved_attach: Option<SavedSessionRecord>,
+    zero_rtt: bool,
+    host: String,
+    quic_port: u16,
+    screen_diff: ScreenDiffMode,
+    predictive_echo: PredictiveEchoConfigMode,
+    predict_underline: bool,
+    predict_threshold_ms: u32,
+    shell_assist: bool,
+    shell_assist_max_history: usize,
+    nested_terminal_passthrough: bool,
+}
+
+/// Auto-activation SRTT threshold (ms) for `ScreenDiffMode::Auto`.
+const SCREEN_DIFF_AUTO_RTT_MS: f64 = 40.0;
+/// Auto-activation loss rate threshold for `ScreenDiffMode::Auto`.
+const SCREEN_DIFF_AUTO_LOSS_RATE: f64 = 0.02;
+
+/// Single-owner interactive enhancement state for PTY sessions (ZERO LOCKS).
+///
+/// Strictly empty / zero-overhead when all opt-in flags (`ScreenDiff`, `PredictiveEcho`,
+/// `ShellAssist`, `NestedTerminalPassthrough`) are left at their default OFF state.
+struct InteractiveEnhanceState {
+    screen_decoder: Option<ClientScreenDecoder>,
+    screen_diff_active: bool,
+    predictor: Option<LocalEchoPredictor>,
+    local_readline: Option<LocalReadline>,
+    shell_mirror: Option<TerminalMirror>,
+    apc_stdin_parser: Option<AnsiExtStreamParser>,
+    nested_session_nonce: u64,
+    next_probe_id: u32,
+    is_tmux: bool,
+    beacon_sent: bool,
+}
+
+impl InteractiveEnhanceState {
+    fn new(opts: &PrimarySessionOptions, size: WindowSize) -> Self {
+        let is_default_off = !opts.allocate_pty
+            || (opts.screen_diff == ScreenDiffMode::No
+                && opts.predictive_echo == PredictiveEchoConfigMode::No
+                && !opts.shell_assist
+                && !opts.nested_terminal_passthrough);
+
+        if is_default_off {
+            return Self {
+                screen_decoder: None,
+                screen_diff_active: false,
+                predictor: None,
+                local_readline: None,
+                shell_mirror: None,
+                apc_stdin_parser: None,
+                nested_session_nonce: 0,
+                next_probe_id: 1,
+                is_tmux: false,
+                beacon_sent: false,
+            };
+        }
+
+        let screen_decoder = if opts.screen_diff != ScreenDiffMode::No {
+            Some(ClientScreenDecoder::new(size))
+        } else {
+            None
+        };
+
+        let predictor = build_local_echo_predictor(opts, size);
+
+        let local_readline = if opts.shell_assist {
+            let term_cols = size.cols.clamp(1, u32::from(u16::MAX)) as u16;
+            Some(LocalReadline::new(LocalReadlineConfig {
+                enabled: true,
+                max_history: opts.shell_assist_max_history,
+                term_cols,
+                ..LocalReadlineConfig::default()
+            }))
+        } else {
+            None
+        };
+
+        // Keep a lightweight mirror ONLY when shell assist is enabled without screen_diff so
+        // LocalReadline still auto-suspends cleanly on alt-screen and password prompts.
+        let shell_mirror = if opts.shell_assist && screen_decoder.is_none() {
+            Some(TerminalMirror::new(size))
+        } else {
+            None
+        };
+
+        let apc_stdin_parser = if opts.nested_terminal_passthrough {
+            Some(AnsiExtStreamParser::new(true))
+        } else {
+            None
+        };
+
+        let nested_session_nonce = if opts.nested_terminal_passthrough {
+            rand::rng().next_u64()
+        } else {
+            0
+        };
+
+        Self {
+            screen_decoder,
+            screen_diff_active: false,
+            predictor,
+            local_readline,
+            shell_mirror,
+            apc_stdin_parser,
+            nested_session_nonce,
+            next_probe_id: 1,
+            is_tmux: std::env::var_os("TMUX").is_some(),
+            beacon_sent: false,
+        }
+    }
+
+    async fn on_ox_stream_ready(
+        &mut self,
+        client: &OxQuicClient,
+        stream: &mut OxSessionStream,
+        opts: &PrimarySessionOptions,
+        is_reconnect_or_resume: bool,
+    ) {
+        if !opts.allocate_pty {
+            return;
+        }
+        let caps = client.capabilities();
+
+        // 1. Opt-in double-sided terminal ScreenDiff negotiation.
+        if opts.screen_diff != ScreenDiffMode::No && caps.screen_diff {
+            let should_enable = match opts.screen_diff {
+                ScreenDiffMode::No => false,
+                ScreenDiffMode::Yes => true,
+                ScreenDiffMode::Auto => {
+                    if self.screen_diff_active {
+                        true
+                    } else {
+                        let m = *client.flaky_metrics().borrow();
+                        m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
+                            || m.raw_loss_rate >= SCREEN_DIFF_AUTO_LOSS_RATE
+                    }
+                }
+            };
+            if should_enable {
+                if self.screen_decoder.is_none() {
+                    self.screen_decoder =
+                        Some(ClientScreenDecoder::new(local_window_size().unwrap_or_default()));
+                }
+                if stream
+                    .send_screen_diff_control(true, is_reconnect_or_resume)
+                    .await
+                    .is_ok()
+                {
+                    self.screen_diff_active = true;
+                }
+            }
+        }
+
+        // 2. Opt-in Bash/Zsh ShellAssist & NestedTerminalPassthrough configuration.
+        if opts.shell_assist || opts.nested_terminal_passthrough {
+            let max_history = opts.shell_assist_max_history.min(u32::MAX as usize) as u32;
+            let _ = stream
+                .send_shell_assist_config(
+                    opts.shell_assist,
+                    opts.nested_terminal_passthrough,
+                    max_history,
+                )
+                .await;
+
+            if let Some(ref mut rl) = self.local_readline
+                && caps.shell_assist
+            {
+                rl.set_server_confirmed(true);
+            }
+        }
+
+        // 3. Emit nested `ClientBeacon` once when explicitly opted into NestedTerminalPassthrough
+        //    on an interactive stdout TTY.
+        if opts.nested_terminal_passthrough && !self.beacon_sent && io::stdout().is_terminal() {
+            let sz = local_window_size().unwrap_or_default();
+            let beacon = AnsiExtMessage::ClientBeacon {
+                protocol_version: ANSI_EXT_PROTOCOL_VERSION,
+                session_nonce: self.nested_session_nonce,
+                advertised_cols: sz.cols.clamp(1, u32::from(u16::MAX)) as u16,
+                advertised_rows: sz.rows.clamp(1, u32::from(u16::MAX)) as u16,
+                shell_assist_opt_in: opts.shell_assist,
+                nested_passthrough_opt_in: true,
+                hop_depth: 1,
+            };
+            if let Ok(frame) = encode_nested_frame(&beacon, self.is_tmux) {
+                let _ = write_local_stdout(&frame);
+                self.beacon_sent = true;
+            }
+        }
+    }
+
+    fn on_resize(&mut self, size: WindowSize) {
+        if let Some(ref mut dec) = self.screen_decoder {
+            dec.resize(size);
+        }
+        if let Some(ref mut pred) = self.predictor {
+            pred.on_resize(size);
+        }
+        if let Some(ref mut rl) = self.local_readline {
+            rl.set_term_cols(size.cols.clamp(1, u32::from(u16::MAX)) as u16);
+        }
+        if let Some(ref mut mirror) = self.shell_mirror {
+            mirror.resize(size);
+        }
+    }
+
+    fn on_remote_stdout(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut mirror) = self.shell_mirror {
+            mirror.feed(bytes);
+            if let Some(ref mut rl) = self.local_readline {
+                let snap = mirror.snapshot();
+                rl.sync_from_snapshot(&snap);
+            }
+        }
+        if let Some(ref mut pred) = self.predictor {
+            let out = pred.on_server_output(bytes);
+            if !out.is_empty() {
+                write_local_stdout(&out)?;
+            }
+        } else {
+            write_local_stdout(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn on_screen_diff_bytes(&mut self, raw: &[u8]) -> Result<bool> {
+        let dec = self
+            .screen_decoder
+            .get_or_insert_with(|| ClientScreenDecoder::new(local_window_size().unwrap_or_default()));
+        let rendered = match dec.decode_bytes(raw) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!(error = %e, "failed to decode ScreenDiffFrame; requesting full resync");
+                return Ok(false);
+            }
+        };
+        if let Some(ref mut rl) = self.local_readline {
+            rl.sync_from_snapshot(dec.snapshot());
+        }
+        if !rendered.is_empty() {
+            if let Some(ref mut pred) = self.predictor {
+                let out = pred.on_server_output(&rendered);
+                if !out.is_empty() {
+                    write_local_stdout(&out)?;
+                }
+            } else {
+                write_local_stdout(&rendered)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn on_shell_assist_message(&mut self, msg: &AnsiExtMessage) {
+        if let Some(ref mut rl) = self.local_readline {
+            if matches!(
+                msg,
+                AnsiExtMessage::HistorySync { .. }
+                    | AnsiExtMessage::CompletionCacheUpdate { .. }
+                    | AnsiExtMessage::ShellHookHello { .. }
+            ) {
+                rl.set_server_confirmed(true);
+            }
+            rl.apply_server_message(msg);
+        }
+    }
+
+    async fn handle_nested_server_ack(&mut self, msg: AnsiExtMessage) {
+        if let AnsiExtMessage::ServerAck {
+            session_nonce,
+            request_grid_probe: true,
+            ..
+        } = msg
+            && session_nonce == self.nested_session_nonce
+            && io::stdout().is_terminal()
+        {
+            let probe_id = self.next_probe_id;
+            self.next_probe_id = self.next_probe_id.wrapping_add(1).max(1);
+            let sz = local_window_size().unwrap_or_default();
+            let cols = sz.cols.clamp(1, u32::from(u16::MAX)) as u16;
+            let rows = sz.rows.clamp(1, u32::from(u16::MAX)) as u16;
+
+            let begin = AnsiExtMessage::GridProbeBegin {
+                session_nonce,
+                probe_id,
+                cols,
+                rows,
+            };
+            if let Ok(frame) = encode_nested_frame(&begin, self.is_tmux) {
+                let _ = write_local_stdout(&frame);
+            }
+            let grid = render_discovery_grid(probe_id, cols, rows);
+            if !grid.is_empty() {
+                let _ = write_local_stdout(&grid);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let end = AnsiExtMessage::GridProbeEnd {
+                session_nonce,
+                probe_id,
+            };
+            if let Ok(frame) = encode_nested_frame(&end, self.is_tmux) {
+                let _ = write_local_stdout(&frame);
+            }
+            let _ = write_local_stdout(render_discovery_grid_restore());
+        }
+    }
+}
+
+fn build_local_echo_predictor(
+    opts: &PrimarySessionOptions,
+    size: WindowSize,
+) -> Option<LocalEchoPredictor> {
+    if !opts.allocate_pty || opts.predictive_echo == PredictiveEchoConfigMode::No {
+        return None;
+    }
+    let mode = match opts.predictive_echo {
+        PredictiveEchoConfigMode::No => PredictiveEchoMode::Off,
+        PredictiveEchoConfigMode::Auto => PredictiveEchoMode::Auto,
+        PredictiveEchoConfigMode::Yes => PredictiveEchoMode::Always,
+    };
+    Some(
+        LocalEchoPredictor::new(size)
+            .with_mode(mode)
+            .with_underline_predictions(opts.predict_underline)
+            .with_auto_rtt_threshold_ms(f64::from(opts.predict_threshold_ms)),
+    )
+}
+
+fn encode_nested_frame(msg: &AnsiExtMessage, is_tmux: bool) -> Result<Vec<u8>> {
+    if is_tmux {
+        encode_tmux_passthrough_frame(msg)
+    } else {
+        encode_apc_frame(msg)
+    }
+}
+
+fn decode_shell_assist_payload(raw: &[u8]) -> Option<AnsiExtMessage> {
+    if let Ok(msg) = serde_json::from_slice::<AnsiExtMessage>(raw) {
+        return Some(msg);
+    }
+    if let Ok(msg) = decode_apc_frame(raw) {
+        return Some(msg);
+    }
+    oxssh_proto::decode_payload::<AnsiExtMessage>(raw).ok()
+}
+
+async fn send_prefetch_hint(
+    writer: &mut oxssh_transport::OxSessionWriter,
+    hint: PrefetchHint,
+) {
+    let (prefix, is_filepath, max_candidates, max_depth) = match hint {
+        PrefetchHint::PrefixCommands { prefix, .. } => (prefix, false, 10u16, 1u8),
+        PrefetchHint::Subcommands { prefix, level, .. } => (prefix, false, 10u16, level.clamp(1, 2)),
+        PrefetchHint::FilePath { prefix, .. } => (prefix, true, 10u16, 1u8),
+    };
+    let _ = writer
+        .send_shell_assist_prefetch(prefix, is_filepath, max_candidates, max_depth)
+        .await;
+}
+
+enum OxIoOutcome {
+    Exited(i32),
+    UserDisconnect,
+    ReconnectNeeded { retry_after: Option<Duration> },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ox_quic_session_with_reconnect(
+    mut client: OxQuicClient,
+    args: &CliArgs,
+    resolved: &ResolvedHostConfig,
+    base_params: ConnectParams,
+    jump_specs: Vec<JumpConnectSpec>,
+    opts: PrimarySessionOptions,
+    forward_registry: ForwardRegistryHandle,
+    transport_watch_tx: watch::Sender<ClientTransport>,
+    aux_stop_rx: watch::Receiver<bool>,
+) -> Result<i32> {
+    let mut server_x25519_pub = client.server_x25519_pub();
+    let mut host_key_fingerprint = peer_host_key_binding(client.connection())
+        .ok()
+        .map(|b| b.fingerprint_sha256)
+        .or_else(|| {
+            opts.saved_attach
+                .as_ref()
+                .and_then(|s| s.host_key_fingerprint.clone())
+        });
+
+    // Open a new session or attach/resume an existing persistent session.
+    let (session_id, resume_secret, mut session_stream, is_resumed) =
+        if let Some(ref saved) = opts.saved_attach {
+            match client
+                .resume_session(saved.session_id, saved.resume_secret.clone(), 0)
+                .await
+            {
+                Ok((_info, stream)) => (saved.session_id, saved.resume_secret.clone(), stream, true),
+                Err(e) => {
+                    warn!(error = %e, "could not resume saved session; opening a new persistent session");
+                    let (sid, secret, stream) = client
+                        .open_session(opts.attach_name.clone(), opts.persist_session)
+                        .await?;
+                    (sid, secret, stream, false)
+                }
+            }
+        } else {
+            let (sid, secret, stream) = client
+                .open_session(opts.attach_name.clone(), opts.persist_session)
+                .await?;
+            (sid, secret, stream, false)
+        };
+
+    // Persist session resume metadata locally (0600) so future `--attach` can resume in 0-RTT.
+    if opts.persist_session {
+        save_session_record(&SavedSessionRecord {
+            host: opts.host.clone(),
+            quic_port: opts.quic_port,
+            session_id,
+            name: opts.attach_name.clone(),
+            resume_secret: resume_secret.clone(),
+            server_x25519_pub,
+            host_key_fingerprint: host_key_fingerprint.clone(),
+        });
+    }
+
+    let initial_size = if opts.allocate_pty {
+        local_window_size().unwrap_or_default()
+    } else {
+        WindowSize::default()
+    };
+
+    if !is_resumed {
+        configure_ox_session_stream(&mut session_stream, &opts).await?;
+    } else if opts.allocate_pty {
+        let _ = session_stream.window_change(initial_size).await;
+    }
+
+    // Enter terminal raw mode for the lifetime of an interactive PTY session (RAII restored on exit!).
+    let _raw_guard = if opts.allocate_pty {
+        RawModeGuard::enter().ok()
+    } else {
+        None
+    };
+
+    // Opt-in interactive enhancements (strictly OFF / no-op unless explicitly enabled).
+    let mut enhance = InteractiveEnhanceState::new(&opts, initial_size);
+    enhance
+        .on_ox_stream_ready(&client, &mut session_stream, &opts, is_resumed)
+        .await;
+
+    // Single-owner stdin reader & resize watcher shared seamlessly across auto-reconnects!
+    let mut stdin_rx = if opts.stdin_null {
+        None
+    } else {
+        Some(spawn_stdin_reader())
+    };
+    let mut resize_rx = if opts.allocate_pty {
+        Some(spawn_resize_watcher())
+    } else {
+        None
+    };
+
+    let mut escape_proc = EscapeProcessor::new(opts.escape_char);
+    let mut last_acked_offset: u64 = 0;
+    let mut next_input_seq: u64 = 1;
+    let mut stdin_eof_sent = opts.stdin_null;
+
+    if opts.stdin_null {
+        let _ = session_stream.finish();
+    }
+
+    loop {
+        let outcome = drive_ox_session_once(
+            &client,
+            session_stream,
+            &opts,
+            &forward_registry,
+            &mut enhance,
+            &mut stdin_rx,
+            &mut resize_rx,
+            &mut escape_proc,
+            &mut last_acked_offset,
+            &mut next_input_seq,
+            &mut stdin_eof_sent,
+        )
+        .await?;
+
+        match outcome {
+            OxIoOutcome::Exited(code) => {
+                if opts.persist_session {
+                    remove_saved_session(&opts.host, opts.quic_port, session_id);
+                }
+                return Ok(code);
+            }
+            OxIoOutcome::UserDisconnect => {
+                return Ok(EXIT_CODE_ERROR);
+            }
+            OxIoOutcome::ReconnectNeeded { retry_after } => {
+                if !opts.persist_session {
+                    return Err(OxError::Transport(
+                        "connection lost (session persistence disabled)".into(),
+                    ));
+                }
+
+                // Seamless auto-reconnect loop with forward-secret single-use 0-RTT ResumeSession!
+                let mut backoff = retry_after.unwrap_or(Duration::from_millis(200));
+                let mut attempt = 0u32;
+
+                let (new_client, new_stream) = loop {
+                    attempt = attempt.saturating_add(1);
+                    debug!(
+                        attempt,
+                        delay_ms = backoff.as_millis() as u64,
+                        last_acked_offset,
+                        "reconnecting OxQuic session with 0-RTT ResumeSession"
+                    );
+
+                    // Wait for backoff while allowing the user to abort via `~.` or Ctrl-C.
+                    let aborted = wait_reconnect_backoff(
+                        backoff,
+                        &mut stdin_rx,
+                        &mut escape_proc,
+                        opts.allocate_pty,
+                    )
+                    .await;
+                    if aborted {
+                        return Ok(EXIT_CODE_ERROR);
+                    }
+
+                    let mut reconnect_params = base_params.clone();
+                    reconnect_params.handshake_id = None;
+                    reconnect_params.prebuilt_zero_rtt_envelope = None;
+                    reconnect_params.forward_secret_zero_rtt_envelopes = None;
+                    reconnect_params.zero_rtt = None;
+
+                    if opts.zero_rtt {
+                        let fs_intent = ZeroRttIntent::ResumeSession {
+                            session_id,
+                            resume_secret: resume_secret.clone(),
+                            last_acked_offset,
+                        };
+                        let fs_batch = if let Some(ref fp) = host_key_fingerprint {
+                            try_seal_forward_secret_zero_rtt(
+                                fp,
+                                &resolved.user,
+                                &fs_intent,
+                                4,
+                                resolved,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+                        if let Some(batch) = fs_batch {
+                            reconnect_params.set_forward_secret_zero_rtt(&batch);
+                        } else if let Some(pub_key) = server_x25519_pub {
+                            reconnect_params.zero_rtt = Some(ZeroRttClientSpec {
+                                server_x25519_pub: pub_key,
+                                intent: ZeroRttClientIntent::ResumeSession {
+                                    session_id,
+                                    resume_secret: resume_secret.clone(),
+                                    last_acked_offset,
+                                },
+                            });
+                        }
+                    }
+
+                    let dial_res = if jump_specs.is_empty() {
+                        HandshakeRacer::connect(reconnect_params).await
+                    } else {
+                        HandshakeRacer::connect_with_proxy_jump(&jump_specs, reconnect_params).await
+                    };
+
+                    match dial_res {
+                        Ok(RacedConnection::OxQuic(reconnected)) => {
+                            match reconnected
+                                .resume_session(
+                                    session_id,
+                                    resume_secret.clone(),
+                                    last_acked_offset,
+                                )
+                                .await
+                            {
+                                Ok((resumed_info, stream)) => {
+                                    if resumed_info.truncated {
+                                        let _ = write_local_stderr(
+                                            b"\r\n[oxssh: reconnected; some output exceeded server replay buffer]\r\n",
+                                        );
+                                    }
+                                    break (reconnected, stream);
+                                }
+                                Err(OxError::SessionNotFound(msg)) => {
+                                    return Err(OxError::SessionNotFound(format!(
+                                        "remote session ended during reconnect: {msg}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    warn!(attempt, error = %e, "session resume failed; retrying");
+                                    reconnected.close();
+                                }
+                            }
+                        }
+                        Ok(other) => {
+                            ClientTransport::from(other).close();
+                            warn!(attempt, "reconnected over non-QUIC transport; retrying QUIC resume");
+                        }
+                        Err(e) => {
+                            warn!(attempt, error = %e, "reconnect attempt failed");
+                        }
+                    }
+
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    let _ = args;
+                };
+
+                client.close();
+                client = new_client;
+                server_x25519_pub = client.server_x25519_pub().or(server_x25519_pub);
+                host_key_fingerprint = peer_host_key_binding(client.connection())
+                    .ok()
+                    .map(|b| b.fingerprint_sha256)
+                    .or(host_key_fingerprint);
+                session_stream = new_stream;
+
+                if opts.zero_rtt {
+                    spawn_zero_rtt_vault_replenish(client.clone(), resolved.clone());
+                }
+
+                if opts.persist_session {
+                    save_session_record(&SavedSessionRecord {
+                        host: opts.host.clone(),
+                        quic_port: opts.quic_port,
+                        session_id,
+                        name: opts.attach_name.clone(),
+                        resume_secret: resume_secret.clone(),
+                        server_x25519_pub,
+                        host_key_fingerprint: host_key_fingerprint.clone(),
+                    });
+                }
+
+                // Swap transport atomically across netmon, ControlMaster, and all active forwards!
+                let new_transport = ClientTransport::OxQuic(client.clone());
+                let _ = transport_watch_tx.send(new_transport.clone());
+                let _ = forward_registry.replace_transport(new_transport.clone()).await;
+
+                if opts.forward_agent {
+                    let _ = start_agent_forwarding(
+                        &new_transport,
+                        opts.agent_override.clone(),
+                        aux_stop_rx.clone(),
+                    )
+                    .await;
+                }
+                if let Some(ref x11_cfg) = opts.x11 {
+                    let _ = start_x11_forwarding(&new_transport, x11_cfg, aux_stop_rx.clone()).await;
+                }
+                if opts.allocate_pty {
+                    let size = local_window_size().unwrap_or_default();
+                    let _ = session_stream.window_change(size).await;
+                    enhance.on_resize(size);
+                }
+                enhance
+                    .on_ox_stream_ready(&client, &mut session_stream, &opts, true)
+                    .await;
+            }
+        }
+    }
+}
+
+async fn configure_ox_session_stream(
+    stream: &mut OxSessionStream,
+    opts: &PrimarySessionOptions,
+) -> Result<()> {
+    for (k, v) in &opts.env_vars {
+        let _ = stream.set_env(k, v).await;
+    }
+    if opts.allocate_pty {
+        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
+        let size = local_window_size().unwrap_or_default();
+        stream.request_pty(&term, size, Vec::new()).await?;
+    }
+    if opts.is_subsystem {
+        let sub = opts
+            .command
+            .as_deref()
+            .ok_or_else(|| OxError::Config("subsystem (-s) requires a subsystem name".into()))?;
+        stream.request_subsystem(sub).await?;
+    } else if let Some(ref cmd) = opts.command {
+        stream.request_exec(cmd).await?;
+    } else {
+        stream.request_shell().await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_ox_session_once(
+    client: &OxQuicClient,
+    session_stream: OxSessionStream,
+    opts: &PrimarySessionOptions,
+    forward_registry: &ForwardRegistryHandle,
+    enhance: &mut InteractiveEnhanceState,
+    stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
+    resize_rx: &mut Option<mpsc::Receiver<WindowSize>>,
+    escape_proc: &mut EscapeProcessor,
+    last_acked_offset: &mut u64,
+    next_input_seq: &mut u64,
+    stdin_eof_sent: &mut bool,
+) -> Result<OxIoOutcome> {
+    let (mut writer, mut reader) = session_stream.split();
+
+    // Dedicated non-cancelled reader task so `read_message` is never interrupted mid-frame.
+    let (remote_tx, mut remote_rx) = mpsc::channel::<Result<Option<OxMessage>>>(128);
+    tokio::spawn(async move {
+        loop {
+            let msg = reader.recv_message().await;
+            let stop = matches!(msg, Ok(None) | Err(_));
+            if remote_tx.send(msg).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    // Optional KeystrokeChaffScheduler when `ObscureKeystrokeTiming` is enabled on a PTY session.
+    let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
+        && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
+    {
+        let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
+    let mut restart_rx = client.graceful_restart_rx();
+    let mut flaky_rx = client.flaky_metrics();
+    let watch_auto_screen_diff = opts.allocate_pty
+        && opts.screen_diff == ScreenDiffMode::Auto
+        && client.capabilities().screen_diff;
+    let mut ack_interval = tokio::time::interval(Duration::from_millis(200));
+    ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_sent_ack: u64 = *last_acked_offset;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            // Server GracefulRestartNotice -> trigger clean reconnect!
+            res = restart_rx.changed() => {
+                if res.is_ok() && let Some(retry_ms) = *restart_rx.borrow() {
+                    return Ok(OxIoOutcome::ReconnectNeeded {
+                        retry_after: Some(Duration::from_millis(u64::from(retry_ms))),
+                    });
+                }
+            }
+
+            // Adaptive `ScreenDiffMode::Auto` activation when RTT/loss crosses thresholds.
+            res = flaky_rx.changed(), if watch_auto_screen_diff && !enhance.screen_diff_active => {
+                if res.is_ok() {
+                    let m = *flaky_rx.borrow();
+                    if m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
+                        || m.raw_loss_rate >= SCREEN_DIFF_AUTO_LOSS_RATE
+                    {
+                        if enhance.screen_decoder.is_none() {
+                            enhance.screen_decoder = Some(ClientScreenDecoder::new(
+                                local_window_size().unwrap_or_default(),
+                            ));
+                        }
+                        if writer.send_screen_diff_control(true, true).await.is_ok() {
+                            enhance.screen_diff_active = true;
+                        }
+                    }
+                }
+            }
+
+            // Inbound remote session messages.
+            maybe_msg = remote_rx.recv() => {
+                match maybe_msg {
+                    Some(Ok(Some(OxMessage::SessionData {
+                        offset,
+                        is_stderr,
+                        compressed_zstd,
+                        payload,
+                    }))) => {
+                        let raw = if compressed_zstd {
+                            decompress_output(&payload, MAX_FRAME_BYTES)?
+                        } else {
+                            payload
+                        };
+                        let end = offset.saturating_add(raw.len() as u64);
+                        if end > *last_acked_offset {
+                            let skip = last_acked_offset.saturating_sub(offset) as usize;
+                            let slice = &raw[skip.min(raw.len())..];
+                            if !slice.is_empty() {
+                                if is_stderr {
+                                    write_local_stderr(slice)?;
+                                } else {
+                                    enhance.on_remote_stdout(slice)?;
+                                }
+                            }
+                            *last_acked_offset = end;
+                            if last_acked_offset.saturating_sub(last_sent_ack) >= 4096
+                                && writer.send_ack(*last_acked_offset).await.is_ok()
+                            {
+                                last_sent_ack = *last_acked_offset;
+                            }
+                        }
+                    }
+                    Some(Ok(Some(OxMessage::ScreenDiffFrame {
+                        offset,
+                        compressed_zstd,
+                        ansi_diff,
+                        ..
+                    }))) => {
+                        let raw = if compressed_zstd {
+                            decompress_output(&ansi_diff, MAX_FRAME_BYTES)?
+                        } else {
+                            ansi_diff
+                        };
+                        if !enhance.on_screen_diff_bytes(&raw)? {
+                            let _ = writer.send_screen_diff_control(true, true).await;
+                        }
+                        if offset > *last_acked_offset {
+                            *last_acked_offset = offset;
+                            if last_acked_offset.saturating_sub(last_sent_ack) >= 4096
+                                && writer.send_ack(*last_acked_offset).await.is_ok()
+                            {
+                                last_sent_ack = *last_acked_offset;
+                            }
+                        }
+                    }
+                    Some(Ok(Some(OxMessage::ShellAssistPayload {
+                        compressed_zstd,
+                        payload,
+                    }))) => {
+                        if opts.shell_assist {
+                            let raw = if compressed_zstd {
+                                decompress_output(&payload, MAX_FRAME_BYTES)?
+                            } else {
+                                payload
+                            };
+                            if let Some(ext_msg) = decode_shell_assist_payload(&raw) {
+                                enhance.on_shell_assist_message(&ext_msg);
+                            }
+                        }
+                    }
+                    Some(Ok(Some(OxMessage::ExitStatus { code }))) => {
+                        if *last_acked_offset > last_sent_ack {
+                            let _ = writer.send_ack(*last_acked_offset).await;
+                        }
+                        return Ok(OxIoOutcome::Exited(code));
+                    }
+                    Some(Ok(Some(OxMessage::ExitSignal { signal, .. }))) => {
+                        return Ok(OxIoOutcome::Exited(signal_exit_code(&signal)));
+                    }
+                    Some(Ok(Some(_))) => {}
+                    Some(Ok(None)) | None => {
+                        if client.connection().close_reason().is_some() && opts.persist_session {
+                            return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                        }
+                        return Ok(OxIoOutcome::Exited(0));
+                    }
+                    Some(Err(e)) => {
+                        debug!(error = %e, "OxQuic session stream error");
+                        if opts.persist_session {
+                            return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Paced keystrokes and trailing chaff frames from KeystrokeChaffScheduler.
+            maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
+                let Some(frame) = maybe_frame else {
+                    chaff_rx = None;
+                    continue;
+                };
+                match frame {
+                    ChaffFrame::Data { payload, .. } => {
+                        let seq = *next_input_seq;
+                        *next_input_seq = next_input_seq.saturating_add(1);
+                        if writer.send_input(seq, payload).await.is_err() {
+                            return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                        }
+                    }
+                    ChaffFrame::Chaff { padding } => {
+                        let _ = client.send_keystroke_chaff(padding).await;
+                    }
+                }
+            }
+
+            // Terminal resize events (SIGWINCH / Windows size poll).
+            maybe_size = recv_opt(resize_rx), if resize_rx.is_some() => {
+                if let Some(size) = maybe_size {
+                    enhance.on_resize(size);
+                    let _ = writer.window_change(size).await;
+                } else {
+                    *resize_rx = None;
+                }
+            }
+
+            // Periodic SessionAck flush.
+            _ = ack_interval.tick() => {
+                if *last_acked_offset > last_sent_ack
+                    && writer.send_ack(*last_acked_offset).await.is_ok()
+                {
+                    last_sent_ack = *last_acked_offset;
+                }
+            }
+
+            // Local stdin bytes (interactive PTY with EscapeProcessor OR piped binary-clean).
+            maybe_in = recv_opt(stdin_rx), if stdin_rx.is_some() && !*stdin_eof_sent => {
+                match maybe_in {
+                    Some(StdinChunk::Data(bytes)) => {
+                        if opts.allocate_pty {
+                            let clean_bytes = if let Some(ref mut parser) = enhance.apc_stdin_parser
+                            {
+                                let (clean, ext_msgs) = parser.feed(&bytes);
+                                for ext_msg in ext_msgs {
+                                    enhance.handle_nested_server_ack(ext_msg).await;
+                                }
+                                clean
+                            } else {
+                                bytes
+                            };
+                            let mut pending_events = VecDeque::from(escape_proc.feed(&clean_bytes));
+                            while let Some(ev) = pending_events.pop_front() {
+                                match ev {
+                                    EscapeEvent::ForwardBytes(data) => {
+                                        let mut wire_data = data;
+                                        let mut handled_by_readline = false;
+
+                                        if let Some(ref mut rl) = enhance.local_readline
+                                            && rl.is_active()
+                                        {
+                                            let action = rl.handle_input(&wire_data);
+                                            if !action.local_render.is_empty() {
+                                                write_local_stdout(&action.local_render)?;
+                                            }
+                                            if let Some(hint) = action.prefetch_hint {
+                                                send_prefetch_hint(&mut writer, hint).await;
+                                            }
+                                            if action.handled {
+                                                handled_by_readline = true;
+                                                wire_data = action.wire_bytes;
+                                            }
+                                        }
+
+                                        if !handled_by_readline
+                                            && !wire_data.is_empty()
+                                            && let Some(ref mut pred) = enhance.predictor
+                                        {
+                                            let m = *flaky_rx.borrow();
+                                            let overlay = pred.on_user_input(
+                                                *next_input_seq,
+                                                &wire_data,
+                                                m.srtt_ms,
+                                                m.raw_loss_rate,
+                                            );
+                                            if !overlay.is_empty() {
+                                                write_local_stdout(&overlay)?;
+                                            }
+                                        }
+
+                                        if !wire_data.is_empty() {
+                                            if let Some(ref tx) = chaff_tx {
+                                                let _ = tx.send(wire_data).await;
+                                            } else {
+                                                let seq = *next_input_seq;
+                                                *next_input_seq = next_input_seq.saturating_add(1);
+                                                if writer.send_input(seq, wire_data).await.is_err() {
+                                                    return Ok(OxIoOutcome::ReconnectNeeded {
+                                                        retry_after: None,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    EscapeEvent::Disconnect => {
+                                        let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+                                        return Ok(OxIoOutcome::UserDisconnect);
+                                    }
+                                    EscapeEvent::PrintHelp => {
+                                        let help = format_escape_help(opts.escape_char);
+                                        let _ = write_local_stderr(help.as_bytes());
+                                    }
+                                    EscapeEvent::ListForwards => {
+                                        let list = forward_registry.list_forwards().await.unwrap_or_default();
+                                        let text = format_active_forwards(&list);
+                                        let _ = write_local_stderr(text.as_bytes());
+                                    }
+                                    EscapeEvent::Suspend => {
+                                        suspend_client_tty();
+                                        escape_proc.reset_line_start();
+                                        if let Ok(sz) = local_window_size() {
+                                            enhance.on_resize(sz);
+                                            let _ = writer.window_change(sz).await;
+                                        }
+                                    }
+                                    EscapeEvent::OpenCommandLine => {
+                                        handle_escape_command_line(
+                                            stdin_rx,
+                                            CommandTarget::Registry(forward_registry),
+                                        )
+                                        .await;
+                                        escape_proc.reset_line_start();
+                                    }
+                                }
+                            }
+                        } else {
+                            let seq = *next_input_seq;
+                            *next_input_seq = next_input_seq.saturating_add(1);
+                            if writer.send_input(seq, bytes).await.is_err() {
+                                return Ok(OxIoOutcome::ReconnectNeeded { retry_after: None });
+                            }
+                        }
+                    }
+                    Some(StdinChunk::Eof) | None => {
+                        *stdin_eof_sent = true;
+                        if let Some(tx) = chaff_tx.as_ref() {
+                            // Let any already-queued keystrokes drain before finishing.
+                            let _ = tx;
+                        }
+                        let _ = writer.finish();
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_ssh2_session(
+    client: Ssh2Client,
+    opts: PrimarySessionOptions,
+    forward_registry: ForwardRegistryHandle,
+) -> Result<i32> {
+    let channel = client.open_session().await?;
+
+    for (k, v) in &opts.env_vars {
+        let _ = channel.set_env(k, v, false).await;
+    }
+    if opts.forward_agent {
+        let _ = channel.request_agent_forwarding(false).await;
+    }
+    if let Some(ref x11) = opts.x11 {
+        let _ = channel
+            .request_x11_forwarding(
+                x11.single_connection,
+                &x11.auth_protocol,
+                &x11.auth_cookie,
+                x11.screen_number,
+                false,
+            )
+            .await;
+    }
+    if opts.allocate_pty {
+        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
+        let size = local_window_size().unwrap_or_default();
+        channel.request_pty(&term, size, &[], true).await?;
+    }
+    if opts.is_subsystem {
+        let sub = opts
+            .command
+            .as_deref()
+            .ok_or_else(|| OxError::Config("subsystem (-s) requires a subsystem name".into()))?;
+        channel.request_subsystem(sub, true).await?;
+    } else if let Some(ref cmd) = opts.command {
+        channel.exec(cmd.as_bytes(), true).await?;
+    } else {
+        channel.request_shell(true).await?;
+    }
+
+    let _raw_guard = if opts.allocate_pty {
+        RawModeGuard::enter().ok()
+    } else {
+        None
+    };
+
+    let (mut reader, writer) = channel.split();
+    let mut stdin_rx = if opts.stdin_null {
+        let _ = writer.eof().await;
+        None
+    } else {
+        Some(spawn_stdin_reader())
+    };
+    let mut resize_rx = if opts.allocate_pty {
+        Some(spawn_resize_watcher())
+    } else {
+        None
+    };
+
+    let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
+        && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
+    {
+        let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
+    let mut escape_proc = EscapeProcessor::new(opts.escape_char);
+    let mut predictor = build_local_echo_predictor(
+        &opts,
+        if opts.allocate_pty {
+            local_window_size().unwrap_or_default()
+        } else {
+            WindowSize::default()
+        },
+    );
+    let mut input_seq: u64 = 1;
+    let mut exit_code: Option<i32> = None;
+    let mut stdin_eof_sent = opts.stdin_null;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            maybe_ev = reader.next_event() => {
+                match maybe_ev {
+                    Some(SessionChannelEvent::Stdout(data)) => {
+                        if let Some(ref mut pred) = predictor {
+                            let out = pred.on_server_output(&data);
+                            if !out.is_empty() {
+                                write_local_stdout(&out)?;
+                            }
+                        } else {
+                            write_local_stdout(&data)?;
+                        }
+                    }
+                    Some(SessionChannelEvent::Stderr(data)) => {
+                        write_local_stderr(&data)?;
+                    }
+                    Some(SessionChannelEvent::ExitStatus(code)) => {
+                        exit_code = Some(code as i32);
+                    }
+                    Some(SessionChannelEvent::ExitSignal { signal, .. }) => {
+                        exit_code = Some(signal_exit_code(&russh_sig_name(&signal)));
+                    }
+                    Some(SessionChannelEvent::Closed) | None => {
+                        return Ok(exit_code.unwrap_or(0));
+                    }
+                    _ => {}
+                }
+            }
+
+            maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
+                let Some(frame) = maybe_frame else {
+                    chaff_rx = None;
+                    continue;
+                };
+                match frame {
+                    ChaffFrame::Data { payload, .. } => {
+                        if writer.write_stdin(payload).await.is_err() {
+                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                        }
+                    }
+                    ChaffFrame::Chaff { .. } => {
+                        let _ = client.send_ping().await;
+                    }
+                }
+            }
+
+            maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
+                if let Some(size) = maybe_size {
+                    if let Some(ref mut pred) = predictor {
+                        pred.on_resize(size);
+                    }
+                    let _ = writer.window_change(size).await;
+                } else {
+                    resize_rx = None;
+                }
+            }
+
+            maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
+                match maybe_in {
+                    Some(StdinChunk::Data(bytes)) => {
+                        if opts.allocate_pty {
+                            for ev in escape_proc.feed(&bytes) {
+                                match ev {
+                                    EscapeEvent::ForwardBytes(data) => {
+                                        if let Some(ref mut pred) = predictor {
+                                            let overlay =
+                                                pred.on_user_input(input_seq, &data, 0.0, 0.0);
+                                            input_seq = input_seq.saturating_add(1);
+                                            if !overlay.is_empty() {
+                                                write_local_stdout(&overlay)?;
+                                            }
+                                        }
+                                        if let Some(ref tx) = chaff_tx {
+                                            let _ = tx.send(data).await;
+                                        } else if writer.write_stdin(data).await.is_err() {
+                                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                                        }
+                                    }
+                                    EscapeEvent::Disconnect => {
+                                        let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+                                        let _ = writer.close().await;
+                                        return Ok(EXIT_CODE_ERROR);
+                                    }
+                                    EscapeEvent::PrintHelp => {
+                                        let help = format_escape_help(opts.escape_char);
+                                        let _ = write_local_stderr(help.as_bytes());
+                                    }
+                                    EscapeEvent::ListForwards => {
+                                        let list = forward_registry.list_forwards().await.unwrap_or_default();
+                                        let text = format_active_forwards(&list);
+                                        let _ = write_local_stderr(text.as_bytes());
+                                    }
+                                    EscapeEvent::Suspend => {
+                                        suspend_client_tty();
+                                        escape_proc.reset_line_start();
+                                        if let Ok(sz) = local_window_size() {
+                                            if let Some(ref mut pred) = predictor {
+                                                pred.on_resize(sz);
+                                            }
+                                            let _ = writer.window_change(sz).await;
+                                        }
+                                    }
+                                    EscapeEvent::OpenCommandLine => {
+                                        handle_escape_command_line(
+                                            &mut stdin_rx,
+                                            CommandTarget::Registry(&forward_registry),
+                                        )
+                                        .await;
+                                        escape_proc.reset_line_start();
+                                    }
+                                }
+                            }
+                        } else if writer.write_stdin(bytes).await.is_err() {
+                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                        }
+                    }
+                    Some(StdinChunk::Eof) | None => {
+                        stdin_eof_sent = true;
+                        let _ = writer.eof().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_ssh3_session(
+    client: std::sync::Arc<Ssh3Client>,
+    opts: PrimarySessionOptions,
+    forward_registry: ForwardRegistryHandle,
+) -> Result<i32> {
+    let session = client.open_session().await?;
+
+    for (k, v) in &opts.env_vars {
+        let _ = session.set_env(k, v).await;
+    }
+    if opts.forward_agent {
+        let _ = session.request_agent_forwarding().await;
+    }
+    if opts.allocate_pty {
+        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
+        let size = local_window_size().unwrap_or_default();
+        session.request_pty(&term, size, Bytes::new()).await?;
+    }
+    if opts.is_subsystem {
+        let sub = opts
+            .command
+            .as_deref()
+            .ok_or_else(|| OxError::Config("subsystem (-s) requires a subsystem name".into()))?;
+        session.request_subsystem(sub).await?;
+    } else if let Some(ref cmd) = opts.command {
+        session.request_exec(cmd).await?;
+    } else {
+        session.request_shell().await?;
+    }
+
+    let _raw_guard = if opts.allocate_pty {
+        RawModeGuard::enter().ok()
+    } else {
+        None
+    };
+
+    let (writer, mut reader) = session.split();
+    let mut stdin_rx = if opts.stdin_null {
+        let _ = writer.send_eof().await;
+        None
+    } else {
+        Some(spawn_stdin_reader())
+    };
+    let mut resize_rx = if opts.allocate_pty {
+        Some(spawn_resize_watcher())
+    } else {
+        None
+    };
+
+    let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
+        && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
+    {
+        let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
+    let mut escape_proc = EscapeProcessor::new(opts.escape_char);
+    let mut predictor = build_local_echo_predictor(
+        &opts,
+        if opts.allocate_pty {
+            local_window_size().unwrap_or_default()
+        } else {
+            WindowSize::default()
+        },
+    );
+    let mut input_seq: u64 = 1;
+    let mut exit_code: Option<i32> = None;
+    let mut stdin_eof_sent = opts.stdin_null;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            maybe_ev = reader.recv_event() => {
+                match maybe_ev {
+                    Some(Ssh3SessionEvent::Stdout(data)) => {
+                        if let Some(ref mut pred) = predictor {
+                            let out = pred.on_server_output(&data);
+                            if !out.is_empty() {
+                                write_local_stdout(&out)?;
+                            }
+                        } else {
+                            write_local_stdout(&data)?;
+                        }
+                    }
+                    Some(Ssh3SessionEvent::Stderr(data)) => {
+                        write_local_stderr(&data)?;
+                    }
+                    Some(Ssh3SessionEvent::ExitStatus(code)) => {
+                        exit_code = Some(code as i32);
+                    }
+                    Some(Ssh3SessionEvent::ExitSignal { signal_name, .. }) => {
+                        exit_code = Some(signal_exit_code(&signal_name));
+                    }
+                    Some(Ssh3SessionEvent::Eof) | None => {
+                        return Ok(exit_code.unwrap_or(0));
+                    }
+                }
+            }
+
+            maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
+                let Some(frame) = maybe_frame else {
+                    chaff_rx = None;
+                    continue;
+                };
+                if let ChaffFrame::Data { payload, .. } = frame
+                    && writer.send_stdin(Bytes::from(payload)).await.is_err()
+                {
+                    return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                }
+            }
+
+            maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
+                if let Some(size) = maybe_size {
+                    if let Some(ref mut pred) = predictor {
+                        pred.on_resize(size);
+                    }
+                    let _ = writer.window_change(size).await;
+                } else {
+                    resize_rx = None;
+                }
+            }
+
+            maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
+                match maybe_in {
+                    Some(StdinChunk::Data(bytes)) => {
+                        if opts.allocate_pty {
+                            for ev in escape_proc.feed(&bytes) {
+                                match ev {
+                                    EscapeEvent::ForwardBytes(data) => {
+                                        if let Some(ref mut pred) = predictor {
+                                            let rtt_ms =
+                                                client.connection().rtt().as_secs_f64() * 1000.0;
+                                            let overlay =
+                                                pred.on_user_input(input_seq, &data, rtt_ms, 0.0);
+                                            input_seq = input_seq.saturating_add(1);
+                                            if !overlay.is_empty() {
+                                                write_local_stdout(&overlay)?;
+                                            }
+                                        }
+                                        if let Some(ref tx) = chaff_tx {
+                                            let _ = tx.send(data).await;
+                                        } else if writer.send_stdin(Bytes::from(data)).await.is_err() {
+                                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                                        }
+                                    }
+                                    EscapeEvent::Disconnect => {
+                                        let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+                                        return Ok(EXIT_CODE_ERROR);
+                                    }
+                                    EscapeEvent::PrintHelp => {
+                                        let help = format_escape_help(opts.escape_char);
+                                        let _ = write_local_stderr(help.as_bytes());
+                                    }
+                                    EscapeEvent::ListForwards => {
+                                        let list = forward_registry.list_forwards().await.unwrap_or_default();
+                                        let text = format_active_forwards(&list);
+                                        let _ = write_local_stderr(text.as_bytes());
+                                    }
+                                    EscapeEvent::Suspend => {
+                                        suspend_client_tty();
+                                        escape_proc.reset_line_start();
+                                        if let Ok(sz) = local_window_size() {
+                                            let _ = writer.window_change(sz).await;
+                                        }
+                                    }
+                                    EscapeEvent::OpenCommandLine => {
+                                        handle_escape_command_line(
+                                            &mut stdin_rx,
+                                            CommandTarget::Registry(&forward_registry),
+                                        )
+                                        .await;
+                                        escape_proc.reset_line_start();
+                                    }
+                                }
+                            }
+                        } else if writer.send_stdin(Bytes::from(bytes)).await.is_err() {
+                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                        }
+                    }
+                    Some(StdinChunk::Eof) | None => {
+                        stdin_eof_sent = true;
+                        let _ = writer.send_eof().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_mux_slave_session(
+    ctl_client: ControlClient,
+    req: OpenSessionRequest,
+    allocate_pty: bool,
+    escape_char: EscapeChar,
+    stdin_null: bool,
+) -> Result<i32> {
+    let session = ctl_client.open_session(req).await?;
+    let (mut writer, mut reader) = session.split();
+
+    let _raw_guard = if allocate_pty {
+        RawModeGuard::enter().ok()
+    } else {
+        None
+    };
+
+    // Dedicated non-cancelled reader task for mux frames.
+    let (srv_tx, mut srv_rx) = mpsc::channel::<Result<Option<MuxServerFrame>>>(128);
+    tokio::spawn(async move {
+        loop {
+            let res = reader.recv().await;
+            let stop = matches!(res, Ok(None) | Err(_));
+            if srv_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    let mut stdin_rx = if stdin_null {
+        let _ = writer.send_stdin_eof().await;
+        None
+    } else {
+        Some(spawn_stdin_reader())
+    };
+    let mut resize_rx = if allocate_pty {
+        Some(spawn_resize_watcher())
+    } else {
+        None
+    };
+    let mut escape_proc = EscapeProcessor::new(escape_char);
+    let mut exit_code: Option<i32> = None;
+    let mut stdin_eof_sent = stdin_null;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            maybe_frame = srv_rx.recv() => {
+                match maybe_frame {
+                    Some(Ok(Some(MuxServerFrame::Stdout(data)))) => {
+                        write_local_stdout(&data)?;
+                    }
+                    Some(Ok(Some(MuxServerFrame::Stderr(data)))) => {
+                        write_local_stderr(&data)?;
+                    }
+                    Some(Ok(Some(MuxServerFrame::ExitStatus { code }))) => {
+                        exit_code = Some(code);
+                    }
+                    Some(Ok(Some(MuxServerFrame::ExitSignal { signal, .. }))) => {
+                        exit_code = Some(signal_exit_code(&signal));
+                    }
+                    Some(Ok(Some(MuxServerFrame::Error { message }))) => {
+                        return Err(OxError::Transport(message));
+                    }
+                    Some(Ok(Some(MuxServerFrame::Eof))) | Some(Ok(None)) | None => {
+                        return Ok(exit_code.unwrap_or(0));
+                    }
+                    Some(Err(e)) => return Err(e),
+                }
+            }
+
+            maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
+                if let Some(size) = maybe_size {
+                    let _ = writer.resize(size).await;
+                } else {
+                    resize_rx = None;
+                }
+            }
+
+            maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
+                match maybe_in {
+                    Some(StdinChunk::Data(bytes)) => {
+                        if allocate_pty {
+                            for ev in escape_proc.feed(&bytes) {
+                                match ev {
+                                    EscapeEvent::ForwardBytes(data) => {
+                                        if writer.send_stdin(data).await.is_err() {
+                                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                                        }
+                                    }
+                                    EscapeEvent::Disconnect => {
+                                        let _ = writer.close().await;
+                                        return Ok(EXIT_CODE_ERROR);
+                                    }
+                                    EscapeEvent::PrintHelp => {
+                                        let help = format_escape_help(escape_char);
+                                        let _ = write_local_stderr(help.as_bytes());
+                                    }
+                                    EscapeEvent::ListForwards => {
+                                        let list = ctl_client.list_forwards().await.unwrap_or_default();
+                                        let mut out = String::from("Master active forwards:\r\n");
+                                        if list.is_empty() {
+                                            out = "No active forwarded connections.\r\n".to_owned();
+                                        } else {
+                                            for item in list {
+                                                out.push_str(&format!(
+                                                    "  #{} {} (bound: {})\r\n",
+                                                    item.id,
+                                                    format_forward_spec(&item.spec),
+                                                    item.bound_addr
+                                                ));
+                                            }
+                                        }
+                                        let _ = write_local_stderr(out.as_bytes());
+                                    }
+                                    EscapeEvent::Suspend => {
+                                        suspend_client_tty();
+                                        escape_proc.reset_line_start();
+                                        if let Ok(sz) = local_window_size() {
+                                            let _ = writer.resize(sz).await;
+                                        }
+                                    }
+                                    EscapeEvent::OpenCommandLine => {
+                                        handle_escape_command_line(
+                                            &mut stdin_rx,
+                                            CommandTarget::ControlClient(&ctl_client),
+                                        )
+                                        .await;
+                                        escape_proc.reset_line_start();
+                                    }
+                                }
+                            }
+                        } else if writer.send_stdin(bytes).await.is_err() {
+                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                        }
+                    }
+                    Some(StdinChunk::Eof) | None => {
+                        stdin_eof_sent = true;
+                        let _ = writer.send_stdin_eof().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// `-N` No-Command Forwarding Mode Loop (with OxQuic auto-reconnect)
+// ============================================================================
+
+async fn run_no_command_loop(
+    _args: &CliArgs,
+    resolved: &ResolvedHostConfig,
+    base_params: ConnectParams,
+    jump_specs: Vec<JumpConnectSpec>,
+    transport_watch_tx: watch::Sender<ClientTransport>,
+    forward_registry: ForwardRegistryHandle,
+    mut master_handle: Option<&mut ControlMasterHandle>,
+) -> Result<i32> {
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+
+    loop {
+        let current = transport_watch_tx.borrow().clone();
+        match current {
+            ClientTransport::OxQuic(ox) => {
+                let mut restart_rx = ox.graceful_restart_rx();
+                let conn_closed = ox.connection().closed();
+                tokio::pin!(conn_closed);
+
+                let reconnect_delay = tokio::select! {
+                    biased;
+                    _ = &mut ctrl_c => return Ok(0),
+                    _ = async {
+                        match master_handle.as_mut() {
+                            Some(h) => { let _ = h.wait_exit().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => return Ok(0),
+                    res = restart_rx.changed() => {
+                        if res.is_ok() && let Some(ms) = *restart_rx.borrow() {
+                            Some(Duration::from_millis(u64::from(ms)))
+                        } else {
+                            None
+                        }
+                    }
+                    _ = &mut conn_closed => Some(Duration::from_millis(250)),
+                };
+
+                let Some(mut backoff) = reconnect_delay else {
+                    continue;
+                };
+                if !resolved.persist_session {
+                    return Err(OxError::Transport("QUIC connection closed".into()));
+                }
+
+                // Auto-reconnect in `-N` forwarding mode and re-establish all forwards.
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut ctrl_c => return Ok(0),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    let mut reconnect_params = base_params.clone();
+                    reconnect_params.handshake_id = None;
+                    let res = if jump_specs.is_empty() {
+                        HandshakeRacer::connect(reconnect_params).await
+                    } else {
+                        HandshakeRacer::connect_with_proxy_jump(&jump_specs, reconnect_params).await
+                    };
+                    match res {
+                        Ok(raced) => {
+                            let new_t = ClientTransport::from(raced);
+                            let _ = transport_watch_tx.send(new_t.clone());
+                            let _ = forward_registry.replace_transport(new_t).await;
+                            info!("reconnected forwarding transport cleanly");
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "forwarding reconnect failed; retrying");
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
+                    }
+                }
+            }
+            ClientTransport::Ssh3(s3) => {
+                let conn_closed = s3.connection().closed();
+                tokio::select! {
+                    biased;
+                    _ = &mut ctrl_c => return Ok(0),
+                    _ = conn_closed => return Ok(0),
+                }
+            }
+            ClientTransport::Ssh2(s2) => {
+                let mut poll = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut ctrl_c => return Ok(0),
+                        _ = poll.tick() => {
+                            if s2.is_closed() {
+                                return Ok(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// ControlMaster Lock-Free Backend Adapter (`ChannelMuxBackend`)
+// ============================================================================
+
+fn spawn_transport_mux_backend(
+    mut rx: mpsc::Receiver<BackendCmd>,
+    transport_rx: watch::Receiver<ClientTransport>,
+    forwards: ForwardRegistryHandle,
+) {
+    tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                BackendCmd::OpenSession { params, reply } => {
+                    let transport = transport_rx.borrow().clone();
+                    tokio::spawn(async move {
+                        let res = open_mux_backend_session(transport, params).await;
+                        let _ = reply.send(res);
+                    });
+                }
+                BackendCmd::AddForward { spec, reply, .. } => {
+                    let fwds = forwards.clone();
+                    tokio::spawn(async move {
+                        let res = fwds.add_forward(spec).await.map(|e| e.bound_addr);
+                        let _ = reply.send(res);
+                    });
+                }
+                BackendCmd::CancelForward { spec, reply, .. } => {
+                    let fwds = forwards.clone();
+                    tokio::spawn(async move {
+                        let res = fwds.cancel_forward(&spec).await;
+                        let _ = reply.send(res);
+                    });
+                }
+                BackendCmd::Shutdown => {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+async fn open_mux_backend_session(
+    transport: ClientTransport,
+    params: oxssh_mux::SessionOpenParams,
+) -> Result<BackendSessionIo> {
+    let (input_tx, mut input_rx) = mpsc::channel::<SessionInputEvent>(128);
+    let (output_tx, output_rx) = mpsc::channel::<SessionOutputEvent>(128);
+
+    match transport {
+        ClientTransport::OxQuic(ox) => {
+            let (_sid, _secret, mut stream) = ox.open_session(None, false).await?;
+            for (k, v) in &params.env {
+                let _ = stream.set_env(k, v).await;
+            }
+            if let Some(ref pty) = params.pty {
+                stream
+                    .request_pty(&pty.term, pty.size, pty.modes.clone())
+                    .await?;
+            }
+            if let Some(ref cmd) = params.command {
+                stream.request_exec(cmd).await?;
+            } else {
+                stream.request_shell().await?;
+            }
+            let (mut writer, mut reader) = stream.split();
+
+            tokio::spawn(async move {
+                let mut seq = 1u64;
+                while let Some(ev) = input_rx.recv().await {
+                    match ev {
+                        SessionInputEvent::Stdin(data) => {
+                            if writer.send_input(seq, data).await.is_err() {
+                                break;
+                            }
+                            seq = seq.saturating_add(1);
+                        }
+                        SessionInputEvent::StdinEof => {
+                            let _ = writer.finish();
+                        }
+                        SessionInputEvent::Resize(sz) => {
+                            let _ = writer.window_change(sz).await;
+                        }
+                        SessionInputEvent::Signal(sig) => {
+                            let _ = writer.send_signal(&sig).await;
+                        }
+                        SessionInputEvent::Close => {
+                            let _ = writer.finish();
+                            break;
+                        }
+                    }
+                }
+            });
+
+            tokio::spawn(async move {
+                loop {
+                    match reader.recv_message().await {
+                        Ok(Some(OxMessage::SessionData {
+                            is_stderr,
+                            compressed_zstd,
+                            payload,
+                            ..
+                        })) => {
+                            let raw = if compressed_zstd {
+                                match decompress_output(&payload, MAX_FRAME_BYTES) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        let _ = output_tx
+                                            .send(SessionOutputEvent::Error(e.to_string()))
+                                            .await;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                payload
+                            };
+                            let ev = if is_stderr {
+                                SessionOutputEvent::Stderr(raw)
+                            } else {
+                                SessionOutputEvent::Stdout(raw)
+                            };
+                            if output_tx.send(ev).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Some(OxMessage::ExitStatus { code })) => {
+                            let _ = output_tx.send(SessionOutputEvent::ExitStatus(code)).await;
+                        }
+                        Ok(Some(OxMessage::ExitSignal {
+                            signal,
+                            core_dumped,
+                            message,
+                        })) => {
+                            let _ = output_tx
+                                .send(SessionOutputEvent::ExitSignal {
+                                    signal,
+                                    core_dumped,
+                                    message,
+                                })
+                                .await;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let _ = output_tx.send(SessionOutputEvent::Eof).await;
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = output_tx
+                                .send(SessionOutputEvent::Error(e.to_string()))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        ClientTransport::Ssh2(s2) => {
+            let ch = s2.open_session().await?;
+            for (k, v) in &params.env {
+                let _ = ch.set_env(k, v, false).await;
+            }
+            if params.forward_agent {
+                let _ = ch.request_agent_forwarding(false).await;
+            }
+            if let Some(ref pty) = params.pty {
+                ch.request_pty(&pty.term, pty.size, &[], true).await?;
+            }
+            if let Some(ref cmd) = params.command {
+                ch.exec(cmd.as_bytes(), true).await?;
+            } else {
+                ch.request_shell(true).await?;
+            }
+            let (mut reader, writer) = ch.split();
+
+            tokio::spawn(async move {
+                while let Some(ev) = input_rx.recv().await {
+                    match ev {
+                        SessionInputEvent::Stdin(data) => {
+                            if writer.write_stdin(data).await.is_err() {
+                                break;
+                            }
+                        }
+                        SessionInputEvent::StdinEof => {
+                            let _ = writer.eof().await;
+                        }
+                        SessionInputEvent::Resize(sz) => {
+                            let _ = writer.window_change(sz).await;
+                        }
+                        SessionInputEvent::Signal(sig) => {
+                            let _ = writer.signal(parse_russh_sig(&sig)).await;
+                        }
+                        SessionInputEvent::Close => {
+                            let _ = writer.close().await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            tokio::spawn(async move {
+                while let Some(ev) = reader.next_event().await {
+                    let mapped = match ev {
+                        SessionChannelEvent::Stdout(b) => Some(SessionOutputEvent::Stdout(b.to_vec())),
+                        SessionChannelEvent::Stderr(b) => Some(SessionOutputEvent::Stderr(b.to_vec())),
+                        SessionChannelEvent::ExitStatus(c) => {
+                            Some(SessionOutputEvent::ExitStatus(c as i32))
+                        }
+                        SessionChannelEvent::ExitSignal {
+                            signal,
+                            core_dumped,
+                            error_message,
+                            ..
+                        } => Some(SessionOutputEvent::ExitSignal {
+                            signal: russh_sig_name(&signal),
+                            core_dumped,
+                            message: error_message,
+                        }),
+                        SessionChannelEvent::Eof | SessionChannelEvent::Closed => {
+                            Some(SessionOutputEvent::Eof)
+                        }
+                        _ => None,
+                    };
+                    if let Some(out) = mapped {
+                        let is_eof = matches!(out, SessionOutputEvent::Eof);
+                        if output_tx.send(out).await.is_err() || is_eof {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        ClientTransport::Ssh3(s3) => {
+            let sess = s3.open_session().await?;
+            for (k, v) in &params.env {
+                let _ = sess.set_env(k, v).await;
+            }
+            if params.forward_agent {
+                let _ = sess.request_agent_forwarding().await;
+            }
+            if let Some(ref pty) = params.pty {
+                sess.request_pty(&pty.term, pty.size, Bytes::from(pty.modes.clone()))
+                    .await?;
+            }
+            if let Some(ref cmd) = params.command {
+                sess.request_exec(cmd).await?;
+            } else {
+                sess.request_shell().await?;
+            }
+            let (writer, mut reader) = sess.split();
+
+            tokio::spawn(async move {
+                while let Some(ev) = input_rx.recv().await {
+                    match ev {
+                        SessionInputEvent::Stdin(data) => {
+                            if writer.send_stdin(Bytes::from(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        SessionInputEvent::StdinEof => {
+                            let _ = writer.send_eof().await;
+                        }
+                        SessionInputEvent::Resize(sz) => {
+                            let _ = writer.window_change(sz).await;
+                        }
+                        SessionInputEvent::Signal(sig) => {
+                            let _ = writer.send_signal(&sig).await;
+                        }
+                        SessionInputEvent::Close => {
+                            let _ = writer.send_eof().await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            tokio::spawn(async move {
+                while let Some(ev) = reader.recv_event().await {
+                    let out = match ev {
+                        Ssh3SessionEvent::Stdout(b) => SessionOutputEvent::Stdout(b.to_vec()),
+                        Ssh3SessionEvent::Stderr(b) => SessionOutputEvent::Stderr(b.to_vec()),
+                        Ssh3SessionEvent::ExitStatus(c) => SessionOutputEvent::ExitStatus(c as i32),
+                        Ssh3SessionEvent::ExitSignal {
+                            signal_name,
+                            core_dumped,
+                            error_message,
+                            ..
+                        } => SessionOutputEvent::ExitSignal {
+                            signal: signal_name,
+                            core_dumped,
+                            message: error_message,
+                        },
+                        Ssh3SessionEvent::Eof => SessionOutputEvent::Eof,
+                    };
+                    let is_eof = matches!(out, SessionOutputEvent::Eof);
+                    if output_tx.send(out).await.is_err() || is_eof {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    Ok(BackendSessionIo {
+        input_tx,
+        output_rx,
+    })
+}
+
+// ============================================================================
+// Interactive `~C` Command Prompt, `~^Z` Suspend, Stdin & Resize Watchers
+// ============================================================================
+
+enum StdinChunk {
+    Data(Vec<u8>),
+    Eof,
+}
+
+fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
+    let (tx, rx) = mpsc::channel(64);
+    std::thread::Builder::new()
+        .name("oxssh-stdin".into())
+        .spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.blocking_send(StdinChunk::Eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.blocking_send(StdinChunk::Data(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        let _ = tx.blocking_send(StdinChunk::Eof);
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+    rx
+}
+
+fn spawn_resize_watcher() -> mpsc::Receiver<WindowSize> {
+    let (tx, rx) = mpsc::channel(16);
+
+    #[cfg(unix)]
+    {
+        tokio::spawn(async move {
+            let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+            else {
+                return;
+            };
+            while sig.recv().await.is_some() {
+                if let Ok(size) = local_window_size()
+                    && tx.send(size).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::spawn(async move {
+            let mut last = local_window_size().ok();
+            let mut ticker = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                ticker.tick().await;
+                if let Ok(now) = local_window_size() {
+                    if last != Some(now) {
+                        last = Some(now);
+                        if tx.send(now).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if tx.is_closed() {
+                    break;
+                }
+            }
+        });
+    }
+
+    rx
+}
+
+enum CommandTarget<'a> {
+    Registry(&'a ForwardRegistryHandle),
+    ControlClient(&'a ControlClient),
+}
+
+async fn handle_escape_command_line(
+    stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
+    target: CommandTarget<'_>,
+) {
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = write_local_stderr(b"\r\noxssh> ");
+
+    let mut line = Vec::new();
+    if let Some(rx) = stdin_rx.as_mut() {
+        'read_line: while let Some(chunk) = rx.recv().await {
+            match chunk {
+                StdinChunk::Data(bytes) => {
+                    for b in bytes {
+                        match b {
+                            b'\r' | b'\n' => break 'read_line,
+                            0x03 | 0x04 => {
+                                line.clear();
+                                break 'read_line;
+                            }
+                            0x7f | 0x08 => {
+                                line.pop();
+                            }
+                            other => line.push(other),
+                        }
+                    }
+                }
+                StdinChunk::Eof => break,
+            }
+        }
+    }
+
+    let line_str = String::from_utf8_lossy(&line);
+    match parse_escape_command(&line_str) {
+        Ok(EscapeCommand::Noop) => {}
+        Ok(EscapeCommand::Help) => {
+            let _ = write_local_stderr(format_command_line_help().as_bytes());
+        }
+        Ok(EscapeCommand::AddForward(spec)) => {
+            let res = match target {
+                CommandTarget::Registry(reg) => {
+                    reg.add_forward(spec).await.map(|e| e.bound_addr)
+                }
+                CommandTarget::ControlClient(ctl) => {
+                    ctl.add_forward(spec).await.map(|e| e.bound_addr)
+                }
+            };
+            match res {
+                Ok(bound) => {
+                    let msg = format!("Forwarding port ({bound}).\r\n");
+                    let _ = write_local_stderr(msg.as_bytes());
+                }
+                Err(e) => {
+                    let msg = format!("Port forwarding failed: {e}\r\n");
+                    let _ = write_local_stderr(msg.as_bytes());
+                }
+            }
+        }
+        Ok(EscapeCommand::CancelForward(cancel_target)) => {
+            let res = match target {
+                CommandTarget::Registry(reg) => reg
+                    .cancel_by_target(&cancel_target)
+                    .await
+                    .map(|s| format_forward_spec(&s)),
+                CommandTarget::ControlClient(ctl) => {
+                    let maybe_spec = match cancel_target {
+                        crate::escape::CancelTarget::ExactSpec(s) => Some(s),
+                        other => ctl
+                            .list_forwards()
+                            .await
+                            .ok()
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|f| match_cancel_for_mux(&f.spec, &other))
+                                    .map(|f| f.spec)
+                            }),
+                    };
+                    match maybe_spec {
+                        Some(s) => {
+                            let desc = format_forward_spec(&s);
+                            ctl.cancel_forward(s).await.map(|()| desc)
+                        }
+                        None => Err(OxError::Config("no matching active forward on master".into())),
+                    }
+                }
+            };
+            match res {
+                Ok(desc) => {
+                    let msg = format!("Canceled forwarding ({desc}).\r\n");
+                    let _ = write_local_stderr(msg.as_bytes());
+                }
+                Err(e) => {
+                    let msg = format!("Cancel forwarding failed: {e}\r\n");
+                    let _ = write_local_stderr(msg.as_bytes());
+                }
+            }
+        }
+        Err(e) => {
+            let msg = format!("{e}\r\n");
+            let _ = write_local_stderr(msg.as_bytes());
+        }
+    }
+
+    let _ = crossterm::terminal::enable_raw_mode();
+}
+
+fn match_cancel_for_mux(spec: &ForwardSpec, target: &crate::escape::CancelTarget) -> bool {
+    match target {
+        crate::escape::CancelTarget::ExactSpec(s) => spec == s,
+        crate::escape::CancelTarget::LocalBind(ep) => {
+            matches!(spec, ForwardSpec::Local { bind, .. } if bind == ep)
+        }
+        crate::escape::CancelTarget::RemoteBind(ep) => {
+            matches!(spec, ForwardSpec::Remote { bind, .. } if bind == ep)
+        }
+        crate::escape::CancelTarget::DynamicBind { bind_port, .. } => {
+            matches!(spec, ForwardSpec::DynamicSocks { bind_port: p, .. } if p == bind_port)
+        }
+    }
+}
+
+/// Suspend the local client process on Unix (`~^Z` -> `SIGTSTP`) safely with zero `unsafe`.
+fn suspend_client_tty() {
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = write_local_stderr(b"\r\n[suspend oxssh]\r\n");
+    #[cfg(unix)]
+    {
+        let pid = std::process::id().to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-TSTP", &pid])
+            .status();
+    }
+    let _ = crossterm::terminal::enable_raw_mode();
+}
+
+async fn wait_reconnect_backoff(
+    delay: Duration,
+    stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
+    escape_proc: &mut EscapeProcessor,
+    allocate_pty: bool,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut sleep => return false,
+            maybe_in = recv_opt(stdin_rx), if stdin_rx.is_some() => {
+                if let Some(StdinChunk::Data(bytes)) = maybe_in {
+                    if allocate_pty {
+                        for ev in escape_proc.feed(&bytes) {
+                            if matches!(ev, EscapeEvent::Disconnect) {
+                                return true;
+                            }
+                        }
+                    } else if bytes.contains(&0x03) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Forward-Secret Single-Use 0-RTT Challenge Vault Replenishment & Sealing
+// ============================================================================
+
+/// Minimum unused single-use 0-RTT challenges before triggering background replenishment.
+const ZERO_RTT_VAULT_LOW_WATERMARK: usize = 4;
+/// Number of fresh single-use 0-RTT challenges requested per replenishment batch.
+const ZERO_RTT_VAULT_REPLENISH_COUNT: u8 = 16;
+/// Maximum cached single-use challenges kept per host in the local sealed vault.
+const ZERO_RTT_VAULT_MAX_PER_HOST: usize = 32;
+
+/// Best-effort background replenishment of the sealed forward-secret single-use 0-RTT
+/// challenge vault after a successful `oxssh/1` connection.
+fn spawn_zero_rtt_vault_replenish(client: OxQuicClient, resolved: ResolvedHostConfig) {
+    tokio::spawn(async move {
+        if let Err(e) = replenish_zero_rtt_vault_once(&client, &resolved).await {
+            debug!(error = %e, "0-RTT challenge vault replenishment skipped");
+        }
+    });
+}
+
+async fn replenish_zero_rtt_vault_once(
+    client: &OxQuicClient,
+    resolved: &ResolvedHostConfig,
+) -> Result<()> {
+    let Some(server_x25519_pub) = client.server_x25519_pub() else {
+        return Ok(());
+    };
+    let host_fp = peer_host_key_binding(client.connection())?.fingerprint_sha256;
+    let config_dir = paths::config_dir();
+
+    let (needs_replenish, device_binding) = {
+        let vault = ClientChallengeVault::open_default(&config_dir)?;
+        (
+            vault.unused_count(&host_fp) < ZERO_RTT_VAULT_LOW_WATERMARK,
+            vault.device_binding_for_host(&host_fp),
+        )
+    };
+    if !needs_replenish {
+        return Ok(());
+    }
+
+    let (resp_fp, wire_challenges) = client
+        .request_zero_rtt_challenges(device_binding, ZERO_RTT_VAULT_REPLENISH_COUNT)
+        .await?;
+    if wire_challenges.is_empty() {
+        return Ok(());
+    }
+    let effective_fp = if resp_fp.is_empty() { host_fp } else { resp_fp };
+    let issued: Vec<IssuedChallenge> = wire_challenges.into_iter().map(IssuedChallenge::from).collect();
+
+    // If an unencrypted local Ed25519 identity file is present, seal challenge secrets directly
+    // to that Ed25519 public key; otherwise store under the OS VaultSealer (TPM2/Keychain/DPAPI/0600).
+    let local_ed25519_pub = find_first_unencrypted_identity_key(&resolved.identity_files)
+        .and_then(|k| k.key_data().ed25519().map(|kp| kp.public.0));
+
+    let mut vault = ClientChallengeVault::open_default(&config_dir)?;
+    if let Some(ed_pub) = local_ed25519_pub {
+        vault.store_challenges_encrypted_ed25519(
+            &effective_fp,
+            server_x25519_pub,
+            issued,
+            &ed_pub,
+            ZERO_RTT_VAULT_MAX_PER_HOST,
+        )?;
+    } else {
+        vault.store_challenges_plain(
+            &effective_fp,
+            server_x25519_pub,
+            issued,
+            ZERO_RTT_VAULT_MAX_PER_HOST,
+        )?;
+    }
+    debug!(
+        host_fp = %effective_fp,
+        backend = vault.backend_name(),
+        remaining = vault.unused_count(&effective_fp),
+        "replenished forward-secret 0-RTT challenge vault"
+    );
+    Ok(())
+}
+
+/// Pop ONE unused forward-secret 0-RTT challenge for `host_fp`, sign the live SSH proof ONCE
+/// (using a local identity key or `ssh-agent`), and seal `route_count` unlinkable spearhead envelopes.
+async fn try_seal_forward_secret_zero_rtt(
+    host_fp: &str,
+    username: &str,
+    intent: &ZeroRttIntent,
+    route_count: u8,
+    resolved: &ResolvedHostConfig,
+) -> Option<SealedSpearheadBatch> {
+    let config_dir = paths::config_dir();
+    let mut vault = ClientChallengeVault::open_default(&config_dir).ok()?;
+    if vault.unused_count(host_fp) == 0 {
+        return None;
+    }
+
+    // 1. Prefer an unlocked local identity key file (also able to decrypt Ed25519-sealed secrets).
+    if let Some(privkey) = find_first_unencrypted_identity_key(&resolved.identity_files) {
+        match vault.pop_and_seal_spearheads_with_key(host_fp, username, intent, route_count, &privkey)
+        {
+            Ok(Some(batch)) => return Some(batch),
+            Ok(None) => return None,
+            Err(e) => {
+                debug!(error = %e, "local key 0-RTT challenge sealing failed; trying ssh-agent");
+            }
+        }
+    }
+
+    // 2. Fall back to live signing via local `ssh-agent` (1Password / FIDO2 / agent-loaded key).
+    let agent_spec = match &resolved.identity_agent {
+        oxssh_config::IdentityAgent::Disabled => return None,
+        oxssh_config::IdentityAgent::Path(p) => AgentConnectSpec::Path(p.clone()),
+        oxssh_config::IdentityAgent::Default | oxssh_config::IdentityAgent::SshAuthSock => {
+            AgentConnectSpec::Env
+        }
+    };
+    let mut agent = connect_agent_client(&agent_spec).await.ok()?;
+    let identities = agent.request_identities().await.ok()?;
+    let first_pubkey = identities.into_iter().next()?.public_key().into_owned();
+    let hash_alg = match first_pubkey.algorithm() {
+        oxssh_ssh2::russh::keys::ssh_key::Algorithm::Rsa { .. } => {
+            Some(oxssh_ssh2::russh::keys::ssh_key::HashAlg::Sha512)
+        }
+        _ => None,
+    };
+
+    let host_fp_owned = host_fp.to_owned();
+    let user_owned = username.to_owned();
+    let intent_owned = intent.clone();
+    let handle = tokio::runtime::Handle::current();
+
+    tokio::task::spawn_blocking(move || {
+        vault.pop_and_seal_spearheads_with_signer(
+            &host_fp_owned,
+            &user_owned,
+            &intent_owned,
+            route_count,
+            None,
+            |cid, hid, fp, user, intent| {
+                let sign_data = zero_rtt_challenge_agent_sign_data(cid, hid, fp, user, intent)?;
+                let sig = handle
+                    .block_on(agent.sign_request_signature(&first_pubkey, hash_alg, &sign_data))
+                    .map_err(|e| OxError::AuthFailed(format!("ssh-agent 0-RTT sign failed: {e}")))?;
+                Ok(sig.as_bytes().to_vec())
+            },
+        )
+    })
+    .await
+    .ok()?
+    .ok()
+    .flatten()
+}
+
+fn find_first_unencrypted_identity_key(
+    identity_files: &[PathBuf],
+) -> Option<oxssh_ssh2::russh::keys::ssh_key::PrivateKey> {
+    for path in identity_files {
+        if path.is_file()
+            && let Ok(key) = load_private_key(path, None)
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Persistent Session Resume Metadata Store (`0600` atomic JSON)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedSessionRecord {
+    host: String,
+    quic_port: u16,
+    session_id: SessionId,
+    name: Option<String>,
+    resume_secret: ResumeSecret,
+    server_x25519_pub: Option<[u8; 32]>,
+    #[serde(default)]
+    host_key_fingerprint: Option<String>,
+}
+
+fn saved_sessions_file_path() -> PathBuf {
+    paths::runtime_dir().join("client_sessions.json")
+}
+
+fn load_all_saved_sessions() -> Vec<SavedSessionRecord> {
+    let path = saved_sessions_file_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn write_all_saved_sessions(records: &[SavedSessionRecord]) {
+    let path = saved_sessions_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = oxssh_platform::privsep::create_private_dir(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(records) {
+        let _ = write_private_file_atomic(&path, &bytes);
+    }
+}
+
+fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn save_session_record(rec: &SavedSessionRecord) {
+    let mut records = load_all_saved_sessions();
+    records.retain(|r| {
+        !(r.host == rec.host && r.quic_port == rec.quic_port && r.session_id == rec.session_id)
+    });
+    records.push(rec.clone());
+    // Keep file bounded to most recent 128 sessions.
+    if records.len() > 128 {
+        let excess = records.len() - 128;
+        records.drain(..excess);
+    }
+    write_all_saved_sessions(&records);
+}
+
+fn remove_saved_session(host: &str, quic_port: u16, session_id: SessionId) {
+    let mut records = load_all_saved_sessions();
+    let before = records.len();
+    records.retain(|r| !(r.host == host && r.quic_port == quic_port && r.session_id == session_id));
+    if records.len() != before {
+        write_all_saved_sessions(&records);
+    }
+}
+
+fn load_saved_session(host: &str, quic_port: u16, query: &str) -> Option<SavedSessionRecord> {
+    let records = load_all_saved_sessions();
+    let matching_host: Vec<SavedSessionRecord> = records
+        .into_iter()
+        .filter(|r| r.host == host && r.quic_port == quic_port)
+        .collect();
+
+    if query.eq_ignore_ascii_case("auto") {
+        return matching_host.into_iter().last();
+    }
+    if let Some(wanted_id) = parse_session_id_hex(query) {
+        return matching_host
+            .into_iter()
+            .find(|r| r.session_id == wanted_id);
+    }
+    matching_host
+        .into_iter()
+        .rev()
+        .find(|r| r.name.as_deref() == Some(query) || r.session_id.to_string().starts_with(query))
+}
+
+fn resolve_session_id_by_name_or_hex(
+    query: &str,
+    sessions: &[SessionSummary],
+) -> Result<SessionId> {
+    if let Some(id) = parse_session_id_hex(query) {
+        return Ok(id);
+    }
+    let matches: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| {
+            s.name.as_deref() == Some(query) || s.session_id.to_string().starts_with(query)
+        })
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(only.session_id),
+        [] => Err(OxError::SessionNotFound(format!(
+            "no remote session matching '{query}'"
+        ))),
+        _ => Err(OxError::Config(format!(
+            "session selector '{query}' is ambiguous ({} matches)",
+            matches.len()
+        ))),
+    }
+}
+
+fn format_session_table(sessions: &[SessionSummary]) -> String {
+    if sessions.is_empty() {
+        return "No active or detached sessions on remote host.\n".to_owned();
+    }
+    let mut out = String::from("SESSION ID                        NAME            STATE     IDLE(s)  COMMAND\n");
+    for s in sessions {
+        let name = s.name.as_deref().unwrap_or("-");
+        let state = if s.attached { "attached" } else { "detached" };
+        out.push_str(&format!(
+            "{}  {:<14}  {:<8}  {:>7}  {}\n",
+            s.session_id, name, state, s.idle_secs, s.command
+        ));
+    }
+    out
+}
+
+// ============================================================================
+// Interactive Prompt Callbacks (Host Key, Password, Passphrase, KbdInteractive)
+// ============================================================================
+
+fn make_quic_host_key_prompt() -> HostKeyPromptCallback {
+    std::sync::Arc::new(|info| {
+        prompt_yes_no(&format!(
+            "The authenticity of host '[{}]:{}' can't be established.\n\
+             {} key fingerprint is {}.\n\
+             Are you sure you want to continue connecting (yes/no)? ",
+            info.host, info.port, info.key_type, info.fingerprint_sha256
+        ))
+    })
+}
+
+fn make_ssh2_host_key_prompt() -> HostKeyPromptFn {
+    std::sync::Arc::new(|info| {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                prompt_yes_no(&format!(
+                    "The authenticity of host '[{}]:{}' can't be established.\n\
+                     {} key fingerprint is {}.\n\
+                     Are you sure you want to continue connecting (yes/no)? ",
+                    info.host, info.port, info.key_type, info.fingerprint_sha256
+                ))
+            })
+            .await
+            .unwrap_or(false)
+        })
+    })
+}
+
+fn make_password_callback() -> PasswordCallback {
+    std::sync::Arc::new(|user, host| {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                prompt_secret(&format!("{user}@{host}'s password: "))
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    })
+}
+
+fn make_passphrase_callback() -> PassphraseCallback {
+    std::sync::Arc::new(|path| {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                prompt_secret(&format!("Enter passphrase for key '{}': ", path.display()))
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    })
+}
+
+fn make_kbd_interactive_callback() -> KbdInteractiveCallback {
+    std::sync::Arc::new(|challenge| {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                if !challenge.name.is_empty() {
+                    eprintln!("{}", challenge.name);
+                }
+                if !challenge.instructions.is_empty() {
+                    eprintln!("{}", challenge.instructions);
+                }
+                let mut responses = Vec::with_capacity(challenge.prompts.len());
+                for p in &challenge.prompts {
+                    if p.echo {
+                        let resp = prompt_line(&p.prompt)?;
+                        responses.push(resp);
+                    } else {
+                        let resp = prompt_secret(&p.prompt)?;
+                        responses.push((*resp).clone());
+                    }
+                }
+                Some(responses)
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    })
+}
+
+fn prompt_yes_no(msg: &str) -> bool {
+    let Some(ans) = prompt_line(msg) else {
+        return false;
+    };
+    ans.trim().eq_ignore_ascii_case("yes")
+}
+
+fn prompt_line(prompt: &str) -> Option<String> {
+    let mut stderr = io::stderr();
+    let _ = stderr.write_all(prompt.as_bytes());
+    let _ = stderr.flush();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).ok()?;
+    Some(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn prompt_secret(prompt: &str) -> Option<Zeroizing<String>> {
+    let mut stderr = io::stderr();
+    let _ = stderr.write_all(prompt.as_bytes());
+    let _ = stderr.flush();
+
+    let raw_ok = crossterm::terminal::enable_raw_mode().is_ok();
+    let mut secret = Zeroizing::new(String::new());
+    let mut stdin = io::stdin();
+    let mut byte = [0u8; 1];
+
+    loop {
+        match stdin.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => match byte[0] {
+                b'\r' | b'\n' => break,
+                0x03 | 0x04 => {
+                    if raw_ok {
+                        let _ = crossterm::terminal::disable_raw_mode();
+                    }
+                    let _ = stderr.write_all(b"\r\n");
+                    let _ = stderr.flush();
+                    return None;
+                }
+                0x7f | 0x08 => {
+                    secret.pop();
+                }
+                b => {
+                    if let Some(ch) = char::from_u32(u32::from(b)) {
+                        secret.push(ch);
+                    }
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if raw_ok {
+                    let _ = crossterm::terminal::disable_raw_mode();
+                }
+                return None;
+            }
+        }
+    }
+
+    if raw_ok {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+    let _ = stderr.write_all(b"\r\n");
+    let _ = stderr.flush();
+    Some(secret)
+}
+
+// ============================================================================
+// ProxyCommand Subprocess Stream & Misc Helpers
+// ============================================================================
+
+struct ProxyCommandStream {
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    _child: tokio::process::Child,
+}
+
+impl AsyncRead for ProxyCommandStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ProxyCommandStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+fn spawn_proxy_command(cmd: &str) -> Result<ProxyCommandStream> {
+    #[cfg(unix)]
+    let mut command = {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = tokio::process::Command::new("cmd.exe");
+        c.args(["/C", cmd]);
+        c
+    };
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(OxError::Io)?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| OxError::Transport("ProxyCommand stdin unavailable".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| OxError::Transport("ProxyCommand stdout unavailable".into()))?;
+
+    Ok(ProxyCommandStream {
+        stdin,
+        stdout,
+        _child: child,
+    })
+}
+
+fn spawn_local_command(cmd: &str) {
+    #[cfg(unix)]
+    let _ = std::process::Command::new("/bin/sh")
+        .args(["-c", cmd])
+        .status();
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd.exe")
+        .args(["/C", cmd])
+        .status();
+}
+
+/// Signal the `-f` background launcher (if present) that auth/forwards succeeded and detach.
+fn notify_bg_ready_and_detach(fork_after_auth: bool) {
+    if !fork_after_auth {
+        return;
+    }
+    if let Ok(ready_path) = std::env::var(BG_READY_PATH_ENV)
+        && !ready_path.is_empty()
+    {
+        let _ = std::fs::write(&ready_path, b"OK\n");
+    }
+    let _ = detach_daemon_session();
+}
+
+fn decide_allocate_pty(
+    request_tty: RequestTty,
+    stdin_is_tty: bool,
+    has_command: bool,
+    session_type: SessionType,
+    stdin_null: bool,
+) -> bool {
+    if session_type != SessionType::Default || stdin_null {
+        return false;
+    }
+    match request_tty {
+        RequestTty::No => false,
+        RequestTty::Force => true,
+        RequestTty::Yes => {
+            if !stdin_is_tty {
+                eprintln!(
+                    "Pseudo-terminal will not be allocated because stdin is not a terminal."
+                );
+                false
+            } else {
+                true
+            }
+        }
+        RequestTty::Auto => stdin_is_tty && !has_command,
+    }
+}
+
+fn build_chaff_config(setting: ObscureKeystrokeTiming) -> Option<ChaffConfig> {
+    match setting {
+        ObscureKeystrokeTiming::No => None,
+        ObscureKeystrokeTiming::Yes => Some(ChaffConfig {
+            enabled: true,
+            interval: DEFAULT_CHAFF_INTERVAL,
+            ..ChaffConfig::default()
+        }),
+        ObscureKeystrokeTiming::IntervalMs(ms) => Some(ChaffConfig {
+            enabled: true,
+            interval: Duration::from_millis(u64::from(ms.max(1))),
+            ..ChaffConfig::default()
+        }),
+    }
+}
+
+fn map_control_persist(p: ConfigControlPersist) -> MuxControlPersist {
+    match p {
+        ConfigControlPersist::No => MuxControlPersist::No,
+        ConfigControlPersist::Yes => MuxControlPersist::Yes,
+        ConfigControlPersist::Seconds(s) => MuxControlPersist::Seconds(s),
+    }
+}
+
+fn collect_forwarded_env(resolved: &ResolvedHostConfig) -> Vec<(String, String)> {
+    let mut env_map: HashMap<String, String> = HashMap::new();
+    if !resolved.send_env.is_empty() {
+        for (k, v) in std::env::vars() {
+            if resolved
+                .send_env
+                .iter()
+                .any(|pat| match_wildcard(&k, pat, false))
+            {
+                env_map.insert(k, v);
+            }
+        }
+    }
+    for (k, v) in &resolved.set_env {
+        env_map.insert(k.clone(), v.clone());
+    }
+    let mut out: Vec<(String, String)> = env_map.into_iter().collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn filter_addrs_by_family(addrs: Vec<SocketAddr>, family: AddressFamily) -> Vec<SocketAddr> {
+    match family {
+        AddressFamily::Any => addrs,
+        AddressFamily::Inet => addrs.into_iter().filter(|a| a.is_ipv4()).collect(),
+        AddressFamily::Inet6 => addrs.into_iter().filter(|a| a.is_ipv6()).collect(),
+    }
+}
+
+fn write_local_stdout(data: &[u8]) -> Result<()> {
+    let mut out = io::stdout();
+    out.write_all(data)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn write_local_stderr(data: &[u8]) -> Result<()> {
+    let mut err = io::stderr();
+    err.write_all(data)?;
+    err.flush()?;
+    Ok(())
+}
+
+async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn signal_exit_code(signal: &str) -> i32 {
+    let norm = signal
+        .trim()
+        .strip_prefix("SIG")
+        .unwrap_or(signal.trim())
+        .to_ascii_uppercase();
+    let num = match norm.as_str() {
+        "HUP" => 1,
+        "INT" => 2,
+        "QUIT" => 3,
+        "ILL" => 4,
+        "ABRT" => 6,
+        "FPE" => 8,
+        "KILL" => 9,
+        "SEGV" => 11,
+        "PIPE" => 13,
+        "ALRM" => 14,
+        "TERM" => 15,
+        _ => 15,
+    };
+    128 + num
+}
+
+fn russh_sig_name(sig: &oxssh_ssh2::Sig) -> String {
+    match sig {
+        oxssh_ssh2::Sig::ABRT => "ABRT".to_owned(),
+        oxssh_ssh2::Sig::ALRM => "ALRM".to_owned(),
+        oxssh_ssh2::Sig::FPE => "FPE".to_owned(),
+        oxssh_ssh2::Sig::HUP => "HUP".to_owned(),
+        oxssh_ssh2::Sig::ILL => "ILL".to_owned(),
+        oxssh_ssh2::Sig::INT => "INT".to_owned(),
+        oxssh_ssh2::Sig::KILL => "KILL".to_owned(),
+        oxssh_ssh2::Sig::PIPE => "PIPE".to_owned(),
+        oxssh_ssh2::Sig::QUIT => "QUIT".to_owned(),
+        oxssh_ssh2::Sig::SEGV => "SEGV".to_owned(),
+        oxssh_ssh2::Sig::TERM => "TERM".to_owned(),
+        oxssh_ssh2::Sig::USR1 => "USR1".to_owned(),
+        oxssh_ssh2::Sig::Custom(name) => name.clone(),
+    }
+}
+
+fn parse_russh_sig(sig: &str) -> oxssh_ssh2::Sig {
+    let norm = sig
+        .trim()
+        .strip_prefix("SIG")
+        .unwrap_or(sig.trim())
+        .to_ascii_uppercase();
+    match norm.as_str() {
+        "ABRT" => oxssh_ssh2::Sig::ABRT,
+        "ALRM" => oxssh_ssh2::Sig::ALRM,
+        "FPE" => oxssh_ssh2::Sig::FPE,
+        "HUP" => oxssh_ssh2::Sig::HUP,
+        "ILL" => oxssh_ssh2::Sig::ILL,
+        "INT" => oxssh_ssh2::Sig::INT,
+        "KILL" => oxssh_ssh2::Sig::KILL,
+        "PIPE" => oxssh_ssh2::Sig::PIPE,
+        "QUIT" => oxssh_ssh2::Sig::QUIT,
+        "SEGV" => oxssh_ssh2::Sig::SEGV,
+        "TERM" => oxssh_ssh2::Sig::TERM,
+        "USR1" => oxssh_ssh2::Sig::USR1,
+        other => oxssh_ssh2::Sig::Custom(other.to_owned()),
+    }
+}
+
+fn run_query_option(query: &str) -> Result<i32> {
+    match query.trim().to_ascii_lowercase().as_str() {
+        "kex" => {
+            for k in OXSSH_KEX_ORDER {
+                println!("{}", k.as_ref());
+            }
+            Ok(0)
+        }
+        "cipher" | "ciphers" => {
+            for c in OXSSH_CIPHER_ORDER {
+                println!("{}", c.as_ref());
+            }
+            Ok(0)
+        }
+        "mac" | "macs" => {
+            for m in OXSSH_MAC_ORDER {
+                println!("{}", m.as_ref());
+            }
+            Ok(0)
+        }
+        "key" | "sig" | "key-sig" => {
+            for k in OXSSH_KEY_ORDER {
+                println!("{k}");
+            }
+            Ok(0)
+        }
+        other => Err(OxError::Config(format!(
+            "unsupported query option '-Q {other}' (supported: kex, cipher, mac, key, sig)"
+        ))),
+    }
+}

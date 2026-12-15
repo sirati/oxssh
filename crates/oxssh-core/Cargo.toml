@@ -1,0 +1,15 @@
+[package]
+name = "oxssh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+tokio.workspace = true
+dirs.workspace = true
+hex.workspace = true

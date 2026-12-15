@@ -1,0 +1,21 @@
+[package]
+name = "oxssh-udpmux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxssh-core.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+bytes.workspace = true
+rand.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true

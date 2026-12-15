@@ -1,0 +1,26 @@
+[package]
+name = "oxssh-multipath"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dual-stack IPv4+IPv6 racing, multi-target alias expansion, shared handshake group bonding, and adaptive split-tunneling multipath scheduler (zero locks)"
+
+[lints]
+workspace = true
+
+[dependencies]
+oxssh-core = { workspace = true }
+oxssh-proto = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
+tokio = { workspace = true }

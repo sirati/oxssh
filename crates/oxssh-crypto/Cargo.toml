@@ -1,0 +1,32 @@
+[package]
+name = "oxssh-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxssh-core.workspace = true
+oxssh-proto.workspace = true
+tokio.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rcgen.workspace = true
+aws-lc-rs.workspace = true
+ssh-key.workspace = true
+ssh-encoding.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+hex.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+tracing.workspace = true
+serde.workspace = true

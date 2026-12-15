@@ -1,0 +1,1757 @@
+//! Client-side local Bash Emacs readline & ZLE emulator with instant zero-RTT
+//! line editing, synced history browsing, `Ctrl-R`/`Ctrl-S` incremental search,
+//! local Tab completion + double-Tab candidate menus, and automatic safety
+//! suspension in alt-screen, password/no-echo, or non-shell modes.
+//!
+//! Strictly opt-in (`enabled == false` by default) and requires server
+//! confirmation before intercepting input.
+//!
+//! Pure Rust, zero locks, `#![forbid(unsafe_code)]`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use oxssh_term::{SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END, ScreenSnapshot};
+use serde::{Deserialize, Serialize};
+
+use crate::ansi_proto::AnsiExtMessage;
+use crate::probe::{
+    CompletionCandidate, PrefetchHint, inspect_prompt, looks_like_filepath_token,
+};
+
+/// Configuration for [`LocalReadline`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalReadlineConfig {
+    /// Client opt-in flag. OFF (`false`) by default.
+    pub enabled: bool,
+    /// Maximum history entries kept in the local ring.
+    pub max_history: usize,
+    /// Maximum kill-ring entries retained.
+    pub max_kill_ring: usize,
+    /// Maximum undo snapshots retained.
+    pub max_undo: usize,
+    /// Current terminal width in columns (for double-Tab column formatting).
+    pub term_cols: u16,
+}
+
+impl Default for LocalReadlineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_history: 1000,
+            max_kill_ring: 32,
+            max_undo: 64,
+            term_cols: 80,
+        }
+    }
+}
+
+/// Reason why local readline emulation is currently suspended (passing raw bytes through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadlineSuspendReason {
+    /// Client opt-in flag is disabled.
+    Disabled,
+    /// Remote server has not confirmed shell assistance is active.
+    ServerNotActive,
+    /// Remote terminal is in alternate screen buffer (`vim`, `less`, `htop`, etc.).
+    AltScreen,
+    /// Remote prompt is password/passphrase/no-echo or cursor is hidden.
+    PasswordOrNoEcho,
+    /// Remote foreground program is not a supported interactive shell prompt.
+    NonShellProgram,
+}
+
+/// Cached completion entry keyed by normalized prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCompletionEntry {
+    pub level: u8,
+    pub is_filepath: bool,
+    pub candidates: Vec<CompletionCandidate>,
+    pub exhausted: bool,
+}
+
+/// Multi-level local completion cache searchable in microseconds.
+#[derive(Debug, Clone, Default)]
+pub struct CompletionCache {
+    entries: BTreeMap<String, CachedCompletionEntry>,
+}
+
+impl CompletionCache {
+    /// Create an empty completion cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all cached completion entries (e.g. on `cwd` change).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Number of distinct cached prefix buckets.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no completion prefixes are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Insert or replace a completion bucket from a server update.
+    pub fn insert(
+        &mut self,
+        prefix: String,
+        level: u8,
+        is_filepath: bool,
+        candidates: Vec<CompletionCandidate>,
+        exhausted: bool,
+    ) {
+        self.entries.insert(
+            prefix,
+            CachedCompletionEntry {
+                level,
+                is_filepath,
+                candidates,
+                exhausted,
+            },
+        );
+    }
+
+    /// Apply a [`AnsiExtMessage::CompletionCacheUpdate`] directly into the cache.
+    pub fn apply_message(&mut self, msg: &AnsiExtMessage) -> bool {
+        if let AnsiExtMessage::CompletionCacheUpdate {
+            prefix,
+            level,
+            is_filepath,
+            candidates,
+            exhausted,
+        } = msg
+        {
+            self.insert(
+                prefix.clone(),
+                *level,
+                *is_filepath,
+                candidates.clone(),
+                *exhausted,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Look up matching completion candidates for `line_before_cursor`.
+    ///
+    /// Finds the longest cached prefix matching `line_before_cursor` and filters
+    /// its candidates against the remaining token suffix.
+    #[must_use]
+    pub fn lookup(&self, line_before_cursor: &str) -> Vec<CompletionCandidate> {
+        let mut best_key: Option<&str> = None;
+        for key in self.entries.keys() {
+            if line_before_cursor.starts_with(key.as_str())
+                && best_key.is_none_or(|prev| key.len() > prev.len())
+            {
+                best_key = Some(key.as_str());
+            }
+        }
+
+        if let Some(key) = best_key
+            && let Some(entry) = self.entries.get(key)
+        {
+            let suffix = &line_before_cursor[key.len()..];
+            // If suffix contains whitespace, we moved past the token this key covers.
+            if !suffix.contains(char::is_whitespace) {
+                let token = current_token(line_before_cursor);
+                return entry
+                    .candidates
+                    .iter()
+                    .filter(|c| {
+                        c.text.starts_with(suffix)
+                            || (!token.is_empty() && c.text.starts_with(token))
+                    })
+                    .cloned()
+                    .collect();
+            }
+        }
+
+        // Exact token lookup (e.g. filepath prefix `./src/` cached directly).
+        let token = current_token(line_before_cursor);
+        if !token.is_empty() {
+            let mut best_tok: Option<&str> = None;
+            for key in self.entries.keys() {
+                if token.starts_with(key.as_str())
+                    && best_tok.is_none_or(|prev| key.len() > prev.len())
+                {
+                    best_tok = Some(key.as_str());
+                }
+            }
+            if let Some(key) = best_tok
+                && let Some(entry) = self.entries.get(key)
+            {
+                let rem = &token[key.len()..];
+                return entry
+                    .candidates
+                    .iter()
+                    .filter(|c| c.text.starts_with(token) || c.text.starts_with(rem))
+                    .cloned()
+                    .collect();
+            }
+        }
+
+        Vec::new()
+    }
+
+    /// Compute the longest common UTF-8 prefix across all `candidates`.
+    #[must_use]
+    pub fn longest_common_prefix(candidates: &[CompletionCandidate]) -> String {
+        let Some(first) = candidates.first() else {
+            return String::new();
+        };
+        let mut prefix: Vec<char> = first.text.chars().collect();
+        for cand in &candidates[1..] {
+            let mut matched = 0usize;
+            for (a, b) in prefix.iter().zip(cand.text.chars()) {
+                if *a == b {
+                    matched += 1;
+                } else {
+                    break;
+                }
+            }
+            prefix.truncate(matched);
+            if prefix.is_empty() {
+                break;
+            }
+        }
+        prefix.into_iter().collect()
+    }
+
+    /// Format completion candidates into aligned columns matching Bash/Zsh double-Tab output.
+    #[must_use]
+    pub fn format_candidate_columns(candidates: &[CompletionCandidate], term_cols: u16) -> String {
+        if candidates.is_empty() {
+            return String::new();
+        }
+        let width = usize::from(term_cols.max(20));
+        let max_item = candidates
+            .iter()
+            .map(|c| c.text.chars().count())
+            .max()
+            .unwrap_or(1);
+        let col_width = (max_item + 2).min(width);
+        let num_cols = (width / col_width).max(1);
+
+        let mut out = String::new();
+        for (idx, cand) in candidates.iter().enumerate() {
+            let col_idx = idx % num_cols;
+            if col_idx == num_cols - 1 || idx + 1 == candidates.len() {
+                out.push_str(&cand.text);
+                out.push_str("\r\n");
+            } else {
+                out.push_str(&cand.text);
+                let pad = col_width.saturating_sub(cand.text.chars().count());
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Direction of incremental history search (`Ctrl-R` vs `Ctrl-S`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchDirection {
+    Reverse,
+    Forward,
+}
+
+/// Live incremental history search state (`Ctrl-R` / `Ctrl-S`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchState {
+    pub direction: SearchDirection,
+    pub query: String,
+    pub saved_line: String,
+    pub saved_cursor: usize,
+    /// Indices into `LocalReadline::history`, ordered newest-first.
+    pub matches: Vec<usize>,
+    /// Current cursor inside `matches`.
+    pub match_pos: usize,
+}
+
+impl SearchState {
+    /// Currently highlighted history index, if any.
+    #[must_use]
+    pub fn current_history_index(&self) -> Option<usize> {
+        self.matches.get(self.match_pos).copied()
+    }
+}
+
+/// Result returned by [`LocalReadline::handle_input`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadlineAction {
+    /// Instant ANSI update for the user's local terminal.
+    pub local_render: Vec<u8>,
+    /// Authoritative bytes to transmit to the remote shell.
+    pub wire_bytes: Vec<u8>,
+    /// Optional speculative completion prefetch hint for the server.
+    pub prefetch_hint: Option<PrefetchHint>,
+    /// `true` if local readline handled the input; `false` means pass raw bytes unmodified.
+    pub handled: bool,
+}
+
+/// Decoded logical input key from raw terminal bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecodedKey {
+    Char(char),
+    Ctrl(u8),
+    Alt(char),
+    Enter,
+    Tab,
+    Backspace,
+    Delete,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    CtrlLeft,
+    CtrlRight,
+    Home,
+    End,
+    Unknown(Vec<u8>),
+}
+
+/// Client-side local Bash Emacs readline & ZLE emulator (zero locks).
+#[derive(Debug, Clone)]
+pub struct LocalReadline {
+    config: LocalReadlineConfig,
+    server_confirmed: bool,
+    alt_screen: bool,
+    password_mode: bool,
+    non_shell_mode: bool,
+    prompt_display: String,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    saved_draft: String,
+    cache: CompletionCache,
+    line: String,
+    /// Character index (0..=line.chars().count()), UTF-8 safe.
+    cursor: usize,
+    kill_ring: Vec<String>,
+    undo_stack: Vec<(String, usize)>,
+    search: Option<SearchState>,
+    last_was_tab: bool,
+    /// Tracks consecutive `Alt-.` / `Alt-_` cycling: `(history_idx, start_char, inserted_chars)`.
+    last_arg_cycle: Option<(usize, usize, usize)>,
+}
+
+impl Default for LocalReadline {
+    fn default() -> Self {
+        Self::new(LocalReadlineConfig::default())
+    }
+}
+
+impl LocalReadline {
+    /// Create a new local readline emulator.
+    #[must_use]
+    pub fn new(config: LocalReadlineConfig) -> Self {
+        Self {
+            config,
+            server_confirmed: false,
+            alt_screen: false,
+            password_mode: false,
+            non_shell_mode: false,
+            prompt_display: "$ ".to_owned(),
+            history: Vec::new(),
+            history_index: None,
+            saved_draft: String::new(),
+            cache: CompletionCache::new(),
+            line: String::new(),
+            cursor: 0,
+            kill_ring: Vec::new(),
+            undo_stack: Vec::new(),
+            search: None,
+            last_was_tab: false,
+            last_arg_cycle: None,
+        }
+    }
+
+    /// Returns the reason local readline is suspended, or `None` if active.
+    #[must_use]
+    pub const fn suspend_reason(&self) -> Option<ReadlineSuspendReason> {
+        if !self.config.enabled {
+            return Some(ReadlineSuspendReason::Disabled);
+        }
+        if !self.server_confirmed {
+            return Some(ReadlineSuspendReason::ServerNotActive);
+        }
+        if self.alt_screen {
+            return Some(ReadlineSuspendReason::AltScreen);
+        }
+        if self.password_mode {
+            return Some(ReadlineSuspendReason::PasswordOrNoEcho);
+        }
+        if self.non_shell_mode {
+            return Some(ReadlineSuspendReason::NonShellProgram);
+        }
+        None
+    }
+
+    /// Returns `true` only when opted in, confirmed by server, and not suspended.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.suspend_reason().is_none()
+    }
+
+    /// Enable or disable the client opt-in flag.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.config.enabled = enabled;
+        if !enabled {
+            self.reset_edit_buffer();
+        }
+    }
+
+    /// Mark whether the remote server has confirmed shell assistance is active.
+    pub fn set_server_confirmed(&mut self, confirmed: bool) {
+        self.server_confirmed = confirmed;
+        if !confirmed {
+            self.reset_edit_buffer();
+        }
+    }
+
+    /// Update terminal width used for double-Tab candidate menus.
+    pub fn set_term_cols(&mut self, cols: u16) {
+        self.config.term_cols = cols.max(1);
+    }
+
+    /// Set the local prompt string rendered before the edit line.
+    pub fn set_prompt_display(&mut self, prompt: impl Into<String>) {
+        self.prompt_display = prompt.into();
+    }
+
+    /// Explicitly toggle alt-screen suspension.
+    pub fn set_alt_screen(&mut self, active: bool) {
+        self.alt_screen = active;
+        if active {
+            self.reset_edit_buffer();
+        }
+    }
+
+    /// Explicitly toggle password / no-echo suspension.
+    pub fn set_password_mode(&mut self, active: bool) {
+        self.password_mode = active;
+        if active {
+            self.reset_edit_buffer();
+        }
+    }
+
+    /// Explicitly toggle non-shell foreground program suspension.
+    pub fn set_non_shell_mode(&mut self, active: bool) {
+        self.non_shell_mode = active;
+        if active {
+            self.reset_edit_buffer();
+        }
+    }
+
+    /// Automatically update suspension flags and prompt text from the latest
+    /// confirmed remote [`ScreenSnapshot`].
+    pub fn sync_from_snapshot(&mut self, snap: &ScreenSnapshot) {
+        let info = inspect_prompt(snap);
+        self.alt_screen = info.is_alt_screen;
+        self.password_mode = info.is_password_like;
+        self.non_shell_mode = info.is_non_shell_repl;
+        if info.safe_to_probe && !info.prompt_prefix.is_empty() {
+            self.prompt_display = info.prompt_prefix;
+        }
+        if !self.is_active() {
+            self.reset_edit_buffer();
+        }
+    }
+
+    /// Apply a server-sent [`AnsiExtMessage`] (`HistorySync`, `CompletionCacheUpdate`,
+    /// or `ShellHookHello`) to update local history and completion caches.
+    pub fn apply_server_message(&mut self, msg: &AnsiExtMessage) {
+        match msg {
+            AnsiExtMessage::HistorySync {
+                entries,
+                incremental,
+                ..
+            } => {
+                self.sync_history(entries.clone(), *incremental);
+            }
+            AnsiExtMessage::ShellHookHello {
+                recent_history, ..
+            } => {
+                self.sync_history(recent_history.clone(), true);
+            }
+            AnsiExtMessage::CompletionCacheUpdate { .. } => {
+                let _ = self.cache.apply_message(msg);
+            }
+            _ => {}
+        }
+    }
+
+    /// Synchronize command history (full replacement or incremental append).
+    pub fn sync_history(&mut self, entries: Vec<String>, incremental: bool) {
+        if !incremental {
+            self.history.clear();
+        }
+        for entry in entries {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.history.last().is_some_and(|last| last == trimmed) {
+                continue;
+            }
+            self.history.push(trimmed.to_owned());
+        }
+        if self.history.len() > self.config.max_history {
+            let excess = self.history.len() - self.config.max_history;
+            self.history.drain(0..excess);
+        }
+    }
+
+    /// Borrow the local synced history ring (oldest first, newest last).
+    #[must_use]
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    /// Borrow the local completion cache.
+    #[must_use]
+    pub const fn completion_cache(&self) -> &CompletionCache {
+        &self.cache
+    }
+
+    /// Mutably borrow the local completion cache.
+    pub fn completion_cache_mut(&mut self) -> &mut CompletionCache {
+        &mut self.cache
+    }
+
+    /// Current edit buffer string.
+    #[must_use]
+    pub fn line(&self) -> &str {
+        &self.line
+    }
+
+    /// Current cursor position as a char index (`0..=line.chars().count()`).
+    #[must_use]
+    pub const fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Current incremental search state, if active.
+    #[must_use]
+    pub const fn search_state(&self) -> Option<&SearchState> {
+        self.search.as_ref()
+    }
+
+    /// Borrow the kill ring (most recent kill last).
+    #[must_use]
+    pub fn kill_ring(&self) -> &[String] {
+        &self.kill_ring
+    }
+
+    /// Process raw user keystroke bytes from the local terminal.
+    ///
+    /// When inactive or suspended, returns `handled: false` with the original
+    /// `raw_bytes` untouched in `wire_bytes`.
+    pub fn handle_input(&mut self, raw_bytes: &[u8]) -> ReadlineAction {
+        if !self.is_active() {
+            return ReadlineAction {
+                local_render: Vec::new(),
+                wire_bytes: raw_bytes.to_vec(),
+                prefetch_hint: None,
+                handled: false,
+            };
+        }
+
+        let keys = decode_keys(raw_bytes);
+        if keys.is_empty() {
+            return ReadlineAction {
+                local_render: Vec::new(),
+                wire_bytes: Vec::new(),
+                prefetch_hint: None,
+                handled: true,
+            };
+        }
+
+        let mut action = ReadlineAction {
+            local_render: Vec::new(),
+            wire_bytes: Vec::new(),
+            prefetch_hint: None,
+            handled: true,
+        };
+
+        let mut needs_redraw = false;
+
+        for key in keys {
+            if self.search.is_some() {
+                self.handle_search_key(key, &mut action, &mut needs_redraw);
+                continue;
+            }
+
+            // Reset Alt-. cycle tracking on any key other than Alt-. / Alt-_.
+            if !matches!(key, DecodedKey::Alt('.') | DecodedKey::Alt('_')) {
+                self.last_arg_cycle = None;
+            }
+            if !matches!(key, DecodedKey::Tab) {
+                self.last_was_tab = false;
+            }
+
+            match key {
+                DecodedKey::Char(ch) => {
+                    self.push_undo();
+                    self.insert_char_at_cursor(ch);
+                    self.history_index = None;
+                    needs_redraw = true;
+                    action.prefetch_hint = self.compute_prefetch_hint();
+                }
+                DecodedKey::Enter => {
+                    let committed = self.line.clone();
+                    if !committed.trim().is_empty() {
+                        self.sync_history(vec![committed.clone()], true);
+                    }
+                    if committed.is_empty() {
+                        action.wire_bytes.push(b'\r');
+                    } else {
+                        action.wire_bytes.push(0x15); // Ctrl-U clears any stale remote partial line
+                        action.wire_bytes.extend_from_slice(committed.as_bytes());
+                        action.wire_bytes.push(b'\r');
+                    }
+                    action.local_render.extend_from_slice(b"\r\n");
+                    self.reset_edit_buffer();
+                    needs_redraw = false;
+                }
+                DecodedKey::Ctrl(0x03) => {
+                    // Ctrl-C: cancel current line locally and forward SIGINT byte to remote.
+                    action.wire_bytes.push(0x03);
+                    action.local_render.extend_from_slice(b"^C\r\n");
+                    self.reset_edit_buffer();
+                    needs_redraw = false;
+                }
+                DecodedKey::Ctrl(0x04) => {
+                    // Ctrl-D: delete char forward if non-empty; forward EOF on empty line.
+                    if self.line.is_empty() {
+                        action.wire_bytes.push(0x04);
+                        needs_redraw = false;
+                    } else {
+                        self.delete_char_forward();
+                        needs_redraw = true;
+                    }
+                }
+                DecodedKey::Delete => {
+                    self.delete_char_forward();
+                    needs_redraw = true;
+                }
+                DecodedKey::Backspace | DecodedKey::Ctrl(0x08) => {
+                    self.backspace_char();
+                    needs_redraw = true;
+                    action.prefetch_hint = self.compute_prefetch_hint();
+                }
+                DecodedKey::Up | DecodedKey::Ctrl(0x10) => {
+                    self.history_prev();
+                    needs_redraw = true;
+                }
+                DecodedKey::Down | DecodedKey::Ctrl(0x0E) => {
+                    self.history_next();
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x12) => {
+                    self.enter_search(SearchDirection::Reverse);
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x13) => {
+                    self.enter_search(SearchDirection::Forward);
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x07) => {
+                    // Ctrl-G outside search: clear bell/noop.
+                    needs_redraw = true;
+                }
+                DecodedKey::Tab => {
+                    self.handle_tab(&mut action, &mut needs_redraw);
+                }
+                DecodedKey::Ctrl(0x01) | DecodedKey::Home => {
+                    self.cursor = 0;
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x05) | DecodedKey::End => {
+                    self.cursor = self.char_len();
+                    needs_redraw = true;
+                }
+                DecodedKey::Left | DecodedKey::Ctrl(0x02) => {
+                    self.cursor = self.cursor.saturating_sub(1);
+                    needs_redraw = true;
+                }
+                DecodedKey::Right | DecodedKey::Ctrl(0x06) => {
+                    let len = self.char_len();
+                    if self.cursor < len {
+                        self.cursor += 1;
+                    }
+                    needs_redraw = true;
+                }
+                DecodedKey::Alt('b') | DecodedKey::Alt('B') | DecodedKey::CtrlLeft => {
+                    self.cursor = backward_word_pos(&self.line, self.cursor);
+                    needs_redraw = true;
+                }
+                DecodedKey::Alt('f') | DecodedKey::Alt('F') | DecodedKey::CtrlRight => {
+                    self.cursor = forward_word_pos(&self.line, self.cursor);
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x17) => {
+                    // Ctrl-W: kill backward whitespace-delimited word.
+                    self.kill_backward_word();
+                    needs_redraw = true;
+                }
+                DecodedKey::Alt('d') | DecodedKey::Alt('D') => {
+                    // Alt-D: kill forward alphanumeric word.
+                    self.kill_forward_word();
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x15) => {
+                    // Ctrl-U: kill from cursor to BOL.
+                    self.kill_to_bol();
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x0B) => {
+                    // Ctrl-K: kill from cursor to EOL.
+                    self.kill_to_eol();
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x19) => {
+                    // Ctrl-Y: yank from top of kill ring.
+                    self.yank();
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x14) => {
+                    // Ctrl-T: transpose characters.
+                    self.transpose_chars();
+                    needs_redraw = true;
+                }
+                DecodedKey::Alt('t') | DecodedKey::Alt('T') => {
+                    // Alt-T: transpose words.
+                    self.transpose_words();
+                    needs_redraw = true;
+                }
+                DecodedKey::Alt('.') | DecodedKey::Alt('_') => {
+                    // Alt-. / Alt-_: insert last arg of previous history command.
+                    self.insert_last_history_arg();
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x1F) => {
+                    // Ctrl-_: undo.
+                    self.undo();
+                    needs_redraw = true;
+                }
+                DecodedKey::Ctrl(0x0C) => {
+                    // Ctrl-L: clear screen & redraw locally.
+                    action.local_render.extend_from_slice(b"\x1b[2J\x1b[H");
+                    needs_redraw = true;
+                }
+                DecodedKey::Escape => {
+                    // Standalone Escape in normal Emacs mode: no-op.
+                }
+                DecodedKey::Ctrl(other) => {
+                    action.wire_bytes.push(other);
+                    action.handled = false;
+                }
+                DecodedKey::Alt(ch) => {
+                    action.wire_bytes.push(0x1b);
+                    let mut buf = [0u8; 4];
+                    action
+                        .wire_bytes
+                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    action.handled = false;
+                }
+                DecodedKey::Unknown(bytes) => {
+                    action.wire_bytes.extend_from_slice(&bytes);
+                    action.handled = false;
+                }
+            }
+        }
+
+        if needs_redraw {
+            action.local_render.extend_from_slice(&self.render_line());
+        }
+
+        action
+    }
+
+    /// Render the current prompt + edit buffer (or incremental search banner)
+    /// wrapped in Synchronized Output (`?2026h` / `?2026l`).
+    #[must_use]
+    pub fn render_line(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.prompt_display.len() + self.line.len() + 48);
+        out.extend_from_slice(SYNC_OUTPUT_BEGIN);
+        out.extend_from_slice(b"\r\x1b[2K");
+
+        if let Some(ref search) = self.search {
+            let matched = search
+                .current_history_index()
+                .and_then(|idx| self.history.get(idx))
+                .map(String::as_str);
+            let label = match (search.direction, matched.is_some() || search.query.is_empty()) {
+                (SearchDirection::Reverse, true) => "(reverse-i-search)",
+                (SearchDirection::Reverse, false) => "(failed reverse-i-search)",
+                (SearchDirection::Forward, true) => "(i-search)",
+                (SearchDirection::Forward, false) => "(failed i-search)",
+            };
+            let shown = matched.unwrap_or(&search.saved_line);
+            let banner = format!("{label}'{}': {shown}", search.query);
+            out.extend_from_slice(banner.as_bytes());
+        } else {
+            out.extend_from_slice(self.prompt_display.as_bytes());
+            out.extend_from_slice(self.line.as_bytes());
+            let target_col = self.prompt_display.chars().count() + self.cursor;
+            let mut pos = String::with_capacity(12);
+            pos.push('\r');
+            if target_col > 0 {
+                let _ = write!(pos, "\x1b[{target_col}C");
+            }
+            out.extend_from_slice(pos.as_bytes());
+        }
+
+        out.extend_from_slice(SYNC_OUTPUT_END);
+        out
+    }
+
+    fn reset_edit_buffer(&mut self) {
+        self.line.clear();
+        self.cursor = 0;
+        self.history_index = None;
+        self.saved_draft.clear();
+        self.undo_stack.clear();
+        self.search = None;
+        self.last_was_tab = false;
+        self.last_arg_cycle = None;
+    }
+
+    fn char_len(&self) -> usize {
+        self.line.chars().count()
+    }
+
+    fn push_undo(&mut self) {
+        let state = (self.line.clone(), self.cursor);
+        if self.undo_stack.last() == Some(&state) {
+            return;
+        }
+        self.undo_stack.push(state);
+        if self.undo_stack.len() > self.config.max_undo {
+            let excess = self.undo_stack.len() - self.config.max_undo;
+            self.undo_stack.drain(0..excess);
+        }
+    }
+
+    fn push_kill(&mut self, killed: String) {
+        if killed.is_empty() {
+            return;
+        }
+        self.kill_ring.push(killed);
+        if self.kill_ring.len() > self.config.max_kill_ring {
+            let excess = self.kill_ring.len() - self.config.max_kill_ring;
+            self.kill_ring.drain(0..excess);
+        }
+    }
+
+    fn insert_char_at_cursor(&mut self, ch: char) {
+        let byte_idx = char_to_byte_idx(&self.line, self.cursor);
+        self.line.insert(byte_idx, ch);
+        self.cursor += 1;
+    }
+
+    fn insert_str_at_cursor(&mut self, s: &str) {
+        let byte_idx = char_to_byte_idx(&self.line, self.cursor);
+        self.line.insert_str(byte_idx, s);
+        self.cursor += s.chars().count();
+    }
+
+    fn backspace_char(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.push_undo();
+        let end_b = char_to_byte_idx(&self.line, self.cursor);
+        let start_b = char_to_byte_idx(&self.line, self.cursor - 1);
+        self.line.replace_range(start_b..end_b, "");
+        self.cursor -= 1;
+        self.history_index = None;
+    }
+
+    fn delete_char_forward(&mut self) {
+        let len = self.char_len();
+        if self.cursor >= len {
+            return;
+        }
+        self.push_undo();
+        let start_b = char_to_byte_idx(&self.line, self.cursor);
+        let end_b = char_to_byte_idx(&self.line, self.cursor + 1);
+        self.line.replace_range(start_b..end_b, "");
+        self.history_index = None;
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        match self.history_index {
+            None => {
+                self.saved_draft = self.line.clone();
+                let idx = self.history.len() - 1;
+                self.history_index = Some(idx);
+                self.line = self.history[idx].clone();
+                self.cursor = self.char_len();
+            }
+            Some(idx) if idx > 0 => {
+                let next = idx - 1;
+                self.history_index = Some(next);
+                self.line = self.history[next].clone();
+                self.cursor = self.char_len();
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn history_next(&mut self) {
+        let Some(idx) = self.history_index else {
+            return;
+        };
+        if idx + 1 < self.history.len() {
+            let next = idx + 1;
+            self.history_index = Some(next);
+            self.line = self.history[next].clone();
+            self.cursor = self.char_len();
+        } else {
+            self.history_index = None;
+            self.line = std::mem::take(&mut self.saved_draft);
+            self.cursor = self.char_len();
+        }
+    }
+
+    fn kill_backward_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.line.chars().collect();
+        let mut start = self.cursor;
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start == self.cursor {
+            return;
+        }
+        self.push_undo();
+        let start_b = char_to_byte_idx(&self.line, start);
+        let end_b = char_to_byte_idx(&self.line, self.cursor);
+        let killed = self.line[start_b..end_b].to_owned();
+        self.line.replace_range(start_b..end_b, "");
+        self.cursor = start;
+        self.push_kill(killed);
+    }
+
+    fn kill_forward_word(&mut self) {
+        let end = forward_word_pos(&self.line, self.cursor);
+        if end <= self.cursor {
+            return;
+        }
+        self.push_undo();
+        let start_b = char_to_byte_idx(&self.line, self.cursor);
+        let end_b = char_to_byte_idx(&self.line, end);
+        let killed = self.line[start_b..end_b].to_owned();
+        self.line.replace_range(start_b..end_b, "");
+        self.push_kill(killed);
+    }
+
+    fn kill_to_bol(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.push_undo();
+        let end_b = char_to_byte_idx(&self.line, self.cursor);
+        let killed = self.line[..end_b].to_owned();
+        self.line.replace_range(..end_b, "");
+        self.cursor = 0;
+        self.push_kill(killed);
+    }
+
+    fn kill_to_eol(&mut self) {
+        let len = self.char_len();
+        if self.cursor >= len {
+            return;
+        }
+        self.push_undo();
+        let start_b = char_to_byte_idx(&self.line, self.cursor);
+        let killed = self.line[start_b..].to_owned();
+        self.line.truncate(start_b);
+        self.push_kill(killed);
+    }
+
+    fn yank(&mut self) {
+        let Some(top) = self.kill_ring.last().cloned() else {
+            return;
+        };
+        self.push_undo();
+        self.insert_str_at_cursor(&top);
+    }
+
+    fn transpose_chars(&mut self) {
+        let mut chars: Vec<char> = self.line.chars().collect();
+        let len = chars.len();
+        if len < 2 || self.cursor == 0 {
+            return;
+        }
+        self.push_undo();
+        if self.cursor >= len {
+            chars.swap(len - 2, len - 1);
+            self.cursor = len;
+        } else {
+            chars.swap(self.cursor - 1, self.cursor);
+            self.cursor += 1;
+        }
+        self.line = chars.into_iter().collect();
+    }
+
+    fn transpose_words(&mut self) {
+        let spans = word_spans(&self.line);
+        if spans.len() < 2 {
+            return;
+        }
+        // Choose pair (w1, w2) matching GNU Readline:
+        // If cursor is after or inside the last word, swap the final two words;
+        // otherwise swap the word preceding cursor and the word at/following cursor.
+        let second_idx = match spans.iter().position(|&(_, end)| end > self.cursor) {
+            Some(0) => 1,
+            Some(i) => i,
+            None => spans.len() - 1,
+        };
+        let first_idx = second_idx - 1;
+        let (s1, e1) = spans[first_idx];
+        let (s2, e2) = spans[second_idx];
+
+        self.push_undo();
+        let chars: Vec<char> = self.line.chars().collect();
+        let mut rebuilt = String::with_capacity(self.line.len());
+        rebuilt.extend(&chars[..s1]);
+        rebuilt.extend(&chars[s2..e2]);
+        rebuilt.extend(&chars[e1..s2]);
+        rebuilt.extend(&chars[s1..e1]);
+        rebuilt.extend(&chars[e2..]);
+        self.line = rebuilt;
+        self.cursor = e2;
+    }
+
+    fn insert_last_history_arg(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+
+        if let Some((prev_hist_idx, start_char, prev_len)) = self.last_arg_cycle {
+            if prev_hist_idx == 0 {
+                return;
+            }
+            // Walk backward to find an earlier history command with at least one token.
+            let mut next_idx = prev_hist_idx - 1;
+            let found = loop {
+                if let Some(arg) = self.history[next_idx].split_whitespace().last() {
+                    break Some((next_idx, arg.to_owned()));
+                }
+                if next_idx == 0 {
+                    break None;
+                }
+                next_idx -= 1;
+            };
+            if let Some((hist_idx, arg)) = found {
+                self.push_undo();
+                let start_b = char_to_byte_idx(&self.line, start_char);
+                let end_b = char_to_byte_idx(&self.line, start_char + prev_len);
+                self.line.replace_range(start_b..end_b, &arg);
+                let new_len = arg.chars().count();
+                self.cursor = start_char + new_len;
+                self.last_arg_cycle = Some((hist_idx, start_char, new_len));
+            }
+            return;
+        }
+
+        // First press: start from the newest history entry.
+        let mut idx = self.history.len() - 1;
+        let found = loop {
+            if let Some(arg) = self.history[idx].split_whitespace().last() {
+                break Some((idx, arg.to_owned()));
+            }
+            if idx == 0 {
+                break None;
+            }
+            idx -= 1;
+        };
+        if let Some((hist_idx, arg)) = found {
+            self.push_undo();
+            let start_char = self.cursor;
+            let arg_len = arg.chars().count();
+            self.insert_str_at_cursor(&arg);
+            self.last_arg_cycle = Some((hist_idx, start_char, arg_len));
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some((prev_line, prev_cursor)) = self.undo_stack.pop() {
+            self.line = prev_line;
+            self.cursor = prev_cursor.min(self.char_len());
+        }
+    }
+
+    fn enter_search(&mut self, direction: SearchDirection) {
+        let saved_line = self.line.clone();
+        let saved_cursor = self.cursor;
+        let matches = self.find_search_matches("");
+        self.search = Some(SearchState {
+            direction,
+            query: String::new(),
+            saved_line,
+            saved_cursor,
+            matches,
+            match_pos: 0,
+        });
+    }
+
+    fn find_search_matches(&self, query: &str) -> Vec<usize> {
+        // Order newest -> oldest so Ctrl-R walks backward through history naturally.
+        self.history
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| query.is_empty() || entry.contains(query))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    fn handle_search_key(
+        &mut self,
+        key: DecodedKey,
+        action: &mut ReadlineAction,
+        needs_redraw: &mut bool,
+    ) {
+        match key {
+            DecodedKey::Ctrl(0x12) => {
+                // Repeat Ctrl-R: cycle to next older match.
+                if let Some(ref mut s) = self.search {
+                    s.direction = SearchDirection::Reverse;
+                    if !s.matches.is_empty() && s.match_pos + 1 < s.matches.len() {
+                        s.match_pos += 1;
+                    }
+                }
+                *needs_redraw = true;
+            }
+            DecodedKey::Ctrl(0x13) => {
+                // Repeat Ctrl-S: cycle forward toward newer match.
+                if let Some(ref mut s) = self.search {
+                    s.direction = SearchDirection::Forward;
+                    if s.match_pos > 0 {
+                        s.match_pos -= 1;
+                    }
+                }
+                *needs_redraw = true;
+            }
+            DecodedKey::Ctrl(0x07) => {
+                // Ctrl-G: abort search and restore original draft line & cursor.
+                if let Some(s) = self.search.take() {
+                    self.line = s.saved_line;
+                    self.cursor = s.saved_cursor;
+                }
+                *needs_redraw = true;
+            }
+            DecodedKey::Ctrl(0x03) => {
+                // Ctrl-C aborts search & resets line, forwarding SIGINT byte.
+                self.reset_edit_buffer();
+                action.wire_bytes.push(0x03);
+                action.local_render.extend_from_slice(b"^C\r\n");
+                *needs_redraw = false;
+            }
+            DecodedKey::Backspace | DecodedKey::Ctrl(0x08) => {
+                let next_query = self.search.as_mut().map(|s| {
+                    s.query.pop();
+                    s.query.clone()
+                });
+                if let Some(q) = next_query {
+                    let matches = self.find_search_matches(&q);
+                    if let Some(ref mut s) = self.search {
+                        s.matches = matches;
+                        s.match_pos = 0;
+                    }
+                }
+                *needs_redraw = true;
+            }
+            DecodedKey::Char(ch) => {
+                let next_query = self.search.as_mut().map(|s| {
+                    s.query.push(ch);
+                    s.query.clone()
+                });
+                if let Some(q) = next_query {
+                    let matches = self.find_search_matches(&q);
+                    if let Some(ref mut s) = self.search {
+                        s.matches = matches;
+                        s.match_pos = 0;
+                    }
+                }
+                *needs_redraw = true;
+            }
+            DecodedKey::Enter => {
+                let accepted = self
+                    .search
+                    .take()
+                    .and_then(|s| {
+                        s.current_history_index()
+                            .and_then(|idx| self.history.get(idx).cloned())
+                            .or(Some(s.saved_line))
+                    })
+                    .unwrap_or_default();
+                if !accepted.trim().is_empty() {
+                    self.sync_history(vec![accepted.clone()], true);
+                }
+                if accepted.is_empty() {
+                    action.wire_bytes.push(b'\r');
+                } else {
+                    action.wire_bytes.push(0x15);
+                    action.wire_bytes.extend_from_slice(accepted.as_bytes());
+                    action.wire_bytes.push(b'\r');
+                }
+                action.local_render.extend_from_slice(b"\r\n");
+                self.reset_edit_buffer();
+                *needs_redraw = false;
+            }
+            DecodedKey::Escape
+            | DecodedKey::Left
+            | DecodedKey::Right
+            | DecodedKey::Ctrl(0x01)
+            | DecodedKey::Ctrl(0x05) => {
+                if let Some(s) = self.search.take() {
+                    if let Some(idx) = s.current_history_index()
+                        && let Some(found) = self.history.get(idx)
+                    {
+                        self.line = found.clone();
+                        self.cursor = self.char_len();
+                    } else {
+                        self.line = s.saved_line;
+                        self.cursor = s.saved_cursor;
+                    }
+                }
+                match key {
+                    DecodedKey::Left => self.cursor = self.cursor.saturating_sub(1),
+                    DecodedKey::Ctrl(0x01) => self.cursor = 0,
+                    DecodedKey::Ctrl(0x05) => self.cursor = self.char_len(),
+                    _ => {}
+                }
+                *needs_redraw = true;
+            }
+            _ => {
+                // Any other navigation key exits search accepting the match.
+                if let Some(s) = self.search.take()
+                    && let Some(idx) = s.current_history_index()
+                    && let Some(found) = self.history.get(idx)
+                {
+                    self.line = found.clone();
+                    self.cursor = self.char_len();
+                }
+                *needs_redraw = true;
+            }
+        }
+    }
+
+    fn handle_tab(&mut self, action: &mut ReadlineAction, needs_redraw: &mut bool) {
+        let before_byte = char_to_byte_idx(&self.line, self.cursor);
+        let before_cursor = self.line[..before_byte].to_owned();
+        let token = current_token(&before_cursor).to_owned();
+        let token_start_byte = before_byte - token.len();
+
+        let mut candidates = self.cache.lookup(&before_cursor);
+        // Fallback to first-word commands from synced history if cache empty and on first word.
+        if candidates.is_empty() && !before_cursor.contains(char::is_whitespace) {
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in &self.history {
+                if let Some(cmd) = entry.split_whitespace().next()
+                    && cmd.starts_with(&token)
+                    && seen.insert(cmd.to_owned())
+                {
+                    candidates.push(CompletionCandidate::new(cmd));
+                }
+            }
+        }
+
+        action.prefetch_hint = self.compute_prefetch_hint();
+
+        if candidates.is_empty() {
+            self.last_was_tab = true;
+            *needs_redraw = true;
+            return;
+        }
+
+        if candidates.len() == 1 {
+            let cand = &candidates[0];
+            let mut replacement = cand.text.clone();
+            let at_eol = before_byte == self.line.len();
+            let next_is_space = self.line[before_byte..].starts_with(' ');
+            if !cand.is_dir && (at_eol || !next_is_space) {
+                replacement.push(' ');
+            }
+            self.push_undo();
+            self.line
+                .replace_range(token_start_byte..before_byte, &replacement);
+            self.cursor = self.line[..token_start_byte].chars().count()
+                + replacement.chars().count();
+            self.last_was_tab = false;
+            action.prefetch_hint = self.compute_prefetch_hint();
+            *needs_redraw = true;
+            return;
+        }
+
+        let lcp = CompletionCache::longest_common_prefix(&candidates);
+        if lcp.len() > token.len() && lcp.starts_with(&token) {
+            self.push_undo();
+            self.line.replace_range(token_start_byte..before_byte, &lcp);
+            self.cursor =
+                self.line[..token_start_byte].chars().count() + lcp.chars().count();
+            self.last_was_tab = true;
+            *needs_redraw = true;
+            return;
+        }
+
+        if self.last_was_tab {
+            // Double-Tab: render formatted candidate columns locally!
+            let cols = CompletionCache::format_candidate_columns(
+                &candidates,
+                self.config.term_cols,
+            );
+            action.local_render.extend_from_slice(b"\r\n");
+            action.local_render.extend_from_slice(cols.as_bytes());
+            self.last_was_tab = false;
+            *needs_redraw = true;
+        } else {
+            self.last_was_tab = true;
+            *needs_redraw = true;
+        }
+    }
+
+    fn compute_prefetch_hint(&self) -> Option<PrefetchHint> {
+        let before_byte = char_to_byte_idx(&self.line, self.cursor);
+        let before = &self.line[..before_byte];
+        if before.is_empty() {
+            return None;
+        }
+        let token = current_token(before);
+
+        // Rule: typing a file path -> prefetch ONLY 1 level, top 10 matching candidates.
+        if looks_like_filepath_token(token) {
+            let dir_prefix = match token.rfind('/') {
+                Some(pos) => token[..=pos].to_owned(),
+                None => token.to_owned(),
+            };
+            return Some(PrefetchHint::FilePath {
+                prefix: dir_prefix,
+                token: token.to_owned(),
+            });
+        }
+
+        let words: Vec<&str> = before.split_whitespace().collect();
+        let trailing_space = before.ends_with(char::is_whitespace);
+
+        match (words.as_slice(), trailing_space) {
+            ([prog], false) => {
+                // Typing first word: predict top-10 likely commands from local history.
+                let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
+                for (idx, h) in self.history.iter().enumerate() {
+                    if let Some(cmd) = h.split_whitespace().next()
+                        && cmd.starts_with(*prog)
+                    {
+                        let e = freq.entry(cmd).or_insert(0);
+                        *e = e.saturating_add(100 + idx);
+                    }
+                }
+                let mut ranked: Vec<(&str, usize)> = freq.into_iter().collect();
+                ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                ranked.truncate(10);
+                Some(PrefetchHint::PrefixCommands {
+                    prefix: (*prog).to_owned(),
+                    top_commands: ranked.into_iter().map(|(c, _)| c.to_owned()).collect(),
+                })
+            }
+            ([prog], true) => Some(PrefetchHint::Subcommands {
+                program: (*prog).to_owned(),
+                subcommand: None,
+                prefix: format!("{prog} "),
+                level: 1,
+            }),
+            ([prog, sub], false) => Some(PrefetchHint::Subcommands {
+                program: (*prog).to_owned(),
+                subcommand: Some((*sub).to_owned()),
+                prefix: format!("{prog} "),
+                level: 1,
+            }),
+            ([prog, sub], true) | ([prog, sub, ..], _) => Some(PrefetchHint::Subcommands {
+                program: (*prog).to_owned(),
+                subcommand: Some((*sub).to_owned()),
+                prefix: format!("{prog} {sub} "),
+                level: 2,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Convert a UTF-8 char index (`0..=s.chars().count()`) to a byte offset in `s`.
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+/// Extract the trailing non-whitespace token ending at the end of `s`.
+fn current_token(s: &str) -> &str {
+    match s.rfind(char::is_whitespace) {
+        Some(pos) => &s[pos + s[pos..].chars().next().map_or(1, char::len_utf8)..],
+        None => s,
+    }
+}
+
+/// Compute char index after moving backward one alphanumeric word (`Alt-B` / `Ctrl-Left`).
+fn backward_word_pos(s: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut pos = cursor.min(chars.len());
+    while pos > 0 && !chars[pos - 1].is_alphanumeric() {
+        pos -= 1;
+    }
+    while pos > 0 && chars[pos - 1].is_alphanumeric() {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Compute char index after moving forward one alphanumeric word (`Alt-F` / `Ctrl-Right`).
+fn forward_word_pos(s: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut pos = cursor.min(len);
+    while pos < len && !chars[pos].is_alphanumeric() {
+        pos += 1;
+    }
+    while pos < len && chars[pos].is_alphanumeric() {
+        pos += 1;
+    }
+    pos
+}
+
+/// Return `(start_char, end_char)` spans of all alphanumeric words in `s`.
+fn word_spans(s: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && !chars[i].is_alphanumeric() {
+            i += 1;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].is_alphanumeric() {
+            i += 1;
+        }
+        if start < i {
+            spans.push((start, i));
+        }
+    }
+    spans
+}
+
+/// Decode raw terminal input bytes into logical [`DecodedKey`] events.
+fn decode_keys(bytes: &[u8]) -> Vec<DecodedKey> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x1b => {
+                if i + 1 >= bytes.len() {
+                    out.push(DecodedKey::Escape);
+                    i += 1;
+                } else if bytes[i + 1] == b'[' {
+                    // CSI sequence.
+                    let start = i;
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    let seq = &bytes[start..i];
+                    let key = match seq {
+                        b"\x1b[A" => DecodedKey::Up,
+                        b"\x1b[B" => DecodedKey::Down,
+                        b"\x1b[C" => DecodedKey::Right,
+                        b"\x1b[D" => DecodedKey::Left,
+                        b"\x1b[H" | b"\x1b[1~" | b"\x1b[7~" => DecodedKey::Home,
+                        b"\x1b[F" | b"\x1b[4~" | b"\x1b[8~" => DecodedKey::End,
+                        b"\x1b[3~" => DecodedKey::Delete,
+                        b"\x1b[1;5D" | b"\x1b[5D" => DecodedKey::CtrlLeft,
+                        b"\x1b[1;5C" | b"\x1b[5C" => DecodedKey::CtrlRight,
+                        other => DecodedKey::Unknown(other.to_vec()),
+                    };
+                    out.push(key);
+                } else if bytes[i + 1] == b'O' && i + 2 < bytes.len() {
+                    // SS3 application cursor sequences.
+                    let key = match bytes[i + 2] {
+                        b'A' => DecodedKey::Up,
+                        b'B' => DecodedKey::Down,
+                        b'C' => DecodedKey::Right,
+                        b'D' => DecodedKey::Left,
+                        b'H' => DecodedKey::Home,
+                        b'F' => DecodedKey::End,
+                        _ => DecodedKey::Unknown(bytes[i..i + 3].to_vec()),
+                    };
+                    out.push(key);
+                    i += 3;
+                } else {
+                    // Alt + character (`ESC <char>`).
+                    if let Ok(rest) = std::str::from_utf8(&bytes[i + 1..])
+                        && let Some(ch) = rest.chars().next()
+                    {
+                        out.push(DecodedKey::Alt(ch));
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        out.push(DecodedKey::Unknown(bytes[i..i + 2].to_vec()));
+                        i += 2;
+                    }
+                }
+            }
+            b'\r' | b'\n' => {
+                out.push(DecodedKey::Enter);
+                i += 1;
+            }
+            b'\t' => {
+                out.push(DecodedKey::Tab);
+                i += 1;
+            }
+            0x7F => {
+                out.push(DecodedKey::Backspace);
+                i += 1;
+            }
+            0x00..=0x1F => {
+                out.push(DecodedKey::Ctrl(b));
+                i += 1;
+            }
+            _ => {
+                // Decode one UTF-8 scalar value cleanly.
+                let slice = &bytes[i..];
+                match std::str::from_utf8(slice) {
+                    Ok(valid) => {
+                        if let Some(ch) = valid.chars().next() {
+                            out.push(DecodedKey::Char(ch));
+                            i += ch.len_utf8();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Err(err) => {
+                        let valid_len = err.valid_up_to();
+                        if valid_len > 0
+                            && let Ok(valid) = std::str::from_utf8(&slice[..valid_len])
+                            && let Some(ch) = valid.chars().next()
+                        {
+                            out.push(DecodedKey::Char(ch));
+                            i += ch.len_utf8();
+                        } else {
+                            out.push(DecodedKey::Unknown(vec![b]));
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_readline() -> LocalReadline {
+        let mut rl = LocalReadline::new(LocalReadlineConfig {
+            enabled: true,
+            ..LocalReadlineConfig::default()
+        });
+        rl.set_server_confirmed(true);
+        rl
+    }
+
+    #[test]
+    fn disabled_and_suspended_pass_bytes_through_unmodified() {
+        let mut default_rl = LocalReadline::default();
+        assert_eq!(
+            default_rl.suspend_reason(),
+            Some(ReadlineSuspendReason::Disabled)
+        );
+        let a = default_rl.handle_input(b"abc");
+        assert!(!a.handled);
+        assert_eq!(a.wire_bytes, b"abc");
+        assert!(a.local_render.is_empty());
+
+        let mut rl = active_readline();
+        rl.set_alt_screen(true);
+        assert_eq!(rl.suspend_reason(), Some(ReadlineSuspendReason::AltScreen));
+        assert!(!rl.handle_input(b"j").handled);
+
+        rl.set_alt_screen(false);
+        rl.set_password_mode(true);
+        assert_eq!(
+            rl.suspend_reason(),
+            Some(ReadlineSuspendReason::PasswordOrNoEcho)
+        );
+        let pw = rl.handle_input(b"s3cr3t");
+        assert!(!pw.handled);
+        assert_eq!(pw.wire_bytes, b"s3cr3t");
+        assert!(pw.local_render.is_empty());
+    }
+
+    #[test]
+    fn history_up_down_preserves_draft() {
+        let mut rl = active_readline();
+        rl.sync_history(
+            vec!["ls -la".into(), "git status".into(), "cargo test".into()],
+            false,
+        );
+
+        rl.handle_input(b"my draft");
+        assert_eq!(rl.line(), "my draft");
+
+        rl.handle_input(b"\x1b[A");
+        assert_eq!(rl.line(), "cargo test");
+        rl.handle_input(b"\x10"); // Ctrl-P
+        assert_eq!(rl.line(), "git status");
+        rl.handle_input(b"\x0E"); // Ctrl-N
+        assert_eq!(rl.line(), "cargo test");
+        rl.handle_input(b"\x1b[B"); // Down restores draft
+        assert_eq!(rl.line(), "my draft");
+    }
+
+    #[test]
+    fn ctrl_r_incremental_search_cycle_cancel_and_accept() {
+        let mut rl = active_readline();
+        rl.sync_history(
+            vec![
+                "git clone foo".into(),
+                "cargo build".into(),
+                "git status".into(),
+            ],
+            false,
+        );
+        rl.handle_input(b"draft");
+
+        // Start reverse search, type "git" -> matches newest "git status".
+        let r1 = rl.handle_input(b"\x12git");
+        let rendered = String::from_utf8_lossy(&r1.local_render);
+        assert!(rendered.contains("(reverse-i-search)'git': git status"));
+
+        // Press Ctrl-R again -> cycles to older "git clone foo".
+        let r2 = rl.handle_input(b"\x12");
+        let rendered2 = String::from_utf8_lossy(&r2.local_render);
+        assert!(rendered2.contains("git clone foo"));
+
+        // Ctrl-G cancels and restores original draft.
+        rl.handle_input(b"\x07");
+        assert!(rl.search_state().is_none());
+        assert_eq!(rl.line(), "draft");
+
+        // Search again and press Enter -> commits match directly on wire.
+        rl.handle_input(b"\x12cargo");
+        let run = rl.handle_input(b"\r");
+        assert_eq!(run.wire_bytes, b"\x15cargo build\r");
+        assert_eq!(rl.line(), "");
+    }
+
+    #[test]
+    fn tab_lcp_and_double_tab_menu() {
+        let mut rl = active_readline();
+        rl.completion_cache_mut().insert(
+            "git ".into(),
+            1,
+            false,
+            vec![
+                CompletionCandidate::new("checkout"),
+                CompletionCandidate::new("cherry-pick"),
+            ],
+            false,
+        );
+
+        rl.handle_input(b"git ch");
+        // First Tab extends to longest common prefix "che".
+        rl.handle_input(b"\t");
+        assert_eq!(rl.line(), "git che");
+
+        // Next Tab shows the formatted menu locally (since last_was_tab was set after LCP).
+        let menu = rl.handle_input(b"\t");
+        let out = String::from_utf8_lossy(&menu.local_render);
+        assert!(out.contains("checkout"));
+        assert!(out.contains("cherry-pick"));
+    }
+
+    #[test]
+    fn emacs_editing_kill_yank_transpose_alt_dot_and_undo() {
+        let mut rl = active_readline();
+        rl.sync_history(
+            vec!["echo first_arg".into(), "cat /etc/hosts".into()],
+            false,
+        );
+
+        rl.handle_input(b"hello world");
+        rl.handle_input(b"\x01"); // Ctrl-A
+        assert_eq!(rl.cursor(), 0);
+        rl.handle_input(b"\x05"); // Ctrl-E
+        assert_eq!(rl.cursor(), 11);
+
+        // Ctrl-W kills "world", Ctrl-Y yanks it back.
+        rl.handle_input(b"\x17");
+        assert_eq!(rl.line(), "hello ");
+        rl.handle_input(b"\x19");
+        assert_eq!(rl.line(), "hello world");
+
+        // Ctrl-A, Alt-F (end of "hello"), Ctrl-K kills " world".
+        rl.handle_input(b"\x01\x1bf\x0B");
+        assert_eq!(rl.line(), "hello");
+
+        // Ctrl-_ undoes Ctrl-K (restoring line AND cursor at index 5).
+        rl.handle_input(b"\x1F");
+        assert_eq!(rl.line(), "hello world");
+        assert_eq!(rl.cursor(), 5);
+
+        // Ctrl-U kills from cursor (5) to BOL, leaving " world"; Ctrl-E + Ctrl-U clears the rest.
+        rl.handle_input(b"\x15");
+        assert_eq!(rl.line(), " world");
+        rl.handle_input(b"\x05\x15");
+        assert_eq!(rl.line(), "");
+
+        // Alt-. inserts "/etc/hosts", second Alt-. cycles to "first_arg".
+        rl.handle_input(b"vim \x1b.");
+        assert_eq!(rl.line(), "vim /etc/hosts");
+        rl.handle_input(b"\x1b.");
+        assert_eq!(rl.line(), "vim first_arg");
+
+        // Ctrl-T transposes last two chars ("rg" -> "gr").
+        rl.handle_input(b"\x14");
+        assert_eq!(rl.line(), "vim first_agr");
+
+        // Alt-T transposes alphanumeric words ("first" <-> "agr" across '_').
+        rl.handle_input(b"\x1bt");
+        assert_eq!(rl.line(), "vim agr_first");
+
+        // Alt-T on plain whitespace-separated words ("foo" <-> "bar").
+        rl.handle_input(b"\x05\x15foo bar\x1bt");
+        assert_eq!(rl.line(), "bar foo");
+    }
+}

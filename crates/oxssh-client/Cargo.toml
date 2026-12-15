@@ -1,0 +1,42 @@
+[package]
+name = "oxssh-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oxssh"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+oxssh-core.workspace = true
+oxssh-proto.workspace = true
+oxssh-crypto.workspace = true
+oxssh-config.workspace = true
+oxssh-flaky.workspace = true
+oxssh-multipath.workspace = true
+oxssh-udpmux.workspace = true
+oxssh-ssh2.workspace = true
+oxssh-ssh3.workspace = true
+oxssh-platform.workspace = true
+oxssh-term.workspace = true
+oxssh-shell.workspace = true
+oxssh-session.workspace = true
+oxssh-mux.workspace = true
+oxssh-transport.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+rand.workspace = true

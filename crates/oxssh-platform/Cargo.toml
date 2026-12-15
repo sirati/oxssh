@@ -1,0 +1,24 @@
+[package]
+name = "oxssh-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+oxssh-core.workspace = true
+tokio.workspace = true
+portable-pty.workspace = true
+tun-rs.workspace = true
+crossterm.workspace = true
+libc.workspace = true
+tracing.workspace = true
+rand.workspace = true
+hex.workspace = true
+blake3.workspace = true
+dirs.workspace = true

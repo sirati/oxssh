@@ -1,0 +1,55 @@
+[package]
+name = "oxssh-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oxsshd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+oxssh-core.workspace = true
+oxssh-proto.workspace = true
+oxssh-crypto.workspace = true
+oxssh-config.workspace = true
+oxssh-flaky.workspace = true
+oxssh-multipath.workspace = true
+oxssh-udpmux.workspace = true
+oxssh-ssh2.workspace = true
+oxssh-ssh3.workspace = true
+oxssh-platform.workspace = true
+oxssh-term.workspace = true
+oxssh-shell.workspace = true
+oxssh-session.workspace = true
+oxssh-transport.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rcgen.workspace = true
+aws-lc-rs.workspace = true
+socket2.workspace = true
+clap.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+rand.workspace = true
+ssh-key.workspace = true
+ssh-encoding.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hostname.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+russh-sftp.workspace = true
