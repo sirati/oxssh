@@ -105,6 +105,8 @@ impl DiagLevel {
 
 static EFFECTIVE_LEVEL: AtomicU8 = AtomicU8::new(DiagLevel::Info as u8);
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SESSION_ESTABLISHED: AtomicBool = AtomicBool::new(false);
+static EXPLICIT_RUST_LOG: AtomicBool = AtomicBool::new(false);
 static BANNER_EMITTED: AtomicBool = AtomicBool::new(false);
 static LOG_FILE: OnceLock<File> = OnceLock::new();
 
@@ -193,6 +195,43 @@ pub fn set_log_level(level: LogLevel) {
 /// Return `true` when `-E <log_file>` is active.
 pub fn has_log_file() -> bool {
     LOG_FILE.get().is_some()
+}
+
+/// Return `true` when a valid non-empty `RUST_LOG` filter was active at subscriber install time.
+pub fn has_explicit_rust_log() -> bool {
+    EXPLICIT_RUST_LOG.load(Ordering::Acquire)
+}
+
+/// Return `true` once the remote session or forwarding loop is established and active.
+pub fn is_session_established() -> bool {
+    SESSION_ESTABLISHED.load(Ordering::Acquire)
+}
+
+/// Explicitly set whether the remote session is established.
+pub fn set_session_established(established: bool) {
+    SESSION_ESTABLISHED.store(established, Ordering::Release);
+}
+
+/// RAII guard marking the remote session as established (suppressing unsolicited post-connect
+/// stderr tracing diagnostics unless `-v`, `-E <log_file>`, or explicit `RUST_LOG` is active).
+pub struct SessionEstablishedGuard {
+    prev: bool,
+}
+
+impl SessionEstablishedGuard {
+    /// Flush stderr and enter the post-connect established state, restoring the previous state
+    /// automatically when dropped.
+    pub fn enter() -> Self {
+        let _ = io::stderr().flush();
+        let prev = SESSION_ESTABLISHED.swap(true, Ordering::AcqRel);
+        Self { prev }
+    }
+}
+
+impl Drop for SessionEstablishedGuard {
+    fn drop(&mut self) {
+        SESSION_ESTABLISHED.store(self.prev, Ordering::Release);
+    }
 }
 
 /// Open `-E <log_file>` in append mode (idempotent if already opened).
@@ -549,9 +588,12 @@ pub fn is_oxssh_target(target: &str) -> bool {
         || target.starts_with("oxssh_")
 }
 
-/// Pure event filter predicate for [`OpenSshDiagLayer`].
+/// Pure event filter predicate for [`OpenSshDiagLayer`] with explicit session/output state.
 ///
 /// Guarantees:
+/// - **Post-connect silence**: when `session_established` is `true` and neither verbose logging
+///   (`-v` / `LogLevel >= VERBOSE`), `-E <log_file>`, nor explicit `RUST_LOG` is active, EVERY
+///   tracing event (including `ERROR` and `WARN` on `oxssh_*` targets) is strictly suppressed.
 /// - Third-party crates (`mio`, `quinn_proto`, `quinn_udp`, `rustls`, `h3`, `tokio`, `russh`, ...)
 ///   are ALWAYS rejected (`false`) by the OpenSSH layer.
 /// - `oxssh_diag::d1` is emitted at `>= Verbose` (`-v`, `-vv`, `-vvv`).
@@ -561,7 +603,22 @@ pub fn is_oxssh_target(target: &str) -> bool {
 ///   ONLY at `>= Debug3` (`-vvv`), formatted cleanly as `debug3: ...`.
 /// - `oxssh_*` `WARN` events are emitted at `>= Info` (suppressed by `-q` / `QUIET`).
 /// - `oxssh_*` `ERROR` events are emitted at `>= Error` (suppressed by `-q` / `QUIET` / `FATAL`).
-pub fn should_emit_tracing_event(target: &str, level: Level, diag_level: DiagLevel) -> bool {
+pub fn should_emit_tracing_event_with_state(
+    target: &str,
+    level: Level,
+    diag_level: DiagLevel,
+    session_established: bool,
+    has_log_file: bool,
+    explicit_rust_log: bool,
+) -> bool {
+    if session_established
+        && !diag_level.shows_debug1()
+        && !has_log_file
+        && !explicit_rust_log
+    {
+        return false;
+    }
+
     match target {
         TARGET_DEBUG1 => diag_level.shows_debug1(),
         TARGET_DEBUG2 => diag_level.shows_debug2(),
@@ -579,6 +636,22 @@ pub fn should_emit_tracing_event(target: &str, level: Level, diag_level: DiagLev
         },
         _ => false,
     }
+}
+
+/// Pre-session pure event filter predicate for [`OpenSshDiagLayer`].
+pub fn should_emit_tracing_event(target: &str, level: Level, diag_level: DiagLevel) -> bool {
+    should_emit_tracing_event_with_state(target, level, diag_level, false, false, false)
+}
+
+fn should_emit_live_tracing_event(target: &str, level: Level) -> bool {
+    should_emit_tracing_event_with_state(
+        target,
+        level,
+        current_level(),
+        is_session_established(),
+        has_log_file(),
+        has_explicit_rust_log(),
+    )
 }
 
 /// Determine the OpenSSH line prefix for a tracing event emitted by [`OpenSshDiagLayer`].
@@ -608,12 +681,12 @@ impl<S: Subscriber> Layer<S> for OpenSshDiagLayer {
     }
 
     fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        should_emit_tracing_event(metadata.target(), *metadata.level(), current_level())
+        should_emit_live_tracing_event(metadata.target(), *metadata.level())
     }
 
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
-        if !should_emit_tracing_event(meta.target(), *meta.level(), current_level()) {
+        if !should_emit_live_tracing_event(meta.target(), *meta.level()) {
             return;
         }
         let mut visitor = EventFieldVisitor::default();
@@ -749,11 +822,13 @@ fn try_install_subscriber() {
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| EnvFilter::try_new(s).ok());
 
+    EXPLICIT_RUST_LOG.store(explicit_rust_log.is_some(), Ordering::Release);
+
     let rust_log_layer = explicit_rust_log.map(|env_filter| {
         // Never duplicate explicit `oxssh_diag::*` lines or `oxssh_*` events already handled by OpenSshDiagLayer.
         let dedup_filter = tracing_subscriber::filter::filter_fn(|meta| {
             !meta.target().starts_with("oxssh_diag::")
-                && !should_emit_tracing_event(meta.target(), *meta.level(), current_level())
+                && !should_emit_live_tracing_event(meta.target(), *meta.level())
         });
         tracing_subscriber::fmt::layer()
             .with_writer(DiagMakeWriter)
@@ -791,4 +866,152 @@ macro_rules! diag_debug3 {
     ($($arg:tt)*) => {
         $crate::diag::emit_debug3(format_args!($($arg)*))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_connect_suppresses_all_tracing_without_verbose() {
+        let targets = [
+            "oxssh",
+            "oxssh_client",
+            "oxssh_client::runner",
+            "oxssh_transport",
+            "oxssh_transport::racer",
+            "oxssh_session",
+            "oxssh_session::holder",
+            TARGET_DEBUG1,
+            TARGET_DEBUG2,
+            TARGET_DEBUG3,
+        ];
+        let levels = [
+            Level::ERROR,
+            Level::WARN,
+            Level::INFO,
+            Level::DEBUG,
+            Level::TRACE,
+        ];
+
+        for diag_level in [
+            DiagLevel::Quiet,
+            DiagLevel::Fatal,
+            DiagLevel::Error,
+            DiagLevel::Info,
+        ] {
+            for target in targets {
+                for level in levels {
+                    assert!(
+                        !should_emit_tracing_event_with_state(
+                            target, level, diag_level, true, false, false,
+                        ),
+                        "expected suppression for target={target} level={level} diag={diag_level:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn post_connect_allows_verbose_with_dash_v() {
+        assert!(should_emit_tracing_event_with_state(
+            TARGET_DEBUG1,
+            Level::DEBUG,
+            DiagLevel::Debug1,
+            true,
+            false,
+            false,
+        ));
+        assert!(should_emit_tracing_event_with_state(
+            TARGET_DEBUG1,
+            Level::DEBUG,
+            DiagLevel::Verbose,
+            true,
+            false,
+            false,
+        ));
+        assert!(should_emit_tracing_event_with_state(
+            "oxssh_client::runner",
+            Level::WARN,
+            DiagLevel::Debug1,
+            true,
+            false,
+            false,
+        ));
+        assert!(should_emit_tracing_event_with_state(
+            "oxssh_transport::racer",
+            Level::ERROR,
+            DiagLevel::Debug1,
+            true,
+            false,
+            false,
+        ));
+        // Still respects level gating: debug2/debug3 remain off at `-v` (`Debug1`).
+        assert!(!should_emit_tracing_event_with_state(
+            TARGET_DEBUG2,
+            Level::DEBUG,
+            DiagLevel::Debug1,
+            true,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn post_connect_allows_log_file() {
+        assert!(should_emit_tracing_event_with_state(
+            "oxssh_client::runner",
+            Level::WARN,
+            DiagLevel::Info,
+            true,
+            true,
+            false,
+        ));
+        assert!(should_emit_tracing_event_with_state(
+            "oxssh_transport::racer",
+            Level::ERROR,
+            DiagLevel::Info,
+            true,
+            true,
+            false,
+        ));
+        // Explicit RUST_LOG also exempts post-connect suppression.
+        assert!(should_emit_tracing_event_with_state(
+            "oxssh_client::runner",
+            Level::WARN,
+            DiagLevel::Info,
+            true,
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn session_established_guard_restores_previous_state() {
+        let initial = is_session_established();
+        set_session_established(false);
+        assert!(!is_session_established());
+
+        {
+            let outer = SessionEstablishedGuard::enter();
+            assert!(is_session_established());
+            {
+                let inner = SessionEstablishedGuard::enter();
+                assert!(is_session_established());
+                drop(inner);
+            }
+            assert!(
+                is_session_established(),
+                "inner drop must preserve outer established state"
+            );
+            drop(outer);
+        }
+
+        assert!(
+            !is_session_established(),
+            "outer drop must restore pre-guard state"
+        );
+        set_session_established(initial);
+    }
 }

@@ -67,7 +67,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, error};
 use zeroize::Zeroizing;
 
 use crate::ddos::{DdosHandle, StartupPermit};
@@ -2090,8 +2090,12 @@ fn spawn_client_control_actor(
                             }
                         }
                         Ok(OxMessage::ErrorNotice { code, message }) => {
-                            warn!(code, %message, "received ErrorNotice from oxssh/1 server");
                             if let Some(pending) = pending_rpcs.pop_front() {
+                                debug!(
+                                    code,
+                                    %message,
+                                    "received ErrorNotice for pending oxssh/1 control RPC"
+                                );
                                 let err = OxError::Protocol(format!("server error {code}: {message}"));
                                 match pending {
                                     PendingControlRpc::ListSessions(r) => {
@@ -2107,6 +2111,12 @@ fn spawn_client_control_actor(
                                         let _ = r.send(Err(err));
                                     }
                                 }
+                            } else {
+                                error!(
+                                    code,
+                                    %message,
+                                    "received unsolicited ErrorNotice from oxssh/1 server"
+                                );
                             }
                         }
                         Ok(_) => {}
@@ -3047,6 +3057,74 @@ impl OxQuicClient {
             }
         })
         .await?
+    }
+
+    /// Request fresh in-memory, session-scoped forward-secret 0-RTT reconnect challenges strictly
+    /// bound to `(username, session_id)` over a dedicated QUIC bidirectional stream.
+    ///
+    /// Using a dedicated bi-stream preserves 100% wire backwards compatibility with older servers
+    /// (which cleanly reject the unknown stream header without disturbing the control stream).
+    pub async fn request_session_zero_rtt_challenges(
+        &self,
+        session_id: SessionId,
+        resume_secret: &ResumeSecret,
+        client_device_binding: [u8; 32],
+        requested_count: u8,
+    ) -> Result<(String, [u8; 32], Vec<IssuedChallengeWire>)> {
+        const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+        let (mut send, mut recv) = tokio::time::timeout(RPC_TIMEOUT, self.conn.open_bi())
+            .await
+            .map_err(|_| {
+                OxError::Timeout("timed out opening session 0-RTT challenge stream".into())
+            })?
+            .map_err(|e| {
+                OxError::Transport(format!(
+                    "failed to open session 0-RTT challenge stream: {e}"
+                ))
+            })?;
+        set_stream_priority(&send, StreamPriority::Control);
+
+        let req = OxMessage::ZeroRttSessionChallengeRequest {
+            session_id,
+            resume_secret: resume_secret.clone(),
+            client_device_binding,
+            requested_count,
+        };
+        tokio::time::timeout(RPC_TIMEOUT, write_message(&mut send, &req))
+            .await
+            .map_err(|_| {
+                OxError::Timeout("timed out writing ZeroRttSessionChallengeRequest".into())
+            })??;
+        let _ = send.finish();
+
+        let reply = tokio::time::timeout(RPC_TIMEOUT, read_message(&mut recv))
+            .await
+            .map_err(|_| {
+                OxError::Timeout("timed out reading ZeroRttSessionChallengeReplenish".into())
+            })??;
+
+        match reply {
+            OxMessage::ZeroRttSessionChallengeReplenish {
+                session_id: resp_sid,
+                host_key_fingerprint,
+                server_x25519_pub,
+                challenges,
+            } => {
+                if resp_sid != session_id {
+                    return Err(OxError::Protocol(
+                        "server ZeroRttSessionChallengeReplenish session_id mismatch".into(),
+                    ));
+                }
+                Ok((host_key_fingerprint, server_x25519_pub, challenges))
+            }
+            OxMessage::ErrorNotice { message, .. } => Err(OxError::AuthFailed(message)),
+            OxMessage::ChannelResponse {
+                ok: false, message, ..
+            } => Err(OxError::Unsupported(message)),
+            other => Err(OxError::Protocol(format!(
+                "expected ZeroRttSessionChallengeReplenish, got {other:?}"
+            ))),
+        }
     }
 
     /// Attach an arbitrary lifetime guard (such as a `udpmux` supervisor group or upstream
@@ -5269,6 +5347,10 @@ pub struct OxServerConnectionHandle {
     pub peer_addr: SocketAddr,
     pub capabilities: Capabilities,
     pub permissions: AuthorizedPermissions,
+    /// When `Some(sid)`, this connection authenticated using a session-scoped credential
+    /// (`SessionReconnect` 0-RTT or `SessionResume` 1-RTT/0-RTT) and is strictly restricted
+    /// to resuming/managing ONLY `sid` (never opening new sessions or touching other sessions).
+    pub scoped_session_id: Option<SessionId>,
     conn: quinn::Connection,
     ctrl_out_tx: mpsc::Sender<OxMessage>,
     multipath_hub: OxMultipathHub,
@@ -5280,6 +5362,7 @@ impl fmt::Debug for OxServerConnectionHandle {
             .field("conn_id", &self.conn_id)
             .field("username", &self.username)
             .field("peer_addr", &self.peer_addr)
+            .field("scoped_session_id", &self.scoped_session_id)
             .finish()
     }
 }
@@ -5778,6 +5861,7 @@ impl OxQuicServer {
             peer_addr,
             capabilities: auth_ok.capabilities,
             permissions: auth_ok.permissions,
+            scoped_session_id: auth_ok.scoped_session_id,
             conn: conn.clone(),
             ctrl_out_tx: ctrl_out_tx.clone(),
             multipath_hub: self.multipath_hub.clone(),
@@ -5879,6 +5963,7 @@ impl OxQuicServer {
                         let _ = send.finish();
                         continue;
                     }
+                    let this = self.clone();
                     let conn_h = conn_handle.clone();
                     let ev_tx = event_tx.clone();
                     let demux_c = demux.clone();
@@ -5893,6 +5978,23 @@ impl OxQuicServer {
                             read_message(&mut recv),
                         ).await;
                         match res {
+                            Ok(Ok(OxMessage::ZeroRttSessionChallengeRequest {
+                                session_id,
+                                resume_secret,
+                                client_device_binding,
+                                requested_count,
+                            })) => {
+                                this.handle_session_zero_rtt_challenge_request(
+                                    &conn_h,
+                                    session_id,
+                                    resume_secret,
+                                    client_device_binding,
+                                    requested_count,
+                                    send,
+                                    &ev_tx,
+                                )
+                                .await;
+                            }
                             Ok(Ok(hdr)) => {
                                 dispatch_stream_open(
                                     hdr, conn_h, conn_c, demux_c, send, recv, ev_tx, sock_rx_c,
@@ -6208,6 +6310,7 @@ impl OxQuicServer {
                             permissions,
                             zero_rtt_fresh,
                             resumed_session,
+                            scoped_session_id,
                             authed_pubkey_openssh,
                             authed_pubkey_fingerprint,
                         } = *auth;
@@ -6221,8 +6324,9 @@ impl OxQuicServer {
                             ctrl_recv,
                             zero_rtt_fresh,
                             resumed_session,
-                            authed_pubkey_openssh: Some(authed_pubkey_openssh),
-                            authed_pubkey_fingerprint: Some(authed_pubkey_fingerprint),
+                            scoped_session_id,
+                            authed_pubkey_openssh,
+                            authed_pubkey_fingerprint,
                         })));
                     }
                     FsZeroRttStep::ContinueAuthLoop {
@@ -6461,6 +6565,7 @@ impl OxQuicServer {
                             ctrl_recv,
                             zero_rtt_fresh: None,
                             resumed_session: Some(session_id),
+                            scoped_session_id: Some(session_id),
                             authed_pubkey_openssh: None,
                             authed_pubkey_fingerprint: None,
                         })));
@@ -6561,6 +6666,7 @@ impl OxQuicServer {
                                     pty,
                                 }),
                                 resumed_session: None,
+                                scoped_session_id: None,
                                 authed_pubkey_openssh: Some(pk_str),
                                 authed_pubkey_fingerprint: Some(pk_fp),
                             })));
@@ -6850,8 +6956,9 @@ impl OxQuicServer {
                                 pty,
                             }),
                             resumed_session: None,
-                            authed_pubkey_openssh: client_ssh_pubkey_openssh,
-                            authed_pubkey_fingerprint: ssh_pubkey_fingerprint,
+                            scoped_session_id: None,
+                            authed_pubkey_openssh: Some(client_ssh_pubkey_openssh),
+                            authed_pubkey_fingerprint: Some(ssh_pubkey_fingerprint),
                         })))
                     }
                     ZeroRttIntent::ResumeSession {
@@ -6903,8 +7010,9 @@ impl OxQuicServer {
                                 permissions: resume_perms,
                                 zero_rtt_fresh: None,
                                 resumed_session: Some(session_id),
-                                authed_pubkey_openssh: client_ssh_pubkey_openssh,
-                                authed_pubkey_fingerprint: ssh_pubkey_fingerprint,
+                                scoped_session_id: None,
+                                authed_pubkey_openssh: Some(client_ssh_pubkey_openssh),
+                                authed_pubkey_fingerprint: Some(ssh_pubkey_fingerprint),
                             })))
                         } else {
                             debug!(%peer_addr, user = %username, "forward-secret 0-RTT session resume rejected");
@@ -6948,7 +7056,183 @@ impl OxQuicServer {
                     }
                 }
             }
-            ChallengeVerifyOutcome::AcceptSibling { .. } => {
+            ChallengeVerifyOutcome::AcceptSessionReconnectPrimary {
+                body,
+                username,
+                session_id,
+                ..
+            } => {
+                if !ct_eq_sha256(body.username.as_bytes(), username.as_bytes()) {
+                    debug!(%peer_addr, "forward-secret 0-RTT session reconnect username mismatch");
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config
+                            .auth_failure_floor
+                            .max(ZERO_RTT_CHALLENGE_REJECT_FLOOR),
+                    ))
+                    .await;
+                    let _ =
+                        send_reject_hello(ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
+                }
+
+                // Enforce `/run/nologin` for non-root users before accepting 0-RTT reconnect.
+                if let Some(nologin_msg) = self.check_nologin(&username) {
+                    let _ = send_reject_hello(ctrl_send, false, &nologin_msg).await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        b"nologin active",
+                    );
+                    return Err(OxError::AuthFailed(nologin_msg));
+                }
+
+                // Defense in depth: strictly require `ZeroRttIntent::ResumeSession` matching `session_id`.
+                let ZeroRttIntent::ResumeSession {
+                    session_id: intent_sid,
+                    resume_secret,
+                    ..
+                } = body.intent
+                else {
+                    debug!(%peer_addr, "session-scoped 0-RTT challenge carried non-ResumeSession intent");
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config
+                            .auth_failure_floor
+                            .max(ZERO_RTT_CHALLENGE_REJECT_FLOOR),
+                    ))
+                    .await;
+                    let _ =
+                        send_reject_hello(ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
+                };
+
+                if intent_sid != session_id {
+                    debug!(%peer_addr, "session-scoped 0-RTT challenge session_id mismatch");
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config
+                            .auth_failure_floor
+                            .max(ZERO_RTT_CHALLENGE_REJECT_FLOOR),
+                    ))
+                    .await;
+                    let _ =
+                        send_reject_hello(ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                        GENERIC_ZERO_RTT_REJECTED_MSG.as_bytes(),
+                    );
+                    return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
+                }
+
+                // Non-destructively verify live session ownership (`last_acked_offset: None`) so
+                // the live session's exact offset is preserved without stale-offset mismatch.
+                let maybe_perms = self
+                    .verify_session_resume(
+                        &username,
+                        session_id,
+                        resume_secret,
+                        None,
+                        peer_addr,
+                        event_tx,
+                    )
+                    .await?;
+
+                if let Some(resume_perms) = maybe_perms {
+                    write_message(
+                        ctrl_send,
+                        &OxMessage::ServerHello {
+                            version: OXSSH_PROTO_VERSION,
+                            accepted: true,
+                            duplicate_winner: false,
+                            capabilities: negotiated_caps,
+                            server_time_ms: now_ms,
+                            banner: self.config.banner.clone(),
+                            resumed_session: Some(session_id),
+                        },
+                    )
+                    .await?;
+                    write_message(
+                        ctrl_send,
+                        &OxMessage::AuthResult {
+                            ok: true,
+                            key_accepted_probe: false,
+                            message: "0-RTT session reconnect authenticated".into(),
+                            server_x25519_pub: Some(self.config.host_key.x25519_public_bytes()),
+                        },
+                    )
+                    .await?;
+                    Ok(FsZeroRttStep::Authenticated(Box::new(FsZeroRttAuth {
+                        handshake_id: body.handshake_id,
+                        attempt_idx: body.attempt_idx,
+                        username,
+                        capabilities: negotiated_caps,
+                        permissions: resume_perms,
+                        zero_rtt_fresh: None,
+                        resumed_session: Some(session_id),
+                        scoped_session_id: Some(session_id),
+                        authed_pubkey_openssh: None,
+                        authed_pubkey_fingerprint: None,
+                    })))
+                } else {
+                    debug!(%peer_addr, user = %username, %session_id, "0-RTT session reconnect rejected");
+                    let _ = ddos.record_auth_fail(peer_ip).await;
+                    tokio::time::sleep_until(auth_failure_deadline(
+                        started,
+                        self.config.auth_failure_floor,
+                    ))
+                    .await;
+                    write_message(
+                        ctrl_send,
+                        &OxMessage::ServerHello {
+                            version: OXSSH_PROTO_VERSION,
+                            accepted: true,
+                            duplicate_winner: false,
+                            capabilities: negotiated_caps,
+                            server_time_ms: now_ms,
+                            banner: self.config.banner.clone(),
+                            resumed_session: None,
+                        },
+                    )
+                    .await?;
+                    write_message(
+                        ctrl_send,
+                        &OxMessage::AuthResult {
+                            ok: false,
+                            key_accepted_probe: false,
+                            message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
+                            server_x25519_pub: Some(self.config.host_key.x25519_public_bytes()),
+                        },
+                    )
+                    .await?;
+                    Ok(FsZeroRttStep::ContinueAuthLoop {
+                        handshake_id: body.handshake_id,
+                        attempt_idx: body.attempt_idx,
+                        username,
+                        capabilities: negotiated_caps,
+                    })
+                }
+            }
+            ChallengeVerifyOutcome::AcceptSibling { .. }
+            | ChallengeVerifyOutcome::AcceptSessionReconnectSibling { .. } => {
                 // Benign parallel spearhead within `sibling_window` (same `handshake_id`, unseen
                 // `attempt_idx`): cleanly deduplicate with ZERO DDoS penalty!
                 let _ = send_reject_hello(ctrl_send, true, "duplicate winner").await;
@@ -7205,6 +7489,7 @@ impl OxQuicServer {
                             ctrl_recv,
                             zero_rtt_fresh: None,
                             resumed_session: None,
+                            scoped_session_id: None,
                             authed_pubkey_openssh: Some(presented_openssh),
                             authed_pubkey_fingerprint: Some(pk_fp),
                         })));
@@ -7265,6 +7550,7 @@ impl OxQuicServer {
                             ctrl_recv,
                             zero_rtt_fresh: None,
                             resumed_session: None,
+                            scoped_session_id: None,
                             authed_pubkey_openssh: None,
                             authed_pubkey_fingerprint: None,
                         })));
@@ -7318,6 +7604,7 @@ impl OxQuicServer {
                                 ctrl_recv,
                                 zero_rtt_fresh: None,
                                 resumed_session: None,
+                                scoped_session_id: None,
                                 authed_pubkey_openssh: None,
                                 authed_pubkey_fingerprint: None,
                             })));
@@ -7394,6 +7681,7 @@ impl OxQuicServer {
                             ctrl_recv,
                             zero_rtt_fresh: None,
                             resumed_session: Some(session_id),
+                            scoped_session_id: Some(session_id),
                             authed_pubkey_openssh: None,
                             authed_pubkey_fingerprint: None,
                         })));
@@ -7529,6 +7817,120 @@ impl OxQuicServer {
             .or_else(|| authz_res.err())
             .or_else(|| sig_res.err())
             .unwrap_or_else(|| OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into())))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_session_zero_rtt_challenge_request(
+        &self,
+        conn_handle: &OxServerConnectionHandle,
+        session_id: SessionId,
+        resume_secret: ResumeSecret,
+        client_device_binding: [u8; 32],
+        requested_count: u8,
+        mut send: quinn::SendStream,
+        event_tx: &mpsc::Sender<OxServerEvent>,
+    ) {
+        set_stream_priority(&send, StreamPriority::Control);
+
+        if conn_handle
+            .scoped_session_id
+            .is_some_and(|scoped| scoped != session_id)
+        {
+            let _ = write_message(
+                &mut send,
+                &OxMessage::ErrorNotice {
+                    code: OXSSH_APP_ERR_AUTH_FAILED,
+                    message:
+                        "session-scoped connection cannot request challenges for another session"
+                            .into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        }
+
+        let Some(pool) = &self.config.challenge_pool else {
+            let _ = write_message(
+                &mut send,
+                &OxMessage::ErrorNotice {
+                    code: OXSSH_APP_ERR_AUTH_FAILED,
+                    message: "0-RTT challenge pool is disabled on this server".into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        };
+
+        let verified = matches!(
+            self.verify_session_resume(
+                &conn_handle.username,
+                session_id,
+                resume_secret.clone(),
+                None,
+                conn_handle.peer_addr,
+                event_tx,
+            )
+            .await,
+            Ok(Some(_))
+        );
+        if !verified {
+            let _ = write_message(
+                &mut send,
+                &OxMessage::ErrorNotice {
+                    code: OXSSH_APP_ERR_AUTH_FAILED,
+                    message: "session verification failed for 0-RTT challenge request".into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return;
+        }
+
+        let resume_secret_digest = Zeroizing::new(*blake3::hash(&resume_secret.0).as_bytes());
+        let count = (requested_count as usize).clamp(1, 8);
+        match pool
+            .issue_session_challenges(
+                conn_handle.username.clone(),
+                session_id,
+                *resume_secret_digest,
+                client_device_binding,
+                count,
+            )
+            .await
+        {
+            Ok(issued) => {
+                let wire_list: Vec<IssuedChallengeWire> =
+                    issued.into_iter().map(IssuedChallengeWire::from).collect();
+                let _ = write_message(
+                    &mut send,
+                    &OxMessage::ZeroRttSessionChallengeReplenish {
+                        session_id,
+                        host_key_fingerprint: self
+                            .config
+                            .host_key
+                            .fingerprint_sha256()
+                            .to_owned(),
+                        server_x25519_pub: self.config.host_key.x25519_public_bytes(),
+                        challenges: wire_list,
+                    },
+                )
+                .await;
+                let _ = send.finish();
+            }
+            Err(e) => {
+                let _ = write_message(
+                    &mut send,
+                    &OxMessage::ErrorNotice {
+                        code: OXSSH_APP_ERR_AUTH_FAILED,
+                        message: format!("session 0-RTT challenge issuance failed: {e}"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+            }
+        }
     }
 
     async fn verify_session_resume(
@@ -7937,8 +8339,9 @@ struct FsZeroRttAuth {
     permissions: AuthorizedPermissions,
     zero_rtt_fresh: Option<ZeroRttFreshInfo>,
     resumed_session: Option<SessionId>,
-    authed_pubkey_openssh: String,
-    authed_pubkey_fingerprint: String,
+    scoped_session_id: Option<SessionId>,
+    authed_pubkey_openssh: Option<String>,
+    authed_pubkey_fingerprint: Option<String>,
 }
 
 enum FsZeroRttStep {
@@ -7962,6 +8365,7 @@ struct PreAuthSuccess {
     ctrl_recv: quinn::RecvStream,
     zero_rtt_fresh: Option<ZeroRttFreshInfo>,
     resumed_session: Option<SessionId>,
+    scoped_session_id: Option<SessionId>,
     authed_pubkey_openssh: Option<String>,
     authed_pubkey_fingerprint: Option<String>,
 }

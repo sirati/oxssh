@@ -53,7 +53,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{SigningKey as Ed25519SigningKey, VerifyingKey as Ed25519VerifyingKey};
 use hkdf::Hkdf;
-use oxssh_core::{HandshakeId, OxError, Result};
+use oxssh_core::{HandshakeId, OxError, Result, ResumeSecret, SessionId};
 use oxssh_proto::{
     IssuedChallengeWire, ZeroRttIntent, decode_payload, encode_payload,
 };
@@ -91,6 +91,12 @@ pub const CHALLENGE_SHARD_MASK: u16 = 0x03FF;
 
 /// Domain separation label for the mandatory live SSH signature inside every 0-RTT body.
 pub const ZERO_RTT_PROOF_DOMAIN: &str = "oxssh-0rtt-proof-v2";
+
+/// Domain separation label for the keyed BLAKE3 session reconnect proof inside session-scoped 0-RTT envelopes.
+pub const ZERO_RTT_SESSION_PROOF_DOMAIN: &[u8] = b"oxssh-0rtt-session-proof-v2\0";
+
+/// Maximum unused in-memory session-scoped 0-RTT reconnect challenges retained per session.
+pub const MAX_CHALLENGES_PER_SESSION: usize = 16;
 
 /// Encrypted server challenge vault filename under `data_dir`.
 pub const SERVER_CHALLENGE_VAULT_FILENAME: &str = "zero_rtt_challenges.bin";
@@ -489,6 +495,100 @@ pub fn zero_rtt_challenge_sign_transcript(
     out.push(0);
     out.extend_from_slice(intent_hash.as_bytes());
     Ok(out)
+}
+
+/// Compute the 32-byte BLAKE3 digest of a persistent session's `resume_secret` for
+/// constant-time binding in in-memory session-scoped 0-RTT challenges.
+pub fn session_resume_secret_digest(resume_secret: &ResumeSecret) -> [u8; 32] {
+    *blake3::hash(&resume_secret.0).as_bytes()
+}
+
+/// Compute the domain-separated 32-byte keyed BLAKE3 proof for a session-scoped forward-secret
+/// 0-RTT reconnect envelope (`blake3::keyed_hash(&resume_secret.0, ZERO_RTT_SESSION_PROOF_DOMAIN || transcript)`).
+///
+/// Cryptographically binds `(challenge_id, handshake_id, server_host_key_fp, username, intent)`
+/// to the live session's 256-bit `resume_secret` without any SSH private key or agent call.
+pub fn compute_session_reconnect_proof(
+    resume_secret: &ResumeSecret,
+    challenge_id: &[u8; 16],
+    handshake_id: &HandshakeId,
+    server_host_key_fp: &str,
+    username: &str,
+    intent: &ZeroRttIntent,
+) -> Result<[u8; 32]> {
+    let transcript = zero_rtt_challenge_sign_transcript(
+        challenge_id,
+        handshake_id,
+        server_host_key_fp,
+        username,
+        intent,
+    )?;
+    let mut msg = Vec::with_capacity(ZERO_RTT_SESSION_PROOF_DOMAIN.len() + transcript.len());
+    msg.extend_from_slice(ZERO_RTT_SESSION_PROOF_DOMAIN);
+    msg.extend_from_slice(&transcript);
+    Ok(*blake3::keyed_hash(&resume_secret.0, &msg).as_bytes())
+}
+
+/// Pre-solve and seal a full parallel spearhead batch (`route_count` unlinkable
+/// [`ForwardSecretZeroRttEnvelope`] payloads, e.g. 8 routes for UDP0/UDP1/IPv4/IPv6/alt-hosts)
+/// from one single-use session-scoped challenge using only `resume_secret` (ZERO SSH private key
+/// or agent calls).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_session_reconnect_spearhead_batch(
+    challenge: &IssuedChallenge,
+    server_host_x25519_pub: &[u8; 32],
+    host_key_fingerprint: &str,
+    client_device_binding: &[u8; 32],
+    username: &str,
+    session_id: SessionId,
+    resume_secret: &ResumeSecret,
+    route_count: u8,
+) -> Result<SealedSpearheadBatch> {
+    if route_count == 0 {
+        return Err(OxError::Protocol(
+            "route_count 0 must be in 1..=255".into(),
+        ));
+    }
+
+    let mut hid_bytes = [0u8; 16];
+    fill_random(&mut hid_bytes)?;
+    let handshake_id = HandshakeId(hid_bytes);
+
+    let intent = ZeroRttIntent::ResumeSession {
+        session_id,
+        resume_secret: resume_secret.clone(),
+        last_acked_offset: 0,
+    };
+    let proof = compute_session_reconnect_proof(
+        resume_secret,
+        &challenge.challenge_id,
+        &handshake_id,
+        host_key_fingerprint,
+        username,
+        &intent,
+    )?;
+
+    let mut envelopes = Vec::with_capacity(route_count as usize);
+    for attempt_idx in 0..route_count {
+        let env = seal_forward_secret_zero_rtt(
+            challenge,
+            server_host_x25519_pub,
+            client_device_binding,
+            handshake_id,
+            attempt_idx,
+            username,
+            proof.to_vec(),
+            intent.clone(),
+        )?;
+        envelopes.push(env);
+    }
+
+    Ok(SealedSpearheadBatch {
+        handshake_id,
+        challenge_id: challenge.challenge_id,
+        envelopes,
+        remaining_challenges: 0,
+    })
 }
 
 /// Build the exact `SSHSIG` enveloped byte buffer to sign via an external signer such as
@@ -1041,19 +1141,40 @@ pub enum ChallengeVerifyOutcome {
         username: String,
         challenge_id: [u8; 16],
     },
+    /// First valid arrival for a single-use in-memory session-scoped 0-RTT reconnect challenge.
+    /// Strictly authorizes resuming ONLY `(username, session_id)` — never fresh connect or another session.
+    AcceptSessionReconnectPrimary {
+        body: ForwardSecretZeroRttBody,
+        username: String,
+        session_id: SessionId,
+        challenge_id: [u8; 16],
+    },
+    /// Valid parallel sibling route for a single-use in-memory session-scoped 0-RTT reconnect challenge.
+    AcceptSessionReconnectSibling {
+        body: ForwardSecretZeroRttBody,
+        username: String,
+        session_id: SessionId,
+        challenge_id: [u8; 16],
+    },
     /// Replay attempt: duplicate `attempt_idx`, mismatched `handshake_id`, or arrived after `sibling_window`.
     ReplayRejected,
     /// Challenge ID does not exist or has already been burned & zeroized.
     UnknownOrBurned,
-    /// Mandatory live SSH private key signature inside the inner body failed verification.
+    /// Mandatory live SSH private key signature or session reconnect proof inside the inner body failed verification.
     InvalidClientSignature,
-    /// Malformed envelope, outer/inner AEAD failure, username mismatch, or invalid device proof.
+    /// Malformed envelope, outer/inner AEAD failure, username/scope mismatch, or invalid device proof.
     InvalidEnvelope,
 }
 
 impl ChallengeVerifyOutcome {
     pub fn is_accepted(&self) -> bool {
-        matches!(self, Self::AcceptPrimary { .. } | Self::AcceptSibling { .. })
+        matches!(
+            self,
+            Self::AcceptPrimary { .. }
+                | Self::AcceptSibling { .. }
+                | Self::AcceptSessionReconnectPrimary { .. }
+                | Self::AcceptSessionReconnectSibling { .. }
+        )
     }
 }
 
@@ -1077,14 +1198,24 @@ enum ChallengeState {
     },
 }
 
+enum ChallengeScope {
+    GeneralLogin {
+        client_ssh_pubkey_openssh: String,
+        client_ssh_pubkey: PublicKey,
+        ssh_pubkey_fingerprint: String,
+    },
+    SessionReconnect {
+        session_id: SessionId,
+        resume_secret_digest: Zeroizing<[u8; 32]>,
+    },
+}
+
 struct StoredChallenge {
     challenge_id: [u8; 16],
     challenge_secret: Zeroizing<[u8; 32]>,
     server_eph_x25519_priv: Zeroizing<[u8; 32]>,
     username: String,
-    client_ssh_pubkey_openssh: String,
-    client_ssh_pubkey: PublicKey,
-    ssh_pubkey_fingerprint: String,
+    scope: ChallengeScope,
     client_device_binding: Zeroizing<[u8; 32]>,
     issued_seq: u64,
     state: ChallengeState,
@@ -1126,12 +1257,24 @@ enum ServerPoolCmd {
         count: usize,
         reply: oneshot::Sender<Result<Vec<IssuedChallenge>>>,
     },
+    IssueSession {
+        username: String,
+        session_id: SessionId,
+        resume_secret_digest: Zeroizing<[u8; 32]>,
+        client_device_binding: [u8; 32],
+        count: usize,
+        reply: oneshot::Sender<Result<Vec<IssuedChallenge>>>,
+    },
     Verify {
         envelope_bytes: Vec<u8>,
         reply: oneshot::Sender<Result<ChallengeVerifyOutcome>>,
     },
     RevokeUser {
         username: String,
+        reply: oneshot::Sender<usize>,
+    },
+    RevokeSession {
+        session_id: SessionId,
         reply: oneshot::Sender<usize>,
     },
     Stats {
@@ -1173,8 +1316,37 @@ impl ServerChallengePoolHandle {
             .map_err(|_| OxError::ActorClosed("server challenge pool dropped reply".into()))?
     }
 
-    /// Decrypt, authenticate, verify the mandatory live SSH signature & device proof, and apply
-    /// the single-use + sibling-window state machine to an incoming 0-RTT envelope.
+    /// Issue `count` fresh in-memory-only single-use forward-secret 0-RTT reconnect challenges
+    /// strictly scoped to `(username, session_id, resume_secret_digest, client_device_binding)`.
+    ///
+    /// Session-scoped challenges NEVER touch disk (`zero_rtt_challenges.bin`) and MUST ONLY
+    /// authorize resuming `(username, session_id)`.
+    pub async fn issue_session_challenges(
+        &self,
+        username: impl Into<String>,
+        session_id: SessionId,
+        resume_secret_digest: [u8; 32],
+        client_device_binding: [u8; 32],
+        count: usize,
+    ) -> Result<Vec<IssuedChallenge>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ServerPoolCmd::IssueSession {
+                username: username.into(),
+                session_id,
+                resume_secret_digest: Zeroizing::new(resume_secret_digest),
+                client_device_binding,
+                count,
+                reply,
+            })
+            .await
+            .map_err(|_| OxError::ActorClosed("server challenge pool actor closed".into()))?;
+        rx.await
+            .map_err(|_| OxError::ActorClosed("server challenge pool dropped reply".into()))?
+    }
+
+    /// Decrypt, authenticate, verify the mandatory live SSH signature or session proof & device
+    /// proof, and apply the single-use + sibling-window state machine to an incoming 0-RTT envelope.
     pub async fn verify_envelope(&self, envelope_bytes: Vec<u8>) -> Result<ChallengeVerifyOutcome> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -1196,6 +1368,17 @@ impl ServerChallengePoolHandle {
                 username: username.into(),
                 reply,
             })
+            .await
+            .map_err(|_| OxError::ActorClosed("server challenge pool actor closed".into()))?;
+        rx.await
+            .map_err(|_| OxError::ActorClosed("server challenge pool dropped reply".into()))
+    }
+
+    /// Immediately zeroize and burn all in-memory session-scoped challenges bound to `session_id`.
+    pub async fn revoke_session(&self, session_id: SessionId) -> Result<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ServerPoolCmd::RevokeSession { session_id, reply })
             .await
             .map_err(|_| OxError::ActorClosed("server challenge pool actor closed".into()))?;
         rx.await
@@ -1287,11 +1470,11 @@ impl ServerChallengePool {
     }
 
     /// Remove a challenge record from `records` and `shards`, and immediately zeroize its
-    /// `challenge_secret`, `server_eph_x25519_priv`, and `client_device_binding`.
-    fn remove_record(&mut self, challenge_id: &[u8; 16]) -> bool {
-        let Some(rec) = self.records.remove(challenge_id) else {
-            return false;
-        };
+    /// `challenge_secret`, `server_eph_x25519_priv`, `client_device_binding`, and any
+    /// `resume_secret_digest`. Returns `Some(is_general_login)` if the record existed.
+    fn remove_record(&mut self, challenge_id: &[u8; 16]) -> Option<bool> {
+        let rec = self.records.remove(challenge_id)?;
+        let is_general = matches!(rec.scope, ChallengeScope::GeneralLogin { .. });
         let shard = challenge_shard_id(&rec.challenge_id);
         if let Some(bucket) = self.shards.get_mut(&shard) {
             if let Some(pos) = bucket.iter().position(|id| id == &rec.challenge_id) {
@@ -1302,7 +1485,7 @@ impl ServerChallengePool {
             }
         }
         drop(rec);
-        true
+        Some(is_general)
     }
 
     fn vault_path(&self) -> Option<PathBuf> {
@@ -1395,9 +1578,11 @@ impl ServerChallengePool {
                 challenge_secret: Zeroizing::new(rec.challenge_secret),
                 server_eph_x25519_priv: Zeroizing::new(rec.server_eph_x25519_priv),
                 username: rec.username.clone(),
-                client_ssh_pubkey_openssh: rec.client_ssh_pubkey_openssh.clone(),
-                client_ssh_pubkey: parsed_pk,
-                ssh_pubkey_fingerprint: rec.ssh_pubkey_fingerprint.clone(),
+                scope: ChallengeScope::GeneralLogin {
+                    client_ssh_pubkey_openssh: rec.client_ssh_pubkey_openssh.clone(),
+                    client_ssh_pubkey: parsed_pk,
+                    ssh_pubkey_fingerprint: rec.ssh_pubkey_fingerprint.clone(),
+                },
                 client_device_binding: Zeroizing::new(rec.client_device_binding),
                 issued_seq: rec.issued_seq,
                 state: ChallengeState::Unused,
@@ -1405,8 +1590,12 @@ impl ServerChallengePool {
         }
     }
 
-    /// Persist ONLY `Unused` challenges encrypted under `K_vault` (atomic `0600` temp-rename).
-    /// `Claimed` challenges are deliberately omitted so a crash/restart can never resurrect a used challenge.
+    /// Persist ONLY `Unused` [`ChallengeScope::GeneralLogin`] challenges encrypted under `K_vault`
+    /// (atomic `0600` temp-rename).
+    ///
+    /// Both `Claimed` challenges and ALL [`ChallengeScope::SessionReconnect`] challenges are
+    /// strictly omitted so session-scoped reconnect credentials NEVER touch disk and a crash/restart
+    /// can never resurrect a used challenge.
     fn persist_vault(&self) -> Result<()> {
         let Some(path) = self.vault_path() else {
             return Ok(());
@@ -1414,14 +1603,20 @@ impl ServerChallengePool {
 
         let mut records = Vec::new();
         for rec in self.records.values() {
-            if matches!(rec.state, ChallengeState::Unused) {
+            if matches!(rec.state, ChallengeState::Unused)
+                && let ChallengeScope::GeneralLogin {
+                    client_ssh_pubkey_openssh,
+                    ssh_pubkey_fingerprint,
+                    ..
+                } = &rec.scope
+            {
                 records.push(PersistedChallengeRecord {
                     challenge_id: rec.challenge_id,
                     challenge_secret: *rec.challenge_secret,
                     server_eph_x25519_priv: *rec.server_eph_x25519_priv,
                     username: rec.username.clone(),
-                    client_ssh_pubkey_openssh: rec.client_ssh_pubkey_openssh.clone(),
-                    ssh_pubkey_fingerprint: rec.ssh_pubkey_fingerprint.clone(),
+                    client_ssh_pubkey_openssh: client_ssh_pubkey_openssh.clone(),
+                    ssh_pubkey_fingerprint: ssh_pubkey_fingerprint.clone(),
                     client_device_binding: *rec.client_device_binding,
                     issued_seq: rec.issued_seq,
                 });
@@ -1485,12 +1680,33 @@ impl ServerChallengePool {
                             );
                             let _ = reply.send(res);
                         }
+                        Some(ServerPoolCmd::IssueSession {
+                            username,
+                            session_id,
+                            resume_secret_digest,
+                            client_device_binding,
+                            count,
+                            reply,
+                        }) => {
+                            let res = self.handle_issue_session(
+                                username,
+                                session_id,
+                                resume_secret_digest,
+                                client_device_binding,
+                                count,
+                            );
+                            let _ = reply.send(res);
+                        }
                         Some(ServerPoolCmd::Verify { envelope_bytes, reply }) => {
                             let res = self.handle_verify(&envelope_bytes);
                             let _ = reply.send(res);
                         }
                         Some(ServerPoolCmd::RevokeUser { username, reply }) => {
                             let count = self.handle_revoke_user(&username);
+                            let _ = reply.send(count);
+                        }
+                        Some(ServerPoolCmd::RevokeSession { session_id, reply }) => {
+                            let count = self.handle_revoke_session(session_id);
                             let _ = reply.send(count);
                         }
                         Some(ServerPoolCmd::Stats { reply }) => {
@@ -1558,9 +1774,11 @@ impl ServerChallengePool {
                 challenge_secret,
                 server_eph_x25519_priv: eph_priv,
                 username: username.clone(),
-                client_ssh_pubkey_openssh: client_ssh_pubkey_openssh.clone(),
-                client_ssh_pubkey: parsed_pk.clone(),
-                ssh_pubkey_fingerprint: ssh_pubkey_fingerprint.clone(),
+                scope: ChallengeScope::GeneralLogin {
+                    client_ssh_pubkey_openssh: client_ssh_pubkey_openssh.clone(),
+                    client_ssh_pubkey: parsed_pk.clone(),
+                    ssh_pubkey_fingerprint: ssh_pubkey_fingerprint.clone(),
+                },
                 client_device_binding: Zeroizing::new(client_device_binding),
                 issued_seq: seq,
                 state: ChallengeState::Unused,
@@ -1572,26 +1790,126 @@ impl ServerChallengePool {
         Ok(issued)
     }
 
+    fn handle_issue_session(
+        &mut self,
+        username: String,
+        session_id: SessionId,
+        resume_secret_digest: Zeroizing<[u8; 32]>,
+        client_device_binding: [u8; 32],
+        count: usize,
+    ) -> Result<Vec<IssuedChallenge>> {
+        if username.is_empty() {
+            return Err(OxError::Config(
+                "empty username for session challenge issuance".into(),
+            ));
+        }
+
+        let to_issue = count.clamp(1, MAX_CHALLENGES_PER_SESSION);
+        let mut issued = Vec::with_capacity(to_issue);
+
+        for _ in 0..to_issue {
+            let mut challenge_id = [0u8; 16];
+            loop {
+                fill_random(&mut challenge_id)?;
+                if !self.records.contains_key(&challenge_id) {
+                    break;
+                }
+            }
+            let mut challenge_secret = Zeroizing::new([0u8; 32]);
+            fill_random(&mut *challenge_secret)?;
+            let (eph_priv, eph_pub) = generate_x25519_keypair()?;
+
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.total_issued = self.total_issued.saturating_add(1);
+
+            issued.push(IssuedChallenge {
+                challenge_id,
+                challenge_secret: *challenge_secret,
+                server_eph_x25519_pub: eph_pub,
+            });
+
+            self.insert_record(StoredChallenge {
+                challenge_id,
+                challenge_secret,
+                server_eph_x25519_priv: eph_priv,
+                username: username.clone(),
+                scope: ChallengeScope::SessionReconnect {
+                    session_id,
+                    resume_secret_digest: resume_secret_digest.clone(),
+                },
+                client_device_binding: Zeroizing::new(client_device_binding),
+                issued_seq: seq,
+                state: ChallengeState::Unused,
+            });
+        }
+
+        let evicted_general = self.enforce_session_caps(session_id);
+        // Session challenges are strictly RAM-only: only touch disk if global cap evicted a
+        // disk-backed GeneralLogin challenge.
+        if evicted_general {
+            self.persist_vault()?;
+        }
+        Ok(issued)
+    }
+
     fn enforce_caps(&mut self, username: &str) {
-        // 1. Per-user unused cap: evict oldest unused challenges for this user.
+        // 1. Per-user unused cap (GeneralLogin challenges): evict oldest unused for this user.
         let max_per_user = self.config.max_challenges_per_user.max(1);
         let mut user_unused: Vec<(u64, [u8; 16])> = self
             .records
             .values()
-            .filter(|r| r.username == username && matches!(r.state, ChallengeState::Unused))
+            .filter(|r| {
+                r.username == username
+                    && matches!(r.state, ChallengeState::Unused)
+                    && matches!(r.scope, ChallengeScope::GeneralLogin { .. })
+            })
             .map(|r| (r.issued_seq, r.challenge_id))
             .collect();
         if user_unused.len() > max_per_user {
             user_unused.sort_unstable_by_key(|(seq, _)| *seq);
             let excess = user_unused.len() - max_per_user;
             for &(_, id) in &user_unused[..excess] {
-                if self.remove_record(&id) {
+                if self.remove_record(&id).is_some() {
                     self.total_burned = self.total_burned.saturating_add(1);
                 }
             }
         }
 
         // 2. Global cap: evict globally oldest unused challenges.
+        let _ = self.enforce_global_cap();
+    }
+
+    fn enforce_session_caps(&mut self, session_id: SessionId) -> bool {
+        // 1. Per-session unused cap: evict oldest unused challenges for this session.
+        let mut sess_unused: Vec<(u64, [u8; 16])> = self
+            .records
+            .values()
+            .filter(|r| {
+                matches!(r.state, ChallengeState::Unused)
+                    && matches!(
+                        r.scope,
+                        ChallengeScope::SessionReconnect { session_id: sid, .. } if sid == session_id
+                    )
+            })
+            .map(|r| (r.issued_seq, r.challenge_id))
+            .collect();
+        if sess_unused.len() > MAX_CHALLENGES_PER_SESSION {
+            sess_unused.sort_unstable_by_key(|(seq, _)| *seq);
+            let excess = sess_unused.len() - MAX_CHALLENGES_PER_SESSION;
+            for &(_, id) in &sess_unused[..excess] {
+                if self.remove_record(&id).is_some() {
+                    self.total_burned = self.total_burned.saturating_add(1);
+                }
+            }
+        }
+
+        // 2. Global cap: evict globally oldest unused challenges.
+        self.enforce_global_cap()
+    }
+
+    fn enforce_global_cap(&mut self) -> bool {
+        let mut evicted_general = false;
         let max_total = self.config.max_total_challenges.max(1);
         if self.records.len() > max_total {
             let mut all_unused: Vec<(u64, [u8; 16])> = self
@@ -1603,11 +1921,13 @@ impl ServerChallengePool {
             all_unused.sort_unstable_by_key(|(seq, _)| *seq);
             let excess = self.records.len().saturating_sub(max_total);
             for &(_, id) in all_unused.iter().take(excess) {
-                if self.remove_record(&id) {
+                if let Some(is_general) = self.remove_record(&id) {
+                    evicted_general |= is_general;
                     self.total_burned = self.total_burned.saturating_add(1);
                 }
             }
         }
+        evicted_general
     }
 
     fn run_dummy_inner_and_sig_work(
@@ -1681,16 +2001,26 @@ impl ServerChallengePool {
             return Ok(ChallengeVerifyOutcome::UnknownOrBurned);
         };
 
+        enum VerifiedScopeMeta {
+            GeneralLogin {
+                client_ssh_pubkey_openssh: String,
+                ssh_pubkey_fingerprint: String,
+            },
+            SessionReconnect {
+                session_id: SessionId,
+            },
+        }
+
         // Decrypt inner forward-secret body, verify `client_device_proof`, compare username and
-        // handshake_id in constant time, and verify the live SSH signature BEFORE checking
-        // `expired_claimed` or applying any state transitions.
+        // handshake_id in constant time, and verify the live SSH signature or session reconnect
+        // proof BEFORE checking `expired_claimed` or applying any state transitions.
         let (
             body,
             username,
-            pubkey_str,
-            pubkey_fp,
+            scope_meta,
             username_ok,
             proof_ok,
+            scope_intent_ok,
             sig_ok,
             expired_claimed,
             handshake_id_ok,
@@ -1734,28 +2064,88 @@ impl ServerChallengePool {
                 ),
             };
 
-            // Mandatory live SSH private key proof verification (binding `body.intent` too!).
-            let sig_ok = verify_zero_rtt_challenge_proof(
-                &rec.client_ssh_pubkey,
-                &challenge_id,
-                &body.handshake_id,
-                &self.host_key_fingerprint,
-                &rec.username,
-                &body.intent,
-                &body.ssh_signature,
-            )
-            .is_ok();
-            if !sig_ok && body.ssh_signature.len() < 64 {
-                self.run_dummy_sig_work();
-            }
+            let (scope_meta, scope_intent_ok, sig_ok) = match &rec.scope {
+                ChallengeScope::GeneralLogin {
+                    client_ssh_pubkey_openssh,
+                    client_ssh_pubkey,
+                    ssh_pubkey_fingerprint,
+                } => {
+                    // Mandatory live SSH private key proof verification (binding `body.intent` too!).
+                    let sig_ok = verify_zero_rtt_challenge_proof(
+                        client_ssh_pubkey,
+                        &challenge_id,
+                        &body.handshake_id,
+                        &self.host_key_fingerprint,
+                        &rec.username,
+                        &body.intent,
+                        &body.ssh_signature,
+                    )
+                    .is_ok();
+                    if !sig_ok && body.ssh_signature.len() < 64 {
+                        self.run_dummy_sig_work();
+                    }
+                    (
+                        VerifiedScopeMeta::GeneralLogin {
+                            client_ssh_pubkey_openssh: client_ssh_pubkey_openssh.clone(),
+                            ssh_pubkey_fingerprint: ssh_pubkey_fingerprint.clone(),
+                        },
+                        true,
+                        sig_ok,
+                    )
+                }
+                ChallengeScope::SessionReconnect {
+                    session_id: expected_sid,
+                    resume_secret_digest,
+                } => {
+                    // Strict session scoping: ONLY `ZeroRttIntent::ResumeSession` matching
+                    // `expected_sid` is permitted. `FreshConnect` or another `session_id` is
+                    // hard-rejected as `InvalidEnvelope`.
+                    let (intent_ok, session_sig_ok) = match &body.intent {
+                        ZeroRttIntent::ResumeSession {
+                            session_id: intent_sid,
+                            resume_secret,
+                            ..
+                        } => {
+                            let sid_ok =
+                                verify_slices_are_equal(&intent_sid.0, &expected_sid.0).is_ok();
+                            let presented_digest = blake3::hash(&resume_secret.0);
+                            let secret_ok = verify_slices_are_equal(
+                                presented_digest.as_bytes(),
+                                &resume_secret_digest[..],
+                            )
+                            .is_ok();
+                            let expected_session_proof = compute_session_reconnect_proof(
+                                resume_secret,
+                                &challenge_id,
+                                &body.handshake_id,
+                                &self.host_key_fingerprint,
+                                &rec.username,
+                                &body.intent,
+                            );
+                            let proof_match = expected_session_proof.as_ref().is_ok_and(|p| {
+                                verify_slices_are_equal(&body.ssh_signature, p).is_ok()
+                            });
+                            (sid_ok, secret_ok & proof_match)
+                        }
+                        ZeroRttIntent::FreshConnect { .. } => (false, false),
+                    };
+                    (
+                        VerifiedScopeMeta::SessionReconnect {
+                            session_id: *expected_sid,
+                        },
+                        intent_ok,
+                        session_sig_ok,
+                    )
+                }
+            };
 
             (
                 body,
                 rec.username.clone(),
-                rec.client_ssh_pubkey_openssh.clone(),
-                rec.ssh_pubkey_fingerprint.clone(),
+                scope_meta,
                 username_ok,
                 proof_ok,
+                scope_intent_ok,
                 sig_ok,
                 expired_claimed,
                 handshake_id_ok,
@@ -1764,13 +2154,13 @@ impl ServerChallengePool {
 
         if expired_claimed {
             // Immediately zeroize & burn expired claimed record and remove it from its shard.
-            if self.remove_record(&challenge_id) {
+            if self.remove_record(&challenge_id).is_some() {
                 self.total_burned = self.total_burned.saturating_add(1);
             }
             return Ok(ChallengeVerifyOutcome::ReplayRejected);
         }
 
-        if !(username_ok & proof_ok) {
+        if !(username_ok & proof_ok & scope_intent_ok) {
             return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
         }
         if !sig_ok {
@@ -1794,18 +2184,34 @@ impl ServerChallengePool {
                     seen_attempts_mask,
                     claimed_at: Instant::now(),
                 };
-                // Immediately persist vault WITHOUT this claimed challenge so a server restart
-                // can never replay it.
-                if let Err(e) = self.persist_vault() {
-                    tracing::warn!(error = %e, "failed to scrub claimed 0-RTT challenge from disk");
+                match scope_meta {
+                    VerifiedScopeMeta::GeneralLogin {
+                        client_ssh_pubkey_openssh,
+                        ssh_pubkey_fingerprint,
+                    } => {
+                        // Immediately persist vault WITHOUT this claimed challenge so a server
+                        // restart can never replay it.
+                        if let Err(e) = self.persist_vault() {
+                            tracing::warn!(error = %e, "failed to scrub claimed 0-RTT challenge from disk");
+                        }
+                        Ok(ChallengeVerifyOutcome::AcceptPrimary {
+                            body,
+                            client_ssh_pubkey_openssh,
+                            ssh_pubkey_fingerprint,
+                            username,
+                            challenge_id,
+                        })
+                    }
+                    VerifiedScopeMeta::SessionReconnect { session_id } => {
+                        // Session-scoped challenges live strictly in RAM (never persisted to disk).
+                        Ok(ChallengeVerifyOutcome::AcceptSessionReconnectPrimary {
+                            body,
+                            username,
+                            session_id,
+                            challenge_id,
+                        })
+                    }
                 }
-                Ok(ChallengeVerifyOutcome::AcceptPrimary {
-                    body,
-                    client_ssh_pubkey_openssh: pubkey_str,
-                    ssh_pubkey_fingerprint: pubkey_fp,
-                    username,
-                    challenge_id,
-                })
             }
             ChallengeState::Claimed {
                 seen_attempts_mask,
@@ -1813,7 +2219,7 @@ impl ServerChallengePool {
                 ..
             } => {
                 if claimed_at.elapsed() > self.config.sibling_window {
-                    if self.remove_record(&challenge_id) {
+                    if self.remove_record(&challenge_id).is_some() {
                         self.total_burned = self.total_burned.saturating_add(1);
                     }
                     return Ok(ChallengeVerifyOutcome::ReplayRejected);
@@ -1822,13 +2228,26 @@ impl ServerChallengePool {
                     return Ok(ChallengeVerifyOutcome::ReplayRejected);
                 }
                 seen_attempts_mask[word_idx] |= bit;
-                Ok(ChallengeVerifyOutcome::AcceptSibling {
-                    body,
-                    client_ssh_pubkey_openssh: pubkey_str,
-                    ssh_pubkey_fingerprint: pubkey_fp,
-                    username,
-                    challenge_id,
-                })
+                match scope_meta {
+                    VerifiedScopeMeta::GeneralLogin {
+                        client_ssh_pubkey_openssh,
+                        ssh_pubkey_fingerprint,
+                    } => Ok(ChallengeVerifyOutcome::AcceptSibling {
+                        body,
+                        client_ssh_pubkey_openssh,
+                        ssh_pubkey_fingerprint,
+                        username,
+                        challenge_id,
+                    }),
+                    VerifiedScopeMeta::SessionReconnect { session_id } => {
+                        Ok(ChallengeVerifyOutcome::AcceptSessionReconnectSibling {
+                            body,
+                            username,
+                            session_id,
+                            challenge_id,
+                        })
+                    }
+                }
             }
         }
     }
@@ -1847,14 +2266,18 @@ impl ServerChallengePool {
             })
             .collect();
         let mut removed = 0usize;
+        let mut removed_general = false;
         for id in expired_ids {
-            if self.remove_record(&id) {
+            if let Some(is_general) = self.remove_record(&id) {
                 removed += 1;
+                removed_general |= is_general;
             }
         }
         if removed > 0 {
             self.total_burned = self.total_burned.saturating_add(removed as u64);
-            let _ = self.persist_vault();
+            if removed_general {
+                let _ = self.persist_vault();
+            }
         }
     }
 
@@ -1865,14 +2288,41 @@ impl ServerChallengePool {
             .filter_map(|(&id, rec)| (rec.username == username).then_some(id))
             .collect();
         let mut removed = 0usize;
+        let mut removed_general = false;
         for id in revoked_ids {
-            if self.remove_record(&id) {
+            if let Some(is_general) = self.remove_record(&id) {
+                removed += 1;
+                removed_general |= is_general;
+            }
+        }
+        if removed > 0 {
+            self.total_burned = self.total_burned.saturating_add(removed as u64);
+            if removed_general {
+                let _ = self.persist_vault();
+            }
+        }
+        removed
+    }
+
+    fn handle_revoke_session(&mut self, session_id: SessionId) -> usize {
+        let revoked_ids: Vec<[u8; 16]> = self
+            .records
+            .iter()
+            .filter_map(|(&id, rec)| match rec.scope {
+                ChallengeScope::SessionReconnect {
+                    session_id: sid, ..
+                } if sid == session_id => Some(id),
+                _ => None,
+            })
+            .collect();
+        let mut removed = 0usize;
+        for id in revoked_ids {
+            if self.remove_record(&id).is_some() {
                 removed += 1;
             }
         }
         if removed > 0 {
             self.total_burned = self.total_burned.saturating_add(removed as u64);
-            let _ = self.persist_vault();
         }
         removed
     }
@@ -2247,7 +2697,7 @@ impl Drop for ClientVaultPlaintext {
 }
 
 /// Batch of unlinkable parallel spearhead envelopes produced from ONE popped single-use challenge.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealedSpearheadBatch {
     /// Fresh random handshake ID shared across all parallel routes.
     pub handshake_id: HandshakeId,
@@ -3645,5 +4095,345 @@ mod tests {
         );
 
         pool.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_scoped_challenges_strict_scoping_siblings_no_disk_and_revoke() {
+        let dir = unique_temp_dir("session-scoped-pool");
+        let host_key = HostKeyPair::generate_ed25519("sess-scope.example").unwrap();
+        let client_key = gen_ed25519_key("alice@laptop");
+        let client_pub_str = client_key.public_key().to_openssh().unwrap();
+
+        let sid_a = SessionId([0xA1; 16]);
+        let secret_a = ResumeSecret([0xB1; 32]);
+        let digest_a = *blake3::hash(&secret_a.0).as_bytes();
+
+        let sid_b = SessionId([0xA2; 16]);
+        let secret_b = ResumeSecret([0xB2; 32]);
+        let digest_b = *blake3::hash(&secret_b.0).as_bytes();
+
+        let binding = [0x77; 32];
+
+        let pool = ServerChallengePool::spawn(
+            &host_key,
+            ServerChallengePoolConfig {
+                data_dir: Some(dir.clone()),
+                sibling_window: Duration::from_millis(500),
+                max_challenges_per_user: 16,
+                max_total_challenges: 1024,
+                sweep_interval: Duration::from_millis(40),
+            },
+        )
+        .unwrap();
+
+        // Issue 2 disk-backed general login challenges + 3 RAM-only session A challenges + 2 RAM-only session B challenges.
+        let general_issued = pool
+            .issue_challenges("alice", client_pub_str.clone(), binding, 2)
+            .await
+            .unwrap();
+        let sess_a_issued = pool
+            .issue_session_challenges("alice", sid_a, digest_a, binding, 3)
+            .await
+            .unwrap();
+        let sess_b_issued = pool
+            .issue_session_challenges("alice", sid_b, digest_b, binding, 2)
+            .await
+            .unwrap();
+        assert_eq!(general_issued.len(), 2);
+        assert_eq!(sess_a_issued.len(), 3);
+        assert_eq!(sess_b_issued.len(), 2);
+
+        let c_a0 = &sess_a_issued[0];
+
+        // 1. HARD-REJECT FreshConnect with a session-scoped challenge -> InvalidEnvelope (and challenge stays unused!).
+        let fresh_hid = HandshakeId([0x10; 16]);
+        let fresh_intent = ZeroRttIntent::FreshConnect {
+            public_key_openssh: client_pub_str.clone(),
+            signature_blob: vec![0xAA; 64],
+            initial_command: Some("id".into()),
+            pty: None,
+        };
+        let fresh_proof = compute_session_reconnect_proof(
+            &secret_a,
+            &c_a0.challenge_id,
+            &fresh_hid,
+            host_key.fingerprint_sha256(),
+            "alice",
+            &fresh_intent,
+        )
+        .unwrap();
+        let env_fresh = seal_forward_secret_zero_rtt(
+            c_a0,
+            &host_key.x25519_public_bytes(),
+            &binding,
+            fresh_hid,
+            0,
+            "alice",
+            fresh_proof.to_vec(),
+            fresh_intent,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.verify_envelope(env_fresh).await.unwrap(),
+            ChallengeVerifyOutcome::InvalidEnvelope
+        );
+
+        // 2. HARD-REJECT ResumeSession targeting DIFFERENT session_id -> InvalidEnvelope!
+        let wrong_sid_hid = HandshakeId([0x11; 16]);
+        let wrong_sid_intent = ZeroRttIntent::ResumeSession {
+            session_id: sid_b,
+            resume_secret: secret_a.clone(),
+            last_acked_offset: 0,
+        };
+        let wrong_sid_proof = compute_session_reconnect_proof(
+            &secret_a,
+            &c_a0.challenge_id,
+            &wrong_sid_hid,
+            host_key.fingerprint_sha256(),
+            "alice",
+            &wrong_sid_intent,
+        )
+        .unwrap();
+        let env_wrong_sid = seal_forward_secret_zero_rtt(
+            c_a0,
+            &host_key.x25519_public_bytes(),
+            &binding,
+            wrong_sid_hid,
+            0,
+            "alice",
+            wrong_sid_proof.to_vec(),
+            wrong_sid_intent,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.verify_envelope(env_wrong_sid).await.unwrap(),
+            ChallengeVerifyOutcome::InvalidEnvelope
+        );
+
+        // 3. HARD-REJECT wrong resume_secret!
+        let wrong_sec_hid = HandshakeId([0x12; 16]);
+        let wrong_secret = ResumeSecret([0xFF; 32]);
+        let wrong_sec_intent = ZeroRttIntent::ResumeSession {
+            session_id: sid_a,
+            resume_secret: wrong_secret.clone(),
+            last_acked_offset: 0,
+        };
+        let wrong_sec_proof = compute_session_reconnect_proof(
+            &wrong_secret,
+            &c_a0.challenge_id,
+            &wrong_sec_hid,
+            host_key.fingerprint_sha256(),
+            "alice",
+            &wrong_sec_intent,
+        )
+        .unwrap();
+        let env_wrong_sec = seal_forward_secret_zero_rtt(
+            c_a0,
+            &host_key.x25519_public_bytes(),
+            &binding,
+            wrong_sec_hid,
+            0,
+            "alice",
+            wrong_sec_proof.to_vec(),
+            wrong_sec_intent,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.verify_envelope(env_wrong_sec).await.unwrap(),
+            ChallengeVerifyOutcome::InvalidClientSignature
+        );
+
+        // 4. HARD-REJECT tampered session_proof!
+        let tamper_hid = HandshakeId([0x13; 16]);
+        let good_intent = ZeroRttIntent::ResumeSession {
+            session_id: sid_a,
+            resume_secret: secret_a.clone(),
+            last_acked_offset: 0,
+        };
+        let mut tampered_proof = compute_session_reconnect_proof(
+            &secret_a,
+            &c_a0.challenge_id,
+            &tamper_hid,
+            host_key.fingerprint_sha256(),
+            "alice",
+            &good_intent,
+        )
+        .unwrap();
+        tampered_proof[0] ^= 0x80;
+        let env_tampered = seal_forward_secret_zero_rtt(
+            c_a0,
+            &host_key.x25519_public_bytes(),
+            &binding,
+            tamper_hid,
+            0,
+            "alice",
+            tampered_proof.to_vec(),
+            good_intent,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.verify_envelope(env_tampered).await.unwrap(),
+            ChallengeVerifyOutcome::InvalidClientSignature
+        );
+
+        // 5. Valid session-scoped 8-route spearhead batch verifies Primary + 7 Siblings with ZERO pubkey,
+        //    and rejects duplicate attempt_idx as ReplayRejected!
+        let batch = seal_session_reconnect_spearhead_batch(
+            c_a0,
+            &host_key.x25519_public_bytes(),
+            host_key.fingerprint_sha256(),
+            &binding,
+            "alice",
+            sid_a,
+            &secret_a,
+            8,
+        )
+        .unwrap();
+        assert_eq!(batch.envelopes.len(), 8);
+        assert!(batch.envelopes[0].len() <= 240);
+
+        let res0 = pool.verify_envelope(batch.envelopes[0].clone()).await.unwrap();
+        assert!(res0.is_accepted());
+        assert!(matches!(
+            res0,
+            ChallengeVerifyOutcome::AcceptSessionReconnectPrimary {
+                ref username,
+                session_id,
+                challenge_id,
+                ..
+            } if username == "alice" && session_id == sid_a && challenge_id == c_a0.challenge_id
+        ));
+
+        for env in &batch.envelopes[1..] {
+            let res_sib = pool.verify_envelope(env.clone()).await.unwrap();
+            assert!(res_sib.is_accepted());
+            assert!(matches!(
+                res_sib,
+                ChallengeVerifyOutcome::AcceptSessionReconnectSibling {
+                    ref username,
+                    session_id,
+                    ..
+                } if username == "alice" && session_id == sid_a
+            ));
+        }
+        // Replaying attempt 0 or attempt 7 MUST be ReplayRejected!
+        assert_eq!(
+            pool.verify_envelope(batch.envelopes[0].clone()).await.unwrap(),
+            ChallengeVerifyOutcome::ReplayRejected
+        );
+        assert_eq!(
+            pool.verify_envelope(batch.envelopes[7].clone()).await.unwrap(),
+            ChallengeVerifyOutcome::ReplayRejected
+        );
+
+        // 6. revoke_session(sid_a) burns ALL remaining challenges for sid_a (2 unused + 1 claimed = 3)
+        //    WITHOUT touching sid_b OR general login challenges!
+        let revoked = pool.revoke_session(sid_a).await.unwrap();
+        assert_eq!(revoked, 3);
+        let batch_a1_revoked = seal_session_reconnect_spearhead_batch(
+            &sess_a_issued[1],
+            &host_key.x25519_public_bytes(),
+            host_key.fingerprint_sha256(),
+            &binding,
+            "alice",
+            sid_a,
+            &secret_a,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.verify_envelope(batch_a1_revoked.envelopes[0].clone())
+                .await
+                .unwrap(),
+            ChallengeVerifyOutcome::UnknownOrBurned
+        );
+
+        // Session B is STILL alive in RAM before restart!
+        let batch_b0 = seal_session_reconnect_spearhead_batch(
+            &sess_b_issued[0],
+            &host_key.x25519_public_bytes(),
+            host_key.fingerprint_sha256(),
+            &binding,
+            "alice",
+            sid_b,
+            &secret_b,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            pool.verify_envelope(batch_b0.envelopes[0].clone())
+                .await
+                .unwrap(),
+            ChallengeVerifyOutcome::AcceptSessionReconnectPrimary { session_id, .. }
+                if session_id == sid_b
+        ));
+
+        // 7. ZERO DISK PERSISTENCE check: shut down and reload from `zero_rtt_challenges.bin`!
+        //    ONLY the 2 GeneralLogin challenges survive; unused session B challenge #1 MUST NOT touch disk!
+        pool.shutdown().await.unwrap();
+
+        let reloaded = ServerChallengePool::spawn(
+            &host_key,
+            ServerChallengePoolConfig {
+                data_dir: Some(dir.clone()),
+                ..ServerChallengePoolConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded.stats().await.unwrap().unused_count,
+            2,
+            "only GeneralLogin challenges may persist to disk; SessionReconnect challenges must be RAM-only"
+        );
+
+        let batch_b1_after_reload = seal_session_reconnect_spearhead_batch(
+            &sess_b_issued[1],
+            &host_key.x25519_public_bytes(),
+            host_key.fingerprint_sha256(),
+            &binding,
+            "alice",
+            sid_b,
+            &secret_b,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded
+                .verify_envelope(batch_b1_after_reload.envelopes[0].clone())
+                .await
+                .unwrap(),
+            ChallengeVerifyOutcome::UnknownOrBurned
+        );
+
+        // General login challenge #0 still verifies cleanly after reload!
+        let gen_hid = HandshakeId([0x44; 16]);
+        let gen_intent = sample_resume_intent();
+        let gen_sig = sign_zero_rtt_challenge_proof(
+            &client_key,
+            &general_issued[0].challenge_id,
+            &gen_hid,
+            host_key.fingerprint_sha256(),
+            "alice",
+            &gen_intent,
+        )
+        .unwrap();
+        let gen_env = seal_forward_secret_zero_rtt(
+            &general_issued[0],
+            &host_key.x25519_public_bytes(),
+            &binding,
+            gen_hid,
+            0,
+            "alice",
+            gen_sig,
+            gen_intent,
+        )
+        .unwrap();
+        assert!(matches!(
+            reloaded.verify_envelope(gen_env).await.unwrap(),
+            ChallengeVerifyOutcome::AcceptPrimary { .. }
+        ));
+
+        reloaded.shutdown().await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

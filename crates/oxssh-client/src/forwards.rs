@@ -1435,7 +1435,12 @@ impl ForwardRegistryActor {
                     if self.options.stream_local_bind_unlink && local_path.exists() {
                         let _ = std::fs::remove_file(&local_path);
                     }
-                    let listener = tokio::net::UnixListener::bind(&local_path)?;
+                    let listener = tokio::net::UnixListener::bind(&local_path).map_err(|e| {
+                        std::io::Error::new(
+                            e.kind(),
+                            format!("bind [{}]: {e}", local_path.display()),
+                        )
+                    })?;
                     let mode = 0o666 & !self.options.stream_local_bind_mask;
                     let _ = std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(mode));
                     let bound_addr = local_path.display().to_string();
@@ -2627,10 +2632,20 @@ async fn dial_local_tcp_for_reverse_socks(
     Ok(ForwardedStream::DirectTcp(local))
 }
 
+fn wrap_bind_io_error(addr: SocketAddr, err: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        err.kind(),
+        format!("bind [{}]:{}: {err}", addr.ip(), addr.port()),
+    )
+}
+
 async fn bind_tcp_listener(host: &str, port: u16) -> Result<TcpListener> {
     let bind_host = normalize_socket_bind_host(host);
     if let Ok(ip) = bind_host.parse::<IpAddr>() {
-        return Ok(TcpListener::bind(SocketAddr::new(ip, port)).await?);
+        let addr = SocketAddr::new(ip, port);
+        return TcpListener::bind(addr)
+            .await
+            .map_err(|e| OxError::Io(wrap_bind_io_error(addr, e)));
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bind_host.as_str(), port))
         .await?
@@ -2639,13 +2654,13 @@ async fn bind_tcp_listener(host: &str, port: u16) -> Result<TcpListener> {
     for addr in addrs {
         match TcpListener::bind(addr).await {
             Ok(l) => return Ok(l),
-            Err(e) => last_err = Some(e),
+            Err(e) => last_err = Some(wrap_bind_io_error(addr, e)),
         }
     }
     Err(OxError::Io(last_err.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
-            format!("no bindable address resolved for {host}:{port}"),
+            format!("bind [{host}]:{port}: no bindable address resolved"),
         )
     })))
 }
@@ -2653,7 +2668,10 @@ async fn bind_tcp_listener(host: &str, port: u16) -> Result<TcpListener> {
 async fn bind_udp_socket(host: &str, port: u16) -> Result<UdpSocket> {
     let bind_host = normalize_socket_bind_host(host);
     if let Ok(ip) = bind_host.parse::<IpAddr>() {
-        return Ok(UdpSocket::bind(SocketAddr::new(ip, port)).await?);
+        let addr = SocketAddr::new(ip, port);
+        return UdpSocket::bind(addr)
+            .await
+            .map_err(|e| OxError::Io(wrap_bind_io_error(addr, e)));
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bind_host.as_str(), port))
         .await?
@@ -2662,13 +2680,13 @@ async fn bind_udp_socket(host: &str, port: u16) -> Result<UdpSocket> {
     for addr in addrs {
         match UdpSocket::bind(addr).await {
             Ok(s) => return Ok(s),
-            Err(e) => last_err = Some(e),
+            Err(e) => last_err = Some(wrap_bind_io_error(addr, e)),
         }
     }
     Err(OxError::Io(last_err.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
-            format!("no bindable UDP address resolved for {host}:{port}"),
+            format!("bind [{host}]:{port}: no bindable UDP address resolved"),
         )
     })))
 }

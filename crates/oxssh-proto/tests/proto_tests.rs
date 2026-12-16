@@ -228,6 +228,22 @@ fn capabilities_opt_in_defaults_and_extended_messages_roundtrip() {
             direct_tcp_port: 49_153,
             holder_cert_sha256: [0xbb; 32],
         },
+        OxMessage::ZeroRttSessionChallengeRequest {
+            session_id: SessionId([0xcc; 16]),
+            resume_secret: ResumeSecret([0xdd; 32]),
+            client_device_binding: [0xee; 32],
+            requested_count: 3,
+        },
+        OxMessage::ZeroRttSessionChallengeReplenish {
+            session_id: SessionId([0xcc; 16]),
+            host_key_fingerprint: "SHA256:sessionfp".into(),
+            server_x25519_pub: [0x12; 32],
+            challenges: vec![IssuedChallengeWire {
+                challenge_id: [0x34; 16],
+                challenge_secret: [0x56; 32],
+                server_eph_x25519_pub: [0x78; 32],
+            }],
+        },
     ];
     for msg in samples {
         let encoded = encode_message(&msg).unwrap();

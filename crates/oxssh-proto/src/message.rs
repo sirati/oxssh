@@ -532,4 +532,20 @@ pub enum OxMessage {
         direct_tcp_port: u16,
         holder_cert_sha256: [u8; 32],
     },
+    /// Client requests fresh in-memory, session-scoped forward-secret 0-RTT reconnect
+    /// challenges strictly bound to an active `session_id` (sent on a dedicated bi-stream
+    /// for 100% backwards compatibility with older servers).
+    ZeroRttSessionChallengeRequest {
+        session_id: SessionId,
+        resume_secret: ResumeSecret,
+        client_device_binding: [u8; 32],
+        requested_count: u8,
+    },
+    /// Server issues in-memory-only, session-scoped forward-secret 0-RTT reconnect challenges.
+    ZeroRttSessionChallengeReplenish {
+        session_id: SessionId,
+        host_key_fingerprint: String,
+        server_x25519_pub: [u8; 32],
+        challenges: Vec<IssuedChallengeWire>,
+    },
 }

@@ -147,6 +147,9 @@ enum RuntimeControlCmd {
         session_id: SessionId,
         endpoint: DirectSurvivalEndpoint,
     },
+    SessionEnded {
+        session_id: SessionId,
+    },
     ActiveOxConnCount {
         reply: oneshot::Sender<usize>,
     },
@@ -328,6 +331,7 @@ impl RunningServer {
             options.single_user,
             nologin_paths,
             runtime_ctrl_tx.clone(),
+            Some(challenge_pool.clone()),
         );
         let runtime_task = tokio::spawn(runtime.run(
             ox_quic_rx,
@@ -648,6 +652,7 @@ pub struct OxServerRuntime {
     nologin_paths: Vec<PathBuf>,
     host_label: String,
     runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
+    challenge_pool: Option<ServerChallengePoolHandle>,
     ox_conns: HashMap<OxConnectionId, OxConnEntry>,
     ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
     ssh3_conns: HashMap<u64, Ssh3ConnEntry>,
@@ -656,6 +661,7 @@ pub struct OxServerRuntime {
 }
 
 impl OxServerRuntime {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config_rx: watch::Receiver<Arc<ServerConfig>>,
         privsep: PrivsepAuthHandle,
@@ -665,6 +671,7 @@ impl OxServerRuntime {
         single_user: bool,
         nologin_paths: Vec<PathBuf>,
         runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
+        challenge_pool: Option<ServerChallengePoolHandle>,
     ) -> Self {
         let host_label = hostname::get()
             .ok()
@@ -681,6 +688,7 @@ impl OxServerRuntime {
             nologin_paths,
             host_label,
             runtime_ctrl_tx,
+            challenge_pool,
             ox_conns: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
@@ -746,6 +754,15 @@ impl OxServerRuntime {
                         }) => {
                             if let Some(entry) = self.ox_conns.get_mut(&conn_id) {
                                 entry.attached_sessions.insert(session_id, endpoint);
+                            }
+                        }
+                        Some(RuntimeControlCmd::SessionEnded { session_id }) => {
+                            self.session_owners.remove(&session_id);
+                            self.pending_resumes.remove(&session_id);
+                            if let Some(pool) = self.challenge_pool.clone() {
+                                tokio::spawn(async move {
+                                    let _ = pool.revoke_session(session_id).await;
+                                });
                             }
                         }
                         Some(RuntimeControlCmd::ActiveOxConnCount { reply }) => {
@@ -945,6 +962,27 @@ impl OxServerRuntime {
                 send,
                 recv,
             } => {
+                if conn.scoped_session_id.is_some() {
+                    debug!(
+                        user = %conn.username,
+                        scoped = ?conn.scoped_session_id,
+                        "session open rejected: session-scoped reconnect connection"
+                    );
+                    let mut s = send;
+                    let _ = write_message(
+                        &mut s,
+                        &OxMessage::ErrorNotice {
+                            code: 403,
+                            message:
+                                "session-scoped reconnect connection cannot open a new session"
+                                    .into(),
+                        },
+                    )
+                    .await;
+                    let _ = s.finish();
+                    return;
+                }
+
                 let Some(entry) = self.ox_conns.get(&conn.conn_id) else {
                     let mut s = send;
                     let _ = write_message(
@@ -985,6 +1023,7 @@ impl OxServerRuntime {
                     sessions: self.sessions.clone(),
                     sessions_dir: self.sessions_dir.clone(),
                     runtime_ctrl_tx: self.runtime_ctrl_tx.clone(),
+                    challenge_pool: self.challenge_pool.clone(),
                     session_id,
                     resume_secret,
                     name,
@@ -1000,6 +1039,29 @@ impl OxServerRuntime {
                 mut send,
                 recv,
             } => {
+                // Enforce strict session scope: a session-scoped reconnect connection may ONLY
+                // resume its own authorized session_id.
+                if conn.scoped_session_id.is_some_and(|sid| sid != session_id) {
+                    debug!(
+                        user = %conn.username,
+                        scoped = ?conn.scoped_session_id,
+                        requested = %session_id,
+                        "session resume rejected: session-scoped connection targeting different session"
+                    );
+                    let _ = write_message(
+                        &mut send,
+                        &OxMessage::ErrorNotice {
+                            code: 403,
+                            message:
+                                "session-scoped reconnect connection cannot access another session"
+                                    .into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+
                 // Check ownership if tracked.
                 if !self.single_user
                     && let Some(owner) = self.session_owners.get(&session_id)
@@ -1044,6 +1106,7 @@ impl OxServerRuntime {
                 let sessions = self.sessions.clone();
                 let sessions_dir = self.sessions_dir.clone();
                 let runtime_ctrl_tx = self.runtime_ctrl_tx.clone();
+                let challenge_pool = self.challenge_pool.clone();
                 let account_opt = self.ox_conns.get(&conn.conn_id).map(|e| e.account.clone());
                 let bw_tier = connection_bandwidth_tier(&conn);
                 let caps = conn.capabilities;
@@ -1157,7 +1220,7 @@ impl OxServerRuntime {
                         bandwidth_tier: bw_tier,
                     };
 
-                    bridge_ox_session_attachment_shifted(
+                    let ended = bridge_ox_session_attachment_shifted(
                         att,
                         send,
                         recv,
@@ -1167,6 +1230,14 @@ impl OxServerRuntime {
                         ShellAssistController::new(assist_cfg),
                     )
                     .await;
+                    if ended {
+                        let _ = sessions.terminate(session_id).await;
+                        if let Some(pool) = challenge_pool {
+                            let _ = pool.revoke_session(session_id).await;
+                        }
+                        let _ = runtime_ctrl_tx
+                            .try_send(RuntimeControlCmd::SessionEnded { session_id });
+                    }
                 });
             }
             OxServerEvent::SessionList { conn, reply } => {
@@ -1174,6 +1245,7 @@ impl OxServerRuntime {
                 let sessions_dir = self.sessions_dir.clone();
                 let owners = self.session_owners.clone();
                 let user = conn.username.clone();
+                let scoped_sid = conn.scoped_session_id;
                 let single_user = self.single_user;
                 tokio::spawn(async move {
                     let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
@@ -1181,16 +1253,20 @@ impl OxServerRuntime {
                     let filtered: Vec<SessionSummary> = list
                         .into_iter()
                         .filter(|s| {
-                            single_user
-                                || owners
-                                    .get(&s.session_id)
-                                    .is_none_or(|owner| owner == &user)
+                            scoped_sid.is_none_or(|sid| sid == s.session_id)
+                                && (single_user
+                                    || owners
+                                        .get(&s.session_id)
+                                        .is_none_or(|owner| owner == &user))
                         })
                         .collect();
                     let _ = reply.send(filtered);
                 });
             }
             OxServerEvent::SessionEnd { conn, session_id } => {
+                if conn.scoped_session_id.is_some_and(|sid| sid != session_id) {
+                    return;
+                }
                 if !self.single_user
                     && let Some(owner) = self.session_owners.get(&session_id)
                     && owner != &conn.username
@@ -1200,8 +1276,12 @@ impl OxServerRuntime {
                 self.session_owners.remove(&session_id);
                 self.pending_resumes.remove(&session_id);
                 let sessions = self.sessions.clone();
+                let challenge_pool = self.challenge_pool.clone();
                 tokio::spawn(async move {
                     let _ = sessions.terminate(session_id).await;
+                    if let Some(pool) = challenge_pool {
+                        let _ = pool.revoke_session(session_id).await;
+                    }
                 });
             }
             OxServerEvent::DirectTcpOpen {
@@ -1462,10 +1542,21 @@ impl OxServerRuntime {
                         .sessions
                         .discover_surviving_sessions(&self.sessions_dir)
                         .await;
-                    self.sessions
+                    match self
+                        .sessions
                         .verify_resume_secret(session_id, resume_secret)
                         .await
-                        .ok()?
+                    {
+                        Ok(v) => v,
+                        Err(OxError::SessionNotFound(_)) => {
+                            // Session is gone: proactively burn any remaining in-memory session challenges.
+                            if let Some(ref pool) = self.challenge_pool {
+                                let _ = pool.revoke_session(session_id).await;
+                            }
+                            return None;
+                        }
+                        Err(_) => return None,
+                    }
                 }
                 Err(_) => return None,
             };
@@ -2371,6 +2462,7 @@ struct OxSessionLaunchContext {
     sessions: SessionRegistryHandle,
     sessions_dir: PathBuf,
     runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
+    challenge_pool: Option<ServerChallengePoolHandle>,
     session_id: SessionId,
     resume_secret: ResumeSecret,
     name: Option<String>,
@@ -2771,7 +2863,7 @@ async fn drive_ox_session_open(
         bandwidth_tier: connection_bandwidth_tier(&ctx.conn),
     };
 
-    bridge_ox_session_attachment_shifted(
+    let ended = bridge_ox_session_attachment_shifted(
         att,
         send,
         recv,
@@ -2781,6 +2873,15 @@ async fn drive_ox_session_open(
         ShellAssistController::new(assist_cfg),
     )
     .await;
+    if ended {
+        let _ = ctx.sessions.terminate(spawned.session_id).await;
+        if let Some(pool) = ctx.challenge_pool {
+            let _ = pool.revoke_session(spawned.session_id).await;
+        }
+        let _ = ctx.runtime_ctrl_tx.try_send(RuntimeControlCmd::SessionEnded {
+            session_id: spawned.session_id,
+        });
+    }
 }
 
 async fn bridge_ox_session_attachment(
@@ -2868,7 +2969,7 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
     persist: bool,
     offset_shift: u64,
     mut assist: ShellAssistController,
-) {
+) -> bool {
     let (in_tx, mut in_rx) = mpsc::channel::<OxMessage>(128);
     let reader_task = tokio::spawn(async move {
         while let Ok(msg) = read_message(&mut recv).await {
@@ -2895,6 +2996,7 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
     tokio::pin!(idle_probe_sleep);
 
     let mut client_eof = false;
+    let mut session_ended = false;
     loop {
         tokio::select! {
             biased;
@@ -3012,7 +3114,12 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                         }
                     }
                     Some(SessionEvent::ExitStatus(code)) => {
-                        let _ = write_message(&mut send, &OxMessage::ExitStatus { code }).await;
+                        if write_message(&mut send, &OxMessage::ExitStatus { code })
+                            .await
+                            .is_ok()
+                        {
+                            session_ended = true;
+                        }
                         let _ = send.finish();
                         break;
                     }
@@ -3032,7 +3139,12 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                         let _ = send.finish();
                         break;
                     }
-                    Some(SessionEvent::Terminated) | None => {
+                    Some(SessionEvent::Terminated) => {
+                        session_ended = true;
+                        let _ = send.finish();
+                        break;
+                    }
+                    None => {
                         let _ = send.finish();
                         break;
                     }
@@ -3182,7 +3294,7 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                         let _ = att.terminate().await;
                         reader_task.abort();
                         let _ = send.finish();
-                        return;
+                        return true;
                     }
                     Some(_) => {}
                     None => {
@@ -3258,12 +3370,14 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
     }
 
     reader_task.abort();
-    if !persist {
+    if !persist || session_ended {
         let _ = att.terminate().await;
+        session_ended = true;
     } else {
         // Explicit detach leaves the SessionHolder + child running with OutputRingBuffer intact!
         let _ = att.detach().await;
     }
+    session_ended
 }
 
 async fn run_ephemeral_ox_piped_exec(
@@ -3867,6 +3981,7 @@ pub async fn run_privsep_net_child(
         false,
         nologin_paths,
         ctrl_tx,
+        None,
     );
     let runtime_task = tokio::spawn(runtime.run(
         ox_rx,
@@ -4199,7 +4314,7 @@ async fn handle_privsep_ox_connection(
                         .permissions
                         .map(Into::into)
                         .unwrap_or_else(default_authorized_permissions);
-                    return Ok((username, perms, ctrl_send, ctrl_recv));
+                    return Ok((username, perms, None, ctrl_send, ctrl_recv));
                 }
                 debug!(%peer_addr, user = %username, reason = %out.message, "privsep 0-RTT fresh connect rejected");
                 let _ = ddos.record_auth_fail(peer_ip).await;
@@ -4385,7 +4500,7 @@ async fn handle_privsep_ox_connection(
                             },
                         )
                         .await?;
-                        return Ok((user, perms, ctrl_send, ctrl_recv));
+                        return Ok((user, perms, Some(session_id), ctrl_send, ctrl_recv));
                     }
                     debug!(%peer_addr, %user, "privsep SessionResume auth method rejected");
                     failed += 1;
@@ -4429,7 +4544,7 @@ async fn handle_privsep_ox_connection(
                     .permissions
                     .map(Into::into)
                     .unwrap_or_else(default_authorized_permissions);
-                return Ok((user, perms, ctrl_send, ctrl_recv));
+                return Ok((user, perms, None, ctrl_send, ctrl_recv));
             }
             if let Some(ch) = out.challenge {
                 write_message(
@@ -4490,7 +4605,7 @@ async fn handle_privsep_ox_connection(
         }
     };
 
-    let (username, _perms, mut ctrl_send, mut ctrl_recv) =
+    let (username, _perms, scoped_session_id, mut ctrl_send, mut ctrl_recv) =
         match tokio::time::timeout(login_grace, auth_fut).await {
             Ok(Ok(ok)) => ok,
             Ok(Err(e)) => return Err(e),
@@ -4533,6 +4648,18 @@ async fn handle_privsep_ox_connection(
                 let user_c = username.clone();
                 tokio::spawn(async move {
                     if let Ok(OxMessage::SessionOpen { name, persist }) = read_message(&mut recv).await {
+                        if scoped_session_id.is_some() {
+                            let _ = write_message(
+                                &mut send,
+                                &OxMessage::ErrorNotice {
+                                    code: 403,
+                                    message: "session-scoped reconnect connection cannot open a new session".into(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            return;
+                        }
                         let Ok(sid) = generate_session_id() else { return; };
                         let Ok(secret) = generate_resume_secret() else { return; };
                         if write_message(&mut send, &OxMessage::SessionOpened {

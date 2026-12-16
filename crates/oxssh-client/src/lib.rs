@@ -15,6 +15,7 @@ pub mod escape;
 pub mod forwards;
 pub mod macos_restore;
 pub mod runner;
+pub mod session_reconnect;
 
 pub use macos_restore::{
     MacosInstallReport, TerminalSessionRestoreRecord, current_terminal_session_id,
@@ -48,4 +49,10 @@ pub use runner::{
     BG_READY_PATH_ENV, ClientRunner, ControlCommandOutput, DoctorReport, EXIT_CODE_ERROR,
     execute_control_command, format_system_notice, load_known_hosts_store,
     load_known_hosts_store_with_oxssh_path, load_oxssh_known_hosts_from, run_cli, run_doctor,
+};
+#[cfg(target_os = "linux")]
+pub use session_reconnect::Tpm2MemorySealer;
+pub use session_reconnect::{
+    DEFAULT_PREGENERATED_BATCHES, DEFAULT_SPEARHEAD_ROUTES, InMemoryBatchSealer,
+    InMemorySessionReconnectPool, ZeroizeMemorySealer, default_in_memory_sealer,
 };
