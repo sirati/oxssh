@@ -2171,6 +2171,11 @@ pub struct OxQuicClient {
     attempt_idx: u8,
     server_banner: Option<String>,
     resumed_session: Option<SessionId>,
+    used_zero_rtt: bool,
+    auth_method: String,
+    auth_key_fingerprint: Option<String>,
+    qmux_links: Option<usize>,
+    host_key_status: Option<String>,
     ctrl_tx: mpsc::Sender<ClientControlCmd>,
     inbound_tx: mpsc::Sender<ClientInboundCmd>,
     demux: DatagramDemuxHandle,
@@ -2243,6 +2248,11 @@ impl OxQuicClient {
                 capabilities: options.capabilities,
                 envelope,
             };
+            debug!(
+                target: "oxssh_diag::d2",
+                "Sending forward-secret 0-RTT challenge hello (attempt_idx={})",
+                options.attempt_idx
+            );
             tokio::time::timeout(timeout, write_message(&mut ctrl_send, &hello))
                 .await
                 .map_err(|_| {
@@ -2404,6 +2414,9 @@ impl OxQuicClient {
         // Check immediate 0-RTT AuthResult when a 0-RTT envelope was attached.
         let mut server_x25519_pub = options.zero_rtt.as_ref().map(|z| z.server_x25519_pub);
         let mut authenticated = false;
+        let mut used_zero_rtt = false;
+        let mut auth_method = String::new();
+        let mut auth_key_fingerprint: Option<String> = None;
 
         if sent_zero_rtt {
             let zero_rtt_res = tokio::time::timeout(timeout, read_message(&mut ctrl_recv))
@@ -2419,6 +2432,17 @@ impl OxQuicClient {
                         server_x25519_pub = srv_pub;
                     }
                     authenticated = true;
+                    used_zero_rtt = true;
+                    auth_method = if used_forward_secret_0rtt {
+                        "0-rtt(challenge)".into()
+                    } else {
+                        "0-rtt(resume)".into()
+                    };
+                    debug!(
+                        target: "oxssh_diag::d1",
+                        "0-RTT authentication accepted by server ({})",
+                        auth_method
+                    );
                 }
                 OxMessage::AuthResult {
                     ok: false,
@@ -2434,7 +2458,11 @@ impl OxQuicClient {
                     if !has_fallback_1rtt {
                         return Err(OxError::AuthFailed(message));
                     }
-                    debug!(%message, "0-RTT auth not accepted; falling back to standard oxssh/1 auth");
+                    debug!(
+                        target: "oxssh_diag::d2",
+                        "0-RTT authentication not accepted ({}); falling back to 1-RTT auth",
+                        message
+                    );
                 }
                 other => {
                     return Err(OxError::Protocol(format!(
@@ -2445,13 +2473,15 @@ impl OxQuicClient {
         }
 
         if !authenticated {
-            server_x25519_pub = tokio::time::timeout(
+            let auth_out = tokio::time::timeout(
                 timeout,
                 run_client_auth_sequence(&conn, &mut ctrl_send, &mut ctrl_recv, &options.auth),
             )
             .await
-            .map_err(|_| OxError::Timeout("oxssh/1 authentication timed out".into()))??
-            .or(server_x25519_pub);
+            .map_err(|_| OxError::Timeout("oxssh/1 authentication timed out".into()))??;
+            server_x25519_pub = auth_out.server_x25519_pub.or(server_x25519_pub);
+            auth_method = auth_out.method;
+            auth_key_fingerprint = auth_out.key_fingerprint;
         }
 
         // Spawn Quinn path-loss feeder so adaptive redundancy scales 1x -> 2x -> 3x automatically!
@@ -2518,6 +2548,11 @@ impl OxQuicClient {
             attempt_idx: options.attempt_idx,
             server_banner: banner,
             resumed_session,
+            used_zero_rtt,
+            auth_method,
+            auth_key_fingerprint,
+            qmux_links: None,
+            host_key_status: None,
             ctrl_tx,
             inbound_tx,
             demux,
@@ -2551,6 +2586,36 @@ impl OxQuicClient {
 
     pub fn with_transport_kind(mut self, kind: OxTransportKind) -> Self {
         self.transport_kind = kind;
+        self
+    }
+
+    pub fn used_zero_rtt(&self) -> bool {
+        self.used_zero_rtt
+    }
+
+    pub fn auth_method(&self) -> &str {
+        &self.auth_method
+    }
+
+    pub fn auth_key_fingerprint(&self) -> Option<&str> {
+        self.auth_key_fingerprint.as_deref()
+    }
+
+    pub fn qmux_links(&self) -> Option<usize> {
+        self.qmux_links
+    }
+
+    pub fn with_qmux_links(mut self, links: usize) -> Self {
+        self.qmux_links = Some(links);
+        self
+    }
+
+    pub fn host_key_status(&self) -> Option<&str> {
+        self.host_key_status.as_deref()
+    }
+
+    pub fn with_host_key_status(mut self, status: impl Into<String>) -> Self {
+        self.host_key_status = Some(status.into());
         self
     }
 
@@ -3599,16 +3664,57 @@ fn ox_auth_has_1rtt_fallback(auth: &OxAuthConfig) -> bool {
         || auth.session_resume.is_some()
 }
 
+struct OxAuthOutcome {
+    server_x25519_pub: Option<[u8; 32]>,
+    method: String,
+    key_fingerprint: Option<String>,
+}
+
+fn describe_ox_agent_spec(spec: &AgentConnectSpec) -> String {
+    match spec {
+        AgentConnectSpec::Env => std::env::var("SSH_AUTH_SOCK")
+            .unwrap_or_else(|_| "SSH_AUTH_SOCK (unset)".into()),
+        AgentConnectSpec::Path(p) => p.display().to_string(),
+        AgentConnectSpec::Custom(_) => "<custom agent>".into(),
+    }
+}
+
 async fn run_client_auth_sequence(
     conn: &quinn::Connection,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     auth: &OxAuthConfig,
-) -> Result<Option<[u8; 32]>> {
+) -> Result<OxAuthOutcome> {
     let user = &auth.username;
+
+    let mut advertised_methods = Vec::new();
+    if auth.session_resume.is_some() {
+        advertised_methods.push("session-resume");
+    }
+    if auth.pubkey_auth {
+        advertised_methods.push("publickey");
+    }
+    if auth.kbd_interactive_auth && !auth.batch_mode {
+        advertised_methods.push("keyboard-interactive");
+    }
+    if auth.password_auth {
+        advertised_methods.push("password");
+    }
+    if !advertised_methods.is_empty() {
+        debug!(
+            target: "oxssh_diag::d1",
+            "Authentications that can continue: {}",
+            advertised_methods.join(",")
+        );
+    }
 
     // 1. Optional non-0-RTT session resume auth.
     if let Some((session_id, ref resume_secret)) = auth.session_resume {
+        debug!(
+            target: "oxssh_diag::d1",
+            "Authenticating with persistent session resume token ({})",
+            session_id
+        );
         write_message(
             send,
             &OxMessage::AuthRequest {
@@ -3626,7 +3732,11 @@ async fn run_client_auth_sequence(
             ..
         } = read_message(recv).await?
         {
-            return Ok(server_x25519_pub);
+            return Ok(OxAuthOutcome {
+                server_x25519_pub,
+                method: "session-resume".into(),
+                key_fingerprint: None,
+            });
         }
     }
 
@@ -3638,10 +3748,12 @@ async fn run_client_auth_sequence(
 
         // 2a. In-memory identities.
         for ident in &auth.in_memory_keys {
+            let fp = ssh_fingerprint_sha256(ident.private_key.public_key());
             if let Some(srv_pub) = try_pubkey_auth_one(
                 send,
                 recv,
                 user,
+                "<in-memory>",
                 &ident.private_key,
                 ident.certificate.as_ref(),
                 &exporter_secret,
@@ -3649,7 +3761,15 @@ async fn run_client_auth_sequence(
             )
             .await?
             {
-                return Ok(srv_pub);
+                return Ok(OxAuthOutcome {
+                    server_x25519_pub: srv_pub,
+                    method: if ident.certificate.is_some() {
+                        "publickey(cert)".into()
+                    } else {
+                        "publickey".into()
+                    },
+                    key_fingerprint: Some(fp),
+                });
             }
         }
 
@@ -3657,6 +3777,11 @@ async fn run_client_auth_sequence(
         let explicit_certs = load_certs(&auth.certificate_files);
         for key_path in &auth.identity_files {
             if !key_path.exists() {
+                debug!(
+                    target: "oxssh_diag::d2",
+                    "Trying private key: {} (no such identity)",
+                    key_path.display()
+                );
                 continue;
             }
             let privkey = match load_key_with_passphrase(
@@ -3668,16 +3793,24 @@ async fn run_client_auth_sequence(
             {
                 Ok(k) => k,
                 Err(e) => {
-                    debug!(path = %key_path.display(), error = %e, "skipping oxssh/1 identity file");
+                    debug!(
+                        target: "oxssh_diag::d2",
+                        "Skipping oxssh/1 identity file {}: {}",
+                        key_path.display(),
+                        e
+                    );
                     continue;
                 }
             };
+            let label = key_path.display().to_string();
+            let fp = ssh_fingerprint_sha256(privkey.public_key());
             let cert = find_matching_user_cert(key_path, privkey.public_key(), &explicit_certs);
             if let Some(ref c) = cert
                 && let Some(srv_pub) = try_pubkey_auth_one(
                     send,
                     recv,
                     user,
+                    &label,
                     &privkey,
                     Some(c),
                     &exporter_secret,
@@ -3685,12 +3818,17 @@ async fn run_client_auth_sequence(
                 )
                 .await?
             {
-                return Ok(srv_pub);
+                return Ok(OxAuthOutcome {
+                    server_x25519_pub: srv_pub,
+                    method: "publickey(cert)".into(),
+                    key_fingerprint: Some(fp),
+                });
             }
             if let Some(srv_pub) = try_pubkey_auth_one(
                 send,
                 recv,
                 user,
+                &label,
                 &privkey,
                 None,
                 &exporter_secret,
@@ -3698,14 +3836,18 @@ async fn run_client_auth_sequence(
             )
             .await?
             {
-                return Ok(srv_pub);
+                return Ok(OxAuthOutcome {
+                    server_x25519_pub: srv_pub,
+                    method: "publickey".into(),
+                    key_fingerprint: Some(fp),
+                });
             }
         }
 
         // 2c. SSH agent authentication (PublicKeyProbe first so multi-key agents like
         // 1Password or hardware tokens ONLY sign keys the server explicitly accepts!).
         if auth.try_agent
-            && let Some(srv_pub) = try_agent_auth_sequence(
+            && let Some(agent_out) = try_agent_auth_sequence(
                 send,
                 recv,
                 user,
@@ -3718,7 +3860,7 @@ async fn run_client_auth_sequence(
             )
             .await?
         {
-            return Ok(srv_pub);
+            return Ok(agent_out);
         }
     }
 
@@ -3727,6 +3869,10 @@ async fn run_client_auth_sequence(
         && !auth.batch_mode
         && let Some(ref handler) = auth.kbd_interactive_handler
     {
+        debug!(
+            target: "oxssh_diag::d1",
+            "Next authentication method: keyboard-interactive"
+        );
         write_message(
             send,
             &OxMessage::AuthRequest {
@@ -3744,7 +3890,13 @@ async fn run_client_auth_sequence(
                     ok: true,
                     server_x25519_pub,
                     ..
-                } => return Ok(server_x25519_pub),
+                } => {
+                    return Ok(OxAuthOutcome {
+                        server_x25519_pub,
+                        method: "keyboard-interactive".into(),
+                        key_fingerprint: None,
+                    });
+                }
                 OxMessage::AuthResult { ok: false, .. } => break,
                 OxMessage::AuthChallenge {
                     name,
@@ -3784,6 +3936,10 @@ async fn run_client_auth_sequence(
 
     // 4. Password authentication.
     if auth.password_auth {
+        debug!(
+            target: "oxssh_diag::d1",
+            "Next authentication method: password"
+        );
         let password = if let Some(ref pw) = auth.password {
             Some(pw.clone())
         } else if !auth.batch_mode {
@@ -3812,7 +3968,13 @@ async fn run_client_auth_sequence(
                     ok: true,
                     server_x25519_pub,
                     ..
-                } => return Ok(server_x25519_pub),
+                } => {
+                    return Ok(OxAuthOutcome {
+                        server_x25519_pub,
+                        method: "password".into(),
+                        key_fingerprint: None,
+                    });
+                }
                 OxMessage::AuthResult {
                     ok: false, message, ..
                 } => {
@@ -3834,16 +3996,21 @@ async fn run_client_auth_sequence(
 
 /// Probe the server with `PublicKeyProbe` first; only sign the TLS-bound transcript if accepted.
 /// Returns `Ok(Some(server_x25519_pub))` on auth success, `Ok(None)` if this key was rejected.
+#[allow(clippy::too_many_arguments)]
 async fn try_pubkey_auth_one(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     username: &str,
+    label: &str,
     private_key: &PrivateKey,
     certificate: Option<&Certificate>,
     exporter_secret: &[u8; 32],
     host_key_fp: &str,
 ) -> Result<Option<Option<[u8; 32]>>> {
     validate_private_key(private_key)?;
+    let alg = private_key.public_key().algorithm().to_string();
+    let fp = ssh_fingerprint_sha256(private_key.public_key());
+    let cert_tag = if certificate.is_some() { " cert" } else { "" };
     let public_key_openssh = format_openssh_pubkey(private_key.public_key())?;
     let certificate_openssh = match certificate {
         Some(cert) => {
@@ -3855,6 +4022,15 @@ async fn try_pubkey_auth_one(
         }
         None => None,
     };
+
+    debug!(
+        target: "oxssh_diag::d1",
+        "Offering public key: {} {} {}{}",
+        label,
+        alg,
+        fp,
+        cert_tag
+    );
 
     // Step 1: PublicKeyProbe (avoids unnecessary FIDO2 touch / signing work for rejected keys).
     write_message(
@@ -3873,17 +4049,46 @@ async fn try_pubkey_auth_one(
         OxMessage::AuthResult {
             key_accepted_probe: true,
             ..
-        } => {}
+        } => {
+            debug!(
+                target: "oxssh_diag::d1",
+                "Server accepts key: {} {} {}{}",
+                label,
+                alg,
+                fp,
+                cert_tag
+            );
+        }
         OxMessage::AuthResult {
             ok: false,
             key_accepted_probe: false,
             ..
-        } => return Ok(None),
+        } => {
+            debug!(
+                target: "oxssh_diag::d2",
+                "Server rejected key: {} {} {}{}",
+                label,
+                alg,
+                fp,
+                cert_tag
+            );
+            return Ok(None);
+        }
         OxMessage::AuthResult {
             ok: true,
             server_x25519_pub,
             ..
-        } => return Ok(Some(server_x25519_pub)),
+        } => {
+            debug!(
+                target: "oxssh_diag::d1",
+                "Server accepts key: {} {} {}{}",
+                label,
+                alg,
+                fp,
+                cert_tag
+            );
+            return Ok(Some(server_x25519_pub));
+        }
         other => {
             return Err(OxError::Protocol(format!(
                 "expected AuthResult after PublicKeyProbe, got {other:?}"
@@ -3912,7 +4117,17 @@ async fn try_pubkey_auth_one(
             server_x25519_pub,
             ..
         } => Ok(Some(server_x25519_pub)),
-        OxMessage::AuthResult { ok: false, .. } => Ok(None),
+        OxMessage::AuthResult { ok: false, .. } => {
+            debug!(
+                target: "oxssh_diag::d2",
+                "Server rejected signature for key: {} {} {}{}",
+                label,
+                alg,
+                fp,
+                cert_tag
+            );
+            Ok(None)
+        }
         other => Err(OxError::Protocol(format!(
             "expected AuthResult after PublicKey signature, got {other:?}"
         ))),
@@ -3935,11 +4150,20 @@ async fn try_agent_auth_sequence(
     explicit_certs: &[Certificate],
     exporter_secret: &[u8; 32],
     host_key_fp: &str,
-) -> Result<Option<Option<[u8; 32]>>> {
+) -> Result<Option<OxAuthOutcome>> {
+    debug!(
+        target: "oxssh_diag::d1",
+        "Trying SSH agent ({})",
+        describe_ox_agent_spec(agent_spec)
+    );
     let mut agent = match connect_agent_client(agent_spec).await {
         Ok(a) => a,
         Err(e) => {
-            debug!(error = %e, "ssh-agent unavailable for oxssh/1 auth");
+            debug!(
+                target: "oxssh_diag::d2",
+                "SSH agent unavailable for oxssh/1 auth ({})",
+                e
+            );
             return Ok(None);
         }
     };
@@ -3947,10 +4171,19 @@ async fn try_agent_auth_sequence(
     let identities = match agent.request_identities().await {
         Ok(ids) => ids,
         Err(e) => {
-            debug!(error = %e, "failed to list ssh-agent identities for oxssh/1 auth");
+            debug!(
+                target: "oxssh_diag::d2",
+                "Failed to list SSH agent identities for oxssh/1 auth ({})",
+                e
+            );
             return Ok(None);
         }
     };
+    debug!(
+        target: "oxssh_diag::d2",
+        "SSH agent returned {} identity(ies)",
+        identities.len()
+    );
 
     let allowed_pubkeys: Option<Vec<PublicKey>> = if identities_only && !identity_files.is_empty() {
         let mut allowed = Vec::new();
@@ -3969,16 +4202,49 @@ async fn try_agent_auth_sequence(
 
     let signed_data = tls_binding_signed_data(exporter_secret, host_key_fp, username)?;
 
-    for identity in identities {
+    for (idx, identity) in identities.into_iter().enumerate() {
         let pubkey = identity.public_key();
+        let alg = pubkey.algorithm().to_string();
+        let fp = ssh_fingerprint_sha256(&pubkey);
+        let comment = pubkey.comment();
+        let label = if comment.is_empty() {
+            "agent".to_owned()
+        } else {
+            comment.to_string()
+        };
         if let Some(ref allowed) = allowed_pubkeys
             && !allowed.iter().any(|a| a.key_data() == pubkey.key_data())
         {
+            debug!(
+                target: "oxssh_diag::d2",
+                "Agent key #{}: {} {} comment=\"{}\" (skipped: IdentitiesOnly=yes)",
+                idx + 1,
+                alg,
+                fp,
+                comment
+            );
             continue;
         }
-        if validate_public_key(&pubkey).is_err() {
+        if let Err(e) = validate_public_key(&pubkey) {
+            debug!(
+                target: "oxssh_diag::d2",
+                "Agent key #{}: {} {} comment=\"{}\" (skipped: {})",
+                idx + 1,
+                alg,
+                fp,
+                comment,
+                e
+            );
             continue;
         }
+        debug!(
+            target: "oxssh_diag::d2",
+            "Agent key #{}: {} {} comment=\"{}\" (queued)",
+            idx + 1,
+            alg,
+            fp,
+            comment
+        );
 
         // Try matching explicit user certificate first, then raw public key.
         let matching_cert = explicit_certs
@@ -3993,6 +4259,7 @@ async fn try_agent_auth_sequence(
                 continue;
             }
 
+            let cert_tag = if cert_opt.is_some() { " cert" } else { "" };
             let public_key_openssh = format_openssh_pubkey(&pubkey)?;
             let certificate_openssh = match cert_opt {
                 Some(cert) => {
@@ -4007,6 +4274,15 @@ async fn try_agent_auth_sequence(
                 }
                 None => None,
             };
+
+            debug!(
+                target: "oxssh_diag::d1",
+                "Offering public key: {} {} {} agent{}",
+                label,
+                alg,
+                fp,
+                cert_tag
+            );
 
             // Step 1: Probe BEFORE asking the agent to sign.
             write_message(
@@ -4025,17 +4301,50 @@ async fn try_agent_auth_sequence(
                 OxMessage::AuthResult {
                     key_accepted_probe: true,
                     ..
-                } => {}
+                } => {
+                    debug!(
+                        target: "oxssh_diag::d1",
+                        "Server accepts key: {} {} {} agent{}",
+                        label,
+                        alg,
+                        fp,
+                        cert_tag
+                    );
+                }
                 OxMessage::AuthResult {
                     ok: false,
                     key_accepted_probe: false,
                     ..
-                } => continue,
+                } => {
+                    debug!(
+                        target: "oxssh_diag::d2",
+                        "Server rejected agent key: {} {} {}{}",
+                        label,
+                        alg,
+                        fp,
+                        cert_tag
+                    );
+                    continue;
+                }
                 OxMessage::AuthResult {
                     ok: true,
                     server_x25519_pub,
                     ..
-                } => return Ok(Some(server_x25519_pub)),
+                } => {
+                    debug!(
+                        target: "oxssh_diag::d1",
+                        "Server accepts key: {} {} {} agent{}",
+                        label,
+                        alg,
+                        fp,
+                        cert_tag
+                    );
+                    return Ok(Some(OxAuthOutcome {
+                        server_x25519_pub,
+                        method: "publickey(agent)".into(),
+                        key_fingerprint: Some(fp),
+                    }));
+                }
                 other => {
                     return Err(OxError::Protocol(format!(
                         "expected AuthResult after agent PublicKeyProbe, got {other:?}"
@@ -4054,7 +4363,14 @@ async fn try_agent_auth_sequence(
             {
                 Ok(s) => s,
                 Err(e) => {
-                    debug!(error = %e, "ssh-agent refused or failed to sign oxssh/1 binding");
+                    debug!(
+                        target: "oxssh_diag::d2",
+                        "SSH agent refused or failed to sign with {} {} ({}): {}",
+                        label,
+                        alg,
+                        fp,
+                        e
+                    );
                     continue;
                 }
             };
@@ -4077,8 +4393,23 @@ async fn try_agent_auth_sequence(
                     ok: true,
                     server_x25519_pub,
                     ..
-                } => return Ok(Some(server_x25519_pub)),
-                OxMessage::AuthResult { ok: false, .. } => continue,
+                } => {
+                    return Ok(Some(OxAuthOutcome {
+                        server_x25519_pub,
+                        method: "publickey(agent)".into(),
+                        key_fingerprint: Some(fp),
+                    }));
+                }
+                OxMessage::AuthResult { ok: false, .. } => {
+                    debug!(
+                        target: "oxssh_diag::d2",
+                        "Server rejected agent signature for: {} {} {}",
+                        label,
+                        alg,
+                        fp
+                    );
+                    continue;
+                }
                 other => {
                     return Err(OxError::Protocol(format!(
                         "expected AuthResult after agent PublicKey signature, got {other:?}"

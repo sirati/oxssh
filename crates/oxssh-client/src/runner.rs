@@ -38,7 +38,7 @@ use oxssh_core::{
 use oxssh_crypto::{
     ChaffConfig, ChaffFrame, ClientChallengeVault, DEFAULT_CHAFF_INTERVAL, HostKeyPromptCallback,
     IssuedChallenge, KeystrokeChaffScheduler, SealedSpearheadBatch, load_private_key,
-    zero_rtt_challenge_agent_sign_data,
+    ssh_fingerprint_sha256, zero_rtt_challenge_agent_sign_data,
 };
 use oxssh_mux::{
     ActiveForwardInfo, BackendCmd, BackendSessionIo, ChannelMuxBackend, ControlClient,
@@ -51,7 +51,7 @@ use oxssh_platform::netmon::{
     NetworkChangeEvent, probe_route_local_ip, spawn_network_event_watcher,
 };
 use oxssh_platform::privsep::{check_private_key_modes, detach_daemon_session};
-use oxssh_platform::pty::{RawModeGuard, StdinPollOutcome, local_window_size, poll_stdin_readable};
+use oxssh_platform::pty::{StdinPollOutcome, local_window_size, poll_stdin_readable};
 use oxssh_proto::{OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind, ZeroRttIntent};
 use oxssh_session::{decompress_output, parse_session_id_hex};
 use oxssh_shell::{
@@ -61,8 +61,9 @@ use oxssh_shell::{
     render_discovery_grid_restore,
 };
 use oxssh_ssh2::{
-    AgentConnectSpec, HostKeyPromptFn, KbdInteractiveCallback, PassphraseCallback,
-    PasswordCallback, SessionChannelEvent, Ssh2Client, Ssh2ClientConfig, connect_agent_client,
+    AgentConnectSpec, DEFAULT_CLIENT_ID, HostKeyPromptFn, KbdInteractiveCallback,
+    PassphraseCallback, PasswordCallback, SessionChannelEvent, Ssh2Client, Ssh2ClientConfig,
+    connect_agent_client,
     kex::{OXSSH_CIPHER_ORDER, OXSSH_KEX_ORDER, OXSSH_KEY_ORDER, OXSSH_MAC_ORDER},
 };
 use oxssh_ssh3::{Ssh3Client, Ssh3SessionEvent};
@@ -72,7 +73,7 @@ use oxssh_term::{
 use oxssh_transport::{
     ConnectParams, DirectHolderConnectParams, HandshakeRacer, JumpConnectSpec, OxQuicClient,
     OxSessionStream, RacedConnection, SessionHandoffInfo, SessionResumedInfo, ZeroRttClientIntent,
-    ZeroRttClientSpec, peer_host_key_binding,
+    ZeroRttClientSpec, negotiated_alpn, peer_host_key_binding,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,9 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::cli::{CliArgs, ControlCommand, ShellInitKind, VERSION_STRING, format_usage};
+use crate::completions::generate_client_completions;
+use crate::diag;
+use crate::{diag_debug1, diag_debug2, diag_debug3};
 use crate::escape::{
     EscapeCommand, EscapeEvent, EscapeProcessor, format_command_line_help, format_escape_help,
     parse_escape_command,
@@ -391,6 +395,11 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         return Ok(0);
     }
 
+    if let Some(shell) = args.completions {
+        print!("{}", generate_client_completions(shell));
+        return Ok(0);
+    }
+
     if let Some(shell_kind) = args.shell_init {
         match shell_kind {
             ShellInitKind::Bash => print!("{}", generate_bash_init()),
@@ -439,7 +448,16 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         return run_query_option(query);
     }
 
+    // Initialize early CLI diagnostics when `run_cli` is called directly (idempotent if `main.rs` ran it).
+    diag::init_for_cli(&args)?;
+    diag::emit_version_banner_once();
+
     let resolved = args.resolve_config()?;
+    let _effective_log_level = diag::apply_resolved_config(&args, &resolved)?;
+    diag::emit_version_banner_once();
+    diag::log_config_files_read(&args);
+    diag::log_resolved_config(&resolved);
+
     if resolved.refuse_connection {
         return Err(OxError::PermissionDenied(format!(
             "connection to '{}' refused by RefuseConnection configuration",
@@ -467,6 +485,11 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         let ctl_path = resolved.control_path.as_deref().ok_or_else(|| {
             OxError::Config("ControlPath is not configured (use -S <path> or ControlPath)".into())
         })?;
+        diag_debug1!(
+            "Control socket \"{}\" command: {}.",
+            ctl_path.display(),
+            ctl_cmd
+        );
         let mut forwards = Vec::new();
         if !args.local_forwards.is_empty()
             || !args.remote_forwards.is_empty()
@@ -542,50 +565,77 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         && args.attach.is_none();
 
     if can_use_existing_master && let Some(ref ctl_path) = resolved.control_path {
+        diag_debug1!(
+            "auto-mux: Trying existing master at '{}'",
+            ctl_path.display()
+        );
         let ctl_client = ControlClient::new(ctl_path);
-        if ctl_client.check().await.is_ok() {
-            debug!(control_path = %ctl_path.display(), "reusing active ControlMaster");
-            // Apply any CLI-supplied forwards to the running master.
-            for spec in args
-                .local_forwards
-                .iter()
-                .chain(args.remote_forwards.iter())
-                .chain(args.dynamic_forwards.iter())
-            {
-                if let Err(e) = ctl_client.add_forward(spec.clone()).await {
-                    if resolved.exit_on_forward_failure {
-                        return Err(e);
+        match ctl_client.check().await {
+            Ok(info) => {
+                diag_debug1!(
+                    "Control socket \"{}\" active (pid={}, sessions={}, forwards={}); reusing master.",
+                    ctl_path.display(),
+                    info.master_pid,
+                    info.active_sessions,
+                    info.forwards
+                );
+                // Apply any CLI-supplied forwards to the running master.
+                for spec in args
+                    .local_forwards
+                    .iter()
+                    .chain(args.remote_forwards.iter())
+                    .chain(args.dynamic_forwards.iter())
+                {
+                    match ctl_client.add_forward(spec.clone()).await {
+                        Ok(item) => {
+                            diag_debug1!(
+                                "ControlMaster forwarding active: {} (bound {}).",
+                                format_forward_spec(&item.spec),
+                                item.bound_addr
+                            );
+                        }
+                        Err(e) => {
+                            if resolved.exit_on_forward_failure {
+                                return Err(e);
+                            }
+                            warn!(error = %e, "ControlMaster forward failed");
+                        }
                     }
-                    warn!(error = %e, "ControlMaster forward failed");
                 }
-            }
-            if resolved.session_type == SessionType::None {
+                if resolved.session_type == SessionType::None {
+                    notify_bg_ready_and_detach(resolved.fork_after_authentication);
+                    return Ok(0);
+                }
+                let pty = if allocate_pty {
+                    let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
+                    let size = local_window_size().unwrap_or_default();
+                    Some(PtySpec::new(term, size))
+                } else {
+                    None
+                };
+                let env_vars = collect_forwarded_env(&resolved);
+                let req = OpenSessionRequest {
+                    command: effective_command.clone(),
+                    pty,
+                    env: env_vars,
+                    forward_agent: !matches!(resolved.forward_agent, ForwardAgent::No),
+                };
                 notify_bg_ready_and_detach(resolved.fork_after_authentication);
-                return Ok(0);
+                return run_mux_slave_session(
+                    ctl_client,
+                    req,
+                    allocate_pty,
+                    resolved.escape_char,
+                    resolved.stdin_null,
+                )
+                .await;
             }
-            let pty = if allocate_pty {
-                let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
-                let size = local_window_size().unwrap_or_default();
-                Some(PtySpec::new(term, size))
-            } else {
-                None
-            };
-            let env_vars = collect_forwarded_env(&resolved);
-            let req = OpenSessionRequest {
-                command: effective_command.clone(),
-                pty,
-                env: env_vars,
-                forward_agent: !matches!(resolved.forward_agent, ForwardAgent::No),
-            };
-            notify_bg_ready_and_detach(resolved.fork_after_authentication);
-            return run_mux_slave_session(
-                ctl_client,
-                req,
-                allocate_pty,
-                resolved.escape_char,
-                resolved.stdin_null,
-            )
-            .await;
+            Err(_) => {
+                diag_debug2!(
+                    "Control socket \"{}\" does not exist or is not listening; establishing direct connection.",
+                    ctl_path.display()
+                );
+            }
         }
     }
 
@@ -648,18 +698,23 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         Err(e) => return Err(e),
     };
     let transport = ClientTransport::from(raced);
+    log_established_connection(&transport, &resolved);
 
     if let Some(ox) = transport.as_ox_quic() {
         let bonded = ox.bonded_path_count();
         if bonded > 1 {
-            info!(bonded_paths = bonded, "multipath bonded QUIC paths active");
+            diag_debug1!(
+                "Multipath bonded QUIC paths active (active_paths={}, policy={}).",
+                bonded,
+                resolved.multipath
+            );
         }
         if resolved.zero_rtt {
             spawn_zero_rtt_vault_replenish(ox.clone(), resolved.clone());
         }
     }
 
-    if !resolved.batch_mode && resolved.log_level != oxssh_config::LogLevel::Quiet {
+    if !resolved.batch_mode && diag::current_level() != diag::DiagLevel::Quiet {
         if let Some(ox) = transport.as_ox_quic()
             && let Some(banner) = ox.server_banner()
             && !banner.is_empty()
@@ -707,6 +762,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         target_port,
     }) = resolved.stdio_forward
     {
+        diag_debug1!("Forwarding stdio to {}:{}.", target_host, target_port);
         run_stdio_forward(&transport, &target_host, target_port).await?;
         transport.close();
         return Ok(0);
@@ -730,11 +786,10 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         {
             match forward_registry.add_forward(spec.clone()).await {
                 Ok(entry) => {
-                    info!(
-                        id = entry.id,
-                        bound = %entry.bound_addr,
-                        spec = %format_forward_spec(&entry.spec),
-                        "forwarding active"
+                    diag_debug1!(
+                        "Forwarding active: {} (bound {}).",
+                        format_forward_spec(&entry.spec),
+                        entry.bound_addr
                     );
                 }
                 Err(e) => {
@@ -757,17 +812,24 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         ForwardAgent::EnvVar(var) => Some(std::env::var_os(var).map(PathBuf::from)),
     };
     let agent_enabled = agent_override.is_some();
-    if let Some(ref override_path) = agent_override
-        && let Err(e) =
+    if let Some(ref override_path) = agent_override {
+        diag_debug1!("Requesting authentication agent forwarding.");
+        if let Err(e) =
             start_agent_forwarding(&transport, override_path.clone(), aux_stop_rx.clone()).await
-    {
-        warn!(error = %e, "agent forwarding setup failed");
+        {
+            warn!(error = %e, "agent forwarding setup failed");
+        }
     }
 
     // X11 forwarding (`-X` / `-Y`).
     let x11_config = if resolved.forward_x11 {
         match X11ForwardConfig::from_env(false) {
             Ok(cfg) => {
+                diag_debug1!(
+                    "Requesting X11 forwarding (trusted={}, screen={}).",
+                    if resolved.forward_x11_trusted { "yes" } else { "no" },
+                    cfg.screen_number
+                );
                 if let Err(e) = start_x11_forwarding(&transport, &cfg, aux_stop_rx.clone()).await {
                     warn!(error = %e, "X11 forwarding setup failed");
                     None
@@ -800,7 +862,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             aux_stop_rx.clone(),
         )
         .await?;
-        info!(interface = %iface, ?mode, "TUN/TAP tunnel established");
+        diag_debug1!("Tunnel device {} established (mode={:?}).", iface, mode);
     }
 
     // Transport watch channel shared by network-change migration and ControlMaster backend.
@@ -834,7 +896,12 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             .with_primary_attached(resolved.session_type != SessionType::None);
         match ControlMasterActor::spawn(mux_cfg, backend).await {
             Ok((handle, join)) => {
-                info!(control_path = %ctl_path.display(), "ControlMaster listening");
+                diag_debug1!(
+                    "Control socket \"{}\" listening (ControlMaster={}, ControlPersist={}).",
+                    ctl_path.display(),
+                    resolved.control_master,
+                    resolved.control_persist
+                );
                 master_handle = Some(handle);
                 master_join = Some(join);
             }
@@ -965,6 +1032,17 @@ async fn connect_with_config(
     // Resolve ProxyJump hops via `ClientConfigLoader` if configured.
     let mut jump_specs = Vec::new();
     if !resolved.proxy_jump.is_empty() {
+        let hop_desc: Vec<String> = resolved
+            .proxy_jump
+            .iter()
+            .map(|h| match (&h.user, h.port) {
+                (Some(u), Some(p)) => format!("{u}@{}:{p}", h.host),
+                (Some(u), None) => format!("{u}@{}", h.host),
+                (None, Some(p)) => format!("{}:{p}", h.host),
+                (None, None) => h.host.clone(),
+            })
+            .collect();
+        diag_debug1!("ProxyJump configured: {}", hop_desc.join(", "));
         for hop in &resolved.proxy_jump {
             let mut hop_loader = oxssh_config::ClientConfigLoader::new();
             if let Some(ref cfg_file) = args.config_file {
@@ -989,6 +1067,13 @@ async fn connect_with_config(
 
     // Handle `ProxyCommand` if configured (and no `ProxyJump`).
     if jump_specs.is_empty() && let Some(ref proxy_cmd) = resolved.proxy_command {
+        diag_debug1!("Executing proxy command: {}", proxy_cmd);
+        diag_debug1!(
+            "Connecting to {} [proxy] port {} (user={}, transport=ssh2).",
+            resolved.hostname,
+            resolved.port,
+            resolved.user
+        );
         let stream = spawn_proxy_command(proxy_cmd)?;
         let mut ssh2_cfg = Ssh2ClientConfig::from_resolved(resolved)?;
         load_oxssh_known_hosts_from(
@@ -1199,6 +1284,10 @@ fn build_connect_params(
         resolved,
         &paths::oxssh_known_hosts(),
     )?;
+    diag_debug3!(
+        "Loaded {} known_hosts entry(ies) for host key verification.",
+        params.known_hosts.entries().len()
+    );
     params.zero_rtt = zero_rtt;
 
     if !resolved.batch_mode {
@@ -1209,6 +1298,167 @@ fn build_connect_params(
         params.auth.kbd_interactive_handler = Some(make_kbd_interactive_callback());
     }
     Ok(params)
+}
+
+fn log_established_connection(transport: &ClientTransport, resolved: &ResolvedHostConfig) {
+    if !diag::current_level().shows_debug1() {
+        return;
+    }
+    let yn = |b: bool| if b { "yes" } else { "no" };
+    let host_key_name = resolved
+        .host_key_alias
+        .as_deref()
+        .unwrap_or(resolved.hostname.as_str());
+
+    match transport {
+        ClientTransport::OxQuic(ox) => {
+            let peer = ox.connection().remote_address();
+            let rtt_ms = ox.connection().rtt().as_secs_f64() * 1000.0;
+            let alpn = negotiated_alpn(ox.connection())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_else(|| "oxssh/1".into());
+            let pq = if resolved.require_post_quantum {
+                "X25519MLKEM768(strict)"
+            } else {
+                "X25519MLKEM768"
+            };
+            if ox.is_tcp_qmux() {
+                let links = ox.qmux_links().unwrap_or(1);
+                diag_debug1!(
+                    "Connection established via QuicOxSSH over TCP QMUX ({}, links={}, rtt={:.1}ms, 0-RTT={}, alpn={}, PQ={}).",
+                    peer,
+                    links,
+                    rtt_ms,
+                    yn(ox.used_zero_rtt()),
+                    alpn,
+                    pq
+                );
+            } else {
+                diag_debug1!(
+                    "Connection established via QuicOxSSH (UDP, {}, rtt={:.1}ms, 0-RTT={}, alpn={}, PQ={}).",
+                    peer,
+                    rtt_ms,
+                    yn(ox.used_zero_rtt()),
+                    alpn,
+                    pq
+                );
+            }
+
+            if let Ok(binding) = peer_host_key_binding(ox.connection()) {
+                diag_debug1!(
+                    "Server host key: {} {}",
+                    binding.presented_key.algorithm(),
+                    binding.fingerprint_sha256
+                );
+                let status = ox.host_key_status().unwrap_or("verified");
+                diag_debug1!("Host '{}' is {}.", host_key_name, status);
+            }
+
+            let method = if ox.auth_method().is_empty() {
+                "oxssh/1"
+            } else {
+                ox.auth_method()
+            };
+            let fp_suffix = ox
+                .auth_key_fingerprint()
+                .map(|fp| format!(" ({fp})"))
+                .unwrap_or_default();
+            diag_debug1!(
+                "Authenticated to {} ([{}]:{}) using \"{}\"{}.",
+                resolved.hostname,
+                peer.ip(),
+                peer.port(),
+                method,
+                fp_suffix
+            );
+        }
+        ClientTransport::Ssh2(s2) => {
+            let peer_display = s2
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| format!("{}:{}", resolved.hostname, resolved.port));
+            diag_debug1!("Connection established via SSHv2 (TCP, {}).", peer_display);
+
+            if let Some(info) = s2.connection_info() {
+                if let Some(ref remote_ver) = info.remote_sshid {
+                    diag_debug1!(
+                        "Remote protocol version {}, local software version {}.",
+                        remote_ver,
+                        DEFAULT_CLIENT_ID
+                    );
+                }
+                let neg = &info.negotiated;
+                diag_debug1!(
+                    "kex: algorithm: {}, host key algorithm: {}, cipher: {}/{}, mac: {}/{} (strict_kex={}, PQ={}).",
+                    neg.kex,
+                    neg.host_key_algorithm,
+                    neg.client_to_server_cipher,
+                    neg.server_to_client_cipher,
+                    neg.client_to_server_mac,
+                    neg.server_to_client_mac,
+                    yn(neg.strict_kex),
+                    yn(neg.is_post_quantum)
+                );
+                if let Some(ref hk) = info.server_host_key {
+                    diag_debug1!(
+                        "Server host key: {} {}",
+                        hk.algorithm(),
+                        ssh_fingerprint_sha256(hk)
+                    );
+                    let status = info.host_key_status.as_deref().unwrap_or("verified");
+                    diag_debug1!("Host '{}' is {}.", host_key_name, status);
+                }
+            }
+
+            let (peer_ip, peer_port) = s2
+                .peer_addr()
+                .map(|a| (a.ip().to_string(), a.port()))
+                .unwrap_or_else(|| (resolved.hostname.clone(), resolved.port));
+            if let Some(summary) = s2.auth_summary() {
+                let fp_suffix = summary
+                    .key_fingerprint
+                    .as_deref()
+                    .map(|fp| format!(" ({fp})"))
+                    .unwrap_or_default();
+                diag_debug1!(
+                    "Authenticated to {} ([{}]:{}) using \"{}\"{}.",
+                    resolved.hostname,
+                    peer_ip,
+                    peer_port,
+                    summary.method,
+                    fp_suffix
+                );
+            } else {
+                diag_debug1!(
+                    "Authenticated to {} ([{}]:{}) using \"ssh2\".",
+                    resolved.hostname,
+                    peer_ip,
+                    peer_port
+                );
+            }
+        }
+        ClientTransport::Ssh3(s3) => {
+            let peer = s3.connection().remote_address();
+            diag_debug1!(
+                "Connection established via SSH3 (HTTP/3, {}, url={}).",
+                peer,
+                resolved.url_path
+            );
+            if let Ok(binding) = peer_host_key_binding(s3.connection()) {
+                diag_debug1!(
+                    "Server host key: {} {}",
+                    binding.presented_key.algorithm(),
+                    binding.fingerprint_sha256
+                );
+            }
+            diag_debug1!(
+                "Authenticated to {} ([{}]:{}) using \"ssh3\".",
+                resolved.hostname,
+                peer.ip(),
+                peer.port()
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -1556,6 +1806,27 @@ impl InteractiveEnhanceState {
                 let _ = write_local_stdout(&frame);
                 self.beacon_sent = true;
             }
+        }
+
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        if opts.screen_diff != ScreenDiffMode::No
+            || opts.predictive_echo != PredictiveEchoConfigMode::No
+            || opts.shell_assist
+            || opts.nested_terminal_passthrough
+        {
+            diag_debug1!(
+                "Interactive enhancements: ScreenDiff={} (active={}), PredictiveEcho={}, ShellAssist={} (server={}), NestedPassthrough={}.",
+                opts.screen_diff,
+                yn(self.screen_diff_active),
+                opts.predictive_echo,
+                yn(opts.shell_assist),
+                yn(caps.shell_assist),
+                yn(opts.nested_terminal_passthrough)
+            );
+        } else {
+            diag_debug2!(
+                "Interactive enhancements: ScreenDiff=no, PredictiveEcho=no, ShellAssist=no (default passthrough)."
+            );
         }
     }
 
@@ -1920,6 +2191,7 @@ async fn run_ox_quic_session_with_reconnect(
     transport_watch_tx: watch::Sender<ClientTransport>,
     aux_stop_rx: watch::Receiver<bool>,
 ) -> Result<i32> {
+    let session_started = Instant::now();
     let mut server_x25519_pub = client.server_x25519_pub();
     let mut host_key_fingerprint = peer_host_key_binding(client.connection())
         .ok()
@@ -1933,29 +2205,60 @@ async fn run_ox_quic_session_with_reconnect(
     // Open a new session or attach/resume an existing persistent session.
     let (session_id, resume_secret, mut session_stream, is_resumed, initial_last_input_seq) =
         if let Some(ref saved) = opts.saved_attach {
+            diag_debug2!(
+                "Attempting to resume saved persistent session {} on {}:{}.",
+                saved.session_id,
+                opts.host,
+                opts.quic_port
+            );
             match client
                 .resume_session(saved.session_id, saved.resume_secret.clone(), 0)
                 .await
             {
-                Ok((info, stream)) => (
-                    saved.session_id,
-                    saved.resume_secret.clone(),
-                    stream,
-                    true,
-                    info.last_input_seq,
-                ),
+                Ok((info, stream)) => {
+                    diag_debug1!(
+                        "Resumed persistent session {} (last_input_seq={}, truncated={}).",
+                        saved.session_id,
+                        info.last_input_seq,
+                        if info.truncated { "yes" } else { "no" }
+                    );
+                    (
+                        saved.session_id,
+                        saved.resume_secret.clone(),
+                        stream,
+                        true,
+                        info.last_input_seq,
+                    )
+                }
                 Err(e) => {
                     warn!(error = %e, "could not resume saved session; opening a new persistent session");
                     let (sid, secret, stream) = client
                         .open_session(opts.attach_name.clone(), opts.persist_session)
                         .await?;
+                    diag_debug1!(
+                        "Opened session {} (persist={}, 0-RTT={}).",
+                        sid,
+                        if opts.persist_session { "yes" } else { "no" },
+                        if opts.zero_rtt { "yes" } else { "no" }
+                    );
                     (sid, secret, stream, false, 0)
                 }
             }
         } else {
+            diag_debug2!(
+                "Opening oxssh/1 session stream (persist={}, pty={}).",
+                if opts.persist_session { "yes" } else { "no" },
+                if opts.allocate_pty { "yes" } else { "no" }
+            );
             let (sid, secret, stream) = client
                 .open_session(opts.attach_name.clone(), opts.persist_session)
                 .await?;
+            diag_debug1!(
+                "Opened session {} (persist={}, 0-RTT={}).",
+                sid,
+                if opts.persist_session { "yes" } else { "no" },
+                if opts.zero_rtt { "yes" } else { "no" }
+            );
             (sid, secret, stream, false, 0)
         };
 
@@ -2038,8 +2341,8 @@ async fn run_ox_quic_session_with_reconnect(
     }
 
     // Enter terminal raw mode for the lifetime of an interactive PTY session (RAII restored on exit!).
-    let _raw_guard = if opts.allocate_pty {
-        RawModeGuard::enter().ok()
+    let raw_guard = if opts.allocate_pty {
+        diag::RawModeDiagGuard::enter()
     } else {
         None
     };
@@ -2069,6 +2372,8 @@ async fn run_ox_quic_session_with_reconnect(
     let mut recent_inputs = RecentInputBuffer::default();
     let mut current_handoff: Option<SessionHandoffInfo> = client.session_handoff(session_id);
     let (handoff_watch_tx, handoff_watch_rx) = watch::channel(current_handoff);
+    let mut bytes_sent: u64 = 0;
+    let mut bytes_received: u64 = 0;
 
     if opts.stdin_null {
         let _ = session_stream.finish();
@@ -2102,26 +2407,46 @@ async fn run_ox_quic_session_with_reconnect(
             &mut current_handoff,
             &handoff_watch_tx,
             handoff_watch_rx.clone(),
+            &mut bytes_sent,
+            &mut bytes_received,
         )
         .await?;
 
         match outcome {
             OxIoOutcome::Exited(code) => {
+                drop(raw_guard);
                 if opts.persist_session {
                     remove_saved_session(&opts.host, opts.quic_port, session_id);
                 }
                 if let Some(ref tid) = term_session_id {
                     remove_terminal_session_record(tid);
                 }
+                let qstats = client.connection().stats();
+                let tx_total = bytes_sent.max(qstats.udp_tx.bytes);
+                let rx_total = bytes_received.max(qstats.udp_rx.bytes);
+                diag_debug1!("Exit status {}", code);
+                diag_debug1!(
+                    "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                    tx_total,
+                    rx_total,
+                    session_started.elapsed().as_secs_f64()
+                );
                 return Ok(code);
             }
             OxIoOutcome::UserDisconnect => {
+                drop(raw_guard);
                 if let Some(ref tid) = term_session_id {
                     remove_terminal_session_record(tid);
                 }
+                diag_debug1!("Session closed by user escape sequence.");
                 return Ok(EXIT_CODE_ERROR);
             }
             OxIoOutcome::LocalDetached => {
+                drop(raw_guard);
+                diag_debug1!(
+                    "Detached from persistent session {} (remote session remains active).",
+                    session_id
+                );
                 // macOS reboot / Terminal.app quit / SIGHUP / SIGTERM / revoked TTY:
                 // keep remote persistent session alive and keep per-tab restore manifest intact!
                 return Ok(0);
@@ -2767,11 +3092,13 @@ async fn configure_ox_session_stream(
     opts: &PrimarySessionOptions,
 ) -> Result<()> {
     for (k, v) in &opts.env_vars {
+        diag_debug2!("Sending env {}", diag::format_env_for_diag(k, v));
         let _ = stream.set_env(k, v).await;
     }
     if opts.allocate_pty {
         let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
         let size = local_window_size().unwrap_or_default();
+        diag_debug1!("Requesting pty ({}, {}x{}).", term, size.cols, size.rows);
         stream.request_pty(&term, size, Vec::new()).await?;
     }
     if opts.is_subsystem {
@@ -2779,10 +3106,13 @@ async fn configure_ox_session_stream(
             .command
             .as_deref()
             .ok_or_else(|| OxError::Config("subsystem (-s) requires a subsystem name".into()))?;
+        diag_debug1!("Sending subsystem: {}", sub);
         stream.request_subsystem(sub).await?;
     } else if let Some(ref cmd) = opts.command {
+        diag_debug1!("Sending command: {}", cmd);
         stream.request_exec(cmd).await?;
     } else {
+        diag_debug1!("Entering interactive session.");
         stream.request_shell().await?;
     }
     Ok(())
@@ -2809,6 +3139,8 @@ async fn drive_ox_session_once(
     current_handoff: &mut Option<SessionHandoffInfo>,
     handoff_watch_tx: &watch::Sender<Option<SessionHandoffInfo>>,
     handoff_watch_rx: watch::Receiver<Option<SessionHandoffInfo>>,
+    bytes_sent: &mut u64,
+    bytes_received: &mut u64,
 ) -> Result<OxIoOutcome> {
     let (mut writer, mut reader) = session_stream.split();
 
@@ -2842,6 +3174,8 @@ async fn drive_ox_session_once(
     let mut handoff_rx_open = true;
     let mut flaky_rx = client.flaky_metrics();
     let mut flaky_rx_open = true;
+    let mut last_logged_redundancy = flaky_rx.borrow().redundancy_factor;
+    let mut last_logged_high_loss = flaky_rx.borrow().raw_loss_rate >= 0.01;
 
     // Dropping `_probe_stop_tx` when `drive_ox_session_once` returns immediately halts any
     // background UDP stall watcher or UDP upgrade prober.
@@ -3054,12 +3388,25 @@ async fn drive_ox_session_once(
                 }
             }
 
-            // Adaptive `ScreenDiffMode::Auto` activation when RTT/loss crosses thresholds.
-            res = flaky_rx.changed(), if flaky_rx_open && watch_auto_screen_diff && !enhance.screen_diff_active => {
+            // Adaptive `ScreenDiffMode::Auto` activation and flaky-link diagnostic transitions.
+            res = flaky_rx.changed(), if flaky_rx_open && ((watch_auto_screen_diff && !enhance.screen_diff_active) || diag::current_level().shows_debug2()) => {
                 if res.is_ok() {
                     let m = *flaky_rx.borrow();
-                    if m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
-                        || m.raw_loss_rate >= SCREEN_DIFF_AUTO_LOSS_RATE
+                    let high_loss = m.raw_loss_rate >= 0.01;
+                    if m.redundancy_factor != last_logged_redundancy || high_loss != last_logged_high_loss {
+                        last_logged_redundancy = m.redundancy_factor;
+                        last_logged_high_loss = high_loss;
+                        diag_debug2!(
+                            "Flaky-link transition: srtt={:.1}ms, raw_loss={:.2}%, redundancy={}x.",
+                            m.srtt_ms,
+                            m.raw_loss_rate * 100.0,
+                            m.redundancy_factor
+                        );
+                    }
+                    if watch_auto_screen_diff
+                        && !enhance.screen_diff_active
+                        && (m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
+                            || m.raw_loss_rate >= SCREEN_DIFF_AUTO_LOSS_RATE)
                     {
                         if enhance.screen_decoder.is_none() {
                             enhance.screen_decoder = Some(ClientScreenDecoder::new(
@@ -3068,6 +3415,11 @@ async fn drive_ox_session_once(
                         }
                         if writer.send_screen_diff_control(true, true).await.is_ok() {
                             enhance.screen_diff_active = true;
+                            diag_debug1!(
+                                "ScreenDiff auto-activated (srtt={:.1}ms, loss={:.2}%).",
+                                m.srtt_ms,
+                                m.raw_loss_rate * 100.0
+                            );
                             if let Some(ref mut rl) = enhance.local_readline {
                                 rl.set_screen_diff_active(true);
                             }
@@ -3116,6 +3468,7 @@ async fn drive_ox_session_once(
                             let skip = last_acked_offset.saturating_sub(offset) as usize;
                             let slice = &raw[skip.min(raw.len())..];
                             if !slice.is_empty() {
+                                *bytes_received = bytes_received.saturating_add(slice.len() as u64);
                                 if is_stderr {
                                     write_local_stderr(slice)?;
                                 } else {
@@ -3231,6 +3584,7 @@ async fn drive_ox_session_once(
                 };
                 match frame {
                     ChaffFrame::Data { payload, .. } => {
+                        *bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
                         let seq = *next_input_seq;
                         *next_input_seq = next_input_seq.saturating_add(1);
                         recent_inputs.push(seq, payload.clone());
@@ -3289,31 +3643,52 @@ async fn drive_ox_session_once(
                                         let mut wire_data = data;
                                         let mut handled_by_readline = false;
 
-                                        if let Some(ref mut rl) = enhance.local_readline
-                                            && rl.is_active()
-                                        {
-                                            let action = rl.handle_input(&wire_data);
-                                            let local_render = action.local_render;
-                                            let prefetch_hint = action.prefetch_hint;
-                                            if action.handled {
-                                                handled_by_readline = true;
-                                                wire_data = action.wire_bytes;
+                                        let rl_active = enhance
+                                            .local_readline
+                                            .as_ref()
+                                            .is_some_and(LocalReadline::is_active);
+                                        if rl_active {
+                                            if let Some(ref mut rl) = enhance.local_readline {
+                                                let action = rl.handle_input(&wire_data);
+                                                let local_render = action.local_render;
+                                                let prefetch_hint = action.prefetch_hint;
+                                                if action.handled {
+                                                    handled_by_readline = true;
+                                                    wire_data = action.wire_bytes;
+                                                }
+                                                if !local_render.is_empty() {
+                                                    enhance.write_local_readline_render(&local_render)?;
+                                                }
+                                                if let Some(hint) = prefetch_hint {
+                                                    send_prefetch_hint(&mut writer, hint).await;
+                                                }
+                                                if enhance.has_pending_tab() {
+                                                    pending_tab_armed = true;
+                                                    pending_tab_sleep.as_mut().reset(
+                                                        tokio::time::Instant::now()
+                                                            + Duration::from_millis(150),
+                                                    );
+                                                } else {
+                                                    pending_tab_armed = false;
+                                                }
                                             }
-                                            if !local_render.is_empty() {
-                                                enhance.write_local_readline_render(&local_render)?;
-                                            }
-                                            if let Some(hint) = prefetch_hint {
-                                                send_prefetch_hint(&mut writer, hint).await;
-                                            }
-                                            if enhance.has_pending_tab() {
-                                                pending_tab_armed = true;
-                                                pending_tab_sleep.as_mut().reset(
-                                                    tokio::time::Instant::now()
-                                                        + Duration::from_millis(150),
-                                                );
+                                        } else if let Some(ref mut rl) = enhance.local_readline {
+                                            let owned_snap;
+                                            let snap_ref = if let Some(ref dec) =
+                                                enhance.screen_decoder
+                                                && dec.is_initialized()
+                                            {
+                                                Some(dec.snapshot())
+                                            } else if enhance.shell_mirror_has_output
+                                                && wire_data.iter().any(|&b| b == b'\r' || b == b'\n')
+                                                && let Some(ref mirror) = enhance.shell_mirror
+                                            {
+                                                owned_snap = mirror.snapshot();
+                                                Some(&owned_snap)
                                             } else {
-                                                pending_tab_armed = false;
-                                            }
+                                                None
+                                            };
+                                            let _ = rl.observe_passthrough_input(&wire_data, snap_ref);
                                         }
 
                                         if !handled_by_readline
@@ -3338,6 +3713,7 @@ async fn drive_ox_session_once(
                                             } else {
                                                 let seq = *next_input_seq;
                                                 *next_input_seq = next_input_seq.saturating_add(1);
+                                                *bytes_sent = bytes_sent.saturating_add(wire_data.len() as u64);
                                                 recent_inputs.push(seq, wire_data.clone());
                                                 if let Err(err) = writer.send_input(seq, wire_data).await {
                                                     return Ok(OxIoOutcome::ReconnectNeeded {
@@ -3383,6 +3759,7 @@ async fn drive_ox_session_once(
                         } else {
                             let seq = *next_input_seq;
                             *next_input_seq = next_input_seq.saturating_add(1);
+                            *bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
                             recent_inputs.push(seq, bytes.clone());
                             if let Err(err) = writer.send_input(seq, bytes).await {
                                 return Ok(OxIoOutcome::ReconnectNeeded {
@@ -3421,9 +3798,16 @@ async fn run_ssh2_session(
     opts: PrimarySessionOptions,
     forward_registry: ForwardRegistryHandle,
 ) -> Result<i32> {
+    let session_started = Instant::now();
+    diag_debug2!(
+        "Opening SSHv2 session channel (pty={}).",
+        if opts.allocate_pty { "yes" } else { "no" }
+    );
     let channel = client.open_session().await?;
+    diag_debug1!("Opened SSHv2 session channel {}.", channel.id());
 
     for (k, v) in &opts.env_vars {
+        diag_debug2!("Sending env {}", diag::format_env_for_diag(k, v));
         let _ = channel.set_env(k, v, false).await;
     }
     if opts.forward_agent {
@@ -3443,6 +3827,7 @@ async fn run_ssh2_session(
     if opts.allocate_pty {
         let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
         let size = local_window_size().unwrap_or_default();
+        diag_debug1!("Requesting pty ({}, {}x{}).", term, size.cols, size.rows);
         channel.request_pty(&term, size, &[], true).await?;
     }
     if opts.is_subsystem {
@@ -3450,15 +3835,18 @@ async fn run_ssh2_session(
             .command
             .as_deref()
             .ok_or_else(|| OxError::Config("subsystem (-s) requires a subsystem name".into()))?;
+        diag_debug1!("Sending subsystem: {}", sub);
         channel.request_subsystem(sub, true).await?;
     } else if let Some(ref cmd) = opts.command {
+        diag_debug1!("Sending command: {}", cmd);
         channel.exec(cmd.as_bytes(), true).await?;
     } else {
+        diag_debug1!("Entering interactive session.");
         channel.request_shell(true).await?;
     }
 
-    let _raw_guard = if opts.allocate_pty {
-        RawModeGuard::enter().ok()
+    let raw_guard = if opts.allocate_pty {
+        diag::RawModeDiagGuard::enter()
     } else {
         None
     };
@@ -3497,6 +3885,8 @@ async fn run_ssh2_session(
     let mut input_seq: u64 = 1;
     let mut exit_code: Option<i32> = None;
     let mut stdin_eof_sent = opts.stdin_null;
+    let mut bytes_sent: u64 = 0;
+    let mut bytes_received: u64 = 0;
 
     loop {
         tokio::select! {
@@ -3505,6 +3895,7 @@ async fn run_ssh2_session(
             maybe_ev = reader.next_event() => {
                 match maybe_ev {
                     Some(SessionChannelEvent::Stdout(data)) => {
+                        bytes_received = bytes_received.saturating_add(data.len() as u64);
                         if let Some(ref mut pred) = predictor {
                             let out = pred.on_server_output(&data);
                             if !out.is_empty() {
@@ -3515,6 +3906,7 @@ async fn run_ssh2_session(
                         }
                     }
                     Some(SessionChannelEvent::Stderr(data)) => {
+                        bytes_received = bytes_received.saturating_add(data.len() as u64);
                         write_local_stderr(&data)?;
                     }
                     Some(SessionChannelEvent::ExitStatus(code)) => {
@@ -3524,7 +3916,16 @@ async fn run_ssh2_session(
                         exit_code = Some(signal_exit_code(&russh_sig_name(&signal)));
                     }
                     Some(SessionChannelEvent::Closed) | None => {
-                        return Ok(exit_code.unwrap_or(0));
+                        drop(raw_guard);
+                        let code = exit_code.unwrap_or(0);
+                        diag_debug1!("Exit status {}", code);
+                        diag_debug1!(
+                            "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                            bytes_sent,
+                            bytes_received,
+                            session_started.elapsed().as_secs_f64()
+                        );
+                        return Ok(code);
                     }
                     _ => {}
                 }
@@ -3537,7 +3938,9 @@ async fn run_ssh2_session(
                 };
                 match frame {
                     ChaffFrame::Data { payload, .. } => {
+                        bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
                         if writer.write_stdin(payload).await.is_err() {
+                            drop(raw_guard);
                             return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
                         }
                     }
@@ -3575,13 +3978,18 @@ async fn run_ssh2_session(
                                         }
                                         if let Some(ref tx) = chaff_tx {
                                             let _ = tx.send(data).await;
-                                        } else if writer.write_stdin(data).await.is_err() {
-                                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                                        } else {
+                                            bytes_sent = bytes_sent.saturating_add(data.len() as u64);
+                                            if writer.write_stdin(data).await.is_err() {
+                                                drop(raw_guard);
+                                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                                            }
                                         }
                                     }
                                     EscapeEvent::Disconnect => {
                                         let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
                                         let _ = writer.close().await;
+                                        drop(raw_guard);
                                         return Ok(EXIT_CODE_ERROR);
                                     }
                                     EscapeEvent::PrintHelp => {
@@ -3613,8 +4021,12 @@ async fn run_ssh2_session(
                                     }
                                 }
                             }
-                        } else if writer.write_stdin(bytes).await.is_err() {
-                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                        } else {
+                            bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                            if writer.write_stdin(bytes).await.is_err() {
+                                drop(raw_guard);
+                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                            }
                         }
                     }
                     Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
@@ -3632,9 +4044,16 @@ async fn run_ssh3_session(
     opts: PrimarySessionOptions,
     forward_registry: ForwardRegistryHandle,
 ) -> Result<i32> {
+    let session_started = Instant::now();
+    diag_debug2!(
+        "Opening SSH3 session stream (pty={}).",
+        if opts.allocate_pty { "yes" } else { "no" }
+    );
     let session = client.open_session().await?;
+    diag_debug1!("Opened SSH3 session stream.");
 
     for (k, v) in &opts.env_vars {
+        diag_debug2!("Sending env {}", diag::format_env_for_diag(k, v));
         let _ = session.set_env(k, v).await;
     }
     if opts.forward_agent {
@@ -3643,6 +4062,7 @@ async fn run_ssh3_session(
     if opts.allocate_pty {
         let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
         let size = local_window_size().unwrap_or_default();
+        diag_debug1!("Requesting pty ({}, {}x{}).", term, size.cols, size.rows);
         session.request_pty(&term, size, Bytes::new()).await?;
     }
     if opts.is_subsystem {
@@ -3650,15 +4070,18 @@ async fn run_ssh3_session(
             .command
             .as_deref()
             .ok_or_else(|| OxError::Config("subsystem (-s) requires a subsystem name".into()))?;
+        diag_debug1!("Sending subsystem: {}", sub);
         session.request_subsystem(sub).await?;
     } else if let Some(ref cmd) = opts.command {
+        diag_debug1!("Sending command: {}", cmd);
         session.request_exec(cmd).await?;
     } else {
+        diag_debug1!("Entering interactive session.");
         session.request_shell().await?;
     }
 
-    let _raw_guard = if opts.allocate_pty {
-        RawModeGuard::enter().ok()
+    let raw_guard = if opts.allocate_pty {
+        diag::RawModeDiagGuard::enter()
     } else {
         None
     };
@@ -3697,6 +4120,8 @@ async fn run_ssh3_session(
     let mut input_seq: u64 = 1;
     let mut exit_code: Option<i32> = None;
     let mut stdin_eof_sent = opts.stdin_null;
+    let mut bytes_sent: u64 = 0;
+    let mut bytes_received: u64 = 0;
 
     loop {
         tokio::select! {
@@ -3705,6 +4130,7 @@ async fn run_ssh3_session(
             maybe_ev = reader.recv_event() => {
                 match maybe_ev {
                     Some(Ssh3SessionEvent::Stdout(data)) => {
+                        bytes_received = bytes_received.saturating_add(data.len() as u64);
                         if let Some(ref mut pred) = predictor {
                             let out = pred.on_server_output(&data);
                             if !out.is_empty() {
@@ -3715,6 +4141,7 @@ async fn run_ssh3_session(
                         }
                     }
                     Some(Ssh3SessionEvent::Stderr(data)) => {
+                        bytes_received = bytes_received.saturating_add(data.len() as u64);
                         write_local_stderr(&data)?;
                     }
                     Some(Ssh3SessionEvent::ExitStatus(code)) => {
@@ -3724,7 +4151,16 @@ async fn run_ssh3_session(
                         exit_code = Some(signal_exit_code(&signal_name));
                     }
                     Some(Ssh3SessionEvent::Eof) | None => {
-                        return Ok(exit_code.unwrap_or(0));
+                        drop(raw_guard);
+                        let code = exit_code.unwrap_or(0);
+                        diag_debug1!("Exit status {}", code);
+                        diag_debug1!(
+                            "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                            bytes_sent,
+                            bytes_received,
+                            session_started.elapsed().as_secs_f64()
+                        );
+                        return Ok(code);
                     }
                 }
             }
@@ -3734,10 +4170,12 @@ async fn run_ssh3_session(
                     chaff_rx = None;
                     continue;
                 };
-                if let ChaffFrame::Data { payload, .. } = frame
-                    && writer.send_stdin(Bytes::from(payload)).await.is_err()
-                {
-                    return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                if let ChaffFrame::Data { payload, .. } = frame {
+                    bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
+                    if writer.send_stdin(Bytes::from(payload)).await.is_err() {
+                        drop(raw_guard);
+                        return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                    }
                 }
             }
 
@@ -3771,12 +4209,17 @@ async fn run_ssh3_session(
                                         }
                                         if let Some(ref tx) = chaff_tx {
                                             let _ = tx.send(data).await;
-                                        } else if writer.send_stdin(Bytes::from(data)).await.is_err() {
-                                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                                        } else {
+                                            bytes_sent = bytes_sent.saturating_add(data.len() as u64);
+                                            if writer.send_stdin(Bytes::from(data)).await.is_err() {
+                                                drop(raw_guard);
+                                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                                            }
                                         }
                                     }
                                     EscapeEvent::Disconnect => {
                                         let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+                                        drop(raw_guard);
                                         return Ok(EXIT_CODE_ERROR);
                                     }
                                     EscapeEvent::PrintHelp => {
@@ -3805,8 +4248,12 @@ async fn run_ssh3_session(
                                     }
                                 }
                             }
-                        } else if writer.send_stdin(Bytes::from(bytes)).await.is_err() {
-                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                        } else {
+                            bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                            if writer.send_stdin(Bytes::from(bytes)).await.is_err() {
+                                drop(raw_guard);
+                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                            }
                         }
                     }
                     Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
@@ -3826,11 +4273,28 @@ async fn run_mux_slave_session(
     escape_char: EscapeChar,
     stdin_null: bool,
 ) -> Result<i32> {
+    let session_started = Instant::now();
+    for (k, v) in &req.env {
+        diag_debug2!("Sending env {}", diag::format_env_for_diag(k, v));
+    }
+    if let Some(ref pty) = req.pty {
+        diag_debug1!(
+            "Requesting pty ({}, {}x{}).",
+            pty.term,
+            pty.size.cols,
+            pty.size.rows
+        );
+    }
+    if let Some(ref cmd) = req.command {
+        diag_debug1!("Sending command: {}", cmd);
+    } else {
+        diag_debug1!("Entering interactive session.");
+    }
     let session = ctl_client.open_session(req).await?;
     let (mut writer, mut reader) = session.split();
 
-    let _raw_guard = if allocate_pty {
-        RawModeGuard::enter().ok()
+    let raw_guard = if allocate_pty {
+        diag::RawModeDiagGuard::enter()
     } else {
         None
     };
@@ -3861,6 +4325,8 @@ async fn run_mux_slave_session(
     let mut escape_proc = EscapeProcessor::new(escape_char);
     let mut exit_code: Option<i32> = None;
     let mut stdin_eof_sent = stdin_null;
+    let mut bytes_sent: u64 = 0;
+    let mut bytes_received: u64 = 0;
 
     loop {
         tokio::select! {
@@ -3869,9 +4335,11 @@ async fn run_mux_slave_session(
             maybe_frame = srv_rx.recv() => {
                 match maybe_frame {
                     Some(Ok(Some(MuxServerFrame::Stdout(data)))) => {
+                        bytes_received = bytes_received.saturating_add(data.len() as u64);
                         write_local_stdout(&data)?;
                     }
                     Some(Ok(Some(MuxServerFrame::Stderr(data)))) => {
+                        bytes_received = bytes_received.saturating_add(data.len() as u64);
                         write_local_stderr(&data)?;
                     }
                     Some(Ok(Some(MuxServerFrame::ExitStatus { code }))) => {
@@ -3881,12 +4349,25 @@ async fn run_mux_slave_session(
                         exit_code = Some(signal_exit_code(&signal));
                     }
                     Some(Ok(Some(MuxServerFrame::Error { message }))) => {
+                        drop(raw_guard);
                         return Err(OxError::Transport(message));
                     }
                     Some(Ok(Some(MuxServerFrame::Eof))) | Some(Ok(None)) | None => {
-                        return Ok(exit_code.unwrap_or(0));
+                        drop(raw_guard);
+                        let code = exit_code.unwrap_or(0);
+                        diag_debug1!("Exit status {}", code);
+                        diag_debug1!(
+                            "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                            bytes_sent,
+                            bytes_received,
+                            session_started.elapsed().as_secs_f64()
+                        );
+                        return Ok(code);
                     }
-                    Some(Err(e)) => return Err(e),
+                    Some(Err(e)) => {
+                        drop(raw_guard);
+                        return Err(e);
+                    }
                 }
             }
 
@@ -3905,12 +4386,15 @@ async fn run_mux_slave_session(
                             for ev in escape_proc.feed(&bytes) {
                                 match ev {
                                     EscapeEvent::ForwardBytes(data) => {
+                                        bytes_sent = bytes_sent.saturating_add(data.len() as u64);
                                         if writer.send_stdin(data).await.is_err() {
+                                            drop(raw_guard);
                                             return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
                                         }
                                     }
                                     EscapeEvent::Disconnect => {
                                         let _ = writer.close().await;
+                                        drop(raw_guard);
                                         return Ok(EXIT_CODE_ERROR);
                                     }
                                     EscapeEvent::PrintHelp => {
@@ -3951,8 +4435,12 @@ async fn run_mux_slave_session(
                                     }
                                 }
                             }
-                        } else if writer.send_stdin(bytes).await.is_err() {
-                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                        } else {
+                            bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                            if writer.send_stdin(bytes).await.is_err() {
+                                drop(raw_guard);
+                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                            }
                         }
                     }
                     Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
@@ -3978,6 +4466,7 @@ async fn run_no_command_loop(
     forward_registry: ForwardRegistryHandle,
     mut master_handle: Option<&mut ControlMasterHandle>,
 ) -> Result<i32> {
+    diag_debug1!("Entering forwarding-only session (-N).");
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
 
     loop {
@@ -4567,6 +5056,7 @@ async fn handle_escape_command_line(
     target: CommandTarget<'_>,
 ) {
     let _ = crossterm::terminal::disable_raw_mode();
+    diag::set_raw_mode_active(false);
     let _ = write_local_stderr(b"\r\noxssh> ");
 
     let mut line = Vec::new();
@@ -4665,6 +5155,7 @@ async fn handle_escape_command_line(
     }
 
     let _ = crossterm::terminal::enable_raw_mode();
+    diag::set_raw_mode_active(true);
 }
 
 fn match_cancel_for_mux(spec: &ForwardSpec, target: &crate::escape::CancelTarget) -> bool {
@@ -4685,6 +5176,7 @@ fn match_cancel_for_mux(spec: &ForwardSpec, target: &crate::escape::CancelTarget
 /// Suspend the local client process on Unix (`~^Z` -> `SIGTSTP`) safely with zero `unsafe`.
 fn suspend_client_tty() {
     let _ = crossterm::terminal::disable_raw_mode();
+    diag::set_raw_mode_active(false);
     let _ = write_local_stderr(b"\r\n[suspend oxssh]\r\n");
     #[cfg(unix)]
     {
@@ -4694,6 +5186,7 @@ fn suspend_client_tty() {
             .status();
     }
     let _ = crossterm::terminal::enable_raw_mode();
+    diag::set_raw_mode_active(true);
 }
 
 async fn wait_reconnect_backoff(
@@ -4756,13 +5249,22 @@ async fn replenish_zero_rtt_vault_once(
     let host_fp = peer_host_key_binding(client.connection())?.fingerprint_sha256;
     let config_dir = paths::config_dir();
 
-    let (needs_replenish, device_binding) = {
+    let (unused_before, needs_replenish, device_binding, backend_name) = {
         let vault = ClientChallengeVault::open_default(&config_dir)?;
+        let unused = vault.unused_count(&host_fp);
         (
-            vault.unused_count(&host_fp) < ZERO_RTT_VAULT_LOW_WATERMARK,
+            unused,
+            unused < ZERO_RTT_VAULT_LOW_WATERMARK,
             vault.device_binding_for_host(&host_fp),
+            vault.backend_name().to_owned(),
         )
     };
+    diag_debug2!(
+        "0-RTT challenge vault ({}): {} unused challenge(s) for {}.",
+        backend_name,
+        unused_before,
+        host_fp
+    );
     if !needs_replenish {
         return Ok(());
     }
@@ -4798,11 +5300,11 @@ async fn replenish_zero_rtt_vault_once(
             ZERO_RTT_VAULT_MAX_PER_HOST,
         )?;
     }
-    debug!(
-        host_fp = %effective_fp,
-        backend = vault.backend_name(),
-        remaining = vault.unused_count(&effective_fp),
-        "replenished forward-secret 0-RTT challenge vault"
+    diag_debug2!(
+        "Replenished 0-RTT challenge vault ({}): {} unused challenge(s) available for {}.",
+        vault.backend_name(),
+        vault.unused_count(&effective_fp),
+        effective_fp
     );
     Ok(())
 }
@@ -4818,7 +5320,14 @@ async fn try_seal_forward_secret_zero_rtt(
 ) -> Option<SealedSpearheadBatch> {
     let config_dir = paths::config_dir();
     let mut vault = ClientChallengeVault::open_default(&config_dir).ok()?;
-    if vault.unused_count(host_fp) == 0 {
+    let unused = vault.unused_count(host_fp);
+    diag_debug2!(
+        "0-RTT challenge pool ({}): {} unused challenge(s) for {}.",
+        vault.backend_name(),
+        unused,
+        host_fp
+    );
+    if unused == 0 {
         return None;
     }
 

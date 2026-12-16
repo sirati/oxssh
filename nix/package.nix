@@ -1,6 +1,8 @@
 {
   lib,
+  stdenv,
   rustPlatform,
+  installShellFiles,
   cmake,
   pkg-config,
   perl,
@@ -36,6 +38,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [
+    installShellFiles
     cmake
     pkg-config
     perl
@@ -59,6 +62,17 @@ rustPlatform.buildRustPackage {
 
   # Sandboxed Nix builds lack PTYs, loopback/UDP integration sockets, and real UIDs.
   doCheck = false;
+
+  postInstall = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+    installShellCompletion --cmd oxssh \
+      --bash <("$out/bin/oxssh" --completions bash) \
+      --zsh <("$out/bin/oxssh" --completions zsh) \
+      --fish <("$out/bin/oxssh" --completions fish)
+    installShellCompletion --cmd oxsshd \
+      --bash <("$out/bin/oxsshd" --completions bash) \
+      --zsh <("$out/bin/oxsshd" --completions zsh) \
+      --fish <("$out/bin/oxsshd" --completions fish)
+  '';
 
   meta = {
     description = "Post-quantum QUIC + SSHv2 drop-in client and server with flaky-link resilience";

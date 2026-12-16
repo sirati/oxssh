@@ -27,8 +27,14 @@ use alacritty_terminal::vte::ansi::{
 use oxssh_core::{MAX_FRAME_BYTES, WindowSize};
 use serde::{Deserialize, Serialize};
 
-use crate::diff::{render_ansi_diff_between_opts, render_full_clear_and_paint};
-use crate::snapshot::{CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor};
+use crate::diff::{
+    PrimaryDiffOpts, PrimaryMeta, active_max_row, render_ansi_diff_between_opts,
+    render_full_clear_and_paint, render_primary_mode_only_sync,
+    render_primary_scroll_preserving_diff, render_primary_viewport_repaint,
+};
+use crate::snapshot::{
+    CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor, unicode_char_width,
+};
 
 /// Wire format version byte for [`MotionDiffFrame::encode`] / [`MotionDiffFrame::decode`].
 const MOTION_FRAME_VERSION: u8 = 1;
@@ -1557,10 +1563,29 @@ pub struct ClientScreenDecoder {
     /// incoming `BlockCopyOp`s and `residual_ansi` stay 100% consistent.
     local_display: Option<ScreenSnapshot>,
     local_saved_primary: Option<ScreenSnapshot>,
+    local_scrolled_out: Vec<Vec<SnapshotCell>>,
+    local_cleared_screen: bool,
     local_parser: Processor,
     local_style: CellStyle,
     local_input_needs_wrap: bool,
     local_style_dirty: bool,
+    /// When `true`, primary-screen rendering uses scroll-preserving relative ANSI
+    /// (zero `\x1b[2J`, zero absolute row `CUP`, zero `DL`/`IL`) so pre-SSH screen
+    /// content and negative-line scrollback are preserved 100%.
+    primary_relative_mode: bool,
+    /// Highest logical line index (in current `shadow` viewport coordinates; may briefly
+    /// exceed `rows - 1` if `LocalReadline` scrolled ahead of the server) currently
+    /// allocated on the user's local primary screen.
+    primary_local_max_line: usize,
+    /// Local terminal primary screen state saved when entering alt-screen (`\x1b[?1049h`).
+    rendered_saved_primary: Option<ScreenSnapshot>,
+    saved_primary_local_max_line: usize,
+    saved_primary_relative_mode: bool,
+    /// Whether this decoder has already rendered to the local primary screen at least once.
+    ever_initialized_primary: bool,
+    /// Set on primary-screen `resize()` so the immediately following post-resize `full_resync`
+    /// updates `self.shadow` without re-dumping duplicate lines or emitting `\x1b[2J`.
+    pending_primary_resize_resync: bool,
     synchronized_output: bool,
     initialized: bool,
 }
@@ -1577,10 +1602,19 @@ impl ClientScreenDecoder {
             parser: Processor::new(),
             local_display: None,
             local_saved_primary: None,
+            local_scrolled_out: Vec::new(),
+            local_cleared_screen: false,
             local_parser: Processor::new(),
             local_style: CellStyle::default(),
             local_input_needs_wrap: false,
             local_style_dirty: false,
+            primary_relative_mode: true,
+            primary_local_max_line: 0,
+            rendered_saved_primary: None,
+            saved_primary_local_max_line: 0,
+            saved_primary_relative_mode: true,
+            ever_initialized_primary: false,
+            pending_primary_resize_resync: false,
             synchronized_output: true,
             initialized: false,
         }
@@ -1623,6 +1657,8 @@ impl ClientScreenDecoder {
         if self.local_display.is_none() {
             self.local_display = Some(self.shadow.clone());
             self.local_saved_primary = self.saved_primary.clone();
+            self.local_scrolled_out.clear();
+            self.local_cleared_screen = false;
             self.local_parser = Processor::new();
             self.local_style = CellStyle::default();
             self.local_input_needs_wrap = false;
@@ -1639,22 +1675,48 @@ impl ClientScreenDecoder {
         self.local_parser.advance(&mut applier, ansi_bytes);
         self.local_style = applier.style;
         self.local_input_needs_wrap = applier.input_needs_wrap;
+        if applier.saw_explicit_clear {
+            self.local_cleared_screen = true;
+            self.local_scrolled_out.clear();
+        }
+        if !applier.scrolled_out.is_empty() {
+            self.local_scrolled_out.extend(applier.scrolled_out);
+        }
+        if !display.alt_screen && !self.local_cleared_screen {
+            let cur_logical = self.local_scrolled_out.len() + usize::from(display.cursor.row);
+            self.primary_local_max_line = self.primary_local_max_line.max(cur_logical);
+        }
         self.local_style_dirty = true;
     }
 
-    /// Resize the client shadow buffer (forces next frame to clear/repaint cleanly).
+    fn clear_local_tracking(&mut self) {
+        self.local_display = None;
+        self.local_saved_primary = None;
+        self.local_scrolled_out.clear();
+        self.local_cleared_screen = false;
+        self.local_parser = Processor::new();
+        self.local_style = CellStyle::default();
+        self.local_input_needs_wrap = false;
+        self.local_style_dirty = false;
+    }
+
+    /// Resize the client shadow buffer.
+    ///
+    /// On alt-screen or absolute viewport mode, forces the next frame to repaint cleanly.
+    /// On scroll-preserving primary screen, records `pending_primary_resize_resync` so the
+    /// local terminal's already-reflowed lines and scrollback are preserved without clearing
+    /// or duplicating rows.
     pub fn resize(&mut self, size: WindowSize) {
         let cols = (size.cols as usize).clamp(2, usize::from(u16::MAX)) as u16;
         let rows = (size.rows as usize).clamp(1, usize::from(u16::MAX)) as u16;
         if self.shadow.cols != cols || self.shadow.rows != rows {
+            let was_primary_relative =
+                self.initialized && !self.shadow.alt_screen && self.primary_relative_mode;
             self.shadow = ScreenSnapshot::blank(cols, rows);
             self.saved_primary = None;
-            self.local_display = None;
-            self.local_saved_primary = None;
-            self.local_parser = Processor::new();
-            self.local_style = CellStyle::default();
-            self.local_input_needs_wrap = false;
-            self.local_style_dirty = false;
+            self.rendered_saved_primary = None;
+            self.clear_local_tracking();
+            self.pending_primary_resize_resync = was_primary_relative;
             self.initialized = false;
         }
     }
@@ -1671,16 +1733,21 @@ impl ClientScreenDecoder {
         let dims_changed = self.shadow.cols != frame.cols || self.shadow.rows != frame.rows;
         let was_initialized = self.initialized;
         let before = self.shadow.clone();
+        let before_alt = before.alt_screen;
+        let resize_resync = std::mem::take(&mut self.pending_primary_resize_resync);
+
+        let keep_local_for_live_primary_resync = frame.full_resync
+            && was_initialized
+            && !dims_changed
+            && !frame.is_alt_screen
+            && self.primary_relative_mode;
 
         if frame.full_resync || dims_changed {
             self.shadow = ScreenSnapshot::blank(frame.cols, frame.rows);
             self.saved_primary = None;
-            self.local_display = None;
-            self.local_saved_primary = None;
-            self.local_parser = Processor::new();
-            self.local_style = CellStyle::default();
-            self.local_input_needs_wrap = false;
-            self.local_style_dirty = false;
+            if !keep_local_for_live_primary_resync {
+                self.clear_local_tracking();
+            }
         }
 
         // Step 1: Execute 2D block copies locally against our shadow buffer.
@@ -1688,42 +1755,491 @@ impl ClientScreenDecoder {
             self.shadow = apply_block_copies(&self.shadow, &frame.block_copies);
         }
 
-        // Step 2: Apply `residual_ansi` directly onto `self.shadow`.
+        // Step 2: Apply `residual_ansi` directly onto `self.shadow` while observing
+        // primary-screen scrolled-off rows, explicit clears, and absolute CUP usage.
+        let mut scrolled_out: Vec<Vec<SnapshotCell>> = Vec::new();
+        let mut saw_abs_cup = false;
+        let mut saw_explicit_clear = false;
+        let mut saw_clear_saved = false;
+
         if !frame.residual_ansi.is_empty() {
             let mut applier = SnapshotAnsiApplier::new(&mut self.shadow, &mut self.saved_primary);
             self.parser.advance(&mut applier, &frame.residual_ansi);
+            applier.finish();
+            scrolled_out = applier.scrolled_out;
+            saw_abs_cup = applier.saw_abs_cup;
+            saw_explicit_clear = applier.saw_explicit_clear;
+            saw_clear_saved = applier.saw_clear_saved;
         }
         self.shadow.alt_screen = frame.is_alt_screen;
         self.initialized = true;
 
         // Step 3: Render universal standard ANSI for the user's real local terminal.
-        // Always emit a clean clear-and-home on initial sync, resync, or resize so
-        // pre-existing local terminal rows/cursor position never cause a row offset.
-        let mut rendered = if frame.full_resync || dims_changed || !was_initialized {
-            self.local_display = None;
-            self.local_saved_primary = None;
-            self.local_parser = Processor::new();
-            self.local_style = CellStyle::default();
-            self.local_input_needs_wrap = false;
-            self.local_style_dirty = false;
-            render_full_clear_and_paint(&self.shadow, self.synchronized_output)
-        } else {
+        let mut rendered = if self.shadow.alt_screen {
+            // Alternate screen (`btop`, `htop`, `vim`, `less`, `tmux`): full motion-compensated
+            // viewport diffing and clean `\x1b[?1049h\x1b[2J\x1b[H` on full resync/resize.
             let had_local = self.local_display.is_some();
-            let rendered_from = self.local_display.take().unwrap_or(before);
-            self.local_saved_primary = None;
-            self.local_parser = Processor::new();
-            self.local_style = CellStyle::default();
-            self.local_input_needs_wrap = false;
+            let rendered_from = if !before_alt && was_initialized {
+                let saved = self.local_display.take().unwrap_or_else(|| before.clone());
+                self.rendered_saved_primary = Some(saved.clone());
+                self.saved_primary_local_max_line = self.primary_local_max_line;
+                self.saved_primary_relative_mode = self.primary_relative_mode;
+                self.clear_local_tracking();
+                saved
+            } else {
+                let from = self.local_display.take().unwrap_or_else(|| before.clone());
+                self.local_saved_primary = None;
+                self.local_scrolled_out.clear();
+                self.local_cleared_screen = false;
+                self.local_parser = Processor::new();
+                self.local_style = CellStyle::default();
+                self.local_input_needs_wrap = false;
+                from
+            };
             let force_unknown_style = std::mem::take(&mut self.local_style_dirty) || had_local;
-            render_ansi_diff_between_opts(
-                &rendered_from,
-                &self.shadow,
-                self.saved_primary.as_ref(),
-                self.synchronized_output,
-                true,
-                true,
-                force_unknown_style,
-            )
+
+            if frame.full_resync || dims_changed || !was_initialized {
+                self.clear_local_tracking();
+                render_full_clear_and_paint(&self.shadow, self.synchronized_output)
+            } else {
+                render_ansi_diff_between_opts(
+                    &rendered_from,
+                    &self.shadow,
+                    None,
+                    self.synchronized_output,
+                    true,
+                    true,
+                    force_unknown_style,
+                )
+            }
+        } else {
+            // Primary screen: preserve pre-SSH screen content and negative-line scrollback!
+            if before_alt && was_initialized {
+                self.primary_relative_mode = self.saved_primary_relative_mode;
+            }
+            if !frame.block_copies.is_empty() || saw_abs_cup {
+                self.primary_relative_mode = false;
+            } else if !self.primary_relative_mode && !scrolled_out.is_empty() {
+                self.primary_relative_mode = true;
+                self.primary_local_max_line = usize::from(before.rows.saturating_sub(1));
+            }
+
+            if self.primary_relative_mode {
+                let rows = usize::from(self.shadow.rows);
+                let cols = usize::from(self.shadow.cols);
+                let blank_row = vec![SnapshotCell::default(); cols];
+
+                if (dims_changed && self.ever_initialized_primary)
+                    || (resize_resync && self.ever_initialized_primary && !was_initialized)
+                {
+                    // Window resize on an active primary screen: local terminal already reflowed
+                    // its own screen and scrollback; sync shadow & modes without wiping/duplicating.
+                    self.clear_local_tracking();
+                    self.primary_local_max_line = active_max_row(&self.shadow);
+                    render_primary_mode_only_sync(&before, &self.shadow)
+                } else if !was_initialized {
+                    // Fresh initial connect or `--persist` reattach on primary screen:
+                    // paint ONLY active lines starting at current cursor (ZERO `\x1b[2J`, ZERO `CUP`)!
+                    self.clear_local_tracking();
+                    self.ever_initialized_primary = true;
+                    let mut prefix = Vec::new();
+                    if saw_explicit_clear {
+                        if saw_clear_saved {
+                            prefix.extend_from_slice(b"\x1b[3J");
+                        }
+                        prefix.extend_from_slice(b"\x1b[m\x1b[2J\x1b[H");
+                    } else if saw_clear_saved {
+                        prefix.extend_from_slice(b"\x1b[3J");
+                    }
+                    let mut after_rows: Vec<&[SnapshotCell]> =
+                        Vec::with_capacity(scrolled_out.len() + rows);
+                    for row in &scrolled_out {
+                        after_rows.push(row.as_slice());
+                    }
+                    for r in 0..rows {
+                        after_rows.push(self.shadow.row_cells(r as u16).expect("valid row"));
+                    }
+                    let prev_rows: Vec<&[SnapshotCell]> = vec![blank_row.as_slice(); rows];
+                    let curr_meta = PrimaryMeta::from_snapshot(&self.shadow);
+                    let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                        &prev_rows,
+                        0,
+                        0,
+                        0,
+                        &PrimaryMeta::default(),
+                        &after_rows,
+                        scrolled_out.len() + usize::from(self.shadow.cursor.row),
+                        self.shadow.cursor.col,
+                        &curr_meta,
+                        PrimaryDiffOpts {
+                            viewport_rows: rows,
+                            synchronized_output: self.synchronized_output,
+                            enable_horizontal_shift: false,
+                            wrap_cursor_hide: true,
+                            force_unknown_style: false,
+                            force_reanchor_col: false,
+                            emit_all_modes: false,
+                            prefix: &prefix,
+                            prefix_resets_cursor: saw_explicit_clear,
+                            prefix_invalidates_style: false,
+                        },
+                    );
+                    self.primary_local_max_line = new_max.saturating_sub(scrolled_out.len());
+                    bytes
+                } else if before_alt {
+                    // Exiting alt-screen (`\x1b[?1049l`) back to scroll-preserving primary screen!
+                    self.clear_local_tracking();
+                    self.ever_initialized_primary = true;
+                    let saved_prim = self.rendered_saved_primary.take();
+                    let prev_max = self.saved_primary_local_max_line;
+                    let mut prev_meta = PrimaryMeta::from_snapshot(&before);
+                    prev_meta.modes.kitty_keyboard_flags = 0;
+                    let curr_meta = PrimaryMeta::from_snapshot(&self.shadow);
+
+                    if saw_explicit_clear {
+                        let mut prefix = Vec::with_capacity(24);
+                        prefix.extend_from_slice(b"\x1b[?1049l");
+                        if saw_clear_saved {
+                            prefix.extend_from_slice(b"\x1b[3J");
+                        }
+                        prefix.extend_from_slice(b"\x1b[m\x1b[2J\x1b[H");
+                        let prev_rows: Vec<&[SnapshotCell]> = vec![blank_row.as_slice(); rows];
+                        let after_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| self.shadow.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            0,
+                            0,
+                            0,
+                            &prev_meta,
+                            &after_rows,
+                            usize::from(self.shadow.cursor.row),
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: self.synchronized_output,
+                                enable_horizontal_shift: false,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: false,
+                                force_reanchor_col: false,
+                                emit_all_modes: false,
+                                prefix: &prefix,
+                                prefix_resets_cursor: true,
+                                prefix_invalidates_style: false,
+                            },
+                        );
+                        self.primary_local_max_line = new_max;
+                        bytes
+                    } else if let Some(sp) = saved_prim
+                        && sp.cols == self.shadow.cols
+                        && sp.rows == self.shadow.rows
+                    {
+                        let mut prefix = Vec::with_capacity(16);
+                        prefix.extend_from_slice(b"\x1b[?1049l");
+                        if saw_clear_saved {
+                            prefix.extend_from_slice(b"\x1b[3J");
+                        }
+                        let prev_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| sp.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let mut after_rows: Vec<&[SnapshotCell]> =
+                            Vec::with_capacity(scrolled_out.len() + rows);
+                        for row in &scrolled_out {
+                            after_rows.push(row.as_slice());
+                        }
+                        for r in 0..rows {
+                            after_rows.push(self.shadow.row_cells(r as u16).expect("valid row"));
+                        }
+                        let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            usize::from(sp.cursor.row),
+                            sp.cursor.col,
+                            prev_max,
+                            &prev_meta,
+                            &after_rows,
+                            scrolled_out.len() + usize::from(self.shadow.cursor.row),
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: self.synchronized_output,
+                                enable_horizontal_shift: true,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: false,
+                                force_reanchor_col: false,
+                                emit_all_modes: false,
+                                prefix: &prefix,
+                                prefix_resets_cursor: false,
+                                prefix_invalidates_style: true,
+                            },
+                        );
+                        self.primary_local_max_line = new_max.saturating_sub(scrolled_out.len());
+                        bytes
+                    } else {
+                        // Attached mid-alt-screen and exited without a prior primary snapshot:
+                        // emit `\x1b[?1049l` + active rows without `\x1b[2J`!
+                        let mut prefix = Vec::with_capacity(16);
+                        prefix.extend_from_slice(b"\x1b[?1049l");
+                        if saw_clear_saved {
+                            prefix.extend_from_slice(b"\x1b[3J");
+                        }
+                        let prev_rows: Vec<&[SnapshotCell]> = vec![blank_row.as_slice(); rows];
+                        let after_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| self.shadow.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            0,
+                            0,
+                            0,
+                            &prev_meta,
+                            &after_rows,
+                            usize::from(self.shadow.cursor.row),
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: self.synchronized_output,
+                                enable_horizontal_shift: false,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: false,
+                                force_reanchor_col: false,
+                                emit_all_modes: false,
+                                prefix: &prefix,
+                                prefix_resets_cursor: false,
+                                prefix_invalidates_style: true,
+                            },
+                        );
+                        self.primary_local_max_line = new_max;
+                        bytes
+                    }
+                } else {
+                    // Normal incremental primary-screen update (or live `full_resync` on the
+                    // SAME primary terminal!): diff relatively with ZERO `\x1b[2J` and ZERO `CUP`!
+                    self.ever_initialized_primary = true;
+                    let had_local = self.local_display.is_some();
+                    let local_scrolled = std::mem::take(&mut self.local_scrolled_out);
+                    let local_cleared = std::mem::take(&mut self.local_cleared_screen);
+                    let rendered_from = self.local_display.take().unwrap_or_else(|| before.clone());
+                    self.local_saved_primary = None;
+                    self.local_parser = Processor::new();
+                    self.local_style = CellStyle::default();
+                    self.local_input_needs_wrap = false;
+                    let force_unknown_style =
+                        std::mem::take(&mut self.local_style_dirty) || had_local;
+
+                    let prev_meta = PrimaryMeta::from_snapshot(&rendered_from);
+                    let curr_meta = PrimaryMeta::from_snapshot(&self.shadow);
+
+                    if saw_explicit_clear && !frame.full_resync {
+                        let mut prefix = Vec::with_capacity(16);
+                        if saw_clear_saved {
+                            prefix.extend_from_slice(b"\x1b[3J");
+                        }
+                        prefix.extend_from_slice(b"\x1b[m\x1b[2J\x1b[H");
+                        let prev_rows: Vec<&[SnapshotCell]> = vec![blank_row.as_slice(); rows];
+                        let after_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| self.shadow.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            0,
+                            0,
+                            0,
+                            &prev_meta,
+                            &after_rows,
+                            usize::from(self.shadow.cursor.row),
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: self.synchronized_output,
+                                enable_horizontal_shift: false,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: false,
+                                force_reanchor_col: false,
+                                emit_all_modes: false,
+                                prefix: &prefix,
+                                prefix_resets_cursor: true,
+                                prefix_invalidates_style: false,
+                            },
+                        );
+                        self.primary_local_max_line = new_max;
+                        bytes
+                    } else if local_cleared {
+                        // LocalReadline executed Ctrl-L locally: align local row 0 with
+                        // `before.cursor.row` so cleared pre-prompt rows are not re-printed.
+                        let anchor = usize::from(before.cursor.row);
+                        let mut full_after: Vec<&[SnapshotCell]> =
+                            Vec::with_capacity(scrolled_out.len() + rows);
+                        for row in &scrolled_out {
+                            full_after.push(row.as_slice());
+                        }
+                        for r in 0..rows {
+                            full_after.push(self.shadow.row_cells(r as u16).expect("valid row"));
+                        }
+                        let slice_start = anchor.min(full_after.len());
+                        let after_rows = &full_after[slice_start..];
+                        let mut prev_rows: Vec<&[SnapshotCell]> =
+                            Vec::with_capacity(local_scrolled.len() + rows);
+                        for row in &local_scrolled {
+                            prev_rows.push(row.as_slice());
+                        }
+                        for r in 0..rows {
+                            prev_rows.push(rendered_from.row_cells(r as u16).expect("valid row"));
+                        }
+                        let prev_cursor_line =
+                            local_scrolled.len() + usize::from(rendered_from.cursor.row);
+                        let prev_max = prev_cursor_line.max(
+                            local_scrolled.len() + active_max_row(&rendered_from),
+                        );
+                        let curr_cursor_line = (scrolled_out.len()
+                            + usize::from(self.shadow.cursor.row))
+                        .saturating_sub(slice_start);
+                        let prefix: &[u8] = if saw_clear_saved { b"\x1b[3J" } else { b"" };
+                        let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            prev_cursor_line,
+                            rendered_from.cursor.col,
+                            prev_max,
+                            &prev_meta,
+                            after_rows,
+                            curr_cursor_line,
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: self.synchronized_output,
+                                enable_horizontal_shift: true,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: true,
+                                force_reanchor_col: true,
+                                emit_all_modes: false,
+                                prefix,
+                                prefix_resets_cursor: false,
+                                prefix_invalidates_style: false,
+                            },
+                        );
+                        self.primary_local_max_line =
+                            (slice_start + new_max).saturating_sub(scrolled_out.len());
+                        bytes
+                    } else {
+                        let mut prev_rows: Vec<&[SnapshotCell]> =
+                            Vec::with_capacity(local_scrolled.len() + rows);
+                        for row in &local_scrolled {
+                            prev_rows.push(row.as_slice());
+                        }
+                        for r in 0..rows {
+                            prev_rows.push(rendered_from.row_cells(r as u16).expect("valid row"));
+                        }
+                        let prev_cursor_line =
+                            local_scrolled.len() + usize::from(rendered_from.cursor.row);
+                        let prev_max = self.primary_local_max_line.max(prev_cursor_line);
+
+                        // On a live `full_resync` on the SAME primary terminal, if the remote
+                        // scrolled up by `k` lines during a brief outage, preserve `before[0..k]`
+                        // as scrolled-out rows so the `k` new lines append via `\r\n` and push
+                        // `before[0..k]` naturally into local scrollback instead of overwriting!
+                        if frame.full_resync
+                            && scrolled_out.is_empty()
+                            && local_scrolled.is_empty()
+                            && rendered_from != self.shadow
+                        {
+                            let shift = detect_live_resync_scroll_up(&rendered_from, &self.shadow);
+                            for r in 0..shift {
+                                scrolled_out.push(
+                                    rendered_from
+                                        .row_cells(r as u16)
+                                        .expect("valid row")
+                                        .to_vec(),
+                                );
+                            }
+                        }
+
+                        let mut after_rows: Vec<&[SnapshotCell]> =
+                            Vec::with_capacity(scrolled_out.len() + rows);
+                        for row in &scrolled_out {
+                            after_rows.push(row.as_slice());
+                        }
+                        for r in 0..rows {
+                            after_rows.push(self.shadow.row_cells(r as u16).expect("valid row"));
+                        }
+                        let curr_cursor_line =
+                            scrolled_out.len() + usize::from(self.shadow.cursor.row);
+                        let prefix: &[u8] = if saw_clear_saved { b"\x1b[3J" } else { b"" };
+
+                        let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            prev_cursor_line,
+                            rendered_from.cursor.col,
+                            prev_max,
+                            &prev_meta,
+                            &after_rows,
+                            curr_cursor_line,
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: self.synchronized_output,
+                                enable_horizontal_shift: true,
+                                wrap_cursor_hide: true,
+                                force_unknown_style,
+                                force_reanchor_col: force_unknown_style,
+                                emit_all_modes: false,
+                                prefix,
+                                prefix_resets_cursor: false,
+                                prefix_invalidates_style: false,
+                            },
+                        );
+                        self.primary_local_max_line = new_max.saturating_sub(scrolled_out.len());
+                        bytes
+                    }
+                }
+            } else {
+                // Primary Absolute Viewport Mode (remote app explicitly used `CUP`/`VPA`/`DECSTBM`
+                // on primary screen): full 2D motion diffing, repainting in place via `CUP`+`\x1b[K`
+                // on resync/resize (never emitting `\x1b[2J` unless remote explicitly cleared).
+                self.ever_initialized_primary = true;
+                if frame.full_resync || dims_changed || !was_initialized {
+                    self.clear_local_tracking();
+                    render_primary_viewport_repaint(
+                        &self.shadow,
+                        self.synchronized_output,
+                        before_alt && was_initialized,
+                    )
+                } else {
+                    let had_local = self.local_display.is_some();
+                    let rendered_from = self.local_display.take().unwrap_or(before);
+                    self.local_saved_primary = None;
+                    self.local_scrolled_out.clear();
+                    self.local_cleared_screen = false;
+                    self.local_parser = Processor::new();
+                    self.local_style = CellStyle::default();
+                    self.local_input_needs_wrap = false;
+                    let force_unknown_style =
+                        std::mem::take(&mut self.local_style_dirty) || had_local;
+                    let saved_prim_ref = if before_alt {
+                        self.rendered_saved_primary.as_ref().or(self.saved_primary.as_ref())
+                    } else {
+                        self.saved_primary.as_ref()
+                    };
+                    let out = render_ansi_diff_between_opts(
+                        &rendered_from,
+                        &self.shadow,
+                        saved_prim_ref,
+                        self.synchronized_output,
+                        true,
+                        true,
+                        force_unknown_style,
+                    );
+                    if before_alt {
+                        self.rendered_saved_primary = None;
+                    }
+                    out
+                }
+            }
         };
 
         // Step 4: Forward any non-grid passthrough sequences (queries, OSC, DCS/Sixel,
@@ -1737,7 +2253,40 @@ impl ClientScreenDecoder {
     }
 }
 
-/// Pure-Rust `vte::ansi::Handler` that mutates a [`ScreenSnapshot`] directly.
+/// Detect whether `curr` is a scroll-up shift of `prev` by `k` rows (`1 <= k < rows`)
+/// on a live primary-screen `full_resync`, allowing newly scrolled lines to append via
+/// `\r\n` rather than overwriting visible rows in place.
+fn detect_live_resync_scroll_up(prev: &ScreenSnapshot, curr: &ScreenSnapshot) -> usize {
+    let rows = usize::from(curr.rows);
+    if prev.cols != curr.cols || prev.rows != curr.rows || rows < 2 {
+        return 0;
+    }
+    for k in 1..rows {
+        let overlap = rows - k;
+        let strict_end = overlap.saturating_sub(1);
+        let mut matched_non_blank = 0usize;
+        let mut mismatched = false;
+        for r in 0..strict_end {
+            let p = prev.row_cells((r + k) as u16).expect("valid row");
+            let c = curr.row_cells(r as u16).expect("valid row");
+            if p == c {
+                if p.iter().any(|cell| !cell.is_blank_default()) {
+                    matched_non_blank += 1;
+                }
+            } else {
+                mismatched = true;
+                break;
+            }
+        }
+        if !mismatched && matched_non_blank > 0 {
+            return k;
+        }
+    }
+    0
+}
+
+/// Pure-Rust `vte::ansi::Handler` that mutates a [`ScreenSnapshot`] directly while recording
+/// primary-screen scrolled-off rows, explicit clears, and absolute viewport positioning.
 struct SnapshotAnsiApplier<'a> {
     snap: &'a mut ScreenSnapshot,
     saved_primary: &'a mut Option<ScreenSnapshot>,
@@ -1745,6 +2294,12 @@ struct SnapshotAnsiApplier<'a> {
     input_needs_wrap: bool,
     scroll_start: usize,
     scroll_end: usize,
+    scrolled_out: Vec<Vec<SnapshotCell>>,
+    saw_abs_cup: bool,
+    saw_explicit_clear: bool,
+    saw_clear_saved: bool,
+    pending_home_before_clear: bool,
+    just_cleared_primary: bool,
 }
 
 impl<'a> SnapshotAnsiApplier<'a> {
@@ -1769,6 +2324,30 @@ impl<'a> SnapshotAnsiApplier<'a> {
             input_needs_wrap,
             scroll_start: 0,
             scroll_end: rows,
+            scrolled_out: Vec::new(),
+            saw_abs_cup: false,
+            saw_explicit_clear: false,
+            saw_clear_saved: false,
+            pending_home_before_clear: false,
+            just_cleared_primary: false,
+        }
+    }
+
+    #[inline]
+    fn flush_pending_home(&mut self) {
+        if self.pending_home_before_clear {
+            self.pending_home_before_clear = false;
+            self.saw_abs_cup = true;
+        }
+        self.just_cleared_primary = false;
+    }
+
+    /// Finalize pending home-before-clear classification after feeding a complete frame.
+    #[inline]
+    fn finish(&mut self) {
+        if self.pending_home_before_clear {
+            self.pending_home_before_clear = false;
+            self.saw_abs_cup = true;
         }
     }
 
@@ -1827,6 +2406,16 @@ impl<'a> SnapshotAnsiApplier<'a> {
         let k = lines.min(height);
         let blank = self.blank_with_bg();
 
+        // Capture evicted top primary-screen rows so ClientScreenDecoder can preserve
+        // every scrolled line into local scrollback across coalesced bursts.
+        if !self.snap.alt_screen && start == 0 && end == self.rows() {
+            for r in 0..k {
+                let row_start = r * cols;
+                self.scrolled_out
+                    .push(self.snap.cells[row_start..row_start + cols].to_vec());
+            }
+        }
+
         for r in start..(end - k) {
             let src_start = (r + k) * cols;
             let dst_start = r * cols;
@@ -1872,6 +2461,13 @@ impl<'a> SnapshotAnsiApplier<'a> {
         self.snap.cursor.col = 0;
         self.input_needs_wrap = false;
     }
+    fn set_cursor_pos(&mut self, line: i32, col: usize) {
+        let max_row = self.rows().saturating_sub(1);
+        let max_col = self.cols().saturating_sub(1);
+        self.snap.cursor.row = (line.max(0) as usize).min(max_row) as u16;
+        self.snap.cursor.col = col.min(max_col) as u16;
+        self.input_needs_wrap = false;
+    }
 }
 
 impl Handler for SnapshotAnsiApplier<'_> {
@@ -1890,6 +2486,9 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn input(&mut self, c: char) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let width = unicode_char_width(c);
         if width == 0 {
             return;
@@ -1929,36 +2528,65 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn goto(&mut self, line: i32, col: usize) {
-        let max_row = self.rows().saturating_sub(1);
-        let max_col = self.cols().saturating_sub(1);
-        self.snap.cursor.row = (line.max(0) as usize).min(max_row) as u16;
-        self.snap.cursor.col = col.min(max_col) as u16;
-        self.input_needs_wrap = false;
+        if !self.snap.alt_screen {
+            if line <= 0 && col == 0 {
+                if self.just_cleared_primary {
+                    self.just_cleared_primary = false;
+                } else if self.pending_home_before_clear {
+                    self.pending_home_before_clear = false;
+                    self.saw_abs_cup = true;
+                } else {
+                    self.pending_home_before_clear = true;
+                }
+            } else {
+                self.pending_home_before_clear = false;
+                self.just_cleared_primary = false;
+                self.saw_abs_cup = true;
+            }
+        }
+        self.set_cursor_pos(line, col);
     }
 
     fn goto_line(&mut self, line: i32) {
+        if !self.snap.alt_screen {
+            self.pending_home_before_clear = false;
+            self.just_cleared_primary = false;
+            self.saw_abs_cup = true;
+        }
         let col = usize::from(self.snap.cursor.col);
-        self.goto(line, col);
+        self.set_cursor_pos(line, col);
     }
 
     fn goto_col(&mut self, col: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let row = i32::from(self.snap.cursor.row);
-        self.goto(row, col);
+        self.set_cursor_pos(row, col);
     }
 
     fn move_up(&mut self, rows: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let r = i32::from(self.snap.cursor.row) - rows as i32;
         let c = usize::from(self.snap.cursor.col);
-        self.goto(r, c);
+        self.set_cursor_pos(r, c);
     }
 
     fn move_down(&mut self, rows: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let r = i32::from(self.snap.cursor.row) + rows as i32;
         let c = usize::from(self.snap.cursor.col);
-        self.goto(r, c);
+        self.set_cursor_pos(r, c);
     }
 
     fn move_forward(&mut self, cols: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let max_col = self.cols().saturating_sub(1);
         let c = usize::from(self.snap.cursor.col)
             .saturating_add(cols)
@@ -1968,22 +2596,34 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn move_backward(&mut self, cols: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let c = usize::from(self.snap.cursor.col).saturating_sub(cols);
         self.snap.cursor.col = c as u16;
         self.input_needs_wrap = false;
     }
 
     fn move_down_and_cr(&mut self, rows: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let r = i32::from(self.snap.cursor.row) + rows as i32;
-        self.goto(r, 0);
+        self.set_cursor_pos(r, 0);
     }
 
     fn move_up_and_cr(&mut self, rows: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let r = i32::from(self.snap.cursor.row) - rows as i32;
-        self.goto(r, 0);
+        self.set_cursor_pos(r, 0);
     }
 
     fn backspace(&mut self) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         if self.snap.cursor.col > 0 {
             self.snap.cursor.col -= 1;
             self.input_needs_wrap = false;
@@ -1991,11 +2631,17 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn carriage_return(&mut self) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         self.snap.cursor.col = 0;
         self.input_needs_wrap = false;
     }
 
     fn linefeed(&mut self) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let row = usize::from(self.snap.cursor.row);
         if row + 1 == self.scroll_end {
             self.scroll_up_region(self.scroll_start, self.scroll_end, 1);
@@ -2004,15 +2650,31 @@ impl Handler for SnapshotAnsiApplier<'_> {
         }
     }
 
+    fn newline(&mut self) {
+        self.carriage_return();
+        self.linefeed();
+    }
+
     fn scroll_up(&mut self, lines: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         self.scroll_up_region(self.scroll_start, self.scroll_end, lines);
     }
 
     fn scroll_down(&mut self, lines: usize) {
+        if !self.snap.alt_screen {
+            self.pending_home_before_clear = false;
+            self.just_cleared_primary = false;
+            self.saw_abs_cup = true;
+        }
         self.scroll_down_region(self.scroll_start, self.scroll_end, lines);
     }
 
     fn insert_blank(&mut self, count: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let cols = self.cols();
         let row = usize::from(self.snap.cursor.row);
         let start = usize::from(self.snap.cursor.col);
@@ -2034,6 +2696,11 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn insert_blank_lines(&mut self, lines: usize) {
+        if !self.snap.alt_screen {
+            self.pending_home_before_clear = false;
+            self.just_cleared_primary = false;
+            self.saw_abs_cup = true;
+        }
         let row = usize::from(self.snap.cursor.row);
         if row >= self.scroll_start && row < self.scroll_end {
             self.scroll_down_region(row, self.scroll_end, lines);
@@ -2041,6 +2708,11 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn delete_lines(&mut self, lines: usize) {
+        if !self.snap.alt_screen {
+            self.pending_home_before_clear = false;
+            self.just_cleared_primary = false;
+            self.saw_abs_cup = true;
+        }
         let row = usize::from(self.snap.cursor.row);
         if row >= self.scroll_start && row < self.scroll_end {
             self.scroll_up_region(row, self.scroll_end, lines);
@@ -2048,6 +2720,9 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn delete_chars(&mut self, count: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let cols = self.cols();
         let row = usize::from(self.snap.cursor.row);
         let start = usize::from(self.snap.cursor.col);
@@ -2071,6 +2746,9 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn erase_chars(&mut self, count: usize) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let cols = self.cols();
         let row = usize::from(self.snap.cursor.row);
         let start = usize::from(self.snap.cursor.col);
@@ -2085,6 +2763,9 @@ impl Handler for SnapshotAnsiApplier<'_> {
     }
 
     fn clear_line(&mut self, mode: LineClearMode) {
+        if !self.snap.alt_screen {
+            self.flush_pending_home();
+        }
         let cols = self.cols();
         let row = usize::from(self.snap.cursor.row);
         let col = usize::from(self.snap.cursor.col);
@@ -2111,16 +2792,34 @@ impl Handler for SnapshotAnsiApplier<'_> {
         let blank = self.blank_with_bg();
 
         match mode {
-            ClearMode::All => self.snap.cells.fill(blank),
+            ClearMode::All => {
+                if !self.snap.alt_screen {
+                    self.saw_explicit_clear = true;
+                    self.just_cleared_primary = true;
+                    self.pending_home_before_clear = false;
+                    self.scrolled_out.clear();
+                }
+                self.snap.cells.fill(blank);
+            }
             ClearMode::Below => {
+                if !self.snap.alt_screen {
+                    self.flush_pending_home();
+                }
                 let start = row * cols + col;
                 self.snap.cells[start..].fill(blank);
             }
             ClearMode::Above => {
+                if !self.snap.alt_screen {
+                    self.flush_pending_home();
+                }
                 let end = (row * cols + col + 1).min(cols * rows);
                 self.snap.cells[..end].fill(blank);
             }
-            ClearMode::Saved => {}
+            ClearMode::Saved => {
+                if !self.snap.alt_screen {
+                    self.saw_clear_saved = true;
+                }
+            }
         }
     }
 
@@ -2129,9 +2828,14 @@ impl Handler for SnapshotAnsiApplier<'_> {
         if top >= bottom || top == 0 {
             return;
         }
+        if !self.snap.alt_screen {
+            self.pending_home_before_clear = false;
+            self.just_cleared_primary = false;
+            self.saw_abs_cup = true;
+        }
         self.scroll_start = (top - 1).min(self.rows());
         self.scroll_end = bottom.min(self.rows());
-        self.goto(0, 0);
+        self.set_cursor_pos(0, 0);
     }
 
     fn terminal_attribute(&mut self, attr: Attr) {
@@ -2236,6 +2940,8 @@ impl Handler for SnapshotAnsiApplier<'_> {
                 self.snap.alt_screen = true;
                 self.snap.modes.kitty_keyboard_flags = 0;
                 self.input_needs_wrap = false;
+                self.pending_home_before_clear = false;
+                self.just_cleared_primary = false;
                 self.scroll_start = 0;
                 self.scroll_end = self.rows();
             }
@@ -2270,55 +2976,15 @@ impl Handler for SnapshotAnsiApplier<'_> {
                 self.snap.alt_screen = false;
                 self.snap.modes.kitty_keyboard_flags = 0;
                 self.input_needs_wrap = false;
+                self.pending_home_before_clear = false;
+                self.just_cleared_primary = false;
+                self.scrolled_out.clear();
                 self.scroll_start = 0;
                 self.scroll_end = self.rows();
             }
             _ => {}
         }
     }
-}
-
-/// Pure-Rust Unicode East Asian display width classifier (`0`, `1`, or `2` columns).
-#[inline]
-fn unicode_char_width(c: char) -> usize {
-    let cp = c as u32;
-    if cp < 0x20 || (0x7F..0xA0).contains(&cp) {
-        return 0;
-    }
-    if cp < 0x0300 {
-        return 1;
-    }
-    if matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200B..=0x200F
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-    ) {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2329..=0x232A
-            | 0x2E80..=0x303E
-            | 0x3040..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD
-    ) {
-        return 2;
-    }
-    1
 }
 
 #[cfg(test)]

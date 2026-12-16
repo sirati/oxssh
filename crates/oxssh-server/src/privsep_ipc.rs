@@ -39,7 +39,7 @@ use oxssh_platform::{
 use oxssh_proto::{ZeroRttEnvelope, ZeroRttPlaintext, open_zero_rtt};
 use oxssh_session::{
     DirectSurvivalEndpoint, SessionCommand, SessionConfig, SessionHolder, SessionHolderHandle,
-    generate_resume_secret, generate_session_id,
+    apply_linux_user_runtime_env, generate_resume_secret, generate_session_id,
 };
 use oxssh_transport::{GENERIC_AUTH_FAILED_MSG, GENERIC_ZERO_RTT_REJECTED_MSG, OxKbdStep};
 use rcgen::{
@@ -1415,6 +1415,9 @@ async fn spawn_session_in_parent(
         }
     });
 
+    let mut session_env = req.env;
+    apply_linux_user_runtime_env(&mut session_env, account.uid);
+
     let use_ipc = req.persist || req.require_ipc;
     if use_ipc {
         oxssh_platform::create_private_dir(&cfg.sessions_dir)?;
@@ -1439,7 +1442,7 @@ async fn spawn_session_in_parent(
             username: account.username.clone(),
             command: req.command.clone(),
             pty: req.pty.clone(),
-            env: req.env.clone(),
+            env: session_env,
             cwd: cwd.clone(),
             idle_timeout_secs: req.idle_timeout_secs,
             ring_capacity,
@@ -1461,7 +1464,7 @@ async fn spawn_session_in_parent(
         None
     };
 
-    let cmd = build_session_command(&req.command, req.pty.as_ref(), req.env, cwd, user_drop);
+    let cmd = build_session_command(&req.command, req.pty.as_ref(), session_env, cwd, user_drop);
     let label = cmd.display_label();
     let sess_cfg = SessionConfig {
         session_id,
@@ -1629,10 +1632,17 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     let survival_bind_ip = spec.survival_bind_ip;
     let require_post_quantum = spec.require_post_quantum;
 
+    let mut spec_env = spec.env;
+    let target_uid = user_drop
+        .as_ref()
+        .map(|id| id.uid)
+        .unwrap_or_else(current_euid);
+    apply_linux_user_runtime_env(&mut spec_env, target_uid);
+
     let cmd = build_session_command(
         &spec.command,
         spec.pty.as_ref(),
-        spec.env,
+        spec_env,
         spec.cwd,
         user_drop,
     );

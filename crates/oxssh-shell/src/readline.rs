@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ansi_proto::AnsiExtMessage;
 use crate::probe::{
-    CompletionCandidate, PrefetchHint, inspect_prompt, looks_like_filepath_token,
+    CompletionCandidate, PrefetchHint, inspect_prompt, is_non_shell_repl_text,
+    is_password_prompt_text, looks_like_filepath_token,
 };
 
 /// Configuration for [`LocalReadline`].
@@ -359,6 +360,15 @@ enum DecodedKey {
     Unknown(Vec<u8>),
 }
 
+/// Pending post-Enter command capture for passthrough input whose trailing characters
+/// may still have been echoing when `Enter` was sent to the remote shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingPassthroughCapture {
+    prompt_prefix: Option<String>,
+    prompt_col: Option<u16>,
+    tentative: Option<String>,
+}
+
 /// Client-side local Bash Emacs readline & ZLE emulator (zero locks).
 #[derive(Debug, Clone)]
 pub struct LocalReadline {
@@ -389,6 +399,12 @@ pub struct LocalReadline {
     /// `true` when columns `0..prompt_col` on the current terminal row still hold the
     /// original styled prompt so normal redraws only erase from `prompt_col` onward.
     prompt_preserved_on_screen: bool,
+    /// Most recently captured safe shell prompt prefix (preserved across buffer resets
+    /// and Tab handoffs so remote passthrough command extraction still knows where the
+    /// prompt ends).
+    last_known_prompt_prefix: Option<String>,
+    /// Most recently captured safe shell prompt end column.
+    last_known_prompt_col: Option<u16>,
     /// Tracks whether the most recent synced remote [`ScreenSnapshot`] displayed a
     /// complete, ready shell prompt (`None` until `sync_from_snapshot` is first called).
     snapshot_prompt_ready: Option<bool>,
@@ -400,6 +416,9 @@ pub struct LocalReadline {
     /// `(line, cursor, double_tab)`.
     pending_tab: Option<(String, usize, bool)>,
     history: Vec<String>,
+    /// Chronological commands recorded during the current session (re-merged onto the tail
+    /// whenever a non-incremental `HistorySync` arrives from `~/.bash_history` / `~/.zsh_history`).
+    session_history: Vec<String>,
     history_index: Option<usize>,
     saved_draft: String,
     cache: CompletionCache,
@@ -412,6 +431,10 @@ pub struct LocalReadline {
     last_was_tab: bool,
     /// Tracks consecutive `Alt-.` / `Alt-_` cycling: `(history_idx, start_char, inserted_chars)`.
     last_arg_cycle: Option<(usize, usize, usize)>,
+    /// `true` after non-Enter bytes passed through to the host shell while readline was inactive.
+    saw_passthrough_typing: bool,
+    /// Pending post-echo reconciliation after a passthrough Enter.
+    pending_passthrough_capture: Option<PendingPassthroughCapture>,
 }
 
 impl Default for LocalReadline {
@@ -439,11 +462,14 @@ impl LocalReadline {
             prompt_col: None,
             prompt_display_width: 2,
             prompt_preserved_on_screen: false,
+            last_known_prompt_prefix: None,
+            last_known_prompt_col: None,
             snapshot_prompt_ready: None,
             last_cursor_row_offset: 0,
             last_line_wrapped: false,
             pending_tab: None,
             history: Vec::new(),
+            session_history: Vec::new(),
             history_index: None,
             saved_draft: String::new(),
             cache: CompletionCache::new(),
@@ -454,6 +480,8 @@ impl LocalReadline {
             search: None,
             last_was_tab: false,
             last_arg_cycle: None,
+            saw_passthrough_typing: false,
+            pending_passthrough_capture: None,
         }
     }
 
@@ -493,6 +521,8 @@ impl LocalReadline {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.config.enabled = enabled;
         if !enabled {
+            self.saw_passthrough_typing = false;
+            self.pending_passthrough_capture = None;
             self.reset_edit_buffer();
         }
     }
@@ -502,6 +532,8 @@ impl LocalReadline {
         self.server_confirmed = confirmed;
         if !confirmed {
             self.handed_off_to_remote = false;
+            self.saw_passthrough_typing = false;
+            self.pending_passthrough_capture = None;
             self.reset_edit_buffer();
         }
     }
@@ -511,6 +543,7 @@ impl LocalReadline {
         self.host_shell_active = active;
         if !active {
             self.handed_off_to_remote = false;
+            self.saw_passthrough_typing = false;
             self.reset_edit_buffer();
         }
     }
@@ -577,6 +610,8 @@ impl LocalReadline {
     pub fn set_alt_screen(&mut self, active: bool) {
         self.alt_screen = active;
         if active {
+            self.saw_passthrough_typing = false;
+            self.pending_passthrough_capture = None;
             self.reset_edit_buffer();
         }
     }
@@ -585,6 +620,8 @@ impl LocalReadline {
     pub fn set_password_mode(&mut self, active: bool) {
         self.password_mode = active;
         if active {
+            self.saw_passthrough_typing = false;
+            self.pending_passthrough_capture = None;
             self.reset_edit_buffer();
         }
     }
@@ -593,6 +630,8 @@ impl LocalReadline {
     pub fn set_non_shell_mode(&mut self, active: bool) {
         self.non_shell_mode = active;
         if active {
+            self.saw_passthrough_typing = false;
+            self.pending_passthrough_capture = None;
             self.reset_edit_buffer();
         }
     }
@@ -615,7 +654,23 @@ impl LocalReadline {
             && !info.is_password_like
             && !info.is_non_shell_repl
             && !self.mouse_mode;
+        if !screen_safe {
+            self.saw_passthrough_typing = false;
+            self.pending_passthrough_capture = None;
+        }
         if screen_safe && info.safe_to_probe && !info.prompt_prefix.is_empty() {
+            // Reconcile any pending passthrough Enter against the executed prompt row
+            // above the new prompt BEFORE overwriting `last_known_prompt_prefix`.
+            if self.config.enabled
+                && self.server_confirmed
+                && self.host_shell_active
+                && let Some(pending) = self.pending_passthrough_capture.take()
+            {
+                self.reconcile_pending_passthrough_capture(snap, info.prompt_row, &pending);
+            }
+            self.saw_passthrough_typing = false;
+            self.last_known_prompt_prefix = Some(info.prompt_prefix.clone());
+            self.last_known_prompt_col = Some(info.prompt_end_col);
             self.prompt_display = info.prompt_prefix;
             let styled = render_snapshot_row_range_ansi(
                 snap,
@@ -646,6 +701,120 @@ impl LocalReadline {
                 self.clear_captured_prompt();
             }
         }
+    }
+
+    /// Extract and record the executed command line currently visible on `snap`'s
+    /// shell prompt row into local session history.
+    ///
+    /// Ignores alt-screen, mouse mode, hidden-cursor, password, non-shell REPL, and
+    /// non-host-shell states, as well as empty or leading-space secret commands.
+    pub fn record_remote_command_from_snapshot(&mut self, snap: &ScreenSnapshot) -> Option<String> {
+        let raw_cmd = self.extract_remote_command_from_snapshot(snap)?;
+        self.record_session_command(&raw_cmd)
+    }
+
+    /// Observe raw user input bytes passing straight through to the remote shell while
+    /// local readline is handed off (`Tab` fallback) or temporarily suspended.
+    ///
+    /// Resets `handed_off_to_remote` on `Enter`, `Ctrl-C`, or `Ctrl-D`, and captures the
+    /// executed command on `Enter` from `snap` (plus post-echo reconciliation on the next
+    /// prompt snapshot if trailing keystrokes were still in flight) so Up-arrow and
+    /// `Ctrl-R` never miss commands executed on the remote shell.
+    pub fn observe_passthrough_input(
+        &mut self,
+        raw_bytes: &[u8],
+        snap: Option<&ScreenSnapshot>,
+    ) -> Option<String> {
+        if raw_bytes.is_empty() {
+            return None;
+        }
+        if raw_bytes.iter().any(|&b| b == 0x03 || b == 0x04) {
+            self.handed_off_to_remote = false;
+            self.saw_passthrough_typing = false;
+            self.pending_passthrough_capture = None;
+            if self.snapshot_prompt_ready.is_some() {
+                self.snapshot_prompt_ready = Some(false);
+            }
+            return None;
+        }
+
+        let Some(enter_idx) = raw_bytes.iter().position(|&b| b == b'\r' || b == b'\n') else {
+            let snap_safe = snap
+                .is_none_or(|s| !s.alt_screen && !s.modes.any_mouse() && s.cursor.visible);
+            if self.config.enabled
+                && self.server_confirmed
+                && self.host_shell_active
+                && !self.alt_screen
+                && !self.password_mode
+                && !self.non_shell_mode
+                && !self.mouse_mode
+                && snap_safe
+            {
+                self.saw_passthrough_typing = true;
+            }
+            return None;
+        };
+
+        let was_handed_off = self.handed_off_to_remote;
+        let had_typing = self.saw_passthrough_typing || enter_idx > 0;
+        self.handed_off_to_remote = false;
+        self.saw_passthrough_typing = false;
+        if self.snapshot_prompt_ready.is_some() {
+            self.snapshot_prompt_ready = Some(false);
+        }
+
+        let snap_unsafe =
+            snap.is_some_and(|s| s.alt_screen || s.modes.any_mouse() || !s.cursor.visible);
+        if !self.config.enabled
+            || !self.server_confirmed
+            || !self.host_shell_active
+            || self.alt_screen
+            || self.password_mode
+            || self.non_shell_mode
+            || self.mouse_mode
+            || snap_unsafe
+        {
+            self.pending_passthrough_capture = None;
+            return None;
+        }
+
+        let capture_prompt_prefix = self
+            .prompt_col
+            .map(|_| self.prompt_display.clone())
+            .or_else(|| self.last_known_prompt_prefix.clone());
+        let capture_prompt_col = self.prompt_col.or(self.last_known_prompt_col);
+
+        let extracted = snap.and_then(|s| self.extract_remote_command_from_snapshot(s));
+        let snap_shows_secret = extracted
+            .as_deref()
+            .is_some_and(|raw| raw.starts_with(char::is_whitespace));
+        let recorded = if snap_shows_secret {
+            None
+        } else {
+            extracted
+                .as_deref()
+                .and_then(|raw| self.record_session_command(raw))
+        };
+
+        let empty_enter_on_ready_prompt = recorded.is_none()
+            && !had_typing
+            && !was_handed_off
+            && snap.is_some_and(|s| inspect_prompt(s).safe_to_probe);
+
+        if !snap_shows_secret
+            && !empty_enter_on_ready_prompt
+            && (recorded.is_some() || had_typing || was_handed_off)
+        {
+            self.pending_passthrough_capture = Some(PendingPassthroughCapture {
+                prompt_prefix: capture_prompt_prefix,
+                prompt_col: capture_prompt_col,
+                tentative: recorded.clone(),
+            });
+        } else {
+            self.pending_passthrough_capture = None;
+        }
+
+        recorded
     }
 
     /// Apply a server-sent [`AnsiExtMessage`] (`HistorySync`, `CompletionCacheUpdate`,
@@ -681,12 +850,34 @@ impl LocalReadline {
                 incremental,
                 ..
             } => {
+                if *incremental {
+                    for entry in entries {
+                        let trimmed = entry.trim();
+                        if !trimmed.is_empty() {
+                            push_history_ring(
+                                &mut self.session_history,
+                                trimmed,
+                                self.config.max_history,
+                            );
+                        }
+                    }
+                }
                 self.sync_history(entries.clone(), *incremental);
                 ReadlineAction::default()
             }
             AnsiExtMessage::ShellHookHello {
                 recent_history, ..
             } => {
+                for entry in recent_history {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() {
+                        push_history_ring(
+                            &mut self.session_history,
+                            trimmed,
+                            self.config.max_history,
+                        );
+                    }
+                }
                 self.sync_history(recent_history.clone(), true);
                 ReadlineAction::default()
             }
@@ -736,23 +927,59 @@ impl LocalReadline {
     }
 
     /// Synchronize command history (full replacement or incremental append).
+    ///
+    /// Full (`incremental == false`) syncs preserve any locally recorded session
+    /// commands not yet flushed to `~/.bash_history` / `~/.zsh_history`, deduplicating
+    /// any overlap between the tail of `entries` and the head of `session_history`.
     pub fn sync_history(&mut self, entries: Vec<String>, incremental: bool) {
         if !incremental {
-            self.history.clear();
+            let mut merged = Vec::with_capacity(entries.len() + self.session_history.len());
+            for entry in entries {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if merged.last().is_some_and(|last| last == trimmed) {
+                    continue;
+                }
+                merged.push(trimmed.to_owned());
+            }
+            if !self.session_history.is_empty() {
+                let max_overlap = merged.len().min(self.session_history.len());
+                let mut overlap = 0usize;
+                for k in (1..=max_overlap).rev() {
+                    if merged[merged.len() - k..] == self.session_history[..k] {
+                        overlap = k;
+                        break;
+                    }
+                }
+                for cmd in &self.session_history[overlap..] {
+                    if merged.last().is_some_and(|last| last == cmd) {
+                        continue;
+                    }
+                    merged.push(cmd.clone());
+                }
+            }
+            if merged.len() > self.config.max_history {
+                let excess = merged.len() - self.config.max_history;
+                merged.drain(0..excess);
+            }
+            self.history = merged;
+            if let Some(idx) = self.history_index
+                && idx >= self.history.len()
+            {
+                self.history_index = None;
+            }
+            self.last_arg_cycle = None;
+            return;
         }
+
         for entry in entries {
             let trimmed = entry.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if self.history.last().is_some_and(|last| last == trimmed) {
-                continue;
-            }
-            self.history.push(trimmed.to_owned());
-        }
-        if self.history.len() > self.config.max_history {
-            let excess = self.history.len() - self.config.max_history;
-            self.history.drain(0..excess);
+            push_history_ring(&mut self.history, trimmed, self.config.max_history);
         }
     }
 
@@ -815,15 +1042,7 @@ impl LocalReadline {
     /// `raw_bytes` untouched in `wire_bytes`.
     pub fn handle_input(&mut self, raw_bytes: &[u8]) -> ReadlineAction {
         if self.handed_off_to_remote {
-            if raw_bytes
-                .iter()
-                .any(|&b| b == b'\r' || b == b'\n' || b == 0x03 || b == 0x04)
-            {
-                self.handed_off_to_remote = false;
-                if self.snapshot_prompt_ready.is_some() {
-                    self.snapshot_prompt_ready = Some(false);
-                }
-            }
+            let _ = self.observe_passthrough_input(raw_bytes, None);
             return ReadlineAction {
                 local_render: Vec::new(),
                 wire_bytes: raw_bytes.to_vec(),
@@ -888,9 +1107,9 @@ impl LocalReadline {
                 DecodedKey::Enter => {
                     any_handled = true;
                     let committed = self.line.clone();
-                    if !committed.trim().is_empty() {
-                        self.sync_history(vec![committed.clone()], true);
-                    }
+                    let _ = self.record_session_command(&committed);
+                    self.pending_passthrough_capture = None;
+                    self.saw_passthrough_typing = false;
                     if committed.is_empty() {
                         action.wire_bytes.push(b'\r');
                     } else {
@@ -908,6 +1127,8 @@ impl LocalReadline {
                 DecodedKey::Ctrl(0x03) => {
                     // Ctrl-C: cancel current line locally and forward SIGINT byte to remote.
                     any_handled = true;
+                    self.pending_passthrough_capture = None;
+                    self.saw_passthrough_typing = false;
                     action.wire_bytes.push(0x03);
                     action.local_render.extend_from_slice(b"^C\r\n");
                     self.reset_edit_buffer();
@@ -1589,6 +1810,8 @@ impl LocalReadline {
             }
             DecodedKey::Ctrl(0x03) => {
                 // Ctrl-C aborts search & resets line, forwarding SIGINT byte.
+                self.pending_passthrough_capture = None;
+                self.saw_passthrough_typing = false;
                 self.reset_edit_buffer();
                 if self.snapshot_prompt_ready.is_some() {
                     self.snapshot_prompt_ready = Some(false);
@@ -1635,9 +1858,9 @@ impl LocalReadline {
                             .or(Some(s.saved_line))
                     })
                     .unwrap_or_default();
-                if !accepted.trim().is_empty() {
-                    self.sync_history(vec![accepted.clone()], true);
-                }
+                let _ = self.record_session_command(&accepted);
+                self.pending_passthrough_capture = None;
+                self.saw_passthrough_typing = false;
                 if accepted.is_empty() {
                     action.wire_bytes.push(b'\r');
                 } else {
@@ -1892,6 +2115,359 @@ impl LocalReadline {
             _ => None,
         }
     }
+
+    fn record_session_command(&mut self, raw_cmd: &str) -> Option<String> {
+        if raw_cmd.is_empty() || raw_cmd.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let trimmed = raw_cmd.trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        push_history_ring(&mut self.session_history, trimmed, self.config.max_history);
+        push_history_ring(&mut self.history, trimmed, self.config.max_history);
+        Some(trimmed.to_owned())
+    }
+
+    fn replace_tentative_session_command(&mut self, old: &str, new_cmd: &str) {
+        if new_cmd.is_empty() || new_cmd.starts_with(char::is_whitespace) {
+            return;
+        }
+        let trimmed = new_cmd.trim_end();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.session_history.last().is_some_and(|last| last == old) {
+            self.session_history.pop();
+        }
+        if self.history.last().is_some_and(|last| last == old) {
+            self.history.pop();
+        }
+        push_history_ring(&mut self.session_history, trimmed, self.config.max_history);
+        push_history_ring(&mut self.history, trimmed, self.config.max_history);
+    }
+
+    fn extract_remote_command_from_snapshot(&self, snap: &ScreenSnapshot) -> Option<String> {
+        if !self.config.enabled || !self.server_confirmed || !self.host_shell_active {
+            return None;
+        }
+        if snap.alt_screen
+            || snap.modes.any_mouse()
+            || !snap.cursor.visible
+            || snap.rows == 0
+            || snap.cols == 0
+            || snap.cursor.row >= snap.rows
+        {
+            return None;
+        }
+        let known_prefix = self
+            .prompt_col
+            .map(|_| self.prompt_display.as_str())
+            .or(self.last_known_prompt_prefix.as_deref());
+        let known_col = self.prompt_col.or(self.last_known_prompt_col);
+        extract_command_ending_at_row(snap, snap.cursor.row, known_prefix, known_col, true)
+    }
+
+    fn reconcile_pending_passthrough_capture(
+        &mut self,
+        snap: &ScreenSnapshot,
+        new_prompt_row: u16,
+        pending: &PendingPassthroughCapture,
+    ) {
+        if new_prompt_row == 0 || snap.alt_screen || snap.modes.any_mouse() || !snap.cursor.visible
+        {
+            return;
+        }
+        let allow_generic = pending.prompt_prefix.is_none();
+        for r in (0..new_prompt_row).rev() {
+            let Some(pcol) = match_prompt_col_on_row(
+                snap,
+                r,
+                pending.prompt_prefix.as_deref(),
+                pending.prompt_col,
+                allow_generic,
+            ) else {
+                continue;
+            };
+            let row_text = snap.row_text(r);
+            if is_password_prompt_text(&row_text) || is_non_shell_repl_text(&row_text) {
+                return;
+            }
+            // Extract command from `(r, pcol)` plus any wrapped continuation rows strictly
+            // before `new_prompt_row`.
+            let mut end_row = r;
+            while end_row + 1 < new_prompt_row && row_appears_wrapped(snap, end_row) {
+                let next_r = end_row + 1;
+                if match_prompt_col_on_row(
+                    snap,
+                    next_r,
+                    pending.prompt_prefix.as_deref(),
+                    pending.prompt_col,
+                    allow_generic,
+                )
+                .is_some()
+                {
+                    break;
+                }
+                end_row = next_r;
+            }
+            let raw_cmd = if end_row == r {
+                row_raw_after_col(snap, r, pcol)
+            } else {
+                let mut combined = row_raw_untrimmed_from(snap, r, pcol);
+                for mid in (r + 1)..end_row {
+                    combined.push_str(&row_raw_untrimmed_from(snap, mid, 0));
+                }
+                combined.push_str(&row_raw_after_col(snap, end_row, 0));
+                combined
+            };
+            if raw_cmd.is_empty() || raw_cmd.starts_with(char::is_whitespace) {
+                return;
+            }
+            let extracted = raw_cmd.trim_end();
+            if extracted.is_empty() {
+                return;
+            }
+            if let Some(ref tent) = pending.tentative {
+                if extracted != tent
+                    && (extracted.starts_with(tent.as_str()) || same_first_token(tent, extracted))
+                {
+                    self.replace_tentative_session_command(tent, extracted);
+                }
+            } else {
+                let _ = self.record_session_command(extracted);
+            }
+            return;
+        }
+    }
+}
+
+fn push_history_ring(ring: &mut Vec<String>, entry: &str, max_history: usize) {
+    if entry.is_empty() || max_history == 0 {
+        return;
+    }
+    if ring.last().is_some_and(|last| last == entry) {
+        return;
+    }
+    ring.push(entry.to_owned());
+    if ring.len() > max_history {
+        let excess = ring.len() - max_history;
+        ring.drain(0..excess);
+    }
+}
+
+fn same_first_token(a: &str, b: &str) -> bool {
+    match (a.split_whitespace().next(), b.split_whitespace().next()) {
+        (Some(ta), Some(tb)) => ta == tb,
+        _ => false,
+    }
+}
+
+/// Extract exact cell characters in `[0..end_col)` on `row`.
+fn row_raw_prefix(snap: &ScreenSnapshot, row: u16, end_col: u16) -> String {
+    let Some(cells) = snap.row_cells(row) else {
+        return String::new();
+    };
+    let limit = usize::from(end_col).min(cells.len());
+    let mut out = String::with_capacity(limit);
+    for cell in &cells[..limit] {
+        if !cell.wide_spacer {
+            out.push(cell.ch);
+        }
+    }
+    out
+}
+
+/// Extract raw text on `row` starting at `start_col`, preserving leading whitespace
+/// (so leading-space secret commands stay detectable) and trimming trailing empty cells.
+fn row_raw_after_col(snap: &ScreenSnapshot, row: u16, start_col: u16) -> String {
+    let Some(cells) = snap.row_cells(row) else {
+        return String::new();
+    };
+    let start = usize::from(start_col).min(cells.len());
+    let mut out = String::with_capacity(cells.len().saturating_sub(start));
+    for cell in &cells[start..] {
+        if !cell.wide_spacer {
+            out.push(cell.ch);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Extract raw text on `row` starting at `start_col` without trimming trailing spaces
+/// (used for non-final wrapped continuation rows).
+fn row_raw_untrimmed_from(snap: &ScreenSnapshot, row: u16, start_col: u16) -> String {
+    let Some(cells) = snap.row_cells(row) else {
+        return String::new();
+    };
+    let start = usize::from(start_col).min(cells.len());
+    let mut out = String::with_capacity(cells.len().saturating_sub(start));
+    for cell in &cells[start..] {
+        if !cell.wide_spacer {
+            out.push(cell.ch);
+        }
+    }
+    out
+}
+
+fn row_appears_wrapped(snap: &ScreenSnapshot, row: u16) -> bool {
+    let Some(cells) = snap.row_cells(row) else {
+        return false;
+    };
+    if cells.len() < 2 {
+        return false;
+    }
+    let last = cells[cells.len() - 1];
+    let prev = cells[cells.len() - 2];
+    (!last.wide_spacer && last.ch != ' ')
+        || last.wide_spacer
+        || (!prev.wide_spacer && prev.ch != ' ')
+}
+
+fn is_shell_prompt_marker(ch: char) -> bool {
+    matches!(ch, '$' | '#' | '%' | '❯' | '➜' | '>')
+}
+
+/// Locate the column immediately after the shell prompt prefix on `row`, if `row` begins
+/// with a recognized interactive shell prompt.
+fn match_prompt_col_on_row(
+    snap: &ScreenSnapshot,
+    row: u16,
+    known_prefix: Option<&str>,
+    known_col: Option<u16>,
+    allow_generic_fallback: bool,
+) -> Option<u16> {
+    let cells = snap.row_cells(row)?;
+    let row_trimmed = snap.row_text(row);
+    if row_trimmed.is_empty()
+        || is_password_prompt_text(&row_trimmed)
+        || is_non_shell_repl_text(&row_trimmed)
+    {
+        return None;
+    }
+
+    if let (Some(pref), Some(pcol)) = (known_prefix, known_col)
+        && !pref.is_empty()
+    {
+        if row_raw_prefix(snap, row, pcol) == pref {
+            return Some(pcol);
+        }
+        // Handle cwd changes within the same prompt style (e.g. `@host:~$ ` -> `@host:~/dir$ `).
+        let pref_trimmed = pref.trim_end();
+        let trailing_spaces = pref.len().saturating_sub(pref_trimmed.len());
+        if let Some(marker) = pref_trimmed.chars().last().filter(|&c| is_shell_prompt_marker(c))
+            && let Some(colon_idx) = pref_trimmed.find(':')
+        {
+            let head = &pref_trimmed[..=colon_idx];
+            if row_trimmed.starts_with(head) {
+                let mut seen_bytes = 0usize;
+                let mut i = 0usize;
+                while i < cells.len() {
+                    let cell = cells[i];
+                    if cell.wide_spacer {
+                        i += 1;
+                        continue;
+                    }
+                    let ch = cell.ch;
+                    let ch_end_byte = seen_bytes + ch.len_utf8();
+                    let next_col = i + 1 + usize::from(i + 1 < cells.len() && cells[i + 1].wide_spacer);
+                    if seen_bytes >= head.len() && ch == marker {
+                        let prompt_end = if trailing_spaces > 0 {
+                            if next_col < cells.len() && cells[next_col].ch == ' ' {
+                                next_col + 1
+                            } else {
+                                i = next_col;
+                                seen_bytes = ch_end_byte;
+                                continue;
+                            }
+                        } else {
+                            next_col
+                        };
+                        return u16::try_from(prompt_end).ok();
+                    }
+                    seen_bytes = ch_end_byte;
+                    i = next_col;
+                }
+            }
+        }
+    }
+
+    if !allow_generic_fallback {
+        return None;
+    }
+
+    // Generic unambiguous shell prompt fallback (no whitespace before `$`/`#`/`%`/`❯`/`➜`,
+    // OR a `user@host:` / `@host:` prefix before the first whitespace followed by a prompt
+    // marker + space; intentionally excludes `>` to avoid shell redirections).
+    let mut saw_whitespace = false;
+    let mut saw_host_colon = false;
+    let mut i = 0usize;
+    while i < cells.len() {
+        let cell = cells[i];
+        if cell.wide_spacer {
+            i += 1;
+            continue;
+        }
+        let ch = cell.ch;
+        let next_col = i + 1 + usize::from(i + 1 < cells.len() && cells[i + 1].wide_spacer);
+        if matches!(ch, '$' | '#' | '%' | '❯' | '➜') && (!saw_whitespace || saw_host_colon) {
+            if next_col < cells.len() && cells[next_col].ch == ' ' {
+                return u16::try_from(next_col + 1).ok();
+            }
+            return None;
+        }
+        if !saw_whitespace && ch == ':' {
+            saw_host_colon = true;
+        }
+        if ch.is_whitespace() {
+            saw_whitespace = true;
+            if !saw_host_colon {
+                break;
+            }
+        }
+        i = next_col;
+    }
+    None
+}
+
+fn extract_command_ending_at_row(
+    snap: &ScreenSnapshot,
+    end_row: u16,
+    known_prefix: Option<&str>,
+    known_col: Option<u16>,
+    allow_generic_fallback: bool,
+) -> Option<String> {
+    let end_text = snap.row_text(end_row);
+    if is_password_prompt_text(&end_text) || is_non_shell_repl_text(&end_text) {
+        return None;
+    }
+
+    if let Some(pcol) =
+        match_prompt_col_on_row(snap, end_row, known_prefix, known_col, allow_generic_fallback)
+    {
+        let raw = row_raw_after_col(snap, end_row, pcol);
+        return (!raw.is_empty()).then_some(raw);
+    }
+
+    // Wrapped multi-line command: walk upward across full-width continuation rows to find
+    // the originating prompt row.
+    let min_row = end_row.saturating_sub(8);
+    for r in (min_row..end_row).rev() {
+        if !row_appears_wrapped(snap, r) {
+            break;
+        }
+        if let Some(pcol) =
+            match_prompt_col_on_row(snap, r, known_prefix, known_col, allow_generic_fallback)
+        {
+            let mut combined = row_raw_untrimmed_from(snap, r, pcol);
+            for mid in (r + 1)..end_row {
+                combined.push_str(&row_raw_untrimmed_from(snap, mid, 0));
+            }
+            combined.push_str(&row_raw_after_col(snap, end_row, 0));
+            return (!combined.is_empty()).then_some(combined);
+        }
+    }
+    None
 }
 
 /// Compute terminal display column width of a UTF-8 string.
@@ -2524,5 +3100,265 @@ mod tests {
             false,
         );
         assert!(rl.is_active());
+    }
+
+    #[test]
+    fn full_history_sync_preserves_session_commands_and_deduplicates_overlap() {
+        let mut rl = active_readline();
+
+        // User executes commands BEFORE delayed initial `HistorySync { incremental: false }` arrives.
+        rl.handle_input(b"btop\r");
+        rl.handle_input(b"systemctl status --user t3\r");
+        assert_eq!(rl.history(), &["btop", "systemctl status --user t3"]);
+
+        // Delayed `~/.bash_history` full sync arrives (does NOT yet include session commands).
+        rl.apply_server_message(&AnsiExtMessage::HistorySync {
+            epoch: 1,
+            total_available: 2,
+            entries: vec!["ls -la".into(), "git status".into()],
+            incremental: false,
+        });
+        assert_eq!(
+            rl.history(),
+            &["ls -la", "git status", "btop", "systemctl status --user t3"]
+        );
+
+        // Up arrow MUST show `systemctl status --user t3`, then `btop`, then `git status`!
+        rl.handle_input(b"\x1b[A");
+        assert_eq!(rl.line(), "systemctl status --user t3");
+        rl.handle_input(b"\x1b[A");
+        assert_eq!(rl.line(), "btop");
+        rl.handle_input(b"\x1b[A");
+        assert_eq!(rl.line(), "git status");
+
+        // If a later full sync already ends with `btop` (e.g. `history -a`), overlap is deduplicated.
+        rl.apply_server_message(&AnsiExtMessage::HistorySync {
+            epoch: 2,
+            total_available: 3,
+            entries: vec!["ls -la".into(), "git status".into(), "btop".into()],
+            incremental: false,
+        });
+        assert_eq!(
+            rl.history(),
+            &["ls -la", "git status", "btop", "systemctl status --user t3"]
+        );
+    }
+
+    #[test]
+    fn tab_handoff_and_post_btop_passthrough_commands_captured_for_up_arrow() {
+        use oxssh_core::WindowSize;
+        use oxssh_term::TerminalMirror;
+
+        let dims = WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut tty = TerminalMirror::new(dims);
+        let mut rl = active_readline();
+        rl.set_screen_diff_active(true);
+
+        // Initial prompt on papa.
+        tty.feed(b"@papa-nixos-desktop2026:~$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert!(rl.is_active());
+
+        // 1. Run `btop` -> enters alt-screen + mouse mode + host_shell_active=false.
+        rl.handle_input(b"btop\r");
+        tty.feed(b"btop\r\n\x1b[?1049h\x1b[?1003h\x1b[?25lBTOP UI");
+        rl.sync_from_snapshot(&tty.snapshot());
+        rl.set_host_shell_active(false);
+        assert!(!rl.is_active());
+        // Keys inside btop must NEVER be captured into history.
+        assert_eq!(rl.observe_passthrough_input(b"q\r", Some(&tty.snapshot())), None);
+
+        // 2. Exit btop -> primary screen restored, empty Enter, new prompt.
+        tty.feed(b"\x1b[?25h\x1b[?1003l\x1b[?1049l@papa-nixos-desktop2026:~$ \r\n@papa-nixos-desktop2026:~$ ");
+        rl.set_host_shell_active(true);
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert!(rl.is_active());
+
+        // 3. User types `systemctl status --user t` and presses Tab -> pending Tab falls back
+        //    to remote Bash (`handed_off_to_remote = true`).
+        rl.handle_input(b"systemctl status --user t");
+        let _tab = rl.handle_input(b"\t");
+        assert!(rl.has_pending_tab());
+        let handoff = rl.fallback_pending_tab_to_remote(false);
+        assert_eq!(handoff.wire_bytes, b"\x15systemctl status --user t\t");
+        assert!(!rl.is_active());
+
+        // Remote Bash echoes completion `systemctl status --user t3`.
+        tty.feed(b"systemctl status --user t3");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert!(!rl.is_active());
+
+        // User presses Enter -> passthrough observation resets handoff AND captures command!
+        let captured = rl.observe_passthrough_input(b"\r", Some(&tty.snapshot()));
+        assert_eq!(captured.as_deref(), Some("systemctl status --user t3"));
+
+        // Command prints error and Bash renders fresh prompt.
+        tty.feed(
+            b"\r\nFailed to connect to user scope bus via local transport\r\n@papa-nixos-desktop2026:~$ ",
+        );
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert!(rl.is_active());
+
+        // Even if a delayed full HistorySync arrives right now, session commands stay on top!
+        rl.apply_server_message(&AnsiExtMessage::HistorySync {
+            epoch: 1,
+            total_available: 1,
+            entries: vec!["uname -a".into()],
+            incremental: false,
+        });
+
+        // Pressing Up arrow MUST show `systemctl status --user t3`!
+        rl.handle_input(b"\x1b[A");
+        assert_eq!(rl.line(), "systemctl status --user t3");
+        rl.handle_input(b"\x1b[A");
+        assert_eq!(rl.line(), "btop");
+        rl.handle_input(b"\x1b[A");
+        assert_eq!(rl.line(), "uname -a");
+    }
+
+    #[test]
+    fn passthrough_typeahead_reconciles_full_command_and_ignores_secrets_and_non_shell() {
+        use oxssh_core::WindowSize;
+        use oxssh_term::TerminalMirror;
+
+        let dims = WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut tty = TerminalMirror::new(dims);
+        let mut rl = active_readline();
+
+        tty.feed(b"@papa:~$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+
+        // Simulate high-RTT typeahead while suspended (`snapshot_prompt_ready == Some(false)`):
+        // at Enter time only `systemctl status --user ` has echoed; `t3` echoes with the next frame.
+        tty.feed(b"systemctl status --user ");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert!(!rl.is_active());
+        let tentative = rl.observe_passthrough_input(b"t3\r", Some(&tty.snapshot()));
+        assert_eq!(tentative.as_deref(), Some("systemctl status --user"));
+
+        tty.feed(b"t3\r\nerror line\r\n@papa:~$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(rl.history(), &["systemctl status --user t3"]);
+
+        // Empty Enter must NOT duplicate `systemctl status --user t3` or add empty entries.
+        let empty_enter = rl.observe_passthrough_input(b"\r", Some(&tty.snapshot()));
+        assert_eq!(empty_enter, None);
+        tty.feed(b"\r\n@papa:~$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(rl.history(), &["systemctl status --user t3"]);
+
+        // Leading-space secret command (both local Enter and passthrough Enter) MUST be ignored!
+        rl.handle_input(b" export API_TOKEN=secret\r");
+        assert_eq!(rl.history(), &["systemctl status --user t3"]);
+
+        tty.feed(b" export OTHER_SECRET=1");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(rl.observe_passthrough_input(b"\r", Some(&tty.snapshot())), None);
+        tty.feed(b"\r\n@papa:~$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(rl.history(), &["systemctl status --user t3"]);
+
+        // Password prompt MUST be ignored!
+        tty.feed(b"\r\n[sudo] password for sirati: ");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(
+            rl.observe_passthrough_input(b"hunter2\r", Some(&tty.snapshot())),
+            None
+        );
+
+        // Non-shell REPL (`>>> `) MUST be ignored!
+        tty.feed(b"\r\n>>> print(1)");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(rl.observe_passthrough_input(b"\r", Some(&tty.snapshot())), None);
+
+        // Non-host shell (`host_shell_active == false`, e.g. nested `ssh hetzner1`) MUST be ignored!
+        tty.feed(b"\r\nuser@hetzner1:~$ reboot");
+        rl.set_host_shell_active(false);
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(rl.observe_passthrough_input(b"\r", Some(&tty.snapshot())), None);
+
+        // Ctrl-C during Tab handoff resets handoff without recording the cancelled command.
+        tty.feed(b"\r\n@papa:~$ ");
+        rl.set_host_shell_active(true);
+        rl.sync_from_snapshot(&tty.snapshot());
+        rl.handle_input(b"rm -rf /tmp/foo");
+        let _ = rl.handle_input(b"\t");
+        let _ = rl.apply_server_message_action(
+            &AnsiExtMessage::CompletionCacheUpdate {
+                prefix: "rm -rf ".into(),
+                level: 2,
+                is_filepath: false,
+                candidates: Vec::new(),
+                exhausted: true,
+            },
+            false,
+        );
+        assert!(!rl.is_active());
+        tty.feed(b"rm -rf /tmp/foo");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(
+            rl.observe_passthrough_input(b"\x03", Some(&tty.snapshot())),
+            None
+        );
+        tty.feed(b"^C\r\n@papa:~$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert!(rl.is_active());
+        assert_eq!(rl.history(), &["systemctl status --user t3"]);
+    }
+
+    #[test]
+    fn passthrough_captures_wrapped_multiline_command() {
+        use oxssh_core::WindowSize;
+        use oxssh_term::TerminalMirror;
+
+        let dims = WindowSize {
+            cols: 40,
+            rows: 10,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut tty = TerminalMirror::new(dims);
+        let mut rl = active_readline();
+
+        tty.feed(b"@papa:~$ ");
+        rl.sync_from_snapshot(&tty.snapshot());
+
+        // 45-char command wraps onto row 1 on a 40-column terminal (`@papa:~$ ` is 9 cols).
+        let long_cmd = "systemctl --user status very-long-service-name";
+        tty.feed(long_cmd.as_bytes());
+        rl.sync_from_snapshot(&tty.snapshot());
+        assert_eq!(tty.snapshot().cursor.row, 1);
+
+        let captured = rl.observe_passthrough_input(b"\r", Some(&tty.snapshot()));
+        assert_eq!(captured.as_deref(), Some(long_cmd));
+        assert_eq!(rl.history(), &[long_cmd]);
+
+        // Prompt with git-status Unicode indicators and changed cwd still captures cleanly.
+        let mut tty2 = TerminalMirror::new(WindowSize {
+            cols: 120,
+            rows: 10,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        let mut rl2 = active_readline();
+        tty2.feed(
+            "@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$ systemctl status --user t3"
+                .as_bytes(),
+        );
+        assert_eq!(
+            rl2.record_remote_command_from_snapshot(&tty2.snapshot())
+                .as_deref(),
+            Some("systemctl status --user t3")
+        );
     }
 }

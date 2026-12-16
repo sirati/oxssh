@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -35,7 +36,8 @@ use oxssh_crypto::keys::{
     validate_private_key,
 };
 use oxssh_crypto::known_hosts::{
-    HostKeyPolicy, HostPolicyDecision, KnownHostMarker, KnownHostsStore, append_known_host,
+    HostKeyPolicy, HostPolicyDecision, HostVerifyResult, KnownHostMarker, KnownHostsStore,
+    append_known_host,
 };
 use oxssh_udpmux::{BoxRead, BoxWrite, Hello, LinkConnector, SESSION_TOKEN_LEN, write_hello};
 use russh::client::{self, KeyboardInteractiveAuthResponse, Prompt};
@@ -539,6 +541,8 @@ pub struct Ssh2ConnectionInfo {
     pub negotiated: NegotiatedAlgorithms,
     pub server_host_key: Option<PublicKey>,
     pub has_agent_session_binding: bool,
+    pub remote_sshid: Option<String>,
+    pub host_key_status: Option<String>,
 }
 
 /// Inbound server-opened `forwarded-tcpip` channel (from `-R`).
@@ -932,6 +936,8 @@ impl RemoteStreamLocalForward {
 struct HandshakeInfo {
     negotiated: NegotiatedAlgorithms,
     server_host_key: Option<PublicKey>,
+    remote_sshid: Option<String>,
+    host_key_status: Option<String>,
 }
 
 enum InboundChannelEvent {
@@ -1360,6 +1366,7 @@ struct OxClientHandler {
     allow_agent_forward: bool,
     allow_x11_forward: bool,
     verified_host_key: Option<PublicKey>,
+    host_key_status: Option<String>,
     host_key_error_tx: Option<oneshot::Sender<OxError>>,
     handshake_tx: watch::Sender<Option<HandshakeInfo>>,
     banner_tx: watch::Sender<Option<String>>,
@@ -1400,25 +1407,63 @@ impl client::Handler for OxClientHandler {
 
         let verify_result = self.known_hosts.verify(&self.host, self.port, &presented);
         let decision = self.host_key_policy.evaluate(&verify_result);
+        let alg = presented.algorithm().to_string();
+        let fp = ssh_fingerprint_sha256(&presented);
 
         match decision {
             HostPolicyDecision::Allow => {
+                let status = match verify_result {
+                    HostVerifyResult::Trusted => {
+                        format!("known and matches the {alg} host key")
+                    }
+                    HostVerifyResult::Unknown => format!(
+                        "accepted without verification (StrictHostKeyChecking={:?})",
+                        self.host_key_policy
+                    ),
+                    _ => format!("accepted under policy {:?}", self.host_key_policy),
+                };
+                debug!(
+                    target: "oxssh_diag::d2",
+                    "SSHv2 server host key: {} {} ({})",
+                    alg,
+                    fp,
+                    status
+                );
                 self.verified_host_key = Some(presented);
+                self.host_key_status = Some(status);
                 Ok(true)
             }
             HostPolicyDecision::AllowAndPersist => {
-                if let Some(ref path) = self.known_hosts_write_path
-                    && let Err(e) = append_known_host(
+                let mut persisted_note = String::new();
+                if let Some(ref path) = self.known_hosts_write_path {
+                    match append_known_host(
                         path,
                         &self.host,
                         self.port,
                         &presented,
                         self.hash_known_hosts,
-                    )
-                {
-                    warn!(path = %path.display(), error = %e, "failed to persist known_hosts entry");
+                    ) {
+                        Ok(()) => {
+                            persisted_note = format!(" and added to {}", path.display());
+                        }
+                        Err(e) => {
+                            warn!(path = %path.display(), error = %e, "failed to persist known_hosts entry");
+                        }
+                    }
                 }
+                let status = format!(
+                    "accepted (StrictHostKeyChecking={:?}){persisted_note}",
+                    self.host_key_policy
+                );
+                debug!(
+                    target: "oxssh_diag::d2",
+                    "SSHv2 server host key: {} {} ({})",
+                    alg,
+                    fp,
+                    status
+                );
                 self.verified_host_key = Some(presented);
+                self.host_key_status = Some(status);
                 Ok(true)
             }
             HostPolicyDecision::PromptUser => {
@@ -1426,8 +1471,8 @@ impl client::Handler for OxClientHandler {
                     let info = HostKeyPromptInfo {
                         host: self.host.clone(),
                         port: self.port,
-                        key_type: presented.algorithm().to_string(),
-                        fingerprint_sha256: ssh_fingerprint_sha256(&presented),
+                        key_type: alg.clone(),
+                        fingerprint_sha256: fp.clone(),
                         public_key: presented.clone(),
                     };
                     prompt_fn(info).await
@@ -1436,30 +1481,60 @@ impl client::Handler for OxClientHandler {
                 };
 
                 if approved {
-                    if let Some(ref path) = self.known_hosts_write_path
-                        && let Err(e) = append_known_host(
+                    let mut persisted_note = String::new();
+                    if let Some(ref path) = self.known_hosts_write_path {
+                        match append_known_host(
                             path,
                             &self.host,
                             self.port,
                             &presented,
                             self.hash_known_hosts,
-                        )
-                    {
-                        warn!(path = %path.display(), error = %e, "failed to persist known_hosts entry");
+                        ) {
+                            Ok(()) => {
+                                persisted_note = format!(" and added to {}", path.display());
+                            }
+                            Err(e) => {
+                                warn!(path = %path.display(), error = %e, "failed to persist known_hosts entry");
+                            }
+                        }
                     }
+                    let status = format!("accepted by user prompt{persisted_note}");
+                    debug!(
+                        target: "oxssh_diag::d2",
+                        "SSHv2 server host key: {} {} ({})",
+                        alg,
+                        fp,
+                        status
+                    );
                     self.verified_host_key = Some(presented);
+                    self.host_key_status = Some(status);
                     Ok(true)
                 } else {
-                    self.record_host_key_error(OxError::HostKeyMismatch(format!(
-                        "host key verification failed for {}:{} (fingerprint {})",
+                    debug!(
+                        target: "oxssh_diag::d1",
+                        "Host key verification failed for {}:{} ({} {}): user declined or non-interactive",
                         self.host,
                         self.port,
-                        ssh_fingerprint_sha256(&presented)
+                        alg,
+                        fp
+                    );
+                    self.record_host_key_error(OxError::HostKeyMismatch(format!(
+                        "host key verification failed for {}:{} (fingerprint {})",
+                        self.host, self.port, fp
                     )));
                     Ok(false)
                 }
             }
             HostPolicyDecision::Reject(reason) => {
+                debug!(
+                    target: "oxssh_diag::d1",
+                    "Host key verification failed for {}:{} ({} {}): {}",
+                    self.host,
+                    self.port,
+                    alg,
+                    fp,
+                    reason
+                );
                 self.record_host_key_error(OxError::HostKeyMismatch(reason));
                 Ok(false)
             }
@@ -1470,7 +1545,7 @@ impl client::Handler for OxClientHandler {
         &mut self,
         _shared_secret: Option<&[u8]>,
         names: &russh::Names,
-        _session: &mut client::Session,
+        session: &mut client::Session,
     ) -> std::result::Result<(), Self::Error> {
         if self.require_post_quantum && !is_post_quantum_kex(&names.kex) {
             self.record_host_key_error(OxError::Crypto(format!(
@@ -1479,9 +1554,29 @@ impl client::Handler for OxClientHandler {
             )));
             return Err(russh::Error::Kex);
         }
+        let remote_raw = String::from_utf8_lossy(session.remote_sshid())
+            .trim()
+            .to_owned();
+        let remote_sshid = (!remote_raw.is_empty()).then_some(remote_raw);
+        let negotiated = NegotiatedAlgorithms::from_russh_names(names);
+        debug!(
+            target: "oxssh_diag::d2",
+            "SSHv2 KEX done: remote={} kex={} hostkey={} cipher={}/{} mac={}/{} strict_kex={} pq={}",
+            remote_sshid.as_deref().unwrap_or("unknown"),
+            negotiated.kex,
+            negotiated.host_key_algorithm,
+            negotiated.client_to_server_cipher,
+            negotiated.server_to_client_cipher,
+            negotiated.client_to_server_mac,
+            negotiated.server_to_client_mac,
+            if negotiated.strict_kex { "yes" } else { "no" },
+            if negotiated.is_post_quantum { "yes" } else { "no" },
+        );
         let info = HandshakeInfo {
-            negotiated: NegotiatedAlgorithms::from_russh_names(names),
+            negotiated,
             server_host_key: self.verified_host_key.clone(),
+            remote_sshid,
+            host_key_status: self.host_key_status.clone(),
         };
         self.handshake_tx.send_replace(Some(info));
         Ok(())
@@ -1721,14 +1816,19 @@ impl HandleOwner {
 struct ClientActor {
     handle: HandleOwner,
     cached_rsa_hash: Option<Option<HashAlg>>,
+    auth_summary_tx: watch::Sender<Option<AuthSummary>>,
 }
 
 impl ClientActor {
-    fn spawn(handle: client::Handle<OxClientHandler>) -> mpsc::Sender<ClientCmd> {
+    fn spawn(
+        handle: client::Handle<OxClientHandler>,
+        auth_summary_tx: watch::Sender<Option<AuthSummary>>,
+    ) -> mpsc::Sender<ClientCmd> {
         let (tx, rx) = mpsc::channel(128);
         let actor = Self {
             handle: HandleOwner::Unauthenticated(handle),
             cached_rsa_hash: None,
+            auth_summary_tx,
         };
         tokio::spawn(actor.run(rx));
         tx
@@ -1784,6 +1884,9 @@ impl ClientActor {
                 }
                 ClientCmd::AuthenticateSequence { config, reply } => {
                     let res = self.do_auth_sequence(&config).await;
+                    if let Ok(ref summary) = res {
+                        self.auth_summary_tx.send_replace(Some(summary.clone()));
+                    }
                     let _ = reply.send(res);
                 }
                 ClientCmd::OpenSession { reply } => {
@@ -2106,8 +2209,24 @@ impl ClientActor {
 
         for identity in identities {
             let pubkey = identity.public_key();
+            let alg = pubkey.algorithm().to_string();
+            let fp = ssh_fingerprint_sha256(&pubkey);
+            let comment = pubkey.comment();
+            let label = if comment.is_empty() {
+                "agent".to_owned()
+            } else {
+                comment.to_string()
+            };
             // Enforce algorithm strength before offering to server.
-            if oxssh_crypto::keys::validate_public_key(&pubkey).is_err() {
+            if let Err(e) = oxssh_crypto::keys::validate_public_key(&pubkey) {
+                debug!(
+                    target: "oxssh_diag::d2",
+                    "Skipping SSH agent key {} {} ({}): {}",
+                    label,
+                    alg,
+                    fp,
+                    e
+                );
                 continue;
             }
 
@@ -2120,16 +2239,30 @@ impl ClientActor {
                 None
             };
 
-            let fp = ssh_fingerprint_sha256(&pubkey);
             let (raw_key_for_reject, cert_for_reject) = match &identity {
                 AgentIdentity::PublicKey { key, .. } => (Some(key.key_data().clone()), None),
                 AgentIdentity::Certificate { certificate, .. } => (None, Some(certificate.clone())),
             };
 
+            debug!(
+                target: "oxssh_diag::d1",
+                "Offering public key: {} {} {} agent",
+                label,
+                alg,
+                fp
+            );
+
             let h = self.handle.as_unauthenticated_mut()?;
             let attempt = match identity {
                 AgentIdentity::Certificate { certificate, .. } => {
-                    if validate_certificate_keys(&certificate).is_err() {
+                    if let Err(e) = validate_certificate_keys(&certificate) {
+                        debug!(
+                            target: "oxssh_diag::d2",
+                            "Skipping SSH agent certificate {} {}: {}",
+                            label,
+                            fp,
+                            e
+                        );
                         continue;
                     }
                     h.authenticate_certificate_with(user, certificate, hash_alg, agent)
@@ -2144,6 +2277,13 @@ impl ClientActor {
             match attempt {
                 Ok(res) => match AuthOutcome::from_russh(res) {
                     AuthOutcome::Success => {
+                        debug!(
+                            target: "oxssh_diag::d1",
+                            "Server accepts key: {} {} {} agent",
+                            label,
+                            alg,
+                            fp
+                        );
                         self.handle.promote_authenticated();
                         return Ok(AgentBatchResult {
                             outcome: AuthOutcome::Success,
@@ -2153,6 +2293,13 @@ impl ClientActor {
                         });
                     }
                     AuthOutcome::PartialSuccess { remaining_methods } => {
+                        debug!(
+                            target: "oxssh_diag::d1",
+                            "Server accepts key (partial): {} {} {} agent",
+                            label,
+                            alg,
+                            fp
+                        );
                         return Ok(AgentBatchResult {
                             outcome: AuthOutcome::PartialSuccess { remaining_methods },
                             matched_fingerprint: Some(fp),
@@ -2161,6 +2308,13 @@ impl ClientActor {
                         });
                     }
                     AuthOutcome::Rejected { remaining_methods } => {
+                        debug!(
+                            target: "oxssh_diag::d2",
+                            "Server rejected agent key: {} {} {}",
+                            label,
+                            alg,
+                            fp
+                        );
                         if let Some(kd) = raw_key_for_reject {
                             rejected_raw_keys.push(kd);
                         }
@@ -2178,7 +2332,14 @@ impl ClientActor {
                     }
                 },
                 Err(russh::AgentAuthError::Key(e)) => {
-                    debug!(error = %e, "ssh-agent declined signing with identity; trying next");
+                    debug!(
+                        target: "oxssh_diag::d2",
+                        "SSH agent declined signing with {} {} ({}): {}",
+                        label,
+                        alg,
+                        fp,
+                        e
+                    );
                 }
                 Err(russh::AgentAuthError::Send(_)) => {
                     return Err(OxError::Transport(
@@ -2302,6 +2463,11 @@ impl ClientActor {
             AuthOutcome::PartialSuccess { remaining_methods }
             | AuthOutcome::Rejected { remaining_methods } => {
                 if !remaining_methods.is_empty() {
+                    debug!(
+                        target: "oxssh_diag::d1",
+                        "Authentications that can continue: {}",
+                        format_method_kinds(&remaining_methods)
+                    );
                     allowed_methods = Some(remaining_methods);
                 }
             }
@@ -2330,20 +2496,58 @@ impl ClientActor {
             let mut rejected_certs: Vec<Certificate> = Vec::new();
 
             if cfg.try_agent {
+                debug!(
+                    target: "oxssh_diag::d1",
+                    "Trying SSH agent ({})",
+                    describe_agent_spec(&cfg.agent)
+                );
                 match self.connect_and_list_agent(&cfg.agent).await {
                     Ok((mut agent, identities)) => {
+                        debug!(
+                            target: "oxssh_diag::d2",
+                            "SSH agent returned {} identity(ies)",
+                            identities.len()
+                        );
                         let mut matching: Vec<(usize, bool, AgentIdentity)> = Vec::new();
-                        for id in identities {
+                        for (idx, id) in identities.into_iter().enumerate() {
                             let pk = id.public_key();
+                            let alg = pk.algorithm().to_string();
+                            let fp = ssh_fingerprint_sha256(&pk);
+                            let comment = pk.comment();
                             if let Some(pos) = configured_pubkeys
                                 .iter()
                                 .position(|allowed| allowed.key_data() == pk.key_data())
                             {
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Agent key #{}: {} {} comment=\"{}\" (matched configured identity)",
+                                    idx + 1,
+                                    alg,
+                                    fp,
+                                    comment
+                                );
                                 // Try certificates before raw keys for the same configured identity.
                                 let is_raw = matches!(id, AgentIdentity::PublicKey { .. });
                                 matching.push((pos, is_raw, id));
                             } else if !cfg.identities_only {
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Agent key #{}: {} {} comment=\"{}\" (queued)",
+                                    idx + 1,
+                                    alg,
+                                    fp,
+                                    comment
+                                );
                                 remaining_agent_identities.push(id);
+                            } else {
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Agent key #{}: {} {} comment=\"{}\" (skipped: IdentitiesOnly=yes)",
+                                    idx + 1,
+                                    alg,
+                                    fp,
+                                    comment
+                                );
                             }
                         }
                         matching.sort_by_key(|(pos, is_raw, _)| (*pos, *is_raw));
@@ -2389,7 +2593,11 @@ impl ClientActor {
                         agent_conn = Some(agent);
                     }
                     Err(e) => {
-                        debug!(error = %e, "ssh-agent unavailable or failed; falling back to identity files");
+                        debug!(
+                            target: "oxssh_diag::d2",
+                            "SSH agent unavailable ({}); falling back to identity files",
+                            e
+                        );
                     }
                 }
             }
@@ -2406,7 +2614,14 @@ impl ClientActor {
                     if already_rejected {
                         continue;
                     }
+                    let alg = ident.private_key.public_key().algorithm().to_string();
                     let fp = ssh_fingerprint_sha256(ident.private_key.public_key());
+                    debug!(
+                        target: "oxssh_diag::d1",
+                        "Offering public key: <in-memory> {} {}",
+                        alg,
+                        fp
+                    );
                     let outcome = self
                         .do_auth_private_key(
                             user,
@@ -2416,6 +2631,12 @@ impl ClientActor {
                         .await?;
                     match outcome {
                         AuthOutcome::Success => {
+                            debug!(
+                                target: "oxssh_diag::d1",
+                                "Server accepts key: <in-memory> {} {}",
+                                alg,
+                                fp
+                            );
                             return Ok(AuthSummary {
                                 username: user.clone(),
                                 method: if ident.certificate.is_some() {
@@ -2431,6 +2652,12 @@ impl ClientActor {
                             break;
                         }
                         AuthOutcome::Rejected { remaining_methods } => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Server rejected key: <in-memory> {} {}",
+                                alg,
+                                fp
+                            );
                             if let Some(ref c) = ident.certificate {
                                 rejected_certs.push(c.clone());
                             } else {
@@ -2453,6 +2680,11 @@ impl ClientActor {
                 let explicit_certs = load_certificate_files(&cfg.certificate_files);
                 for key_path in &cfg.identity_files {
                     if !key_path.exists() {
+                        debug!(
+                            target: "oxssh_diag::d2",
+                            "Trying private key: {} (no such identity)",
+                            key_path.display()
+                        );
                         continue;
                     }
                     if let Some(ref known_pub) = load_identity_public_key(key_path) {
@@ -2465,6 +2697,11 @@ impl ClientActor {
                             .as_ref()
                             .is_some_and(|c| !rejected_certs.iter().any(|rc| rc == c));
                         if raw_rejected && !cert_still_needed {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Skipping {} (already rejected via agent)",
+                                key_path.display()
+                            );
                             continue;
                         }
                     }
@@ -2478,10 +2715,16 @@ impl ClientActor {
                     {
                         Ok(k) => k,
                         Err(e) => {
-                            debug!(path = %key_path.display(), error = %e, "skipping identity file");
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Skipping identity file {}: {}",
+                                key_path.display(),
+                                e
+                            );
                             continue;
                         }
                     };
+                    let alg = private_key.public_key().algorithm().to_string();
                     let fp = ssh_fingerprint_sha256(private_key.public_key());
                     let matching_cert = find_matching_certificate(
                         key_path,
@@ -2493,11 +2736,25 @@ impl ClientActor {
                     if let Some(cert) = matching_cert
                         && !rejected_certs.iter().any(|rc| rc == &cert)
                     {
+                        debug!(
+                            target: "oxssh_diag::d1",
+                            "Offering public key: {} {} {} cert",
+                            key_path.display(),
+                            alg,
+                            fp
+                        );
                         match self
                             .do_auth_private_key(user, private_key.clone(), Some(cert.clone()))
                             .await?
                         {
                             AuthOutcome::Success => {
+                                debug!(
+                                    target: "oxssh_diag::d1",
+                                    "Server accepts key: {} {} {} cert",
+                                    key_path.display(),
+                                    alg,
+                                    fp
+                                );
                                 return Ok(AuthSummary {
                                     username: user.clone(),
                                     method: "publickey(cert)".into(),
@@ -2509,6 +2766,13 @@ impl ClientActor {
                                 break;
                             }
                             AuthOutcome::Rejected { remaining_methods } => {
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Server rejected key: {} {} {} cert",
+                                    key_path.display(),
+                                    alg,
+                                    fp
+                                );
                                 rejected_certs.push(cert);
                                 if !remaining_methods.is_empty() {
                                     allowed_methods = Some(remaining_methods);
@@ -2525,8 +2789,22 @@ impl ClientActor {
                         .any(|rk| rk == private_key.public_key().key_data())
                     {
                         let raw_kd = private_key.public_key().key_data().clone();
+                        debug!(
+                            target: "oxssh_diag::d1",
+                            "Offering public key: {} {} {}",
+                            key_path.display(),
+                            alg,
+                            fp
+                        );
                         match self.do_auth_private_key(user, private_key, None).await? {
                             AuthOutcome::Success => {
+                                debug!(
+                                    target: "oxssh_diag::d1",
+                                    "Server accepts key: {} {} {}",
+                                    key_path.display(),
+                                    alg,
+                                    fp
+                                );
                                 return Ok(AuthSummary {
                                     username: user.clone(),
                                     method: "publickey".into(),
@@ -2538,6 +2816,13 @@ impl ClientActor {
                                 break;
                             }
                             AuthOutcome::Rejected { remaining_methods } => {
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Server rejected key: {} {} {}",
+                                    key_path.display(),
+                                    alg,
+                                    fp
+                                );
                                 rejected_raw_keys.push(raw_kd);
                                 if !remaining_methods.is_empty() {
                                     allowed_methods = Some(remaining_methods);
@@ -2595,6 +2880,10 @@ impl ClientActor {
             && method_allowed(&allowed_methods, MethodKind::KeyboardInteractive)
             && let Some(ref callback) = cfg.kbd_interactive_handler
         {
+            debug!(
+                target: "oxssh_diag::d1",
+                "Next authentication method: keyboard-interactive"
+            );
             match self
                 .do_auth_kbd_interactive(user, cfg.kbd_interactive_submethods.clone(), callback)
                 .await?
@@ -2619,6 +2908,10 @@ impl ClientActor {
 
         // 4. Password authentication.
         if cfg.password_auth && method_allowed(&allowed_methods, MethodKind::Password) {
+            debug!(
+                target: "oxssh_diag::d1",
+                "Next authentication method: password"
+            );
             let pw = if let Some(ref static_pw) = cfg.password {
                 Some(static_pw.clone())
             } else if !cfg.batch_mode {
@@ -2664,6 +2957,8 @@ pub struct Ssh2Client {
     handshake_rx: watch::Receiver<Option<HandshakeInfo>>,
     banner_rx: watch::Receiver<Option<String>>,
     disconnect_rx: watch::Receiver<Option<String>>,
+    auth_summary_rx: watch::Receiver<Option<AuthSummary>>,
+    peer_addr: Option<SocketAddr>,
     has_agent_session_binding: bool,
 }
 
@@ -2671,6 +2966,7 @@ impl fmt::Debug for Ssh2Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ssh2Client")
             .field("closed", &self.is_closed())
+            .field("peer_addr", &self.peer_addr)
             .field("has_agent_session_binding", &self.has_agent_session_binding)
             .finish()
     }
@@ -2691,12 +2987,15 @@ impl Ssh2Client {
                     config.host, config.port
                 ))
             })??;
+        let peer_addr = stream.peer_addr().ok();
         if config.nodelay
             && let Err(e) = stream.set_nodelay(true)
         {
             warn!(error = %e, "failed to set TCP_NODELAY on SSH2 client socket");
         }
-        Self::connect_stream(stream, config).await
+        let mut client = Self::connect_stream(stream, config).await?;
+        client.peer_addr = peer_addr;
+        Ok(client)
     }
 
     /// Connect to an SSHv2 server over any pre-connected bidirectional async stream
@@ -2705,11 +3004,22 @@ impl Ssh2Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        tracing::trace!(
+            target: "oxssh_diag::d3",
+            "SSHv2 connect_stream ({}:{}): client_id={}, timeout={}s, require_pq={}, known_hosts_entries={}",
+            config.host,
+            config.port,
+            config.client_id,
+            config.connect_timeout.as_secs(),
+            config.require_post_quantum,
+            config.known_hosts.entries().len()
+        );
         let russh_cfg = config.to_russh_config();
         let (host_key_err_tx, mut host_key_err_rx) = oneshot::channel();
         let (handshake_tx, handshake_rx) = watch::channel(None);
         let (banner_tx, banner_rx) = watch::channel(None);
         let (disconnect_tx, disconnect_rx) = watch::channel(None);
+        let (auth_summary_tx, auth_summary_rx) = watch::channel(None);
         let (inbound_tx, inbound_rx) = mpsc::channel(128);
 
         let router_tx = InboundRouterActor::spawn(
@@ -2731,6 +3041,7 @@ impl Ssh2Client {
                 || config.allow_manual_agent_channels,
             allow_x11_forward: config.allow_x11_forwarding,
             verified_host_key: None,
+            host_key_status: None,
             host_key_error_tx: Some(host_key_err_tx),
             handshake_tx,
             banner_tx,
@@ -2765,7 +3076,7 @@ impl Ssh2Client {
             .send(RouterCmd::SetSessionBinding(binding))
             .await;
 
-        let cmd_tx = ClientActor::spawn(handle);
+        let cmd_tx = ClientActor::spawn(handle, auth_summary_tx);
 
         Ok(Self {
             cmd_tx,
@@ -2773,8 +3084,26 @@ impl Ssh2Client {
             handshake_rx,
             banner_rx,
             disconnect_rx,
+            auth_summary_rx,
+            peer_addr: None,
             has_agent_session_binding,
         })
+    }
+
+    /// Attach the resolved remote socket address when connecting over a pre-connected `TcpStream`.
+    pub fn with_peer_addr(mut self, addr: SocketAddr) -> Self {
+        self.peer_addr = Some(addr);
+        self
+    }
+
+    /// Remote TCP peer address if connected over TCP.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer_addr
+    }
+
+    /// Return the completed authentication summary if `authenticate` succeeded.
+    pub fn auth_summary(&self) -> Option<AuthSummary> {
+        self.auth_summary_rx.borrow().clone()
     }
 
     /// Connect over TCP and run the full OpenSSH authentication sequence.
@@ -2811,6 +3140,8 @@ impl Ssh2Client {
                 negotiated: h.negotiated.clone(),
                 server_host_key: h.server_host_key.clone(),
                 has_agent_session_binding: self.has_agent_session_binding,
+                remote_sshid: h.remote_sshid.clone(),
+                host_key_status: h.host_key_status.clone(),
             })
     }
 
@@ -3774,4 +4105,28 @@ fn find_matching_certificate(
         return Some(cert);
     }
     None
+}
+
+fn format_method_kinds(methods: &[MethodKind]) -> String {
+    methods
+        .iter()
+        .map(|m| match m {
+            MethodKind::None => "none",
+            MethodKind::Password => "password",
+            MethodKind::PublicKey => "publickey",
+            MethodKind::HostBased => "hostbased",
+            MethodKind::KeyboardInteractive => "keyboard-interactive",
+            MethodKind::GssapiWithMic => "gssapi-with-mic",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn describe_agent_spec(spec: &AgentConnectSpec) -> String {
+    match spec {
+        AgentConnectSpec::Env => std::env::var("SSH_AUTH_SOCK")
+            .unwrap_or_else(|_| "SSH_AUTH_SOCK (unset)".into()),
+        AgentConnectSpec::Path(p) => p.display().to_string(),
+        AgentConnectSpec::Custom(_) => "<custom agent>".into(),
+    }
 }

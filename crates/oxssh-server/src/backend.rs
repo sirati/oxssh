@@ -1768,10 +1768,18 @@ impl OxServerRuntime {
                         Some(&name),
                     );
                     let cwd = default_cwd(&entry.account);
+                    let user_drop = piped_user_drop(&entry.account);
                     let _ = reply.send(SessionRequestReply::AcceptStream);
                     let stream = ch.into_stream();
                     tokio::spawn(async move {
-                        let _ = run_external_subsystem_stream(&target_cmd, env, cwd, stream).await;
+                        let _ = run_external_subsystem_stream(
+                            &target_cmd,
+                            env,
+                            cwd,
+                            user_drop,
+                            stream,
+                        )
+                        .await;
                     });
                 }
             }
@@ -2131,7 +2139,12 @@ impl OxServerRuntime {
                 let _ = session_handle.eof(channel_id).await;
                 let _ = session_handle.close(channel_id).await;
             } else {
-                let mut child = match spawn_piped_command(effective_cmd.as_deref(), &env, cwd.as_deref()) {
+                let mut child = match spawn_piped_command(
+                    effective_cmd.as_deref(),
+                    &env,
+                    cwd.as_deref(),
+                    user_drop.as_ref(),
+                ) {
                     Ok(c) => c,
                     Err(_) => {
                         let _ = session_handle.exit_status_request(channel_id, 127).await;
@@ -2512,8 +2525,9 @@ async fn drive_ox_session_open(
                 Some(name),
             );
             let cwd = default_cwd(&ctx.account);
+            let user_drop = piped_user_drop(&ctx.account);
             let stream = oxssh_transport::OxByteStream::new(send, recv);
-            let _ = run_external_subsystem_stream(&sub_cmd, env, cwd, stream).await;
+            let _ = run_external_subsystem_stream(&sub_cmd, env, cwd, user_drop, stream).await;
             return;
         }
         _ => {
@@ -2564,10 +2578,12 @@ async fn drive_ox_session_open(
             SpawnCommandSpec::Shell(_) => None,
             SpawnCommandSpec::Exec { .. } => None,
         };
+        let user_drop = piped_user_drop(&ctx.account);
         run_ephemeral_ox_piped_exec(
             cmd_str,
             &env,
             cwd.as_deref(),
+            user_drop.as_ref(),
             send,
             recv,
             ctx.conn.capabilities.zstd_compression,
@@ -3254,11 +3270,12 @@ async fn run_ephemeral_ox_piped_exec(
     cmd: Option<&str>,
     env: &[(String, String)],
     cwd: Option<&Path>,
+    user_drop: Option<&oxssh_platform::UserIdentity>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     enable_zstd: bool,
 ) {
-    let mut child = match spawn_piped_command(cmd, env, cwd) {
+    let mut child = match spawn_piped_command(cmd, env, cwd, user_drop) {
         Ok(c) => c,
         Err(err) => {
             let _ = write_message(
@@ -3588,7 +3605,13 @@ async fn drive_ssh3_session(
         let _ = writer.send_exit_status(code).await;
         let _ = writer.finish();
     } else {
-        let mut child = match spawn_piped_command(effective_cmd.as_deref(), &env, cwd.as_deref()) {
+        let user_drop = piped_user_drop(&account);
+        let mut child = match spawn_piped_command(
+            effective_cmd.as_deref(),
+            &env,
+            cwd.as_deref(),
+            user_drop.as_ref(),
+        ) {
             Ok(c) => c,
             Err(_) => {
                 let _ = writer.send_exit_status(127).await;
@@ -4976,6 +4999,14 @@ fn build_session_env(
         "HOME".to_owned(),
         account.home_dir.to_string_lossy().into_owned(),
     );
+    #[cfg(target_os = "linux")]
+    {
+        let mut runtime_env = Vec::new();
+        oxssh_session::apply_linux_user_runtime_env(&mut runtime_env, account.uid);
+        for (k, v) in runtime_env {
+            map.insert(k, v);
+        }
+    }
     if let Some(term) = pty_term {
         let t = if term.is_empty() {
             "xterm-256color"
@@ -5020,10 +5051,19 @@ fn default_cwd(account: &UserAccountSummary) -> Option<PathBuf> {
     }
 }
 
+fn piped_user_drop(account: &UserAccountSummary) -> Option<oxssh_platform::UserIdentity> {
+    if oxssh_platform::current_euid() == 0 && account.uid != 0 {
+        Some(account.to_user_identity())
+    } else {
+        None
+    }
+}
+
 fn spawn_piped_command(
     command: Option<&str>,
     env: &[(String, String)],
     cwd: Option<&Path>,
+    user_drop: Option<&oxssh_platform::UserIdentity>,
 ) -> Result<tokio::process::Child> {
     #[cfg(unix)]
     let mut c = match command {
@@ -5055,6 +5095,15 @@ fn spawn_piped_command(
     for (k, v) in env {
         c.env(k, v);
     }
+    #[cfg(unix)]
+    if oxssh_platform::current_euid() == 0
+        && let Some(id) = user_drop
+        && id.uid != 0
+    {
+        c.gid(id.gid).uid(id.uid);
+    }
+    #[cfg(not(unix))]
+    let _ = user_drop;
     Ok(c.spawn()?)
 }
 
@@ -5062,12 +5111,13 @@ async fn run_external_subsystem_stream<S>(
     cmd_line: &str,
     env: Vec<(String, String)>,
     cwd: Option<PathBuf>,
+    user_drop: Option<oxssh_platform::UserIdentity>,
     mut stream: S,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut child = spawn_piped_command(Some(cmd_line), &env, cwd.as_deref())?;
+    let mut child = spawn_piped_command(Some(cmd_line), &env, cwd.as_deref(), user_drop.as_ref())?;
     let mut c_in = child
         .stdin
         .take()
@@ -5122,4 +5172,110 @@ fn hash_resume_secret(secret: &ResumeSecret) -> [u8; 32] {
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_build_session_env_and_piped_exec_provide_xdg_and_dbus() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let me = oxssh_platform::UserIdentity::current().expect("current user");
+        let account = UserAccountSummary {
+            username: me.username.clone(),
+            uid: me.uid,
+            gid: me.gid,
+            supplementary_gids: me.supplementary_gids.clone(),
+            home_dir: me.home_dir.clone(),
+            shell: me.shell.clone(),
+            groups: Vec::new(),
+        };
+        let srv_addr: SocketAddr = "127.0.0.1:22".parse().expect("addr");
+        let eff = ServerConfig::default().resolve_for_login(&account.username, &[], srv_addr.ip());
+        let perms = default_authorized_permissions();
+
+        // 1. Default session env passed into non-PTY `spawn_piped_command` must expose
+        //    XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS whenever `/run/user/{uid}` (+ `bus`)
+        //    exist and are owned by `uid`.
+        let env = build_session_env(
+            &eff,
+            &perms,
+            &account,
+            None,
+            srv_addr,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        );
+        let runtime_dir = PathBuf::from(format!("/run/user/{}", me.uid));
+        let has_real_dir = std::fs::symlink_metadata(&runtime_dir)
+            .ok()
+            .is_some_and(|m| m.file_type().is_dir() && m.uid() == me.uid);
+        let bus_path = runtime_dir.join("bus");
+        let has_real_bus = has_real_dir
+            && std::fs::symlink_metadata(&bus_path)
+                .ok()
+                .is_some_and(|m| m.file_type().is_socket() && m.uid() == me.uid);
+
+        let child = spawn_piped_command(
+            Some("printf '%s|%s' \"$XDG_RUNTIME_DIR\" \"$DBUS_SESSION_BUS_ADDRESS\""),
+            &env,
+            None,
+            None,
+        )
+        .expect("spawn piped command");
+        let output = child.wait_with_output().await.expect("wait output");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (xdg_val, dbus_val) = stdout.split_once('|').expect("pipe separator");
+        if has_real_dir {
+            assert!(
+                !xdg_val.is_empty(),
+                "XDG_RUNTIME_DIR must be set when /run/user/{} exists",
+                me.uid
+            );
+        }
+        if has_real_bus {
+            assert!(
+                !dbus_val.is_empty(),
+                "DBUS_SESSION_BUS_ADDRESS must be set when /run/user/{}/bus exists",
+                me.uid
+            );
+        }
+
+        // 2. Explicit server `SetEnv` overrides win over default runtime values.
+        let mut eff_override =
+            ServerConfig::default().resolve_for_login(&account.username, &[], srv_addr.ip());
+        eff_override.set_env.insert(
+            "XDG_RUNTIME_DIR".to_owned(),
+            "/custom/xdg-override".to_owned(),
+        );
+        eff_override.set_env.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+            "unix:path=/custom/bus-override".to_owned(),
+        );
+        let env_ov = build_session_env(
+            &eff_override,
+            &perms,
+            &account,
+            None,
+            srv_addr,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        );
+        assert!(env_ov
+            .iter()
+            .any(|(k, v)| k == "XDG_RUNTIME_DIR" && v == "/custom/xdg-override"));
+        assert!(env_ov
+            .iter()
+            .any(|(k, v)| k == "DBUS_SESSION_BUS_ADDRESS" && v == "unix:path=/custom/bus-override"));
+    }
 }

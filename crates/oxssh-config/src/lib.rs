@@ -11,10 +11,11 @@ pub mod server;
 pub mod tokens;
 
 pub use client::{
-    AddKeysToAgent, AddressFamily, CanonicalizeHostname, CliOverrides, ClientConfigLoader,
-    ControlMaster, ControlPersist, DEFAULT_PREDICT_THRESHOLD_MS, DEFAULT_SHELL_ASSIST_MAX_HISTORY,
-    DEFAULT_SSH3_URL_PATH, EscapeChar, ForwardAgent, HostnameResolver, IdentityAgent, JumpHost,
-    LogLevel, MAX_INCLUDE_DEPTH, MultipathMode, ObscureKeystrokeTiming, PredictiveEchoConfigMode,
+    AddKeysToAgent, AddressFamily, CLIENT_CONFIG_OPTIONS, CanonicalizeHostname, CliOverrides,
+    ClientConfigLoader, ConfigOptionSpec, ConfigValueKind, ControlMaster, ControlPersist,
+    DEFAULT_PREDICT_THRESHOLD_MS, DEFAULT_SHELL_ASSIST_MAX_HISTORY, DEFAULT_SSH3_URL_PATH,
+    EscapeChar, ForwardAgent, HostnameResolver, IdentityAgent, JumpHost, LogLevel,
+    MAX_INCLUDE_DEPTH, MultipathMode, ObscureKeystrokeTiming, PredictiveEchoConfigMode,
     PubkeyAuthentication, RedundancyMode, RequestTty, ResolvedHostConfig, ScreenDiffMode,
     SessionType, StrictHostKeyChecking, SystemHostnameResolver, TcpCompanionMode, TunnelDeviceSpec,
     TunnelOption, format_ssh_G, parse_jump_hosts, parse_multipath_mode, parse_predictive_echo_mode,

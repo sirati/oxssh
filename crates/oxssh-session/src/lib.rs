@@ -33,9 +33,11 @@ pub use holder::{
     AttachAuth, DirectSurvivalEndpoint, MAX_SESSION_DATA_CHUNK, ScreenDiffChunk, SessionAttachment,
     SessionCommand, SessionConfig, SessionDataChunk, SessionEvent, SessionHolder,
     SessionHolderHandle, SessionInfo, SessionProcess, SessionRegistryActor, SessionRegistryHandle,
-    default_sessions_dir, generate_resume_secret, generate_session_id, parse_session_id_hex,
-    session_ipc_path,
+    apply_linux_user_runtime_env, default_sessions_dir, generate_resume_secret,
+    generate_session_id, parse_session_id_hex, session_ipc_path,
 };
+#[cfg(target_os = "linux")]
+pub use holder::apply_linux_user_runtime_env_with_base;
 pub use oxssh_platform::ForegroundProcessInfo;
 pub use oxssh_term::ScreenSnapshot;
 pub use ring::{

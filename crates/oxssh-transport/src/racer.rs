@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxssh_config::{
     AddressFamily, DEFAULT_SSH3_URL_PATH, MultipathMode, RedundancyMode, ResolvedHostConfig,
@@ -40,8 +40,8 @@ use oxssh_core::{
     SessionId, TCP_MAGIC_SSH2, TransportMode,
 };
 use oxssh_crypto::{
-    ClientTlsOptions, HostKeyPolicy, HostKeyPromptCallback, KnownHostsStore, SealedSpearheadBatch,
-    VerifiedServerHost, append_known_host, build_client_tls_config_with_pq,
+    ClientTlsOptions, HostKeyPolicy, HostKeyPromptCallback, HostVerifyResult, KnownHostsStore,
+    SealedSpearheadBatch, VerifiedServerHost, append_known_host, build_client_tls_config_with_pq,
     build_pinned_client_tls_config_with_pq, load_private_key,
 };
 use oxssh_flaky::{
@@ -801,12 +801,43 @@ impl HandshakeRacer {
     }
 
     async fn connect_inner(params: ConnectParams) -> Result<RacedConnection> {
-        let tcp_addrs = resolve_all_connect_addrs(&params, params.port).await?;
+        let tcp_addrs = match resolve_all_connect_addrs(&params, params.port).await {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                debug!(
+                    target: "oxssh_diag::d1",
+                    "Could not resolve hostname {} port {}: {}",
+                    params.effective_dial_host(),
+                    params.port,
+                    e
+                );
+                return Err(e);
+            }
+        };
         let quic_addrs = if params.effective_quic_port() == params.port {
             tcp_addrs.clone()
         } else {
             resolve_all_connect_addrs(&params, params.effective_quic_port()).await?
         };
+
+        let first_ip = tcp_addrs[0].ip();
+        debug!(
+            target: "oxssh_diag::d1",
+            "Connecting to {} [{}] port {} (user={}, transport={}).",
+            params.effective_dial_host(),
+            first_ip,
+            params.port,
+            params.auth.username,
+            transport_mode_label(params.transport_mode)
+        );
+        if params.effective_quic_port() != params.port {
+            debug!(
+                target: "oxssh_diag::d2",
+                "QUIC/UDP target port is {} (TCP port is {}).",
+                params.effective_quic_port(),
+                params.port
+            );
+        }
 
         let multi_endpoint = quic_addrs.len() >= 2 || tcp_addrs.len() >= 2;
         match params.transport_mode {
@@ -888,13 +919,32 @@ impl HandshakeRacer {
             return Self::connect(target).await;
         }
 
+        let total_hops = hops.len();
+        debug!(
+            target: "oxssh_diag::d1",
+            "ProxyJump hop 1/{}: connecting to {}:{} (user={}).",
+            total_hops,
+            hops[0].params.effective_dial_host(),
+            hops[0].params.port,
+            hops[0].params.auth.username
+        );
+
         // Establish hop 0 directly.
         let mut current = Self::connect(hops[0].params.clone()).await?;
         let mut current_spec = &hops[0];
         let mut current_is_direct_hop0 = true;
 
         // Hop sequentially through hops[1..] and finally to `target`.
-        for next_hop in &hops[1..] {
+        for (idx, next_hop) in hops[1..].iter().enumerate() {
+            debug!(
+                target: "oxssh_diag::d1",
+                "ProxyJump hop {}/{}: tunneling to {}:{} (user={}).",
+                idx + 2,
+                total_hops,
+                next_hop.params.effective_dial_host(),
+                next_hop.params.port,
+                next_hop.params.auth.username
+            );
             current = hop_through_bastion(
                 current,
                 current_spec,
@@ -906,6 +956,13 @@ impl HandshakeRacer {
             current_is_direct_hop0 = false;
         }
 
+        debug!(
+            target: "oxssh_diag::d1",
+            "ProxyJump final target: tunneling to {}:{} (user={}).",
+            target.effective_dial_host(),
+            target.port,
+            target.auth.username
+        );
         hop_through_bastion(current, current_spec, current_is_direct_hop0, target).await
     }
 
@@ -1096,6 +1153,18 @@ impl HandshakeRacer {
             .forward_secret_zero_rtt_envelopes
             .as_ref()
             .is_none_or(|v| v.is_empty() || v.len() >= 2);
+        debug!(
+            target: "oxssh_diag::d2",
+            "Racing transports (Auto): UDP/QUIC ({}x -> {}), TCP QMUX ({}), TCP SSHv2 ({}).",
+            if run_second_udp { 2 } else { 1 },
+            quic_addr,
+            if enable_qmux {
+                format!("{tcp_addr}, links={}", params.tcp_companion_links.max(1))
+            } else {
+                "disabled".into()
+            },
+            tcp_addr
+        );
 
         let mut udp0 = Box::pin(dial_quic_attempt(
             quic_addr,
@@ -1186,8 +1255,15 @@ impl HandshakeRacer {
             tokio::select! {
                 res = &mut udp0, if !udp0_done => {
                     udp0_done = true;
+                    let elapsed_ms = race_started.elapsed().as_secs_f64() * 1000.0;
                     match res {
                         Ok(conn) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race winner: UDP/QUIC #0 ({}) succeeded in {:.1}ms.",
+                                quic_addr,
+                                elapsed_ms
+                            );
                             if let Some(ssh2) = tcp_winner.take() {
                                 ssh2.try_disconnect();
                             }
@@ -1201,14 +1277,28 @@ impl HandshakeRacer {
                             return Ok(conn);
                         }
                         Err(e) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race attempt UDP/QUIC #0 ({}) failed in {:.1}ms: {}",
+                                quic_addr,
+                                elapsed_ms,
+                                e
+                            );
                             best_err = merge_race_error(best_err, e);
                         }
                     }
                 }
                 res = &mut udp1, if !udp1_done => {
                     udp1_done = true;
+                    let elapsed_ms = race_started.elapsed().as_secs_f64() * 1000.0;
                     match res {
                         Ok(conn) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race winner: UDP/QUIC #1 ({}) succeeded in {:.1}ms.",
+                                quic_addr,
+                                elapsed_ms
+                            );
                             if let Some(ssh2) = tcp_winner.take() {
                                 ssh2.try_disconnect();
                             }
@@ -1222,6 +1312,13 @@ impl HandshakeRacer {
                             return Ok(conn);
                         }
                         Err(e) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race attempt UDP/QUIC #1 ({}) failed in {:.1}ms: {}",
+                                quic_addr,
+                                elapsed_ms,
+                                e
+                            );
                             best_err = merge_race_error(best_err, e);
                         }
                     }
@@ -1234,9 +1331,16 @@ impl HandshakeRacer {
                 }, if !qmux_done => {
                     qmux_task = None;
                     qmux_done = true;
+                    let elapsed_ms = race_started.elapsed().as_secs_f64() * 1000.0;
                     match join_res {
                         Ok(Ok(raw_mux)) => {
                             if udp0_done && udp1_done {
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Race attempt TCP QMUX ({}) TLS ready in {:.1}ms (UDP exhausted); promoting to primary.",
+                                    tcp_addr,
+                                    elapsed_ms
+                                );
                                 match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
                                     Ok(conn) => {
                                         if let Some(ssh2) = tcp_winner.take() {
@@ -1245,6 +1349,11 @@ impl HandshakeRacer {
                                         return Ok(conn);
                                     }
                                     Err(e) => {
+                                        debug!(
+                                            target: "oxssh_diag::d2",
+                                            "TCP QMUX primary auth failed: {}",
+                                            e
+                                        );
                                         best_err = merge_race_error(best_err, e);
                                     }
                                 }
@@ -1256,6 +1365,13 @@ impl HandshakeRacer {
                                 let qmux_grace = params
                                     .udp_preference_grace
                                     .max(race_started.elapsed().min(MAX_QMUX_UDP_GRACE));
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Race attempt TCP QMUX ({}) TLS ready in {:.1}ms; holding {}ms grace for UDP/QUIC.",
+                                    tcp_addr,
+                                    elapsed_ms,
+                                    qmux_grace.as_millis()
+                                );
                                 qmux_raw_winner = Some(raw_mux);
                                 qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(qmux_grace)));
                                 // Cancel SSH2 grace fallback — native `oxssh/1` over TCP QMUX is ready!
@@ -1263,6 +1379,13 @@ impl HandshakeRacer {
                             }
                         }
                         Ok(Err(e)) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race attempt TCP QMUX ({}) failed in {:.1}ms: {}",
+                                tcp_addr,
+                                elapsed_ms,
+                                e
+                            );
                             best_err = merge_race_error(best_err, e);
                             // If SSH2 already finished waiting on QMUX, tighten its grace to pure UDP grace.
                             if tcp_winner.is_some() {
@@ -1276,9 +1399,16 @@ impl HandshakeRacer {
                 }
                 res = &mut tcp, if !tcp_done => {
                     tcp_done = true;
+                    let elapsed_ms = race_started.elapsed().as_secs_f64() * 1000.0;
                     match res {
                         Ok(ssh2) => {
                             if udp0_done && udp1_done && qmux_done && qmux_raw_winner.is_none() {
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Race winner: TCP SSHv2 ({}) succeeded in {:.1}ms (QUIC/QMUX exhausted).",
+                                    tcp_addr,
+                                    elapsed_ms
+                                );
                                 return Ok(RacedConnection::Ssh2(ssh2));
                             }
                             tcp_winner = Some(ssh2);
@@ -1290,10 +1420,24 @@ impl HandshakeRacer {
                                         .udp_preference_grace
                                         .max(QMUX_PREFERENCE_GRACE_OVER_SSH2)
                                 };
+                                debug!(
+                                    target: "oxssh_diag::d2",
+                                    "Race attempt TCP SSHv2 ({}) ready in {:.1}ms; holding {}ms grace for UDP/QMUX.",
+                                    tcp_addr,
+                                    elapsed_ms,
+                                    grace.as_millis()
+                                );
                                 ssh2_grace_sleep = Some(Box::pin(tokio::time::sleep(grace)));
                             }
                         }
                         Err(e) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race attempt TCP SSHv2 ({}) failed in {:.1}ms: {}",
+                                tcp_addr,
+                                elapsed_ms,
+                                e
+                            );
                             best_err = merge_race_error(best_err, e);
                         }
                     }
@@ -1306,6 +1450,12 @@ impl HandshakeRacer {
                 } => {
                     qmux_grace_sleep = None;
                     if let Some(raw_mux) = qmux_raw_winner.take() {
+                        debug!(
+                            target: "oxssh_diag::d2",
+                            "UDP grace elapsed; promoting TCP QMUX ({}) to primary in {:.1}ms.",
+                            tcp_addr,
+                            race_started.elapsed().as_secs_f64() * 1000.0
+                        );
                         match complete_mux_quic_primary(raw_mux, &params, handshake_id).await {
                             Ok(conn) => {
                                 if let Some(ssh2) = tcp_winner.take() {
@@ -1332,6 +1482,12 @@ impl HandshakeRacer {
                 } => {
                     ssh2_grace_sleep = None;
                     if let Some(ssh2) = tcp_winner.take() {
+                        debug!(
+                            target: "oxssh_diag::d2",
+                            "Race winner: TCP SSHv2 ({}) selected after QUIC grace in {:.1}ms.",
+                            tcp_addr,
+                            race_started.elapsed().as_secs_f64() * 1000.0
+                        );
                         if let Some(h) = qmux_task.take() {
                             h.abort();
                         }
@@ -1343,6 +1499,7 @@ impl HandshakeRacer {
     }
 
     async fn race_dual_quic(quic_addr: SocketAddr, params: ConnectParams) -> Result<RacedConnection> {
+        let race_started = Instant::now();
         let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
         let alpns = vec![ALPN_OXSSH_V1.to_vec()];
         let enable_early_redundancy = !matches!(params.redundancy_mode, RedundancyMode::Fixed(0));
@@ -1350,6 +1507,12 @@ impl HandshakeRacer {
             .forward_secret_zero_rtt_envelopes
             .as_ref()
             .is_none_or(|v| v.is_empty() || v.len() >= 2);
+        debug!(
+            target: "oxssh_diag::d2",
+            "Racing dual UDP/QUIC ({}x -> {}).",
+            if run_second_udp { 2 } else { 1 },
+            quic_addr
+        );
         let companion_tcp_addr = SocketAddr::new(quic_addr.ip(), params.port);
         let companion_params = params.clone();
 
@@ -1378,8 +1541,15 @@ impl HandshakeRacer {
             tokio::select! {
                 res = &mut udp0, if !udp0_done => {
                     udp0_done = true;
+                    let ms = race_started.elapsed().as_secs_f64() * 1000.0;
                     match res {
                         Ok(conn) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race winner: UDP/QUIC #0 ({}) succeeded in {:.1}ms.",
+                                quic_addr,
+                                ms
+                            );
                             if let RacedConnection::OxQuic(ref client) = conn {
                                 Self::spawn_tcp_companion(
                                     client.clone(),
@@ -1389,13 +1559,29 @@ impl HandshakeRacer {
                             }
                             return Ok(conn);
                         }
-                        Err(e) => best_err = merge_race_error(best_err, e),
+                        Err(e) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race attempt UDP/QUIC #0 ({}) failed in {:.1}ms: {}",
+                                quic_addr,
+                                ms,
+                                e
+                            );
+                            best_err = merge_race_error(best_err, e);
+                        }
                     }
                 }
                 res = &mut udp1, if !udp1_done => {
                     udp1_done = true;
+                    let ms = race_started.elapsed().as_secs_f64() * 1000.0;
                     match res {
                         Ok(conn) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race winner: UDP/QUIC #1 ({}) succeeded in {:.1}ms.",
+                                quic_addr,
+                                ms
+                            );
                             if let RacedConnection::OxQuic(ref client) = conn {
                                 Self::spawn_tcp_companion(
                                     client.clone(),
@@ -1405,7 +1591,16 @@ impl HandshakeRacer {
                             }
                             return Ok(conn);
                         }
-                        Err(e) => best_err = merge_race_error(best_err, e),
+                        Err(e) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Race attempt UDP/QUIC #1 ({}) failed in {:.1}ms: {}",
+                                quic_addr,
+                                ms,
+                                e
+                            );
+                            best_err = merge_race_error(best_err, e);
+                        }
                     }
                 }
             }
@@ -1424,6 +1619,12 @@ impl HandshakeRacer {
         let race_started = tokio::time::Instant::now();
         let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
         let total_quic = quic_addrs.len();
+        debug!(
+            target: "oxssh_diag::d2",
+            "Multi-target race: {} QUIC endpoint(s), {} TCP endpoint(s).",
+            total_quic,
+            tcp_addrs.as_ref().map_or(0, Vec::len)
+        );
 
         let (quic_tx, mut quic_rx) =
             mpsc::channel::<(SocketAddr, Result<RawQuicHandshake>)>(total_quic.max(4) * 2);
@@ -1536,10 +1737,23 @@ impl HandshakeRacer {
                         None => {
                             quic_closed = true;
                         }
-                        Some((_addr, Err(e))) => {
+                        Some((addr, Err(e))) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Multi-target QUIC TLS attempt ({}) failed in {:.1}ms: {}",
+                                addr,
+                                race_started.elapsed().as_secs_f64() * 1000.0,
+                                e
+                            );
                             best_err = merge_race_error(best_err, e);
                         }
                         Some((primary_addr, Ok(raw_primary))) => {
+                            debug!(
+                                target: "oxssh_diag::d2",
+                                "Multi-target QUIC TLS winner: {} in {:.1}ms; authenticating primary.",
+                                primary_addr,
+                                race_started.elapsed().as_secs_f64() * 1000.0
+                            );
                             match complete_quic_primary(raw_primary, &params, handshake_id).await {
                                 Ok(RacedConnection::OxQuic(client)) => {
                                     let _ = cancel_tcp_tx.send(true);
@@ -1786,7 +2000,7 @@ impl HandshakeRacer {
             )));
         }
 
-        let res = connect_quic_over_mux_pool(pool.clone(), inbound_rx, tcp_addr, &params).await;
+        let res = connect_quic_over_mux_pool(pool.clone(), inbound_rx, tcp_addr, &params, num_links).await;
         match res {
             Ok(conn) => {
                 let guard = Arc::new(UdpMuxGuard {
@@ -1814,6 +2028,7 @@ struct RawQuicHandshake {
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
     sock: Arc<AdaptiveRedundancySocket>,
+    host_key_status: Option<String>,
 }
 
 /// Complete UDP socket binding, QUIC TLS 1.3 handshake, and SSH host-key verification to
@@ -1860,6 +2075,16 @@ async fn dial_quic_tls_only(
         params.idle_timeout_secs,
         params.keepalive_secs,
     ));
+    tracing::trace!(
+        target: "oxssh_diag::d3",
+        "QUIC transport config ({}): bbr={}, idle_timeout={}s, keepalive={}s, redundancy={:?}, require_pq={}",
+        quic_addr,
+        params.enable_bbr,
+        params.idle_timeout_secs,
+        params.keepalive_secs,
+        params.redundancy_mode,
+        params.require_post_quantum
+    );
     let quic_client_cfg = build_client_config(client_tls, transport)?;
 
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -1885,12 +2110,13 @@ async fn dial_quic_tls_only(
         .map_err(|_| OxError::Timeout(format!("QUIC handshake to {quic_addr} timed out")))?
         .map_err(map_quinn_connect_err)?;
 
-    persist_verified_host_if_needed(&mut verified_rx, &params);
+    let host_key_status = persist_verified_host_if_needed(&mut verified_rx, &params);
 
     Ok(RawQuicHandshake {
         conn,
         endpoint,
         sock,
+        host_key_status,
     })
 }
 
@@ -1903,6 +2129,7 @@ async fn complete_quic_primary(
         conn,
         endpoint,
         sock,
+        host_key_status,
     } = raw;
     let alpn = negotiated_alpn(&conn);
     match alpn.as_deref() {
@@ -1919,8 +2146,11 @@ async fn complete_quic_primary(
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
                 timeout: params.connect_timeout,
             };
-            let client =
+            let mut client =
                 OxQuicClient::handshake_and_auth(conn, Some(endpoint), Some(sock), opts).await?;
+            if let Some(status) = host_key_status {
+                client = client.with_host_key_status(status);
+            }
             Ok(RacedConnection::OxQuic(client))
         }
         Some(a) if a == ALPN_HTTP3 => {
@@ -2008,18 +2238,18 @@ fn spawn_sibling_bonding_task(
                     {
                         Ok(active_paths) => {
                             debug!(
-                                %sib_addr,
-                                path_id = %pid,
-                                active_paths,
-                                "bonded sibling multipath QUIC endpoint"
+                                target: "oxssh_diag::d1",
+                                "Bonded sibling multipath QUIC endpoint ({}, active_paths={}).",
+                                sib_addr,
+                                active_paths
                             );
                         }
                         Err(e) => {
                             debug!(
-                                %sib_addr,
-                                path_id = %pid,
-                                error = %e,
-                                "failed to bond sibling multipath QUIC endpoint"
+                                target: "oxssh_diag::d2",
+                                "Sibling multipath QUIC bonding skipped ({}): {}",
+                                sib_addr,
+                                e
                             );
                         }
                     }
@@ -2042,6 +2272,7 @@ async fn dial_quic_attempt(
         conn,
         endpoint,
         sock,
+        host_key_status,
     } = dial_quic_tls_only(
         quic_addr,
         params.clone(),
@@ -2065,8 +2296,11 @@ async fn dial_quic_attempt(
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
                 timeout: params.connect_timeout,
             };
-            let client =
+            let mut client =
                 OxQuicClient::handshake_and_auth(conn, Some(endpoint), Some(sock), opts).await?;
+            if let Some(status) = host_key_status {
+                client = client.with_host_key_status(status);
+            }
             Ok(RacedConnection::OxQuic(client))
         }
         Some(a) if a == ALPN_HTTP3 => {
@@ -2152,6 +2386,7 @@ async fn dial_ssh2_multi_tcp(
         };
         match stream_res {
             Ok(stream) => {
+                let peer_addr = stream.peer_addr().ok();
                 let _ = stream.set_nodelay(true);
                 match Ssh2Client::connect_stream_and_authenticate(
                     stream,
@@ -2160,7 +2395,10 @@ async fn dial_ssh2_multi_tcp(
                 )
                 .await
                 {
-                    Ok((client, _)) => {
+                    Ok((mut client, _)) => {
+                        if let Some(peer) = peer_addr {
+                            client = client.with_peer_addr(peer);
+                        }
                         let _ = stop_connects_tx.send(true);
                         return Ok(client);
                     }
@@ -2186,6 +2424,7 @@ async fn connect_quic_over_mux_pool(
     inbound_rx: tokio::sync::mpsc::Receiver<oxssh_udpmux::Frame>,
     logical_remote: SocketAddr,
     params: &ConnectParams,
+    num_links: usize,
 ) -> Result<RacedConnection> {
     let alpns = match params.transport_mode {
         TransportMode::Ssh3 => vec![ALPN_HTTP3.to_vec()],
@@ -2211,6 +2450,16 @@ async fn connect_quic_over_mux_pool(
         params.idle_timeout_secs,
         params.keepalive_secs,
     ));
+    tracing::trace!(
+        target: "oxssh_diag::d3",
+        "QUIC transport config (udpmux {}): bbr={}, idle_timeout={}s, keepalive={}s, redundancy={:?}, require_pq={}",
+        logical_remote,
+        params.enable_bbr,
+        params.idle_timeout_secs,
+        params.keepalive_secs,
+        params.redundancy_mode,
+        params.require_post_quantum
+    );
     let quic_client_cfg = build_client_config(client_tls, transport)?;
 
     let v_udp = Arc::new(VirtualUdpSocket::new(pool, inbound_rx, logical_remote).await?);
@@ -2232,7 +2481,7 @@ async fn connect_quic_over_mux_pool(
         .map_err(|_| OxError::Timeout("QUIC handshake over udpmux timed out".into()))?
         .map_err(map_quinn_connect_err)?;
 
-    persist_verified_host_if_needed(&mut verified_rx, params);
+    let host_key_status = persist_verified_host_if_needed(&mut verified_rx, params);
 
     let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
     let alpn = negotiated_alpn(&conn);
@@ -2249,7 +2498,13 @@ async fn connect_quic_over_mux_pool(
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
                 timeout: params.connect_timeout,
             };
-            let client = OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts).await?;
+            let mut client =
+                OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts)
+                    .await?
+                    .with_qmux_links(num_links);
+            if let Some(status) = host_key_status {
+                client = client.with_host_key_status(status);
+            }
             Ok(RacedConnection::OxQuic(client))
         }
         Some(a) if a == ALPN_HTTP3 => {
@@ -2370,7 +2625,7 @@ async fn hop_through_ox_quic(
                 ));
             }
             let logical_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_tcp_port);
-            match connect_quic_over_mux_pool(pool.clone(), inbound_rx, logical_peer, &target).await {
+            match connect_quic_over_mux_pool(pool.clone(), inbound_rx, logical_peer, &target, num_links).await {
                 Ok(conn) => {
                     let guard = Arc::new(UdpMuxGuard {
                         pool,
@@ -2646,6 +2901,7 @@ async fn hop_through_ssh2(
             inbound_rx,
             logical_peer,
             &target,
+            num_links,
         ));
         tokio::select! {
             biased;
@@ -2993,6 +3249,16 @@ fn address_family_filter(family: AddressFamily) -> AddressFamilyFilter {
     }
 }
 
+fn transport_mode_label(mode: TransportMode) -> &'static str {
+    match mode {
+        TransportMode::Auto => "auto",
+        TransportMode::Quic => "quic",
+        TransportMode::Ssh3 => "ssh3",
+        TransportMode::Ssh2Tcp => "ssh2",
+        TransportMode::QuicOverUdpMux => "udpmux",
+    }
+}
+
 /// Convert a client [`MultipathMode`] config value into the multipath scheduler's [`SplitPolicy`].
 pub fn split_policy_from_multipath_mode(mode: MultipathMode) -> SplitPolicy {
     match mode {
@@ -3025,6 +3291,7 @@ async fn resolve_all_connect_addrs(
         }
     }
 
+    let dns_started = Instant::now();
     let family = address_family_filter(params.address_family);
     let resolved = resolve_all_targets(&specs, default_port, family).await?;
 
@@ -3043,6 +3310,15 @@ async fn resolve_all_connect_addrs(
             params.effective_dial_host()
         )));
     }
+    let addr_list: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+    debug!(
+        target: "oxssh_diag::d2",
+        "DNS resolved {} port {} in {:.1}ms: [{}]",
+        params.effective_dial_host(),
+        default_port,
+        dns_started.elapsed().as_secs_f64() * 1000.0,
+        addr_list.join(", ")
+    );
     Ok(addrs)
 }
 
@@ -3064,21 +3340,47 @@ fn apply_redundancy_mode(sock: &AdaptiveRedundancySocket, mode: RedundancyMode) 
 fn persist_verified_host_if_needed(
     verified_rx: &mut tokio::sync::mpsc::UnboundedReceiver<VerifiedServerHost>,
     params: &ConnectParams,
-) {
+) -> Option<String> {
+    let mut last_status = None;
     while let Ok(verified) = verified_rx.try_recv() {
+        let alg = verified.presented_key.algorithm().to_string();
+        let mut persisted_note = String::new();
         if verified.should_persist
             && let Some(ref path) = params.known_hosts_write_path
-            && let Err(e) = append_known_host(
+        {
+            match append_known_host(
                 path,
                 &verified.host,
                 verified.port,
                 &verified.presented_key,
                 params.hash_known_hosts,
-            )
-        {
-            warn!(path = %path.display(), error = %e, "failed to persist known_hosts entry");
+            ) {
+                Ok(()) => {
+                    persisted_note = format!(" and added to {}", path.display());
+                }
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "failed to persist known_hosts entry");
+                }
+            }
         }
+        let status = match verified.verify_result {
+            HostVerifyResult::Trusted => format!("known and matches the {alg} host key"),
+            HostVerifyResult::Unknown => format!(
+                "accepted (StrictHostKeyChecking={:?}){persisted_note}",
+                params.host_key_policy
+            ),
+            _ => format!("verified under policy {:?}{persisted_note}", params.host_key_policy),
+        };
+        debug!(
+            target: "oxssh_diag::d2",
+            "QUIC server host key verified: {} {} ({})",
+            alg,
+            verified.fingerprint_sha256,
+            status
+        );
+        last_status = Some(status);
     }
+    last_status
 }
 
 fn map_quinn_connect_err(e: quinn::ConnectionError) -> OxError {
@@ -3089,6 +3391,11 @@ fn map_quinn_connect_err(e: quinn::ConnectionError) -> OxError {
         || lower.contains("revoked")
         || lower.contains("identification has changed")
     {
+        debug!(
+            target: "oxssh_diag::d1",
+            "QUIC host key verification failed: {}",
+            text
+        );
         return OxError::HostKeyMismatch(text);
     }
     if matches!(e, quinn::ConnectionError::TimedOut) {
@@ -3144,6 +3451,8 @@ struct RawMuxQuicHandshake {
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
     guard: Arc<UdpMuxGuard>,
+    host_key_status: Option<String>,
+    qmux_links: usize,
 }
 
 enum InFlightQmux {
@@ -3261,18 +3570,18 @@ fn spawn_tcp_companion_bonding_task(
         {
             Ok(active_paths) => {
                 debug!(
-                    %tcp_addr,
-                    path_id = %pid,
-                    active_paths,
-                    "bonded warm TCP QMUX companion path"
+                    target: "oxssh_diag::d1",
+                    "Bonded warm TCP QMUX companion ({}, active_paths={}).",
+                    tcp_addr,
+                    active_paths
                 );
             }
             Err(e) => {
                 debug!(
-                    %tcp_addr,
-                    path_id = %pid,
-                    error = %e,
-                    "warm TCP QMUX companion bonding skipped"
+                    target: "oxssh_diag::d2",
+                    "Warm TCP QMUX companion bonding skipped ({}): {}",
+                    tcp_addr,
+                    e
                 );
             }
         }
@@ -3288,6 +3597,8 @@ async fn complete_mux_quic_primary(
         conn,
         endpoint,
         guard,
+        host_key_status,
+        qmux_links,
     } = raw;
     let alpn = negotiated_alpn(&conn);
     match alpn.as_deref() {
@@ -3307,8 +3618,13 @@ async fn complete_mux_quic_primary(
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
                 timeout: params.connect_timeout,
             };
-            let client =
-                OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts).await?;
+            let mut client =
+                OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts)
+                    .await?
+                    .with_qmux_links(qmux_links);
+            if let Some(status) = host_key_status {
+                client = client.with_host_key_status(status);
+            }
             let guard_any: Arc<dyn Any + Send + Sync> = guard;
             client.attach_keep_alive(guard_any).await;
             Ok(RacedConnection::OxQuic(client))
@@ -3514,7 +3830,7 @@ async fn dial_quic_over_mux_tls_only(
         )));
     }
 
-    let tls_res: Result<(quinn::Connection, quinn::Endpoint)> = async {
+    let tls_res: Result<(quinn::Connection, quinn::Endpoint, Option<String>)> = async {
         let (client_tls, mut verified_rx) = build_client_tls_config_with_pq(
             ClientTlsOptions {
                 target_host: params.host.clone(),
@@ -3571,13 +3887,13 @@ async fn dial_quic_over_mux_tls_only(
             }
         };
 
-        persist_verified_host_if_needed(&mut verified_rx, &params);
-        Ok((conn, endpoint))
+        let host_key_status = persist_verified_host_if_needed(&mut verified_rx, &params);
+        Ok((conn, endpoint, host_key_status))
     }
     .await;
 
     match tls_res {
-        Ok((conn, endpoint)) => {
+        Ok((conn, endpoint, host_key_status)) => {
             // Slot 0 proved server speaks QMUX + valid oxssh TLS -> unleash slots 1..N!
             probe_confirmed_tx.send_replace(true);
             let guard = Arc::new(UdpMuxGuard {
@@ -3589,6 +3905,8 @@ async fn dial_quic_over_mux_tls_only(
                 conn,
                 endpoint,
                 guard,
+                host_key_status,
+                qmux_links: num_links,
             })
         }
         Err(e) => {

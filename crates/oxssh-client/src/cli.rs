@@ -64,6 +64,44 @@ pub fn parse_shell_init_kind(raw: &str) -> Result<ShellInitKind> {
     }
 }
 
+/// Shell target for `--completions <bash|zsh|fish>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl FromStr for CompletionShell {
+    type Err = OxError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        parse_completion_shell(s)
+    }
+}
+
+impl fmt::Display for CompletionShell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        })
+    }
+}
+
+/// Parse a `--completions` shell name (`bash`, `zsh`, or `fish`).
+pub fn parse_completion_shell(raw: &str) -> Result<CompletionShell> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bash" => Ok(CompletionShell::Bash),
+        "zsh" => Ok(CompletionShell::Zsh),
+        "fish" => Ok(CompletionShell::Fish),
+        other => Err(OxError::Config(format!(
+            "unsupported shell '{other}' for --completions (expected bash|zsh|fish)"
+        ))),
+    }
+}
+
 /// ControlMaster command passed via `-O <ctl_cmd>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
@@ -247,13 +285,15 @@ pub struct CliArgs {
     pub alt_hostnames: Vec<String>,
     /// `oxssh shell-init <bash|zsh>` or `--shell-init <bash|zsh>`
     pub shell_init: Option<ShellInitKind>,
-    /// `--restore-terminal-session` (macOS Terminal.app / iTerm2 automatic reboot reconnect)
+    /// `--completions <bash|zsh|fish>`
+    pub completions: Option<CompletionShell>,
+    /// Hidden internal flag: `--restore-terminal-session` (existing reboot-reconnect hooks).
     pub restore_terminal_session: bool,
     /// `--wait-for-network` (keep retrying initial connect until network/agent is ready; Ctrl-C cancels)
     pub wait_for_network: bool,
-    /// `--install-macos-reconnect`
+    /// Hidden legacy compatibility flag: `--install-macos-reconnect`.
     pub install_macos_reconnect: bool,
-    /// `--uninstall-macos-reconnect`
+    /// Hidden legacy compatibility flag: `--uninstall-macos-reconnect`.
     pub uninstall_macos_reconnect: bool,
     /// Exact original CLI arguments (excluding `argv[0]`) preserved for reboot session restoration.
     pub raw_argv: Vec<String>,
@@ -347,6 +387,7 @@ impl CliArgs {
             && !args.print_help
             && args.query_option.is_none()
             && args.shell_init.is_none()
+            && args.completions.is_none()
             && !args.restore_terminal_session
             && !args.install_macos_reconnect
             && !args.uninstall_macos_reconnect
@@ -635,6 +676,10 @@ impl CliArgs {
                 let v = take_value(inline_val, idx)?;
                 self.shell_init = Some(parse_shell_init_kind(&v)?);
             }
+            "completions" => {
+                let v = take_value(inline_val, idx)?;
+                self.completions = Some(parse_completion_shell(&v)?);
+            }
             other => {
                 return Err(OxError::Config(format!("unknown option '--{other}'")));
             }
@@ -917,15 +962,15 @@ impl CliArgs {
     }
 
     /// Effective CLI `LogLevel` derived from `-q` / `-v`.
+    ///
+    /// Matches OpenSSH precedence: explicit `-v` overrides `-q`.
     pub fn cli_log_level(&self) -> Option<LogLevel> {
-        if self.quiet {
-            return Some(LogLevel::Quiet);
-        }
         match self.verbosity {
-            0 => None,
             1 => Some(LogLevel::Debug1),
             2 => Some(LogLevel::Debug2),
-            _ => Some(LogLevel::Debug3),
+            n if n >= 3 => Some(LogLevel::Debug3),
+            _ if self.quiet => Some(LogLevel::Quiet),
+            _ => None,
         }
     }
 
@@ -1233,22 +1278,49 @@ pub fn format_usage() -> String {
         "\
 {VERSION_STRING}
 usage: oxssh [-46AaCfGgMNnqsTtVvXxY] [-B bind_interface] [-b bind_address]
-             [-D [bind_address:]port] [-e escape_char] [-F configfile]
-             [-i identity_file] [-J destination] [-L address] [-l login_name]
-             [-O ctl_cmd] [-o option] [-P tag] [-p port] [-R address]
-             [-S ctl_path] [-W host:port] [-w local_tun[:remote_tun]]
-             [--transport auto|quic|ssh3|ssh2|udpmux] [--redundancy auto|1|2|3]
-             [--udpmux-links N] [--quic-port PORT] [--attach NAME]
-             [--list-sessions] [--end-session NAME] [--no-zero-rtt]
-             [--url-path PATH] [--doctor]
-             [--screen-diff [no|auto|yes]] [--predict [no|auto|yes]]
-             [--[no-]predict-underline] [--predict-threshold-ms MS]
-             [--[no-]shell-assist] [--shell-assist-max-history N]
-             [--[no-]nested-passthrough] [--multipath auto|no|fastest|split]
-             [--tcp-companion auto|yes|no] [--alt-host TARGET ...] [--shell-init bash|zsh]
-             [--[no-]persist] [--wait-for-network] [--restore-terminal-session]
-             [--install-macos-reconnect] [--uninstall-macos-reconnect]
+             [-c cipher_spec] [-D [bind_address:]port] [-E log_file]
+             [-e escape_char] [-F configfile] [-I pkcs11] [-i identity_file]
+             [-J destination] [-L address] [-l login_name] [-m mac_spec]
+             [-O ctl_cmd] [-o option] [-P tag] [-p port] [-Q query_option]
+             [-R address] [-S ctl_path] [-W host:port]
+             [-w local_tun[:remote_tun]] [oxssh_options]
              [user@]hostname [command [argument ...]]
-       oxssh shell-init <bash|zsh>"
+       oxssh shell-init <bash|zsh>
+       oxssh --completions <bash|zsh|fish>
+
+Transport & multipath options:
+  --transport <auto|quic|ssh3|ssh2|udpmux>   Select transport protocol
+  --quic-port <PORT>                         UDP/QUIC destination port
+  --redundancy <auto|1|2|3>                  Packet duplication redundancy
+  --udpmux-links <N>                         UDP mux parallel links
+  --multipath <auto|no|fastest|split>        Multi-path bonding policy
+  --tcp-companion [auto|yes|no]              TCP QMUX companion/failover mode
+  --no-tcp-companion                         Disable TCP QMUX companion
+  --alt-host <TARGET>                        Additional endpoint to race/bond
+  --no-zero-rtt                              Disable 0-RTT fast reconnect
+  --url-path <PATH>                          SSH3 HTTP/3 endpoint URL path
+
+Session options:
+  --[no-]persist                             Keep remote session across drops
+  --attach <NAME>                            Attach to a persistent session
+  --list-sessions                            List remote persistent sessions
+  --end-session <NAME>                       Terminate a persistent session
+  --wait-for-network                         Retry initial connect until ready
+
+Terminal & shell options:
+  --screen-diff [no|auto|yes]                Virtual terminal screen-diff sync
+  --predict [no|auto|yes]                    Speculative local echo prediction
+  --[no-]predict-underline                   Underline unconfirmed predictions
+  --predict-threshold-ms <MS>                RTT threshold for --predict auto
+  --[no-]shell-assist                        Enable local shell readline assist
+  --shell-assist-max-history <N>             Max shell history entries synced
+  --[no-]nested-passthrough                  Allow nested terminal passthrough
+
+Diagnostics & setup:
+  --doctor                                   Run DNS, TCP, QUIC, and key checks
+  --shell-init <bash|zsh>                    Emit shell integration script
+  --completions <bash|zsh|fish>              Emit shell completion script
+  -h, --help                                 Show this help message and exit
+  -V, --version                              Show version information and exit"
     )
 }

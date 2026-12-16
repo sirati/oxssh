@@ -6,7 +6,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, ValueEnum};
 use oxssh_config::{
     AllowForwarding, MaxStartups, PenaltyConfig, PermitRootLogin, PermitTunnel, ServerConfig,
     ServerGatewayPorts, parse_ssh_duration, parse_sshd_connection_spec,
@@ -14,6 +14,14 @@ use oxssh_config::{
 use oxssh_core::{OxError, Result, paths};
 use oxssh_crypto::{HostKeyPair, RevokedKeys, parse_openssh_certificate, parse_openssh_pubkey};
 use oxssh_platform::UserIdentity;
+
+/// Shell target for `oxsshd --completions <bash|zsh|fish>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
 
 /// OxSSH server daemon (`oxsshd`) CLI arguments with OpenSSH `sshd` flag compatibility.
 #[derive(Debug, Clone, Parser)]
@@ -95,6 +103,10 @@ pub struct OxsshdCli {
     /// Directory for detached per-session IPC sockets (`<session_id>.sock`).
     #[arg(long = "sessions-dir", value_name = "DIR")]
     pub sessions_dir: Option<PathBuf>,
+
+    /// Emit shell completion script to stdout and exit (`bash`, `zsh`, or `fish`).
+    #[arg(long = "completions", value_name = "SHELL", value_enum)]
+    pub completions: Option<CompletionShell>,
 
     /// Internal subprocess role: unprivileged network/QUIC/SSH parser child process.
     #[arg(long = "privsep-net-child", hide = true)]

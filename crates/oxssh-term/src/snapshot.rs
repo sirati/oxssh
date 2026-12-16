@@ -9,7 +9,10 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, TermMode};
 use alacritty_terminal::vte::ansi::{
-    Color as AnsiColor, CursorShape as AnsiCursorShape, NamedColor, Processor,
+    self, Attr, CharsetIndex, Color as AnsiColor, CursorShape as AnsiCursorShape, CursorStyle,
+    Handler, Hyperlink, KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, ModifyOtherKeys,
+    NamedColor, PrivateMode, Processor, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset,
+    TabulationClearMode,
 };
 use oxssh_core::WindowSize;
 use serde::{Deserialize, Serialize};
@@ -529,6 +532,621 @@ fn clamp_window_size(size: WindowSize) -> (u16, u16) {
     (cols, rows)
 }
 
+/// Primary-screen event & monotonic scrollback telemetry tracked inside [`TerminalMirror`].
+#[derive(Debug, Clone, Copy)]
+struct PrimaryTracker {
+    scroll_top: usize,
+    scroll_bottom: usize,
+    primary_scroll_total: u64,
+    primary_clear_epoch: u64,
+    primary_clear_saved_epoch: u64,
+    primary_abs_cup_epoch: u64,
+    pending_home_before_clear: bool,
+    just_cleared_primary: bool,
+}
+
+impl PrimaryTracker {
+    const fn new(rows: usize) -> Self {
+        Self {
+            scroll_top: 0,
+            scroll_bottom: rows,
+            primary_scroll_total: 0,
+            primary_clear_epoch: 0,
+            primary_clear_saved_epoch: 0,
+            primary_abs_cup_epoch: 0,
+            pending_home_before_clear: false,
+            just_cleared_primary: false,
+        }
+    }
+
+    #[inline]
+    fn flush_pending_home(&mut self) {
+        if self.pending_home_before_clear {
+            self.pending_home_before_clear = false;
+            self.primary_abs_cup_epoch = self.primary_abs_cup_epoch.wrapping_add(1);
+        }
+        self.just_cleared_primary = false;
+    }
+
+    #[inline]
+    fn note_abs_cup(&mut self) {
+        self.pending_home_before_clear = false;
+        self.just_cleared_primary = false;
+        self.primary_abs_cup_epoch = self.primary_abs_cup_epoch.wrapping_add(1);
+    }
+}
+
+/// Pure-Rust Unicode East Asian display width classifier (`0`, `1`, or `2` columns).
+#[inline]
+pub(crate) fn unicode_char_width(c: char) -> usize {
+    let cp = c as u32;
+    if cp < 0x20 || (0x7F..0xA0).contains(&cp) {
+        return 0;
+    }
+    if cp < 0x0300 {
+        return 1;
+    }
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Zero-overhead `vte::ansi::Handler` wrapper forwarding every ANSI event to
+/// `alacritty_terminal::Term` while observing primary-screen scrolling, explicit clears,
+/// and absolute viewport positioning (`CUP`/`HVP`/`VPA`/`DECSTBM`).
+struct MirrorObserver<'a> {
+    term: &'a mut Term<TitleEventListener>,
+    tracker: &'a mut PrimaryTracker,
+}
+
+impl MirrorObserver<'_> {
+    #[inline]
+    fn is_alt(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    #[inline]
+    fn record_scroll_delta(&mut self, was_alt: bool, before_hist: usize, fallback_saturated: usize) {
+        if was_alt || self.is_alt() {
+            return;
+        }
+        let after_hist = self.term.grid().history_size();
+        if after_hist > before_hist {
+            self.tracker.primary_scroll_total = self
+                .tracker
+                .primary_scroll_total
+                .saturating_add((after_hist - before_hist) as u64);
+        } else if before_hist >= DEFAULT_SCROLLBACK_HISTORY
+            && after_hist >= DEFAULT_SCROLLBACK_HISTORY
+            && fallback_saturated > 0
+        {
+            self.tracker.primary_scroll_total = self
+                .tracker
+                .primary_scroll_total
+                .saturating_add(fallback_saturated as u64);
+        }
+    }
+}
+
+impl Handler for MirrorObserver<'_> {
+    fn set_title(&mut self, title: Option<String>) {
+        self.term.set_title(title);
+    }
+
+    fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
+        self.term.set_cursor_style(style);
+    }
+
+    fn set_cursor_shape(&mut self, shape: AnsiCursorShape) {
+        self.term.set_cursor_shape(shape);
+    }
+
+    fn input(&mut self, c: char) {
+        let was_alt = self.is_alt();
+        if !was_alt {
+            self.tracker.flush_pending_home();
+        }
+        let before_hist = self.term.grid().history_size();
+        let before_line = self.term.grid().cursor.point.line.0.max(0) as usize;
+        let before_col = self.term.grid().cursor.point.column.0;
+        let before_needs_wrap = self.term.grid().cursor.input_needs_wrap;
+        let line_wrap = self.term.mode().contains(TermMode::LINE_WRAP);
+        let cols = self.term.grid().columns();
+        self.term.input(c);
+        let fallback = if !was_alt
+            && self.tracker.scroll_top == 0
+            && before_line + 1 == self.tracker.scroll_bottom
+            && line_wrap
+        {
+            let w = unicode_char_width(c);
+            usize::from(w > 0 && (before_needs_wrap || (w == 2 && before_col + 1 >= cols)))
+        } else {
+            0
+        };
+        self.record_scroll_delta(was_alt, before_hist, fallback);
+    }
+
+    fn goto(&mut self, line: i32, col: usize) {
+        if !self.is_alt() {
+            if line <= 0 && col == 0 {
+                if self.tracker.just_cleared_primary {
+                    self.tracker.just_cleared_primary = false;
+                } else if self.tracker.pending_home_before_clear {
+                    self.tracker.note_abs_cup();
+                } else {
+                    self.tracker.pending_home_before_clear = true;
+                }
+            } else {
+                self.tracker.note_abs_cup();
+            }
+        }
+        self.term.goto(line, col);
+    }
+
+    fn goto_line(&mut self, line: i32) {
+        if !self.is_alt() {
+            self.tracker.note_abs_cup();
+        }
+        self.term.goto_line(line);
+    }
+
+    fn goto_col(&mut self, col: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.goto_col(col);
+    }
+
+    fn insert_blank(&mut self, count: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.insert_blank(count);
+    }
+
+    fn move_up(&mut self, rows: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_up(rows);
+    }
+
+    fn move_down(&mut self, rows: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_down(rows);
+    }
+
+    fn identify_terminal(&mut self, intermediate: Option<char>) {
+        self.term.identify_terminal(intermediate);
+    }
+
+    fn device_status(&mut self, arg: usize) {
+        self.term.device_status(arg);
+    }
+
+    fn move_forward(&mut self, cols: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_forward(cols);
+    }
+
+    fn move_backward(&mut self, cols: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_backward(cols);
+    }
+
+    fn move_down_and_cr(&mut self, rows: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_down_and_cr(rows);
+    }
+
+    fn move_up_and_cr(&mut self, rows: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_up_and_cr(rows);
+    }
+
+    fn put_tab(&mut self, count: u16) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.put_tab(count);
+    }
+
+    fn backspace(&mut self) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.backspace();
+    }
+
+    fn carriage_return(&mut self) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.carriage_return();
+    }
+
+    fn linefeed(&mut self) {
+        let was_alt = self.is_alt();
+        if !was_alt {
+            self.tracker.flush_pending_home();
+        }
+        let before_hist = self.term.grid().history_size();
+        let before_line = self.term.grid().cursor.point.line.0.max(0) as usize;
+        self.term.linefeed();
+        let fallback = usize::from(
+            !was_alt
+                && self.tracker.scroll_top == 0
+                && before_line + 1 == self.tracker.scroll_bottom,
+        );
+        self.record_scroll_delta(was_alt, before_hist, fallback);
+    }
+
+    fn bell(&mut self) {
+        self.term.bell();
+    }
+
+    fn substitute(&mut self) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.substitute();
+    }
+
+    fn newline(&mut self) {
+        let was_alt = self.is_alt();
+        if !was_alt {
+            self.tracker.flush_pending_home();
+        }
+        let before_hist = self.term.grid().history_size();
+        let before_line = self.term.grid().cursor.point.line.0.max(0) as usize;
+        self.term.newline();
+        let fallback = usize::from(
+            !was_alt
+                && self.tracker.scroll_top == 0
+                && before_line + 1 == self.tracker.scroll_bottom,
+        );
+        self.record_scroll_delta(was_alt, before_hist, fallback);
+    }
+
+    fn set_horizontal_tabstop(&mut self) {
+        self.term.set_horizontal_tabstop();
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        let was_alt = self.is_alt();
+        if !was_alt {
+            self.tracker.flush_pending_home();
+        }
+        let before_hist = self.term.grid().history_size();
+        self.term.scroll_up(lines);
+        let fallback = if !was_alt && self.tracker.scroll_top == 0 {
+            lines.min(self.tracker.scroll_bottom)
+        } else {
+            0
+        };
+        self.record_scroll_delta(was_alt, before_hist, fallback);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        if !self.is_alt() {
+            self.tracker.note_abs_cup();
+        }
+        self.term.scroll_down(lines);
+    }
+
+    fn insert_blank_lines(&mut self, lines: usize) {
+        if !self.is_alt() {
+            self.tracker.note_abs_cup();
+        }
+        self.term.insert_blank_lines(lines);
+    }
+
+    fn delete_lines(&mut self, lines: usize) {
+        let was_alt = self.is_alt();
+        if !was_alt {
+            self.tracker.note_abs_cup();
+        }
+        let before_hist = self.term.grid().history_size();
+        let before_line = self.term.grid().cursor.point.line.0.max(0) as usize;
+        self.term.delete_lines(lines);
+        let fallback = if !was_alt && self.tracker.scroll_top == 0 && before_line == 0 {
+            lines.min(self.tracker.scroll_bottom)
+        } else {
+            0
+        };
+        self.record_scroll_delta(was_alt, before_hist, fallback);
+    }
+
+    fn erase_chars(&mut self, count: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.erase_chars(count);
+    }
+
+    fn delete_chars(&mut self, count: usize) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.delete_chars(count);
+    }
+
+    fn move_backward_tabs(&mut self, count: u16) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_backward_tabs(count);
+    }
+
+    fn move_forward_tabs(&mut self, count: u16) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.move_forward_tabs(count);
+    }
+
+    fn save_cursor_position(&mut self) {
+        self.term.save_cursor_position();
+    }
+
+    fn restore_cursor_position(&mut self) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.restore_cursor_position();
+    }
+
+    fn clear_line(&mut self, mode: LineClearMode) {
+        if !self.is_alt() {
+            self.tracker.flush_pending_home();
+        }
+        self.term.clear_line(mode);
+    }
+
+    fn clear_screen(&mut self, mode: ansi::ClearMode) {
+        let was_alt = self.is_alt();
+        let before_hist = self.term.grid().history_size();
+        if !was_alt {
+            match mode {
+                ansi::ClearMode::All => {
+                    self.tracker.pending_home_before_clear = false;
+                    self.tracker.just_cleared_primary = true;
+                    self.tracker.primary_clear_epoch =
+                        self.tracker.primary_clear_epoch.wrapping_add(1);
+                }
+                ansi::ClearMode::Saved => {
+                    self.tracker.primary_clear_saved_epoch =
+                        self.tracker.primary_clear_saved_epoch.wrapping_add(1);
+                }
+                ansi::ClearMode::Below | ansi::ClearMode::Above => {
+                    self.tracker.flush_pending_home();
+                }
+            }
+        }
+        let is_clear_all = matches!(mode, ansi::ClearMode::All);
+        self.term.clear_screen(mode);
+        if is_clear_all {
+            self.record_scroll_delta(was_alt, before_hist, 0);
+        }
+    }
+
+    fn clear_tabs(&mut self, mode: TabulationClearMode) {
+        self.term.clear_tabs(mode);
+    }
+
+    fn set_tabs(&mut self, interval: u16) {
+        self.term.set_tabs(interval);
+    }
+
+    fn reset_state(&mut self) {
+        let rows = self.term.grid().screen_lines();
+        self.term.reset_state();
+        self.tracker.scroll_top = 0;
+        self.tracker.scroll_bottom = rows;
+        self.tracker.pending_home_before_clear = false;
+        self.tracker.just_cleared_primary = false;
+        self.tracker.primary_clear_epoch = self.tracker.primary_clear_epoch.wrapping_add(1);
+        self.tracker.primary_clear_saved_epoch =
+            self.tracker.primary_clear_saved_epoch.wrapping_add(1);
+    }
+
+    fn reverse_index(&mut self) {
+        if !self.is_alt() {
+            let cur_line = self.term.grid().cursor.point.line.0.max(0) as usize;
+            if cur_line <= self.tracker.scroll_top {
+                self.tracker.note_abs_cup();
+            } else {
+                self.tracker.flush_pending_home();
+            }
+        }
+        self.term.reverse_index();
+    }
+
+    fn terminal_attribute(&mut self, attr: Attr) {
+        self.term.terminal_attribute(attr);
+    }
+
+    fn set_mode(&mut self, mode: ansi::Mode) {
+        self.term.set_mode(mode);
+    }
+
+    fn unset_mode(&mut self, mode: ansi::Mode) {
+        self.term.unset_mode(mode);
+    }
+
+    fn report_mode(&mut self, mode: ansi::Mode) {
+        self.term.report_mode(mode);
+    }
+
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        let was_alt = self.is_alt();
+        self.term.set_private_mode(mode);
+        if was_alt != self.is_alt() {
+            self.tracker.scroll_top = 0;
+            self.tracker.scroll_bottom = self.term.grid().screen_lines();
+            self.tracker.pending_home_before_clear = false;
+            self.tracker.just_cleared_primary = false;
+        }
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        let was_alt = self.is_alt();
+        self.term.unset_private_mode(mode);
+        if was_alt != self.is_alt() {
+            self.tracker.scroll_top = 0;
+            self.tracker.scroll_bottom = self.term.grid().screen_lines();
+            self.tracker.pending_home_before_clear = false;
+            self.tracker.just_cleared_primary = false;
+        }
+    }
+
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        self.term.report_private_mode(mode);
+    }
+
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        let rows = self.term.grid().screen_lines();
+        let b = bottom.unwrap_or(rows);
+        if top > 0 && top < b {
+            self.tracker.scroll_top = (top - 1).min(rows);
+            self.tracker.scroll_bottom = b.min(rows);
+        }
+        if !self.is_alt() {
+            self.tracker.note_abs_cup();
+        }
+        self.term.set_scrolling_region(top, bottom);
+    }
+
+    fn set_keypad_application_mode(&mut self) {
+        self.term.set_keypad_application_mode();
+    }
+
+    fn unset_keypad_application_mode(&mut self) {
+        self.term.unset_keypad_application_mode();
+    }
+
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.term.set_active_charset(index);
+    }
+
+    fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
+        self.term.configure_charset(index, charset);
+    }
+
+    fn set_color(&mut self, index: usize, color: Rgb) {
+        self.term.set_color(index, color);
+    }
+
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        self.term.dynamic_color_sequence(prefix, index, terminator);
+    }
+
+    fn reset_color(&mut self, index: usize) {
+        self.term.reset_color(index);
+    }
+
+    fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {
+        self.term.clipboard_store(clipboard, base64);
+    }
+
+    fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
+        self.term.clipboard_load(clipboard, terminator);
+    }
+
+    fn decaln(&mut self) {
+        if !self.is_alt() {
+            self.tracker.note_abs_cup();
+        }
+        self.term.decaln();
+    }
+
+    fn push_title(&mut self) {
+        self.term.push_title();
+    }
+
+    fn pop_title(&mut self) {
+        self.term.pop_title();
+    }
+
+    fn text_area_size_pixels(&mut self) {
+        self.term.text_area_size_pixels();
+    }
+
+    fn text_area_size_chars(&mut self) {
+        self.term.text_area_size_chars();
+    }
+
+    fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
+        self.term.set_hyperlink(hyperlink);
+    }
+
+    fn report_keyboard_mode(&mut self) {
+        self.term.report_keyboard_mode();
+    }
+
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        self.term.push_keyboard_mode(mode);
+    }
+
+    fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        self.term.pop_keyboard_modes(to_pop);
+    }
+
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
+        self.term.set_keyboard_mode(mode, behavior);
+    }
+
+    fn set_modify_other_keys(&mut self, mode: ModifyOtherKeys) {
+        self.term.set_modify_other_keys(mode);
+    }
+
+    fn report_modify_other_keys(&mut self) {
+        self.term.report_modify_other_keys();
+    }
+
+    fn set_scp(&mut self, char_path: ScpCharPath, update_mode: ScpUpdateMode) {
+        self.term.set_scp(char_path, update_mode);
+    }
+}
+
 /// Headless virtual terminal emulator tracking visible grid, scrollback, cursor, and modes.
 ///
 /// Built on `alacritty_terminal::Term` + `vte::ansi::Processor` with zero locks.
@@ -540,6 +1158,7 @@ pub struct TerminalMirror {
     parser: Processor,
     signal_scanner: StreamingSignalScanner,
     pending_pty_replies: Vec<Vec<u8>>,
+    primary_tracker: PrimaryTracker,
     cols: u16,
     rows: u16,
     title: Option<String>,
@@ -566,6 +1185,7 @@ impl TerminalMirror {
             parser: Processor::new(),
             signal_scanner: StreamingSignalScanner::new(),
             pending_pty_replies: Vec::new(),
+            primary_tracker: PrimaryTracker::new(usize::from(rows)),
             cols,
             rows,
             title: None,
@@ -587,7 +1207,11 @@ impl TerminalMirror {
             };
             self.pending_pty_replies.push(reply.to_vec());
         }
-        self.parser.advance(&mut self.term, bytes);
+        let mut observer = MirrorObserver {
+            term: &mut self.term,
+            tracker: &mut self.primary_tracker,
+        };
+        self.parser.advance(&mut observer, bytes);
         while let Ok(next_title) = self.title_rx.try_recv() {
             self.title = next_title;
         }
@@ -624,6 +1248,64 @@ impl TerminalMirror {
         self.term.resize(grid_size);
         self.cols = cols;
         self.rows = rows;
+        self.primary_tracker.scroll_top = 0;
+        self.primary_tracker.scroll_bottom = usize::from(rows);
+        self.primary_tracker.pending_home_before_clear = false;
+        self.primary_tracker.just_cleared_primary = false;
+    }
+
+    /// Current number of lines stored in the primary scrollback history ring.
+    #[must_use]
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    /// Monotonic count of lines scrolled off the top of the primary viewport
+    /// (continues incrementing accurately even past [`DEFAULT_SCROLLBACK_HISTORY`]).
+    #[must_use]
+    pub const fn primary_scroll_total(&self) -> u64 {
+        self.primary_tracker.primary_scroll_total
+    }
+
+    /// Monotonic counter incremented whenever the remote PTY explicitly clears the primary
+    /// screen (`\x1b[2J` or `\x1bc`).
+    #[must_use]
+    pub const fn primary_clear_epoch(&self) -> u64 {
+        self.primary_tracker.primary_clear_epoch
+    }
+
+    /// Monotonic counter incremented whenever the remote PTY explicitly clears primary
+    /// scrollback (`\x1b[3J` or `\x1bc`).
+    #[must_use]
+    pub const fn primary_clear_saved_epoch(&self) -> u64 {
+        self.primary_tracker.primary_clear_saved_epoch
+    }
+
+    /// Monotonic counter incremented whenever the remote PTY uses absolute viewport row
+    /// addressing (`CUP`/`HVP`/`VPA`/`DECSTBM`/`DL`/`IL`/`SD`) on the primary screen
+    /// outside an explicit `clear` (`\x1b[2J\x1b[H` / `\x1b[H\x1b[2J`).
+    #[must_use]
+    pub const fn primary_abs_cup_epoch(&self) -> u64 {
+        self.primary_tracker.primary_abs_cup_epoch
+    }
+
+    /// Extract a styled row from primary scrollback at `lines_above` (`1` = newest line
+    /// directly above visible row `0`, up to `self.history_size()`), or `None` if unavailable.
+    #[must_use]
+    pub fn scrollback_row_cells(&self, lines_above: usize) -> Option<Vec<SnapshotCell>> {
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        if lines_above == 0 || lines_above > history {
+            return None;
+        }
+        let cols = grid.columns();
+        let line = Line(-(lines_above as i32));
+        let mut out = Vec::with_capacity(cols);
+        for col in 0..cols {
+            let cell = &grid[Point::new(line, Column(col))];
+            out.push(SnapshotCell::from_alacritty(cell));
+        }
+        Some(out)
     }
 
     /// Visible grid width in columns.

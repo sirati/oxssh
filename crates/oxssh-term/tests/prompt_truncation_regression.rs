@@ -258,12 +258,17 @@ fn decoder_note_local_output_persists_style_and_reanchors_cursor_with_cup() {
     let f2 = server.render_motion_frame().expect("frame 2");
     let a2 = decoder.decode_bytes(&f2.encode()).expect("decode frame 2");
 
-    // Because `force_unknown_style` also clears `base_cur_pos`, the emitted diff MUST
-    // re-anchor with an explicit absolute CUP (`\x1b[...;...H` or `\x1b[...H`).
+    // On the primary screen, after local output divergence, the emitted diff MUST
+    // re-anchor the column explicitly via CHA (`\x1b[...G`) and reset SGR (`\x1b[0;...m`)
+    // WITHOUT emitting absolute row CUP (`H`) or `\x1b[2J` that would overwrite pre-SSH lines.
     let a2_str = String::from_utf8_lossy(&a2);
     assert!(
-        a2_str.contains('H'),
-        "diff after local output must emit absolute CUP re-anchor, got {a2_str:?}"
+        a2_str.contains("\x1b[25G"),
+        "diff after local output must emit explicit CHA column re-anchor, got {a2_str:?}"
+    );
+    assert!(
+        !a2_str.contains('H') && !a2_str.contains("\x1b[2J"),
+        "primary-screen diff after local output must never emit absolute row CUP or ED 2, got {a2_str:?}"
     );
 
     local_tty.feed(&a2);

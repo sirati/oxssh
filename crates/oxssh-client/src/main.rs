@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use oxssh_client::{BG_READY_PATH_ENV, CliArgs, ClientRunner, EXIT_CODE_ERROR};
-use oxssh_config::LogLevel;
+use oxssh_client::{
+    BG_READY_PATH_ENV, CliArgs, ClientRunner, EXIT_CODE_ERROR, diag, generate_client_completions,
+};
 use rand::RngCore;
-use tracing_subscriber::EnvFilter;
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,6 +22,12 @@ fn main() {
         }
     };
 
+    // Fast-path shell completion emission before initializing tracing or Tokio runtime.
+    if let Some(shell) = parsed.completions {
+        print!("{}", generate_client_completions(shell));
+        std::process::exit(0);
+    }
+
     // Safe, zero-unsafe `-f` backgrounding supervisor:
     // Re-execs self with stdin/stderr inherited for interactive authentication, waits
     // for the child to write `OK\n` to a private readiness file once auth + forwards
@@ -31,7 +37,10 @@ fn main() {
         std::process::exit(code);
     }
 
-    init_tracing(&parsed);
+    if let Err(e) = diag::init_for_cli(&parsed) {
+        eprintln!("oxssh: {e}");
+        std::process::exit(EXIT_CODE_ERROR);
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -39,7 +48,7 @@ fn main() {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("oxssh: failed to initialize async runtime: {e}");
+            diag::emit_error(&format!("oxssh: failed to initialize async runtime: {e}"));
             std::process::exit(EXIT_CODE_ERROR);
         }
     };
@@ -48,7 +57,7 @@ fn main() {
         match ClientRunner::run(parsed).await {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("oxssh: {e}");
+                diag::emit_error(&format!("oxssh: {e}"));
                 EXIT_CODE_ERROR
             }
         }
@@ -66,6 +75,7 @@ fn should_supervise_background(args: &CliArgs) -> bool {
         || args.control_command.is_some()
         || args.query_option.is_some()
         || args.shell_init.is_some()
+        || args.completions.is_some()
     {
         return false;
     }
@@ -129,23 +139,4 @@ fn run_background_supervisor(raw_args: &[String]) -> i32 {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-}
-
-fn init_tracing(args: &CliArgs) {
-    let default_level = match args.cli_log_level() {
-        Some(LogLevel::Quiet) => "error",
-        Some(LogLevel::Debug1) => "info,oxssh_client=debug,oxssh_transport=debug",
-        Some(LogLevel::Debug2) => "debug",
-        Some(LogLevel::Debug3) => "trace",
-        _ => "warn",
-    };
-
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(default_level));
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_target(args.verbosity >= 2)
-        .try_init();
 }

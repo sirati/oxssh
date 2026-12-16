@@ -205,6 +205,10 @@ in
     (lib.mkIf cliCfg.enable {
       environment.systemPackages =
         if cliCfg.replaceOpenSsh then [ dropinPackage ] else [ cliCfg.package ];
+      environment.pathsToLink = [
+        "/share/bash-completion"
+        "/share/fish"
+      ];
     })
 
     (lib.mkIf cfg.enable {

@@ -1907,3 +1907,484 @@ async fn cli_bulk_half_duplex_stdin_without_eof_with_warm_tcp_companion_never_st
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+// ============================================================================
+// OpenSSH-Parity Verbose Diagnostics (`-v`, `-vv`, `-vvv`, `-o LogLevel=...`, `-E`)
+// ============================================================================
+
+#[test]
+fn diag_level_resolution_and_event_filtering() {
+    use oxssh_client::diag::{
+        DiagLevel, TARGET_DEBUG1, TARGET_DEBUG2, TARGET_DEBUG3, format_diag_line,
+        format_env_for_diag, is_oxssh_target, parse_cli_option_log_level,
+        resolve_effective_log_level, should_emit_tracing_event, tracing_event_prefix,
+    };
+    use tracing::Level;
+
+    // 1. CLI precedence: `-v`/`-vv`/`-vvv` override `-q` and config `LogLevel`.
+    let args_v = CliArgs::parse_from(["-q", "-v", "example.com"]).unwrap();
+    assert_eq!(args_v.cli_log_level(), Some(LogLevel::Debug1));
+    assert_eq!(resolve_effective_log_level(&args_v, None), LogLevel::Debug1);
+
+    let args_vv = CliArgs::parse_from(["-vv", "example.com"]).unwrap();
+    assert_eq!(resolve_effective_log_level(&args_vv, None), LogLevel::Debug2);
+
+    let args_vvv = CliArgs::parse_from(["example.com", "-vvv"]).unwrap();
+    assert_eq!(resolve_effective_log_level(&args_vvv, None), LogLevel::Debug3);
+
+    let args_q = CliArgs::parse_from(["-q", "example.com"]).unwrap();
+    assert_eq!(resolve_effective_log_level(&args_q, None), LogLevel::Quiet);
+
+    let args_opt = CliArgs::parse_from(["-o", "LogLevel=DEBUG2", "example.com"]).unwrap();
+    assert_eq!(
+        parse_cli_option_log_level(&args_opt.options),
+        Some(LogLevel::Debug2)
+    );
+    assert_eq!(resolve_effective_log_level(&args_opt, None), LogLevel::Debug2);
+
+    // Config LogLevel applies when no CLI `-v` or `-q` is given.
+    let loader = ClientConfigLoader::empty()
+        .with_inline_config("/tmp", "Host dbg\n  LogLevel DEBUG1\n");
+    let args_plain = CliArgs::parse_from(["dbg"]).unwrap();
+    let resolved = args_plain.resolve_config_with_loader(loader).unwrap();
+    assert_eq!(
+        resolve_effective_log_level(&args_plain, Some(&resolved)),
+        LogLevel::Debug1
+    );
+
+    // 2. Third-party noisy targets are ALWAYS rejected by the OpenSSH layer even at DEBUG3.
+    for noisy in [
+        "mio::poll",
+        "quinn_proto::connection::packet_builder",
+        "quinn_udp",
+        "rustls::client::hs",
+        "h3::proto",
+        "tokio::runtime",
+        "russh::client",
+    ] {
+        assert!(!is_oxssh_target(noisy), "unexpected oxssh target: {noisy}");
+        for lvl in [Level::ERROR, Level::WARN, Level::INFO, Level::DEBUG, Level::TRACE] {
+            assert!(
+                !should_emit_tracing_event(noisy, lvl, DiagLevel::Debug3),
+                "noisy target {noisy} ({lvl}) must be filtered out"
+            );
+        }
+    }
+
+    // 3. OpenSSH debug target gating across levels.
+    assert!(!should_emit_tracing_event(TARGET_DEBUG1, Level::DEBUG, DiagLevel::Quiet));
+    assert!(!should_emit_tracing_event(TARGET_DEBUG1, Level::DEBUG, DiagLevel::Info));
+    assert!(should_emit_tracing_event(TARGET_DEBUG1, Level::DEBUG, DiagLevel::Verbose));
+    assert!(should_emit_tracing_event(TARGET_DEBUG1, Level::DEBUG, DiagLevel::Debug1));
+    assert!(!should_emit_tracing_event(TARGET_DEBUG2, Level::DEBUG, DiagLevel::Debug1));
+    assert!(should_emit_tracing_event(TARGET_DEBUG2, Level::DEBUG, DiagLevel::Debug2));
+    assert!(!should_emit_tracing_event(TARGET_DEBUG3, Level::TRACE, DiagLevel::Debug2));
+    assert!(should_emit_tracing_event(TARGET_DEBUG3, Level::TRACE, DiagLevel::Debug3));
+
+    // Fine-grained oxssh_* debug events only show at DEBUG3.
+    assert!(!should_emit_tracing_event("oxssh_transport::racer", Level::DEBUG, DiagLevel::Debug2));
+    assert!(should_emit_tracing_event("oxssh_transport::racer", Level::DEBUG, DiagLevel::Debug3));
+    assert!(should_emit_tracing_event("oxssh_client::runner", Level::TRACE, DiagLevel::Debug3));
+    assert!(!should_emit_tracing_event("oxssh_transport::racer", Level::TRACE, DiagLevel::Debug3));
+    // Warnings suppressed by QUIET, shown at INFO+.
+    assert!(!should_emit_tracing_event("oxssh_client::runner", Level::WARN, DiagLevel::Quiet));
+    assert!(should_emit_tracing_event("oxssh_client::runner", Level::WARN, DiagLevel::Info));
+
+    assert_eq!(tracing_event_prefix(TARGET_DEBUG1, Level::DEBUG), "debug1: ");
+    assert_eq!(tracing_event_prefix(TARGET_DEBUG2, Level::DEBUG), "debug2: ");
+    assert_eq!(tracing_event_prefix(TARGET_DEBUG3, Level::TRACE), "debug3: ");
+    assert_eq!(
+        tracing_event_prefix("oxssh_transport::racer", Level::DEBUG),
+        "debug3: "
+    );
+
+    // 4. CRLF formatting (raw mode safety) & sensitive env redaction.
+    assert_eq!(
+        format_diag_line(Some("debug1: "), "line1\nline2\n", true),
+        "debug1: line1\r\ndebug1: line2\r\n"
+    );
+    assert_eq!(
+        format_diag_line(Some("debug1: "), "hello", false),
+        "debug1: hello\n"
+    );
+    assert_eq!(format_env_for_diag("LANG", "en_US.UTF-8"), "LANG=en_US.UTF-8");
+    assert_eq!(format_env_for_diag("GITHUB_TOKEN", "ghp_secret"), "GITHUB_TOKEN=[REDACTED]");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_verbose_diagnostics_levels_trailing_flags_log_file_and_rust_log_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use oxssh_core::{ResumeSecret, SessionId};
+    use oxssh_crypto::{AuthorizedKeysVerifier, HostKeyPair};
+    use oxssh_proto::{OxMessage, read_message, write_message};
+    use oxssh_ssh2::russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
+    use oxssh_ssh2::{
+        SessionRequestReply, Ssh2ServerAuth, Ssh2ServerConfig, Ssh2ServerEvent,
+    };
+    use oxssh_transport::{
+        DdosConfig, DualServer, DualServerConfig, OxQuicServerConfig, OxServerAuth, OxServerEvent,
+    };
+    use rand::RngCore;
+    use tokio::process::Command;
+
+    let mut rng_key = oxssh_ssh2::russh::keys::ssh_key::rand_core::UnwrapErr(
+        oxssh_ssh2::russh::keys::ssh_key::getrandom::SysRng,
+    );
+    let user_key = PrivateKey::random(&mut rng_key, Algorithm::Ed25519).expect("gen ed25519 key");
+    let host_key = Arc::new(HostKeyPair::generate_ed25519("cli-diag").unwrap());
+    let pub_line = user_key.public_key().to_openssh().unwrap();
+    let verifier = AuthorizedKeysVerifier::parse(&pub_line);
+
+    let mut ox_cfg = OxQuicServerConfig::new(
+        Arc::clone(&host_key),
+        OxServerAuth::authorized_keys(verifier.clone()),
+    );
+    ox_cfg.auth_failure_floor = Duration::ZERO;
+
+    let ssh2_cfg = Ssh2ServerConfig::new(
+        vec![host_key.private_key().clone()],
+        Ssh2ServerAuth::authorized_keys(verifier),
+    );
+
+    let mut srv_cfg = DualServerConfig::new(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        host_key,
+        Some(ox_cfg),
+        None,
+        Some(ssh2_cfg),
+    );
+    srv_cfg.ddos = DdosConfig::default();
+    srv_cfg.ddos.penalties.enabled = false;
+
+    let (server, mut backends) = DualServer::start(srv_cfg).await.expect("start DualServer");
+    let port = server.local_addr().port();
+
+    let server_driver = tokio::spawn(async move {
+        let mut sid_counter: u8 = 1;
+        while let Some(ev) = backends.ox_quic_rx.recv().await {
+            if let OxServerEvent::SessionOpen {
+                mut send,
+                mut recv,
+                ..
+            } = ev
+            {
+                let tag = sid_counter;
+                sid_counter = sid_counter.wrapping_add(1);
+                tokio::spawn(async move {
+                    let _ = write_message(
+                        &mut send,
+                        &OxMessage::SessionOpened {
+                            session_id: SessionId([tag; 16]),
+                            resume_secret: ResumeSecret([0x11; 32]),
+                        },
+                    )
+                    .await;
+                    while let Ok(msg) = read_message(&mut recv).await {
+                        if let OxMessage::ExecRequest { command } = msg {
+                            let reply = format!("ok:{command}\n").into_bytes();
+                            let _ = write_message(
+                                &mut send,
+                                &OxMessage::SessionData {
+                                    offset: 0,
+                                    is_stderr: false,
+                                    compressed_zstd: false,
+                                    payload: reply,
+                                },
+                            )
+                            .await;
+                            let _ =
+                                write_message(&mut send, &OxMessage::ExitStatus { code: 0 }).await;
+                            let _ = send.finish();
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let ssh2_driver = tokio::spawn(async move {
+        while let Some(ev) = backends.ssh2_rx.recv().await {
+            match ev {
+                Ssh2ServerEvent::SessionOpened { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                Ssh2ServerEvent::ExecRequest {
+                    channel_id,
+                    command,
+                    session_handle,
+                    reply,
+                    ..
+                } => {
+                    let cmd_str = String::from_utf8_lossy(&command).into_owned();
+                    let _ = reply.send(SessionRequestReply::AcceptEvents);
+                    tokio::spawn(async move {
+                        let _ = session_handle
+                            .data(channel_id, format!("ssh2:{cmd_str}\n").into_bytes())
+                            .await;
+                        let _ = session_handle.eof(channel_id).await;
+                        let _ = session_handle.exit_status_request(channel_id, 0).await;
+                        let _ = session_handle.close(channel_id).await;
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut rnd = [0u8; 8];
+    rand::rng().fill_bytes(&mut rnd);
+    let tmp_dir = std::env::temp_dir().join(format!("oxssh-cli-diag-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let key_path = tmp_dir.join("id_ed25519");
+    std::fs::write(
+        &key_path,
+        user_key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let oxssh_bin = env!("CARGO_BIN_EXE_oxssh");
+    let run_case = |extra_before: &[&str],
+                    extra_after_host: &[&str],
+                    rust_log: Option<&str>| {
+        let mut cmd = Command::new(oxssh_bin);
+        cmd.env_remove("RUST_LOG")
+            .env_remove("SSH_AUTH_SOCK")
+            .env("OXSSH_CONFIG_DIR", &tmp_dir);
+        if let Some(rl) = rust_log {
+            cmd.env("RUST_LOG", rl);
+        }
+        cmd.args([
+            "-F",
+            "none",
+            "-p",
+            &port.to_string(),
+            "-i",
+            &key_path.to_string_lossy(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "TcpCompanion=no",
+            "-o",
+            "IdentitiesOnly=yes",
+        ]);
+        cmd.args(extra_before);
+        cmd.arg("alice@127.0.0.1");
+        cmd.args(extra_after_host);
+        cmd.arg("true");
+        cmd
+    };
+
+    let assert_no_third_party_noise = |label: &str, text: &str| {
+        for forbidden in [
+            "mio::poll",
+            "quinn_proto::",
+            "quinn_udp::",
+            "rustls::",
+            "PADDING *",
+            "registering event source",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{label}: unexpected third-party noise '{forbidden}' in:\n{text}"
+            );
+        }
+    };
+
+    // 1. `-v` with ambient `RUST_LOG=error`: MUST still print version banner + `debug1:` lines
+    //    and MUST NOT emit `debug2:`, `debug3:`, or third-party noise!
+    let out_v = run_case(&["-v"], &[], Some("error"))
+        .output()
+        .await
+        .expect("run oxssh -v");
+    assert!(out_v.status.success(), "oxssh -v failed: {:?}", out_v.status);
+    assert_eq!(String::from_utf8_lossy(&out_v.stdout).trim(), "ok:true");
+    let err_v = String::from_utf8_lossy(&out_v.stderr);
+    assert!(
+        err_v.lines().next() == Some(VERSION_STRING),
+        "-v first line must be VERSION_STRING, got:\n{err_v}"
+    );
+    assert!(err_v.contains("debug1: Connecting to "), "-v missing Connecting:\n{err_v}");
+    assert!(
+        err_v.contains("debug1: Connection established via QuicOxSSH"),
+        "-v missing transport summary:\n{err_v}"
+    );
+    assert!(err_v.contains("debug1: Server host key: "), "-v missing host key:\n{err_v}");
+    assert!(err_v.contains("debug1: Offering public key: "), "-v missing pubkey offer:\n{err_v}");
+    assert!(err_v.contains("debug1: Server accepts key: "), "-v missing key accept:\n{err_v}");
+    assert!(err_v.contains("debug1: Authenticated to "), "-v missing auth summary:\n{err_v}");
+    assert!(err_v.contains("debug1: Sending command: true"), "-v missing command:\n{err_v}");
+    assert!(err_v.contains("debug1: Exit status 0"), "-v missing exit status:\n{err_v}");
+    assert!(err_v.contains("debug1: Transferred: "), "-v missing transferred:\n{err_v}");
+    assert!(!err_v.contains("debug2: "), "-v must not emit debug2:\n{err_v}");
+    assert!(!err_v.contains("debug3: "), "-v must not emit debug3:\n{err_v}");
+    assert_no_third_party_noise("-v", &err_v);
+
+    // 2. `-vv`: produces `debug1:` + `debug2:` and NO `debug3:` or third-party noise.
+    let out_vv = run_case(&["-vv"], &[], None)
+        .output()
+        .await
+        .expect("run oxssh -vv");
+    assert!(out_vv.status.success());
+    let err_vv = String::from_utf8_lossy(&out_vv.stderr);
+    assert!(err_vv.contains(VERSION_STRING));
+    assert!(err_vv.contains("debug1: Connecting to "));
+    assert!(err_vv.contains("debug2: Resolved config:"), "-vv missing resolved config:\n{err_vv}");
+    assert!(err_vv.contains("debug2: DNS resolved "), "-vv missing DNS:\n{err_vv}");
+    assert!(err_vv.contains("debug2: Race winner:"), "-vv missing race winner:\n{err_vv}");
+    assert!(!err_vv.contains("debug3: "), "-vv must not emit debug3:\n{err_vv}");
+    assert_no_third_party_noise("-vv", &err_vv);
+
+    // 3. `-vvv`: produces `debug1:` + `debug2:` + `debug3:` and STILL NO third-party noise.
+    let out_vvv = run_case(&["-vvv"], &[], None)
+        .output()
+        .await
+        .expect("run oxssh -vvv");
+    assert!(out_vvv.status.success());
+    let err_vvv = String::from_utf8_lossy(&out_vvv.stderr);
+    assert!(err_vvv.contains("debug1: Connecting to "));
+    assert!(err_vvv.contains("debug2: Resolved config:"));
+    assert!(err_vvv.contains("debug3: "), "-vvv missing debug3 lines:\n{err_vvv}");
+    assert_no_third_party_noise("-vvv", &err_vvv);
+
+    // 4. Trailing `oxssh host -vvv true` produces identical `debug1:`/`debug2:`/`debug3:` output.
+    let out_trailing = run_case(&[], &["-vvv"], Some("error"))
+        .output()
+        .await
+        .expect("run trailing -vvv");
+    assert!(out_trailing.status.success());
+    let err_trailing = String::from_utf8_lossy(&out_trailing.stderr);
+    assert!(err_trailing.lines().next() == Some(VERSION_STRING));
+    assert!(err_trailing.contains("debug1: Connecting to "));
+    assert!(err_trailing.contains("debug2: Resolved config:"));
+    assert!(err_trailing.contains("debug3: "));
+    assert_no_third_party_noise("trailing -vvv", &err_trailing);
+
+    // 5. `-E <log_file>` writes verbose diagnostics to file and keeps stderr clean.
+    let log_file = tmp_dir.join("diag.log");
+    let log_str = log_file.to_string_lossy().into_owned();
+    let out_e = run_case(&["-vv", "-E", &log_str], &[], Some("error"))
+        .output()
+        .await
+        .expect("run oxssh -vv -E");
+    assert!(out_e.status.success());
+    assert!(
+        out_e.stderr.is_empty(),
+        "-E must keep stderr clean, got:\n{}",
+        String::from_utf8_lossy(&out_e.stderr)
+    );
+    let logged = std::fs::read_to_string(&log_file).expect("read -E log file");
+    assert!(logged.contains(VERSION_STRING), "-E file missing banner:\n{logged}");
+    assert!(logged.contains("debug1: Connecting to "), "-E file missing debug1:\n{logged}");
+    assert!(logged.contains("debug2: Resolved config:"), "-E file missing debug2:\n{logged}");
+    assert!(!logged.contains("debug3: "), "-vv -E file must not contain debug3:\n{logged}");
+    assert_no_third_party_noise("-vv -E", &logged);
+
+    // 6. `-o LogLevel=DEBUG1` enables `debug1:` without `-v`, and `-q` suppresses verbose output.
+    let out_ll = run_case(&["-o", "LogLevel=DEBUG1"], &[], Some("error"))
+        .output()
+        .await
+        .expect("run -o LogLevel=DEBUG1");
+    assert!(out_ll.status.success());
+    let err_ll = String::from_utf8_lossy(&out_ll.stderr);
+    assert!(err_ll.contains(VERSION_STRING), "-o LogLevel=DEBUG1 missing banner:\n{err_ll}");
+    assert!(
+        err_ll.contains("debug1: Connection established via QuicOxSSH"),
+        "-o LogLevel=DEBUG1 missing debug1:\n{err_ll}"
+    );
+    assert!(!err_ll.contains("debug2: "), "-o LogLevel=DEBUG1 must not emit debug2:\n{err_ll}");
+
+    let out_q = run_case(&["-q", "-o", "LogLevel=DEBUG3"], &[], None)
+        .output()
+        .await
+        .expect("run -q");
+    assert!(out_q.status.success());
+    assert!(
+        out_q.stderr.is_empty(),
+        "-q must suppress verbose output, got:\n{}",
+        String::from_utf8_lossy(&out_q.stderr)
+    );
+
+    // 7. SSHv2 transport (`--transport ssh2`) with custom config file (`-F <cfg>`) and `-v`:
+    //    verifies `Reading configuration data`, `Connection established via SSHv2`,
+    //    `Remote protocol version`, `kex:`, `Server host key`, `Authentications that can continue`,
+    //    `Offering public key`, `Server accepts key`, and `Authenticated to`.
+    let cfg_path = tmp_dir.join("ssh_config");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "Host ssh2diag\n  HostName 127.0.0.1\n  User alice\n  Port {port}\n  IdentityFile {}\n  IdentitiesOnly yes\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  BatchMode yes\n  TransportMode ssh2\n  LogLevel DEBUG1\n",
+            key_path.display()
+        ),
+    )
+    .unwrap();
+    let out_ssh2 = Command::new(oxssh_bin)
+        .env_remove("RUST_LOG")
+        .env_remove("SSH_AUTH_SOCK")
+        .env("OXSSH_CONFIG_DIR", &tmp_dir)
+        .args(["-F", &cfg_path.to_string_lossy(), "ssh2diag", "hello"])
+        .output()
+        .await
+        .expect("run oxssh ssh2 config LogLevel=DEBUG1");
+    assert!(
+        out_ssh2.status.success(),
+        "oxssh ssh2diag failed: {:?}\n{}",
+        out_ssh2.status,
+        String::from_utf8_lossy(&out_ssh2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_ssh2.stdout).trim(), "ssh2:hello");
+    let err_ssh2 = String::from_utf8_lossy(&out_ssh2.stderr);
+    assert!(err_ssh2.lines().next() == Some(VERSION_STRING));
+    assert!(
+        err_ssh2.contains(&format!(
+            "debug1: Reading configuration data {}",
+            cfg_path.display()
+        )),
+        "ssh2 config missing Reading configuration data:\n{err_ssh2}"
+    );
+    assert!(
+        err_ssh2.contains("debug1: Connection established via SSHv2 (TCP, "),
+        "ssh2 missing Connection established:\n{err_ssh2}"
+    );
+    assert!(
+        err_ssh2.contains("debug1: Remote protocol version SSH-2.0-"),
+        "ssh2 missing Remote protocol version:\n{err_ssh2}"
+    );
+    assert!(err_ssh2.contains("debug1: kex: algorithm: "), "ssh2 missing kex:\n{err_ssh2}");
+    assert!(
+        err_ssh2.contains("debug1: Server host key: "),
+        "ssh2 missing Server host key:\n{err_ssh2}"
+    );
+    assert!(
+        err_ssh2.contains("debug1: Authentications that can continue: "),
+        "ssh2 missing Authentications that can continue:\n{err_ssh2}"
+    );
+    assert!(
+        err_ssh2.contains("debug1: Offering public key: "),
+        "ssh2 missing Offering public key:\n{err_ssh2}"
+    );
+    assert!(
+        err_ssh2.contains("debug1: Server accepts key: "),
+        "ssh2 missing Server accepts key:\n{err_ssh2}"
+    );
+    assert!(
+        err_ssh2.contains("debug1: Authenticated to 127.0.0.1"),
+        "ssh2 missing Authenticated to:\n{err_ssh2}"
+    );
+    assert!(err_ssh2.contains("debug1: Exit status 0"), "ssh2 missing Exit status:\n{err_ssh2}");
+    assert!(!err_ssh2.contains("debug2: "), "DEBUG1 must not emit debug2:\n{err_ssh2}");
+    assert_no_third_party_noise("ssh2 config DEBUG1", &err_ssh2);
+
+    ssh2_driver.abort();
+    server_driver.abort();
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+

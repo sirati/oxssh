@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod completions;
+pub mod diag;
 pub mod escape;
 pub mod forwards;
 pub mod macos_restore;
@@ -23,8 +25,13 @@ pub use macos_restore::{
 };
 
 pub use cli::{
-    CliArgs, ControlCommand, ShellInitKind, VERSION_STRING, format_usage, parse_destination,
-    parse_escape_char, parse_shell_init_kind,
+    CliArgs, CompletionShell, ControlCommand, ShellInitKind, VERSION_STRING, format_usage,
+    parse_completion_shell, parse_destination, parse_escape_char, parse_shell_init_kind,
+};
+pub use completions::{
+    ArgKind, COMPLETION_SHELLS, CONTROL_COMMANDS, HIDDEN_LONG_OPTIONS, HIDDEN_SHORT_OPTIONS,
+    LongOptionSpec, PUBLIC_LONG_OPTIONS, PUBLIC_SHORT_OPTIONS, QUERY_OPTIONS, SHELL_INIT_TARGETS,
+    ShortOptionSpec, generate_client_completions,
 };
 pub use escape::{
     CancelTarget, EscapeCommand, EscapeEvent, EscapeProcessor, format_command_line_help,

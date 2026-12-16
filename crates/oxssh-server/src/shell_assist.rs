@@ -215,6 +215,7 @@ pub struct ShellAssistController {
     last_fg_cwd: Option<PathBuf>,
     last_fg_check_ms: u64,
     history_commands: Vec<String>,
+    recent_hook_commands: Vec<String>,
     known_commands: Vec<String>,
     async_msg_tx: mpsc::Sender<AnsiExtMessage>,
     async_msg_rx: mpsc::Receiver<AnsiExtMessage>,
@@ -283,6 +284,7 @@ impl ShellAssistController {
             last_fg_cwd: None,
             last_fg_check_ms: 0,
             history_commands: Vec::new(),
+            recent_hook_commands: Vec::new(),
             known_commands: Vec::new(),
             async_msg_tx,
             async_msg_rx,
@@ -421,6 +423,11 @@ impl ShellAssistController {
                         && !cmd.is_empty()
                     {
                         self.history_commands.push(cmd.to_owned());
+                    }
+                }
+                if !incremental {
+                    for cmd in &self.recent_hook_commands {
+                        self.history_commands.push(cmd.clone());
                     }
                 }
                 if self.history_commands.len() > self.max_history {
@@ -670,7 +677,10 @@ impl ShellAssistController {
                 });
             }
             let limit = effective_history_limit(self.bandwidth_tier, self.max_history);
-            if let Ok(hist_cmd) = build_trusted_history_command(shell, &canonical, None, limit) {
+            if !self.full_hook_history_fetched
+                && let Ok(hist_cmd) = build_trusted_history_command(shell, &canonical, None, limit)
+            {
+                self.full_hook_history_fetched = true;
                 spawn_trusted_history_task(
                     hist_cmd,
                     self.user_home_dir.clone(),
@@ -938,6 +948,22 @@ impl ShellAssistController {
                     recent_history
                 };
                 if !capped.is_empty() {
+                    for entry in &capped {
+                        if let Some(cmd) = entry.split_whitespace().next()
+                            && !cmd.is_empty()
+                        {
+                            self.recent_hook_commands.push(cmd.to_owned());
+                            self.history_commands.push(cmd.to_owned());
+                        }
+                    }
+                    if self.recent_hook_commands.len() > self.max_history {
+                        let excess = self.recent_hook_commands.len() - self.max_history;
+                        self.recent_hook_commands.drain(0..excess);
+                    }
+                    if self.history_commands.len() > self.max_history {
+                        let excess = self.history_commands.len() - self.max_history;
+                        self.history_commands.drain(0..excess);
+                    }
                     out.upstream_messages.push(AnsiExtMessage::HistorySync {
                         epoch: prompt_epoch,
                         total_available: capped.len(),
@@ -960,6 +986,7 @@ impl ShellAssistController {
                                 {
                                     Ok(cmd) => {
                                         self.full_hook_history_fetched = true;
+                                        self.initial_probe_started = true;
                                         spawn_trusted_history_task(
                                             cmd,
                                             self.user_home_dir.clone(),
@@ -1214,6 +1241,15 @@ async fn run_trusted_helper_command(
     if let Some(home) = user_home_dir {
         cmd.env("HOME", home);
     }
+    #[cfg(target_os = "linux")]
+    {
+        let target_uid = user_uid.unwrap_or_else(oxssh_platform::current_euid);
+        let mut runtime_env = Vec::new();
+        oxssh_session::apply_linux_user_runtime_env(&mut runtime_env, target_uid);
+        for (k, v) in runtime_env {
+            cmd.env(k, v);
+        }
+    }
 
     // If running as root for an unprivileged user, drop UID/GID using safe std `CommandExt`.
     #[cfg(unix)]
@@ -1390,5 +1426,27 @@ mod tests {
         );
 
         registry.terminate(sid).await.expect("terminate");
+    }
+
+    #[test]
+    fn full_history_sync_preserves_recent_hook_commands_for_ranking() {
+        let mut ctrl = ShellAssistController::new(ShellAssistSessionConfig {
+            is_pty: true,
+            shell_assist_enabled: true,
+            ..ShellAssistSessionConfig::default()
+        });
+        ctrl.recent_hook_commands.push("systemctl".to_owned());
+        ctrl.history_commands.push("systemctl".to_owned());
+
+        // Async full `HistorySync { incremental: false }` from `~/.bash_history` without `systemctl`.
+        ctrl.observe_async_message(&AnsiExtMessage::HistorySync {
+            epoch: 1,
+            total_available: 2,
+            entries: vec!["git status".into(), "cargo test".into()],
+            incremental: false,
+        });
+
+        let ranked = ctrl.rank_host_likely_commands("sys", 5);
+        assert_eq!(ranked, vec!["systemctl".to_owned()]);
     }
 }

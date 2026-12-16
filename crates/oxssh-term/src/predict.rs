@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use oxssh_core::WindowSize;
 use serde::{Deserialize, Serialize};
 
-use crate::diff::{emit_cursor_move, emit_safe_char, emit_sgr_diff};
+use crate::diff::{emit_relative_cursor_move_in_viewport, emit_safe_char, emit_sgr_diff};
 use crate::snapshot::{CellStyle, ScreenSnapshot, TerminalMirror};
 
 /// Default SRTT threshold (ms) above which [`PredictiveEchoMode::Auto`] activates.
@@ -775,7 +775,7 @@ impl LocalEchoPredictor {
             if orig.wide_spacer {
                 continue;
             }
-            emit_cursor_move(out, &mut cur_pos, &mut wrap_pending, row, col);
+            emit_relative_cursor_move_in_viewport(out, &mut cur_pos, &mut wrap_pending, row, col);
             emit_sgr_diff(out, &mut cur_style, orig.style);
             emit_safe_char(out, orig.ch);
 
@@ -791,7 +791,7 @@ impl LocalEchoPredictor {
 
         // Restore exact confirmed SGR template and cursor position before server bytes arrive.
         emit_sgr_diff(out, &mut cur_style, pre_active_style);
-        emit_cursor_move(
+        emit_relative_cursor_move_in_viewport(
             out,
             &mut cur_pos,
             &mut wrap_pending,
@@ -869,7 +869,7 @@ impl LocalEchoPredictor {
                 },
             };
 
-            emit_cursor_move(&mut out, &mut cur_pos, &mut wrap_pending, row, col);
+            emit_relative_cursor_move_in_viewport(&mut out, &mut cur_pos, &mut wrap_pending, row, col);
             emit_sgr_diff(&mut out, &mut cur_style, style);
             emit_safe_char(&mut out, ch);
 
@@ -887,7 +887,7 @@ impl LocalEchoPredictor {
             emit_sgr_diff(&mut out, &mut cur_style, active_style);
         }
 
-        emit_cursor_move(
+        emit_relative_cursor_move_in_viewport(
             &mut out,
             &mut cur_pos,
             &mut wrap_pending,
