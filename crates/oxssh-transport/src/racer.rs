@@ -91,6 +91,11 @@ const AUTO_SSH2_HEADSTART: Duration = Duration::from_millis(15);
 /// `oxsshd` servers upgrade to native `oxssh/1` over TCP `QMUX` instead of falling back to SSHv2.
 const QMUX_PREFERENCE_GRACE_OVER_SSH2: Duration = Duration::from_millis(300);
 
+/// Upper bound for RTT-scaled grace waiting on in-flight UDP QUIC auth after TCP `QMUX` TLS
+/// finishes first on high-RTT links (prevents premature `DuplicateHandshake` churn and keeps
+/// UDP-blocked failover prompt).
+const MAX_QMUX_UDP_GRACE: Duration = Duration::from_secs(2);
+
 /// Maximum distinct resolved IPv4/IPv6/alternate-target endpoints dialed concurrently per attempt.
 pub const MAX_CONCURRENT_DIAL_ENDPOINTS: usize = 8;
 
@@ -1083,6 +1088,7 @@ impl HandshakeRacer {
         quic_addr: SocketAddr,
         params: ConnectParams,
     ) -> Result<RacedConnection> {
+        let race_started = tokio::time::Instant::now();
         let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
         let alpns = vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()];
         let enable_qmux = params.tcp_companion != TcpCompanionMode::No;
@@ -1243,10 +1249,15 @@ impl HandshakeRacer {
                                     }
                                 }
                             } else {
+                                // `qmux_task` only runs TLS while `udp0`/`udp1` also run SSH auth
+                                // (1-2 extra RTTs). Scale grace with observed handshake RTT so
+                                // healthy high-RTT UDP wins cleanly and reuses `raw_mux` as its
+                                // warm companion without triggering a duplicate primary auth race.
+                                let qmux_grace = params
+                                    .udp_preference_grace
+                                    .max(race_started.elapsed().min(MAX_QMUX_UDP_GRACE));
                                 qmux_raw_winner = Some(raw_mux);
-                                qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(
-                                    params.udp_preference_grace,
-                                )));
+                                qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(qmux_grace)));
                                 // Cancel SSH2 grace fallback — native `oxssh/1` over TCP QMUX is ready!
                                 ssh2_grace_sleep = None;
                             }
@@ -1410,6 +1421,7 @@ impl HandshakeRacer {
         alpn_protocols: Vec<Vec<u8>>,
         enable_early_redundancy: bool,
     ) -> Result<RacedConnection> {
+        let race_started = tokio::time::Instant::now();
         let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
         let total_quic = quic_addrs.len();
 
@@ -1638,10 +1650,11 @@ impl HandshakeRacer {
                                     }
                                 }
                             } else {
+                                let qmux_grace = params
+                                    .udp_preference_grace
+                                    .max(race_started.elapsed().min(MAX_QMUX_UDP_GRACE));
                                 qmux_raw_winner = Some(raw_mux);
-                                qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(
-                                    params.udp_preference_grace,
-                                )));
+                                qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(qmux_grace)));
                                 grace_sleep = None;
                             }
                         }

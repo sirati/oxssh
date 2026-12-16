@@ -4481,9 +4481,20 @@ async fn handle_privsep_ox_connection(
     let _ = event_tx;
 
     // Minimal post-auth control + session loop for privsep child (`Ping`, `SessionOpen` -> parent `SpawnSession`).
+    let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<OxMessage>>(64);
+    let ctrl_reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_message(&mut ctrl_recv).await;
+            let stop = res.is_err();
+            if ctrl_in_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
     loop {
         tokio::select! {
-            msg = read_message(&mut ctrl_recv) => {
+            maybe_msg = ctrl_in_rx.recv() => {
+                let Some(msg) = maybe_msg else { break; };
                 match msg {
                     Ok(OxMessage::Ping { id, sent_ms }) => {
                         let _ = write_message(&mut ctrl_send, &OxMessage::Pong { id, sent_ms }).await;
@@ -4543,6 +4554,7 @@ async fn handle_privsep_ox_connection(
         }
     }
 
+    ctrl_reader_task.abort();
     Ok(())
 }
 

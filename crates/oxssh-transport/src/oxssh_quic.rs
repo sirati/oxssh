@@ -1620,6 +1620,24 @@ fn spawn_client_inbound_dispatcher(
     });
 }
 
+/// Dedicated non-cancelled reader task for `quinn::RecvStream` so `read_message` is never
+/// dropped mid-frame inside a `tokio::select!` loop.
+fn spawn_ox_message_reader(
+    mut recv: quinn::RecvStream,
+) -> (mpsc::Receiver<Result<OxMessage>>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(128);
+    let task = tokio::spawn(async move {
+        loop {
+            let res = read_message(&mut recv).await;
+            let stop = res.is_err();
+            if tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+    (rx, task)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_client_control_actor(
     conn: quinn::Connection,
@@ -1629,7 +1647,7 @@ fn spawn_client_control_actor(
     mut adaptive_socket: Option<Arc<AdaptiveRedundancySocket>>,
     mut loss_feeder: Option<JoinHandle<()>>,
     mut ctrl_send: quinn::SendStream,
-    mut ctrl_recv: quinn::RecvStream,
+    ctrl_recv: quinn::RecvStream,
     mut cmd_rx: mpsc::Receiver<ClientControlCmd>,
     restart_tx: watch::Sender<Option<u32>>,
     system_notice_tx: broadcast::Sender<SystemNoticeEvent>,
@@ -1652,6 +1670,7 @@ fn spawn_client_control_actor(
         let mut handoffs_map: HashMap<SessionId, SessionHandoffInfo> = HashMap::new();
         let mut sock_metrics_rx = adaptive_socket.as_ref().map(|s| s.subscribe_metrics());
         let mut multipath: Option<ClientMultipathState> = None;
+        let (mut ctrl_in_rx, ctrl_reader_task) = spawn_ox_message_reader(ctrl_recv);
 
         loop {
             tokio::select! {
@@ -1896,8 +1915,9 @@ fn spawn_client_control_actor(
                     }
                 }
 
-                // Inbound server control messages.
-                inbound = read_message(&mut ctrl_recv) => {
+                // Inbound server control messages (read via dedicated cancel-safe reader task).
+                maybe_inbound = ctrl_in_rx.recv() => {
+                    let Some(inbound) = maybe_inbound else { break; };
                     match inbound {
                         Ok(OxMessage::Pong { id, .. }) => {
                             if let Some((started, reply)) = pending_pings.remove(&id) {
@@ -2096,6 +2116,7 @@ fn spawn_client_control_actor(
             }
         }
 
+        ctrl_reader_task.abort();
         // Fail any pending callers cleanly on control stream teardown.
         for (_, (_, reply)) in pending_pings.drain() {
             let _ = reply.send(Err(OxError::Transport("control stream closed".into())));
@@ -2819,6 +2840,7 @@ impl OxQuicClient {
         );
 
         tokio::spawn(async move {
+            let (mut sib_in_rx, sib_reader_task) = spawn_ox_message_reader(recv);
             loop {
                 tokio::select! {
                     biased;
@@ -2840,7 +2862,8 @@ impl OxQuicClient {
                             break;
                         }
                     }
-                    inbound = read_message(&mut recv) => {
+                    maybe_inbound = sib_in_rx.recv() => {
+                        let Some(inbound) = maybe_inbound else { break; };
                         match inbound {
                             Ok(OxMessage::MultipathStripe {
                                 group_id: msg_gid,
@@ -2884,6 +2907,7 @@ impl OxQuicClient {
                     }
                 }
             }
+            sib_reader_task.abort();
             metrics_task.abort();
             if let Some(feeder) = loss_feeder {
                 feeder.abort();
@@ -5476,7 +5500,7 @@ impl OxQuicServer {
         });
 
         // Drive inbound control messages and client-initiated streams concurrently in one owner loop.
-        let mut ctrl_recv = auth_ok.ctrl_recv;
+        let (mut ctrl_in_rx, ctrl_reader_task) = spawn_ox_message_reader(auth_ok.ctrl_recv);
         let primary_handshake_id = auth_ok.handshake_id;
         let primary_attempt_idx = auth_ok.attempt_idx;
         let authed_pubkey_openssh = auth_ok.authed_pubkey_openssh;
@@ -5489,7 +5513,8 @@ impl OxQuicServer {
             tokio::select! {
                 biased;
 
-                ctrl_msg = read_message(&mut ctrl_recv) => {
+                maybe_ctrl = ctrl_in_rx.recv() => {
+                    let Some(ctrl_msg) = maybe_ctrl else { break; };
                     match ctrl_msg {
                         Ok(msg) => {
                             self.dispatch_control_msg(
@@ -5553,6 +5578,7 @@ impl OxQuicServer {
             }
         }
 
+        ctrl_reader_task.abort();
         let _ = shutdown_tx.send(true);
         if let Some(mp) = primary_mp.take() {
             mp.outbound_pump.abort();
@@ -5576,7 +5602,7 @@ impl OxQuicServer {
         group_id: MultipathGroupId,
         path_id: PathId,
         mut ctrl_send: quinn::SendStream,
-        mut ctrl_recv: quinn::RecvStream,
+        ctrl_recv: quinn::RecvStream,
     ) {
         let (path_out_tx, mut path_out_rx) = mpsc::channel::<StripeFrame>(256);
         let (bond, inbound_tx) = match self
@@ -5599,6 +5625,7 @@ impl OxQuicServer {
         let (sib_stop_tx, sib_stop_rx) = watch::channel(false);
         let metrics_task =
             spawn_multipath_metrics_feeder(conn.clone(), bond, path_id, sib_stop_rx);
+        let (mut sib_in_rx, sib_reader_task) = spawn_ox_message_reader(ctrl_recv);
 
         loop {
             tokio::select! {
@@ -5618,7 +5645,8 @@ impl OxQuicServer {
                     }
                 }
 
-                inbound = read_message(&mut ctrl_recv) => {
+                maybe_inbound = sib_in_rx.recv() => {
+                    let Some(inbound) = maybe_inbound else { break; };
                     match inbound {
                         Ok(OxMessage::MultipathStripe {
                             group_id: msg_gid,
@@ -5663,6 +5691,7 @@ impl OxQuicServer {
             }
         }
 
+        sib_reader_task.abort();
         let _ = sib_stop_tx.send(true);
         metrics_task.abort();
         let _ = ctrl_send.finish();

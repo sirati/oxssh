@@ -892,10 +892,17 @@ impl MuxPoolActor {
 
         self.dropped_full += 1;
         if self.dropped_full % 4096 == 1 {
-            warn!(
-                dropped = self.dropped_full,
-                "all mux links down or saturated; dropping datagram"
-            );
+            if self.shared.up_count.load(Ordering::Relaxed) == 0 {
+                debug!(
+                    dropped = self.dropped_full,
+                    "all mux links down; dropping datagram"
+                );
+            } else {
+                warn!(
+                    dropped = self.dropped_full,
+                    "all mux links saturated; dropping datagram"
+                );
+            }
         }
     }
 

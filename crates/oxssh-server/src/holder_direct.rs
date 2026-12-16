@@ -551,6 +551,18 @@ async fn handle_direct_holder_connection(
     )
     .await;
 
+    // Dedicated cancel-safe control reader so `read_message` is never dropped mid-frame.
+    let (ctrl_in_tx, mut ctrl_in_rx) = tokio::sync::mpsc::channel::<Result<OxMessage>>(64);
+    let ctrl_reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_message(&mut ctrl_recv).await;
+            let stop = res.is_err();
+            if ctrl_in_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
     loop {
         tokio::select! {
             biased;
@@ -559,7 +571,8 @@ async fn handle_direct_holder_connection(
                     break;
                 }
             }
-            ctrl_msg = read_message(&mut ctrl_recv) => {
+            maybe_ctrl = ctrl_in_rx.recv() => {
+                let Some(ctrl_msg) = maybe_ctrl else { break; };
                 match ctrl_msg {
                     Ok(OxMessage::Ping { id, sent_ms }) => {
                         if write_message(&mut ctrl_send, &OxMessage::Pong { id, sent_ms })
@@ -727,6 +740,7 @@ async fn handle_direct_holder_connection(
         }
     }
 
+    ctrl_reader_task.abort();
     let _ = ctrl_send.finish();
     Ok(())
 }

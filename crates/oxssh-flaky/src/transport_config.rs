@@ -4,8 +4,9 @@
 //! - BBR congestion control (avoids Cubic's multiplicative window collapse on random non-congestive loss).
 //! - Tight loss recovery (`packet_threshold(3)`, `time_threshold(1.125)`, aggressive `AckFrequencyConfig`,
 //!   and fast initial RTT estimate of 100ms).
-//! - Safe 1200-byte initial MTU with PMTU discovery capped at 1440 bytes (leaving room for the 5-byte
-//!   OxSSH `RedundancyHeader` inside standard 1500-byte Ethernet frames).
+//! - Safe 1200-byte initial MTU with PMTU discovery capped at 1392 bytes (leaving room for the 5-byte
+//!   OxSSH `RedundancyHeader` and the 4-byte QMUX frame header inside the 1400-byte single-segment
+//!   QMUX budget and standard 1500-byte Ethernet / 1420-byte WireGuard frames).
 //! - Explicit 0-RTT early-data configuration helpers for both client (`enable_early_data = true`)
 //!   and server (`max_early_data_size = u32::MAX`), plus QUIC connection migration enabled.
 //! - `grease_quic_bit(false)` on [`flaky_endpoint_config`] so vanilla QUIC peers never clear bit 6,
@@ -23,9 +24,10 @@ use quinn::{
     ServerConfig, TransportConfig, VarInt, congestion,
 };
 
-/// Upper bound for PMTU discovery leaving headroom for IP/UDP headers plus the 5-byte
-/// OxSSH `RedundancyHeader` across both Ethernet (1500 B) and tunnelled links (e.g. Tailscale 1280 B).
-pub const FLAKY_MTU_UPPER_BOUND: u16 = 1420;
+/// Upper bound for PMTU discovery leaving headroom for both the 5-byte OxSSH `RedundancyHeader`
+/// (`1392 + 5 = 1397`) and the 4-byte QMUX frame header (`1392 + 4 = 1396 <= 1400`) inside
+/// single-segment TCP MSS frames as well as Ethernet (1500 B) and tunnelled links.
+pub const FLAKY_MTU_UPPER_BOUND: u16 = 1392;
 
 /// Default per-stream receive flow-control window (4 MiB).
 pub const FLAKY_STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
@@ -214,5 +216,18 @@ mod tests {
         // Both configs constructed cleanly with our transport config attached.
         let _ = client_cfg;
         assert!(format!("{server_cfg:?}").contains("migration: true"));
+    }
+
+    #[test]
+    fn flaky_mtu_upper_bound_leaves_headroom_for_redundancy_and_qmux_headers() {
+        let safe_mtu = DEFAULT_SAFE_DATAGRAM_MTU as u16;
+        assert!(FLAKY_MTU_UPPER_BOUND >= safe_mtu);
+        // Must leave room for both the 5-byte RedundancyHeader and 4-byte QMUX header inside
+        // the 1400-byte single-segment frame budget.
+        assert!(
+            usize::from(FLAKY_MTU_UPPER_BOUND) + oxssh_proto::redundancy::REDUNDANCY_HEADER_LEN
+                <= 1400,
+            "FLAKY_MTU_UPPER_BOUND ({FLAKY_MTU_UPPER_BOUND}) + 5B RedundancyHeader exceeds 1400B budget"
+        );
     }
 }

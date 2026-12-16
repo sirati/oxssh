@@ -1830,7 +1830,8 @@ async fn send_prefetch_hint(
 }
 
 const MAX_RECENT_INPUT_ENTRIES: usize = 256;
-const MAX_RECENT_INPUT_BYTES: usize = 64 * 1024;
+const MAX_RECENT_INPUT_BYTES: usize = 256 * 1024;
+const STDIN_READ_CHUNK_BYTES: usize = 32 * 1024;
 const UDP_HEALTH_PROBE_INTERVAL: Duration = Duration::from_millis(1500);
 const UDP_HEALTH_STALL_MIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const UDP_HEALTH_STALL_MAX_TIMEOUT: Duration = Duration::from_secs(4);
@@ -1879,6 +1880,16 @@ impl RecentInputBuffer {
             .filter(|(seq, _)| *seq > last_input_seq)
             .cloned()
             .collect()
+    }
+
+    fn earliest_seq(&self) -> Option<u64> {
+        self.entries.front().map(|(seq, _)| *seq)
+    }
+
+    fn has_gap_after(&self, last_input_seq: u64) -> bool {
+        self.entries
+            .front()
+            .is_some_and(|(first_seq, _)| *first_seq > last_input_seq.saturating_add(1))
     }
 }
 
@@ -2254,6 +2265,13 @@ async fn run_ox_quic_session_with_reconnect(
                 }
 
                 // Replay any inputs buffered while UDP was blackholed or during daemon handoff!
+                if recent_inputs.has_gap_after(resumed_info.last_input_seq) {
+                    warn!(
+                        last_input_seq = resumed_info.last_input_seq,
+                        earliest_buffered = ?recent_inputs.earliest_seq(),
+                        "unacked stdin exceeded local replay ring during reconnect"
+                    );
+                }
                 let replay = recent_inputs.unacked_after(resumed_info.last_input_seq);
                 recent_inputs.prune_up_to(resumed_info.last_input_seq);
                 for (seq, payload) in replay {
@@ -2563,6 +2581,7 @@ fn spawn_udp_stall_watcher(
                     }
                 }
                 _ = ticker.tick() => {
+                    let rx_before = client.connection().stats().udp_rx.datagrams;
                     let srtt_ms = client.flaky_metrics().borrow().srtt_ms;
                     let adaptive_ms = ((srtt_ms * 4.0) as u64)
                         .clamp(
@@ -2572,7 +2591,23 @@ fn spawn_udp_stall_watcher(
                     let probe_timeout = Duration::from_millis(adaptive_ms);
                     match tokio::time::timeout(probe_timeout, client.ping()).await {
                         Ok(Ok(_)) => {}
-                        Ok(Err(_)) | Err(_) => {
+                        Ok(Err(_)) => {
+                            stalled_tx.send_replace(true);
+                            break;
+                        }
+                        Err(_) => {
+                            // If UDP datagrams/ACKs are actively arriving (e.g. a saturated
+                            // high-RTT bulk upload where the control Ping simply queued),
+                            // the path is NOT blackholed — avoid a destructive failover.
+                            let rx_after = client.connection().stats().udp_rx.datagrams;
+                            if rx_after > rx_before {
+                                debug!(
+                                    rx_delta = rx_after - rx_before,
+                                    timeout_ms = adaptive_ms,
+                                    "UDP control ping timed out while UDP RX is actively progressing; skipping false-positive failover"
+                                );
+                                continue;
+                            }
                             stalled_tx.send_replace(true);
                             break;
                         }
@@ -4407,13 +4442,37 @@ enum StdinChunk {
     TtyRevoked,
 }
 
+/// Open an unbuffered handle to standard input on Unix by cloning fd 0 into a `std::fs::File`.
+///
+/// Rust's `std::io::stdin()` is wrapped in an internal 8 KiB `BufReader`. Polling raw kernel
+/// `fd 0` (`poll_stdin_readable`) before calling `io::stdin().read()` strands any read-ahead
+/// bytes inside `BufReader` whenever an upstream pipe stops writing without EOF (e.g. `nix copy`
+/// waiting for `nix-daemon --stdio`). Reading directly from a cloned `File` descriptor bypasses
+/// user-space buffering completely with zero `unsafe` and zero locks.
+#[cfg(unix)]
+fn open_unbuffered_stdin() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    let owned = io::stdin().as_fd().try_clone_to_owned()?;
+    Ok(std::fs::File::from(owned))
+}
+
 fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
     let (tx, rx) = mpsc::channel(64);
     std::thread::Builder::new()
         .name("oxssh-stdin".into())
         .spawn(move || {
+            #[cfg(unix)]
+            let mut stdin = match open_unbuffered_stdin() {
+                Ok(file) => file,
+                Err(_) => {
+                    let _ = tx.blocking_send(StdinChunk::TtyRevoked);
+                    return;
+                }
+            };
+            #[cfg(not(unix))]
             let mut stdin = io::stdin();
-            let mut buf = [0u8; 4096];
+
+            let mut buf = vec![0u8; STDIN_READ_CHUNK_BYTES];
             loop {
                 if tx.is_closed() {
                     break;

@@ -740,6 +740,14 @@ impl MultipathBond {
         self.started_at.elapsed().as_millis() as u64
     }
 
+    fn needs_fast_tick(&self) -> bool {
+        !self.inflight.is_empty()
+            || self.reorder.buffered_frames() > 0
+            || self.frames_since_ack > 0
+            || !self.deferred_sends.is_empty()
+            || self.paths.values().any(|p| !p.outbound_queue.is_empty())
+    }
+
     async fn run(
         mut self,
         mut cmd_rx: mpsc::Receiver<BondCmd>,
@@ -747,12 +755,20 @@ impl MultipathBond {
         mut closed_path_rx: mpsc::Receiver<PathId>,
         delivered_tx: mpsc::Sender<DeliveredFrame>,
     ) {
-        let mut tick = tokio::time::interval(self.cfg.tick_interval.max(Duration::from_millis(1)));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let fast_period = self.cfg.tick_interval.max(Duration::from_millis(1));
+        let mut fast_tick = tokio::time::interval(fast_period);
+        fast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // When no stripe frames are in flight, queued, or awaiting ACK/reorder, avoid 200 Hz
+        // wakeups (`syscw` eventfd churn) while still checking for dropped channels periodically.
+        let mut idle_tick =
+            tokio::time::interval(fast_period.max(Duration::from_millis(250)));
+        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut inbound_open = true;
 
         loop {
+            let active_work = self.needs_fast_tick();
             tokio::select! {
                 biased;
 
@@ -800,8 +816,11 @@ impl MultipathBond {
                     }
                 }
 
-                // Maintenance tick: drain path queues, detect closed channels, send ACKs/NACKs, check RTOs.
-                _ = tick.tick() => {
+                // Maintenance tick: 5 ms when stripe traffic is active, coarse 250 ms when idle.
+                _ = fast_tick.tick(), if active_work => {
+                    self.on_tick();
+                }
+                _ = idle_tick.tick(), if !active_work => {
                     self.on_tick();
                 }
             }
@@ -1124,7 +1143,20 @@ impl MultipathBond {
 
         if newly_dead {
             self.failover_count += 1;
-            warn!(path = %dead_pid, failover_count = self.failover_count, "multipath route failed; triggering instant 0-RTT sibling failover");
+            if !self.inflight.is_empty() {
+                warn!(
+                    path = %dead_pid,
+                    failover_count = self.failover_count,
+                    inflight_frames = self.inflight.len(),
+                    "multipath route failed; triggering instant 0-RTT sibling failover"
+                );
+            } else {
+                debug!(
+                    path = %dead_pid,
+                    failover_count = self.failover_count,
+                    "idle multipath route detached"
+                );
+            }
         }
 
         self.retransmit_orphaned_inflight(now_ms);
@@ -1781,6 +1813,30 @@ mod tests {
         let snap = bond.snapshot().await.unwrap();
         assert_eq!(snap.duplicates_dropped_rx, 1);
         assert_eq!(snap.next_expected_recv_seq, 3);
+        bond.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bond_idle_path_detach_does_not_block_and_updates_telemetry() {
+        let (bond, _rx) = MultipathBond::spawn(MultipathBondConfig::default());
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (tx2, _rx2) = mpsc::channel(16);
+        bond.add_path(PathId(1), PathMetrics::new_healthy(10_000, 10_000_000), tx1)
+            .await
+            .unwrap();
+        bond.add_path(PathId(2), PathMetrics::new_healthy(20_000, 10_000_000), tx2)
+            .await
+            .unwrap();
+
+        let snap_before = bond.snapshot().await.unwrap();
+        assert_eq!(snap_before.active_paths.len(), 2);
+        assert_eq!(snap_before.inflight_frames, 0);
+
+        // Detaching an idle path updates failover_count and active paths cleanly.
+        bond.mark_path_dead(PathId(2)).await.unwrap();
+        let snap_after = bond.snapshot().await.unwrap();
+        assert_eq!(snap_after.active_paths, vec![PathId(1)]);
+        assert_eq!(snap_after.failover_count, 1);
         bond.shutdown().await.unwrap();
     }
 }
