@@ -2,7 +2,14 @@
 name = "oxssh-crypto"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Post-quantum TLS, SSH key authentication, and replay-safe 0-RTT challenge crypto for OxSSH"
 
 [lints]
 workspace = true

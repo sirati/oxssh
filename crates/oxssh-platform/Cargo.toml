@@ -2,7 +2,14 @@
 name = "oxssh-platform"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Cross-platform PTY, TUN/TAP, privilege separation, and OS wrappers for OxSSH"
 
 [lints.rust]
 unsafe_code = "warn"

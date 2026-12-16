@@ -52,9 +52,9 @@ rustPlatform.buildRustPackage {
 
   cargoBuildFlags = [
     "-p"
-    "oxssh-client"
+    "oxssh"
     "-p"
-    "oxssh-server"
+    "oxsshd"
   ];
 
   # Sandboxed Nix builds lack PTYs, loopback/UDP integration sockets, and real UIDs.

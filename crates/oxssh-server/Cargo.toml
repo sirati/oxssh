@@ -1,8 +1,19 @@
 [package]
-name = "oxssh-server"
+name = "oxsshd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Drop-in SSH server daemon speaking SSHv2, SSH3, and QuicOxSSH with zero-drop restarts and UDP forwarding"
+
+[lib]
+name = "oxssh_server"
+path = "src/lib.rs"
 
 [[bin]]
 name = "oxsshd"

@@ -2,7 +2,14 @@
 name = "oxssh-session"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Persistent detached PTY session holder and reconnect buffer for OxSSH"
 
 [lints]
 workspace = true

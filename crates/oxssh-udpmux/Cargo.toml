@@ -2,7 +2,14 @@
 name = "oxssh-udpmux"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "UDP datagram multiplexer over parallel TCP streams for OxSSH proxy jumping"
 
 [lints]
 workspace = true

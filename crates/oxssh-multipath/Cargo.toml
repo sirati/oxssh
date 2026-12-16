@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Dual-stack IPv4+IPv6 racing, multi-target alias expansion, shared handshake group bonding, and adaptive split-tunneling multipath scheduler (zero locks)"
 
 [lints]

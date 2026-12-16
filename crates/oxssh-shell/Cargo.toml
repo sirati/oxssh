@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Opt-in Bash/Zsh local readline emulation, server-side PTY prober, trusted shell-hook integration, and nested OxSSH/tmux ANSI extension protocol (zero locks)"
 
 [lints]

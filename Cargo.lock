@@ -2041,7 +2041,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "oxssh-client"
+name = "oxssh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2211,51 +2211,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxssh-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aws-lc-rs",
- "base64 0.22.1",
- "bytes",
- "clap",
- "dirs",
- "hex",
- "hostname",
- "oxssh-config",
- "oxssh-core",
- "oxssh-crypto",
- "oxssh-flaky",
- "oxssh-multipath",
- "oxssh-platform",
- "oxssh-proto",
- "oxssh-session",
- "oxssh-shell",
- "oxssh-ssh2",
- "oxssh-ssh3",
- "oxssh-term",
- "oxssh-transport",
- "oxssh-udpmux",
- "quinn",
- "rand 0.9.5",
- "rcgen",
- "russh-sftp",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "socket2",
- "ssh-encoding",
- "ssh-key",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
-
-[[package]]
 name = "oxssh-session"
 version = "0.1.0"
 dependencies = [
@@ -2385,6 +2340,51 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "oxsshd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "dirs",
+ "hex",
+ "hostname",
+ "oxssh-config",
+ "oxssh-core",
+ "oxssh-crypto",
+ "oxssh-flaky",
+ "oxssh-multipath",
+ "oxssh-platform",
+ "oxssh-proto",
+ "oxssh-session",
+ "oxssh-shell",
+ "oxssh-ssh2",
+ "oxssh-ssh3",
+ "oxssh-term",
+ "oxssh-transport",
+ "oxssh-udpmux",
+ "quinn",
+ "rand 0.9.5",
+ "rcgen",
+ "russh-sftp",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2",
+ "ssh-encoding",
+ "ssh-key",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

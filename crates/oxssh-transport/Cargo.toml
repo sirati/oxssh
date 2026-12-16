@@ -2,7 +2,14 @@
 name = "oxssh-transport"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Unified QuicOxSSH, SSH3, SSHv2, QMUX, and heterogeneous ProxyJump transport engine for OxSSH"
 
 [lints]
 workspace = true

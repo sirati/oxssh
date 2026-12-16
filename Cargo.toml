@@ -26,6 +26,10 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sirati/oxssh"
+homepage = "https://github.com/sirati/oxssh"
+readme = "README.md"
+keywords = ["ssh", "quic", "ssh3", "networking", "post-quantum"]
+categories = ["network-programming", "command-line-utilities"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -35,21 +39,21 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Internal crates
-oxssh-core = { path = "crates/oxssh-core" }
-oxssh-proto = { path = "crates/oxssh-proto" }
-oxssh-crypto = { path = "crates/oxssh-crypto" }
-oxssh-config = { path = "crates/oxssh-config" }
-oxssh-flaky = { path = "crates/oxssh-flaky" }
-oxssh-multipath = { path = "crates/oxssh-multipath" }
-oxssh-udpmux = { path = "crates/oxssh-udpmux" }
-oxssh-ssh2 = { path = "crates/oxssh-ssh2" }
-oxssh-ssh3 = { path = "crates/oxssh-ssh3" }
-oxssh-platform = { path = "crates/oxssh-platform" }
-oxssh-term = { path = "crates/oxssh-term" }
-oxssh-shell = { path = "crates/oxssh-shell" }
-oxssh-session = { path = "crates/oxssh-session" }
-oxssh-mux = { path = "crates/oxssh-mux" }
-oxssh-transport = { path = "crates/oxssh-transport" }
+oxssh-core = { version = "0.1.0", path = "crates/oxssh-core" }
+oxssh-proto = { version = "0.1.0", path = "crates/oxssh-proto" }
+oxssh-crypto = { version = "0.1.0", path = "crates/oxssh-crypto" }
+oxssh-config = { version = "0.1.0", path = "crates/oxssh-config" }
+oxssh-flaky = { version = "0.1.0", path = "crates/oxssh-flaky" }
+oxssh-multipath = { version = "0.1.0", path = "crates/oxssh-multipath" }
+oxssh-udpmux = { version = "0.1.0", path = "crates/oxssh-udpmux" }
+oxssh-ssh2 = { version = "0.1.0", path = "crates/oxssh-ssh2" }
+oxssh-ssh3 = { version = "0.1.0", path = "crates/oxssh-ssh3" }
+oxssh-platform = { version = "0.1.0", path = "crates/oxssh-platform" }
+oxssh-term = { version = "0.1.0", path = "crates/oxssh-term" }
+oxssh-shell = { version = "0.1.0", path = "crates/oxssh-shell" }
+oxssh-session = { version = "0.1.0", path = "crates/oxssh-session" }
+oxssh-mux = { version = "0.1.0", path = "crates/oxssh-mux" }
+oxssh-transport = { version = "0.1.0", path = "crates/oxssh-transport" }
 
 # Async runtime & networking
 tokio = { version = "1.50", features = [
