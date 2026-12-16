@@ -4018,6 +4018,7 @@ async fn drive_ox_session_once(
 
     let mut last_sent_ack: u64 = *last_acked_offset;
     let mut pending_tab_gen: u64 = 0;
+    let mut pending_writes: VecDeque<SessionWriteCmd> = VecDeque::new();
 
     let describe_disconnect = |err: Option<&OxError>| -> Option<String> {
         if let Some(close) = client.connection().close_reason() {
@@ -4027,18 +4028,30 @@ async fn drive_ox_session_once(
         }
     };
 
-    let enqueue_input = |writer_tx: &mpsc::Sender<SessionWriteCmd>,
-                         seq: u64,
-                         payload: Vec<u8>|
+    // Enqueue a session write preserving FIFO order and smooth backpressure (so bulk piped
+    // uploads like `nix copy`/`scp`/`rsync` pause stdin cleanly when the writer queue fills
+    // instead of aborting, while genuine stalls still time out inside `SessionWriter`).
+    let enqueue_write = |writer_tx: &mpsc::Sender<SessionWriteCmd>,
+                         pending_writes: &mut VecDeque<SessionWriteCmd>,
+                         cmd: SessionWriteCmd|
      -> std::result::Result<(), OxError> {
-        match writer_tx.try_send(SessionWriteCmd::Input { seq, payload }) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(OxError::Timeout(
-                "session writer queue saturated; triggering reconnect".into(),
-            )),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(OxError::Transport("session writer closed".into()))
+        if pending_writes.is_empty() {
+            match writer_tx.try_send(cmd) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(cmd)) => {
+                    pending_writes.push_back(cmd);
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(OxError::Transport("session writer closed".into()))
+                }
             }
+        } else {
+            if writer_tx.is_closed() {
+                return Err(OxError::Transport("session writer closed".into()));
+            }
+            pending_writes.push_back(cmd);
+            Ok(())
         }
     };
 
@@ -4052,14 +4065,59 @@ async fn drive_ox_session_once(
         });
     };
 
-    // Main session loop: ONLY 3 cancel-safe `mpsc::Receiver::recv()` channels and ZERO inline
-    // blocking network writes, so local UI and `Enter ~.` can NEVER hang on a stalled socket!
+    // Main session loop: cancel-safe `mpsc` channels + smooth writer backpressure and ZERO inline
+    // blocking network writes, so bulk uploads flow at full speed AND `Enter ~.` never hangs!
     loop {
+        let can_read_stdin =
+            stdin_rx.is_some() && !*stdin_eof_sent && (opts.allocate_pty || pending_writes.is_empty());
+
         tokio::select! {
             biased;
 
+            // Drain any backpressured writes as soon as the dedicated `SessionWriter` frees a slot.
+            permit_res = writer_tx.reserve(), if !pending_writes.is_empty() => {
+                match permit_res {
+                    Ok(permit) => {
+                        if let Some(cmd) = pending_writes.pop_front() {
+                            permit.send(cmd);
+                        }
+                        while let Some(next_cmd) = pending_writes.pop_front() {
+                            match writer_tx.try_send(next_cmd) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(cmd)) => {
+                                    pending_writes.push_front(cmd);
+                                    break;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    let err = OxError::Transport("session writer closed".into());
+                                    if opts.persist_session {
+                                        return Ok(OxIoOutcome::ReconnectNeeded {
+                                            retry_after: None,
+                                            reason: describe_disconnect(Some(&err)),
+                                            prefer_tcp_qmux: false,
+                                        });
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let err = OxError::Transport("session writer closed".into());
+                        if opts.persist_session {
+                            return Ok(OxIoOutcome::ReconnectNeeded {
+                                retry_after: None,
+                                reason: describe_disconnect(Some(&err)),
+                                prefer_tcp_qmux: false,
+                            });
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
             // Local stdin bytes prioritized first so `Enter ~.` is ALWAYS instantaneous (<1 ms)!
-            maybe_in = recv_opt(stdin_rx), if stdin_rx.is_some() && !*stdin_eof_sent => {
+            maybe_in = recv_opt(stdin_rx), if can_read_stdin => {
                 match maybe_in {
                     Some(StdinChunk::Data(bytes)) => {
                         if opts.allocate_pty {
@@ -4148,7 +4206,14 @@ async fn drive_ox_session_once(
                                                 *next_input_seq = next_input_seq.saturating_add(1);
                                                 *bytes_sent = bytes_sent.saturating_add(wire_data.len() as u64);
                                                 recent_inputs.push(seq, wire_data.clone());
-                                                if let Err(err) = enqueue_input(&writer_tx, seq, wire_data) {
+                                                if let Err(err) = enqueue_write(
+                                                    &writer_tx,
+                                                    &mut pending_writes,
+                                                    SessionWriteCmd::Input {
+                                                        seq,
+                                                        payload: wire_data,
+                                                    },
+                                                ) {
                                                     return Ok(OxIoOutcome::ReconnectNeeded {
                                                         retry_after: None,
                                                         reason: describe_disconnect(Some(&err)),
@@ -4201,7 +4266,11 @@ async fn drive_ox_session_once(
                             *next_input_seq = next_input_seq.saturating_add(1);
                             *bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
                             recent_inputs.push(seq, bytes.clone());
-                            if let Err(err) = enqueue_input(&writer_tx, seq, bytes) {
+                            if let Err(err) = enqueue_write(
+                                &writer_tx,
+                                &mut pending_writes,
+                                SessionWriteCmd::Input { seq, payload: bytes },
+                            ) {
                                 return Ok(OxIoOutcome::ReconnectNeeded {
                                     retry_after: None,
                                     reason: describe_disconnect(Some(&err)),
@@ -4215,11 +4284,19 @@ async fn drive_ox_session_once(
                             return Ok(OxIoOutcome::LocalDetached);
                         }
                         *stdin_eof_sent = true;
-                        let _ = writer_tx.try_send(SessionWriteCmd::Finish);
+                        let _ = enqueue_write(
+                            &writer_tx,
+                            &mut pending_writes,
+                            SessionWriteCmd::Finish,
+                        );
                     }
                     Some(StdinChunk::Eof) | None => {
                         *stdin_eof_sent = true;
-                        let _ = writer_tx.try_send(SessionWriteCmd::Finish);
+                        let _ = enqueue_write(
+                            &writer_tx,
+                            &mut pending_writes,
+                            SessionWriteCmd::Finish,
+                        );
                     }
                 }
             }
@@ -4379,7 +4456,14 @@ async fn drive_ox_session_once(
                                 let seq = *next_input_seq;
                                 *next_input_seq = next_input_seq.saturating_add(1);
                                 recent_inputs.push(seq, fallback_wire.clone());
-                                if let Err(err) = enqueue_input(&writer_tx, seq, fallback_wire) {
+                                if let Err(err) = enqueue_write(
+                                    &writer_tx,
+                                    &mut pending_writes,
+                                    SessionWriteCmd::Input {
+                                        seq,
+                                        payload: fallback_wire,
+                                    },
+                                ) {
                                     return Ok(OxIoOutcome::ReconnectNeeded {
                                         retry_after: None,
                                         reason: describe_disconnect(Some(&err)),
@@ -4404,7 +4488,11 @@ async fn drive_ox_session_once(
                             let seq = *next_input_seq;
                             *next_input_seq = next_input_seq.saturating_add(1);
                             recent_inputs.push(seq, payload.clone());
-                            if let Err(err) = enqueue_input(&writer_tx, seq, payload) {
+                            if let Err(err) = enqueue_write(
+                                &writer_tx,
+                                &mut pending_writes,
+                                SessionWriteCmd::Input { seq, payload },
+                            ) {
                                 return Ok(OxIoOutcome::ReconnectNeeded {
                                     retry_after: None,
                                     reason: describe_disconnect(Some(&err)),
@@ -4500,7 +4588,14 @@ async fn drive_ox_session_once(
                                         let seq = *next_input_seq;
                                         *next_input_seq = next_input_seq.saturating_add(1);
                                         recent_inputs.push(seq, fallback_wire.clone());
-                                        if let Err(err) = enqueue_input(&writer_tx, seq, fallback_wire) {
+                                        if let Err(err) = enqueue_write(
+                                            &writer_tx,
+                                            &mut pending_writes,
+                                            SessionWriteCmd::Input {
+                                                seq,
+                                                payload: fallback_wire,
+                                            },
+                                        ) {
                                             return Ok(OxIoOutcome::ReconnectNeeded {
                                                 retry_after: None,
                                                 reason: describe_disconnect(Some(&err)),

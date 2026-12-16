@@ -1827,9 +1827,14 @@ async fn cli_bulk_half_duplex_stdin_without_eof_with_warm_tcp_companion_never_st
 
     let oxssh_bin = env!("CARGO_BIN_EXE_oxssh");
 
-    // Test BOTH an exact 8 KiB multiple (which previously guaranteed stranding 4096 bytes inside
-    // `std::io::Stdin`'s internal `BufReader`!) and a non-aligned byte count matching `nix copy`.
-    for &total_bytes in &[2 * 1024 * 1024usize, 2 * 1024 * 1024 + 13_712usize] {
+    // Test an exact 8 KiB multiple (stdin BufReader tail regression), a non-aligned byte count,
+    // AND a 12 MiB+ upload (> 256 x 32 KiB writer queue depth) to verify smooth backpressure
+    // during `nix copy` / `scp` / `rsync` bulk uploads.
+    for &total_bytes in &[
+        2 * 1024 * 1024usize,
+        2 * 1024 * 1024 + 13_712usize,
+        12 * 1024 * 1024 + 13_712usize,
+    ] {
         let mut child = Command::new(oxssh_bin)
             .arg("-F")
             .arg("/dev/null")
