@@ -23,14 +23,31 @@ runCommand "oxssh-dropin-${oxssh.version}"
     ln -s "${oxssh}/bin/oxssh" "$out/bin/ssh"
     ln -s "${opensshBin}" "$out/bin/ssh2"
 
-    if [ -f "${oxssh}/share/bash-completion/completions/oxssh" ]; then
-      mkdir -p "$out/share/bash-completion/completions"
-      cp "${oxssh}/share/bash-completion/completions/oxssh" "$out/share/bash-completion/completions/oxssh"
-      if [ -f "${oxssh}/share/bash-completion/completions/oxsshd" ]; then
-        cp "${oxssh}/share/bash-completion/completions/oxsshd" "$out/share/bash-completion/completions/oxsshd"
+    oxssh_bash=""
+    for cand in \
+      "${oxssh}/share/bash-completion/completions/oxssh" \
+      "${oxssh}/share/bash-completion/completions/oxssh.bash"
+    do
+      if [ -f "$cand" ]; then
+        oxssh_bash="$cand"
+        break
       fi
+    done
+
+    if [ -n "$oxssh_bash" ]; then
+      mkdir -p "$out/share/bash-completion/completions"
+      cp "$oxssh_bash" "$out/share/bash-completion/completions/oxssh"
+      for cand in \
+        "${oxssh}/share/bash-completion/completions/oxsshd" \
+        "${oxssh}/share/bash-completion/completions/oxsshd.bash"
+      do
+        if [ -f "$cand" ]; then
+          cp "$cand" "$out/share/bash-completion/completions/oxsshd"
+          break
+        fi
+      done
       {
-        cat "${oxssh}/share/bash-completion/completions/oxssh"
+        cat "$oxssh_bash"
         printf '\ncomplete -F _oxssh_complete ssh\n'
       } > "$out/share/bash-completion/completions/ssh"
     fi
