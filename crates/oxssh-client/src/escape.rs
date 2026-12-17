@@ -224,7 +224,7 @@ pub fn format_escape_help(escape: EscapeChar) -> String {
          {sym}P   - toggle predictive local echo\r\n\
          {sym}H   - toggle shell-assist local history and completion\r\n\
          {sym}0   - disable all extra terminal features (raw passthrough)\r\n\
-         {sym}?   - this message\r\n\
+         {sym}?   - this message and live connection status\r\n\
          {sym}{sym}   - send the escape character by typing it twice\r\n\
          (Note that escapes are only recognized immediately after newline.)\r\n"
     )

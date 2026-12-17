@@ -21,6 +21,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,7 @@ use oxssh_crypto::{
     IssuedChallenge, KeystrokeChaffScheduler, SealedSpearheadBatch, load_private_key,
     ssh_fingerprint_sha256, zero_rtt_challenge_agent_sign_data,
 };
+use oxssh_multipath::SplitPolicy;
 use oxssh_mux::{
     ActiveForwardInfo, BackendCmd, BackendSessionIo, ChannelMuxBackend, ControlClient,
     ControlMasterActor, ControlMasterConfig, ControlMasterHandle,
@@ -74,9 +77,10 @@ use oxssh_term::{
     ClientScreenDecoder, LocalEchoPredictor, PredictiveEchoMode, TerminalMirror,
 };
 use oxssh_transport::{
-    ConnectParams, DirectHolderConnectParams, HandshakeRacer, JumpConnectSpec, OxQuicClient,
-    OxSessionStream, OxSessionWriter, RacedConnection, SessionHandoffInfo, SessionResumedInfo,
-    ZeroRttClientIntent, ZeroRttClientSpec, negotiated_alpn, peer_host_key_binding,
+    BondedPathInfo, ConnectParams, DirectHolderConnectParams, HandshakeRacer, JumpConnectSpec,
+    OxQuicClient, OxSessionStream, OxSessionWriter, OxTransportKind, RacedConnection,
+    SessionHandoffInfo, SessionResumedInfo, ZeroRttClientIntent, ZeroRttClientSpec,
+    negotiated_alpn, peer_host_key_binding,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -631,6 +635,8 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
                 notify_bg_ready_and_detach(resolved.fork_after_authentication);
                 return run_mux_slave_session(
                     ctl_client,
+                    &ctl_path,
+                    &resolved.hostname,
                     req,
                     allocate_pty,
                     resolved.escape_char,
@@ -1024,10 +1030,22 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
                 .await?
             }
             ClientTransport::Ssh2(ssh2_client) => {
-                run_ssh2_session(ssh2_client, session_opts, forward_registry.clone()).await?
+                run_ssh2_session(
+                    ssh2_client,
+                    &jump_specs,
+                    session_opts,
+                    forward_registry.clone(),
+                )
+                .await?
             }
             ClientTransport::Ssh3(ssh3_client) => {
-                run_ssh3_session(ssh3_client, session_opts, forward_registry.clone()).await?
+                run_ssh3_session(
+                    ssh3_client,
+                    &jump_specs,
+                    session_opts,
+                    forward_registry.clone(),
+                )
+                .await?
             }
         }
     };
@@ -2987,17 +3005,24 @@ async fn run_ox_quic_session_with_reconnect(
         None
     };
 
-    // Opt-in interactive enhancements (strictly OFF / no-op unless explicitly enabled).
-    let mut enhance = InteractiveEnhanceState::new(&opts, initial_size);
-    enhance
-        .on_ox_stream_ready(&client, &mut session_stream, &opts, is_resumed)
-        .await;
-
     // Single-owner stdin reader & resize watcher shared seamlessly across auto-reconnects!
-    let mut stdin_rx = if opts.stdin_null {
-        None
+    // Spawning the OS stdin thread BEFORE `on_ox_stream_ready` guarantees `Enter ~.` works
+    // instantaneously even if initial enhancement setup, reconnects, or writes stall.
+    let (mut stdin_rx, user_disconnect_rx, escape_ctrl) = if opts.stdin_null {
+        let (_never_tx, rx) = watch::channel(false);
+        (None, rx, None)
     } else {
-        Some(spawn_stdin_reader())
+        let effective_esc = if opts.allocate_pty {
+            opts.escape_char
+        } else {
+            EscapeChar::None
+        };
+        let handle = spawn_stdin_reader(effective_esc);
+        (
+            Some(handle.rx),
+            handle.user_disconnect_rx,
+            Some(handle.escape_ctrl),
+        )
     };
     let mut resize_rx = if opts.allocate_pty {
         Some(spawn_resize_watcher())
@@ -3005,117 +3030,103 @@ async fn run_ox_quic_session_with_reconnect(
         None
     };
 
-    let mut escape_proc = EscapeProcessor::new(opts.escape_char);
-    let mut last_acked_offset: u64 = 0;
-    let mut next_input_seq: u64 = initial_last_input_seq.saturating_add(1);
-    let mut stdin_eof_sent = opts.stdin_null;
-    let mut recent_inputs = RecentInputBuffer::default();
-    let mut current_handoff: Option<SessionHandoffInfo> = client.session_handoff(session_id);
-    let (handoff_watch_tx, handoff_watch_rx) = watch::channel(current_handoff);
-    let mut bytes_sent: u64 = 0;
-    let mut bytes_received: u64 = 0;
+    let race_outcome = race_with_user_disconnect(user_disconnect_rx, async {
+        // Opt-in interactive enhancements (strictly OFF / no-op unless explicitly enabled).
+        let mut enhance = InteractiveEnhanceState::new(&opts, initial_size);
+        enhance
+            .on_ox_stream_ready(&client, &mut session_stream, &opts, is_resumed)
+            .await;
 
-    // In-memory-only, session-scoped 0-RTT reconnect pool (3 pre-prepared batches x 8 unlinkable
-    // spearheads, zero disk writes, zero SSH pubkey / 1Password interaction on reconnect!).
-    let mut reconnect_pool = if opts.persist_session && opts.zero_rtt {
-        InMemorySessionReconnectPool::new(&resolved.user, session_id, resume_secret.clone()).ok()
-    } else {
-        None
-    };
-    let (session_replenish_tx, mut session_replenish_rx) =
-        mpsc::channel::<SessionChallengeReplenishItem>(4);
-    if let Some(ref pool) = reconnect_pool
-        && peer_host_key_binding(client.connection()).is_ok()
-    {
-        spawn_session_reconnect_replenish(
-            client.clone(),
-            session_id,
-            resume_secret.clone(),
-            pool.device_binding(),
-            pool.needed_challenges(),
-            session_replenish_tx.clone(),
-        );
-    }
+        let mut escape_proc = EscapeProcessor::new(opts.escape_char);
+        let mut last_acked_offset: u64 = 0;
+        let mut next_input_seq: u64 = initial_last_input_seq.saturating_add(1);
+        let mut stdin_eof_sent = opts.stdin_null;
+        let mut recent_inputs = RecentInputBuffer::default();
+        let mut current_handoff: Option<SessionHandoffInfo> = client.session_handoff(session_id);
+        let (handoff_watch_tx, handoff_watch_rx) = watch::channel(current_handoff);
+        let mut bytes_sent: u64 = 0;
+        let mut bytes_received: u64 = 0;
 
-    if opts.stdin_null {
-        let _ = session_stream.finish();
-    }
-
-    loop {
-        if let Some(h) = client.session_handoff(session_id)
-            && current_handoff != Some(h)
+        // In-memory-only, session-scoped 0-RTT reconnect pool (3 pre-prepared batches x 8 unlinkable
+        // spearheads, zero disk writes, zero SSH pubkey / 1Password interaction on reconnect!).
+        let mut reconnect_pool = if opts.persist_session && opts.zero_rtt {
+            InMemorySessionReconnectPool::new(&resolved.user, session_id, resume_secret.clone())
+                .ok()
+        } else {
+            None
+        };
+        let (session_replenish_tx, mut session_replenish_rx) =
+            mpsc::channel::<SessionChallengeReplenishItem>(4);
+        if let Some(ref pool) = reconnect_pool
+            && peer_host_key_binding(client.connection()).is_ok()
         {
-            current_handoff = Some(h);
-            handoff_watch_tx.send_replace(current_handoff);
+            spawn_session_reconnect_replenish(
+                client.clone(),
+                session_id,
+                resume_secret.clone(),
+                pool.device_binding(),
+                pool.needed_challenges(),
+                session_replenish_tx.clone(),
+            );
         }
 
-        let outcome = drive_ox_session_once(
-            &client,
-            session_id,
-            &resume_secret,
-            &base_params,
-            jump_specs.is_empty(),
-            session_stream,
-            &opts,
-            &forward_registry,
-            &mut enhance,
-            &mut stdin_rx,
-            &mut resize_rx,
-            &mut escape_proc,
-            &mut last_acked_offset,
-            &mut next_input_seq,
-            &mut stdin_eof_sent,
-            &mut recent_inputs,
-            &mut current_handoff,
-            &handoff_watch_tx,
-            handoff_watch_rx.clone(),
-            &mut bytes_sent,
-            &mut bytes_received,
-        )
-        .await?;
+        if opts.stdin_null {
+            let _ = session_stream.finish();
+        }
 
-        match outcome {
-            OxIoOutcome::Exited(code) => {
-                drop(raw_guard);
-                drop(established_guard);
-                if opts.persist_session {
-                    remove_saved_session(&opts.host, opts.quic_port, session_id);
-                }
-                if let Some(ref tid) = term_session_id {
-                    remove_terminal_session_record(tid);
-                }
-                let qstats = client.connection().stats();
-                let tx_total = bytes_sent.max(qstats.udp_tx.bytes);
-                let rx_total = bytes_received.max(qstats.udp_rx.bytes);
-                diag_debug1!("Exit status {}", code);
-                diag_debug1!(
-                    "Transferred: sent {}, received {} bytes, in {:.1} seconds",
-                    tx_total,
-                    rx_total,
-                    session_started.elapsed().as_secs_f64()
-                );
-                return Ok(code);
+        loop {
+            if let Some(h) = client.session_handoff(session_id)
+                && current_handoff != Some(h)
+            {
+                current_handoff = Some(h);
+                handoff_watch_tx.send_replace(current_handoff);
             }
-            OxIoOutcome::UserDisconnect => {
-                drop(raw_guard);
-                drop(established_guard);
-                if let Some(ref tid) = term_session_id {
-                    remove_terminal_session_record(tid);
+
+            let outcome = drive_ox_session_once(
+                &client,
+                session_id,
+                &resume_secret,
+                &base_params,
+                &jump_specs,
+                session_stream,
+                &opts,
+                &forward_registry,
+                &mut enhance,
+                &mut stdin_rx,
+                escape_ctrl.as_ref(),
+                &mut resize_rx,
+                &mut escape_proc,
+                &mut last_acked_offset,
+                &mut next_input_seq,
+                &mut stdin_eof_sent,
+                &mut recent_inputs,
+                &mut current_handoff,
+                &handoff_watch_tx,
+                handoff_watch_rx.clone(),
+                &mut bytes_sent,
+                &mut bytes_received,
+            )
+            .await?;
+
+            match outcome {
+                OxIoOutcome::Exited(code) => {
+                    let qstats = client.connection().stats();
+                    let tx_total = bytes_sent.max(qstats.udp_tx.bytes);
+                    let rx_total = bytes_received.max(qstats.udp_rx.bytes);
+                    return Ok::<SessionExitOutcome, OxError>(SessionExitOutcome::Exited {
+                        code,
+                        tx_total,
+                        rx_total,
+                    });
                 }
-                diag_debug1!("Session closed by user escape sequence.");
-                return Ok(EXIT_CODE_ERROR);
-            }
-            OxIoOutcome::LocalDetached => {
-                drop(raw_guard);
-                drop(established_guard);
-                diag_debug1!(
-                    "Detached from persistent session {} (remote session remains active).",
-                    session_id
-                );
-                // macOS reboot / Terminal.app quit / SIGHUP / SIGTERM / revoked TTY:
-                // keep remote persistent session alive and keep per-tab restore manifest intact!
-                return Ok(0);
-            }
+                OxIoOutcome::UserDisconnect => {
+                    return Ok(SessionExitOutcome::UserDisconnect {
+                        already_printed: true,
+                    });
+                }
+                OxIoOutcome::LocalDetached => {
+                    return Ok(SessionExitOutcome::LocalDetached);
+                }
             OxIoOutcome::UpgradeTransport(new_udp_client) => {
                 match tokio::time::timeout(
                     POST_RECONNECT_SETUP_TIMEOUT,
@@ -3228,18 +3239,12 @@ async fn run_ox_quic_session_with_reconnect(
                             {
                                 ReconnectLoopOutcome::Connected(c, i, s) => (c, i, s),
                                 ReconnectLoopOutcome::UserDisconnect => {
-                                    drop(raw_guard);
-                                    drop(established_guard);
-                                    if let Some(ref tid) = term_session_id {
-                                        remove_terminal_session_record(tid);
-                                    }
-                                    diag_debug1!("Session closed by user escape sequence during reconnect.");
-                                    return Ok(EXIT_CODE_ERROR);
+                                    return Ok(SessionExitOutcome::UserDisconnect {
+                                        already_printed: true,
+                                    });
                                 }
                                 ReconnectLoopOutcome::LocalDetached => {
-                                    drop(raw_guard);
-                                    drop(established_guard);
-                                    return Ok(0);
+                                    return Ok(SessionExitOutcome::LocalDetached);
                                 }
                             };
                         next_input_seq =
@@ -3312,17 +3317,12 @@ async fn run_ox_quic_session_with_reconnect(
                             {
                                 ReconnectLoopOutcome::Connected(c, i, s) => (c, i, s),
                                 ReconnectLoopOutcome::UserDisconnect => {
-                                    drop(raw_guard);
-                                    drop(established_guard);
-                                    if let Some(ref tid) = term_session_id {
-                                        remove_terminal_session_record(tid);
-                                    }
-                                    return Ok(EXIT_CODE_ERROR);
+                                    return Ok(SessionExitOutcome::UserDisconnect {
+                                        already_printed: true,
+                                    });
                                 }
                                 ReconnectLoopOutcome::LocalDetached => {
-                                    drop(raw_guard);
-                                    drop(established_guard);
-                                    return Ok(0);
+                                    return Ok(SessionExitOutcome::LocalDetached);
                                 }
                             };
                         next_input_seq =
@@ -3413,22 +3413,12 @@ async fn run_ox_quic_session_with_reconnect(
                 {
                     ReconnectLoopOutcome::Connected(c, i, s) => (c, i, s),
                     ReconnectLoopOutcome::UserDisconnect => {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        if let Some(ref tid) = term_session_id {
-                            remove_terminal_session_record(tid);
-                        }
-                        diag_debug1!("Session closed by user escape sequence during reconnect.");
-                        return Ok(EXIT_CODE_ERROR);
+                        return Ok(SessionExitOutcome::UserDisconnect {
+                            already_printed: true,
+                        });
                     }
                     ReconnectLoopOutcome::LocalDetached => {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        diag_debug1!(
-                            "Detached from persistent session {} during reconnect (remote session remains active).",
-                            session_id
-                        );
-                        return Ok(0);
+                        return Ok(SessionExitOutcome::LocalDetached);
                     }
                 };
 
@@ -3554,6 +3544,73 @@ async fn run_ox_quic_session_with_reconnect(
                 .await;
                 let _ = args;
             }
+        }
+    }
+    })
+    .await;
+
+    match race_outcome {
+        DisconnectRace::UserDisconnect => {
+            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            transport_watch_tx.borrow().close();
+            drop(raw_guard);
+            drop(established_guard);
+            if let Some(ref tid) = term_session_id {
+                remove_terminal_session_record(tid);
+            }
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::Exited {
+            code,
+            tx_total,
+            rx_total,
+        })) => {
+            drop(raw_guard);
+            drop(established_guard);
+            if opts.persist_session {
+                remove_saved_session(&opts.host, opts.quic_port, session_id);
+            }
+            if let Some(ref tid) = term_session_id {
+                remove_terminal_session_record(tid);
+            }
+            diag_debug1!("Exit status {}", code);
+            diag_debug1!(
+                "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                tx_total,
+                rx_total,
+                session_started.elapsed().as_secs_f64()
+            );
+            Ok(code)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::UserDisconnect { already_printed })) => {
+            if !already_printed {
+                let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            }
+            transport_watch_tx.borrow().close();
+            drop(raw_guard);
+            drop(established_guard);
+            if let Some(ref tid) = term_session_id {
+                remove_terminal_session_record(tid);
+            }
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::LocalDetached)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!(
+                "Detached from persistent session {} (remote session remains active).",
+                session_id
+            );
+            // macOS reboot / Terminal.app quit / SIGHUP / SIGTERM / revoked TTY:
+            // keep remote persistent session alive and keep per-tab restore manifest intact!
+            Ok(0)
+        }
+        DisconnectRace::Completed(Err(err)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Err(err)
         }
     }
 }
@@ -4125,12 +4182,13 @@ async fn drive_ox_session_once(
     session_id: SessionId,
     resume_secret: &ResumeSecret,
     base_params: &ConnectParams,
-    is_direct_connect: bool,
+    jump_specs: &[JumpConnectSpec],
     session_stream: OxSessionStream,
     opts: &PrimarySessionOptions,
     forward_registry: &ForwardRegistryHandle,
     enhance: &mut InteractiveEnhanceState,
     stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
+    escape_ctrl: Option<&Arc<StdinEscapeControl>>,
     resize_rx: &mut Option<mpsc::Receiver<WindowSize>>,
     escape_proc: &mut EscapeProcessor,
     last_acked_offset: &mut u64,
@@ -4143,6 +4201,7 @@ async fn drive_ox_session_once(
     bytes_sent: &mut u64,
     bytes_received: &mut u64,
 ) -> Result<OxIoOutcome> {
+    let is_direct_connect = jump_specs.is_empty();
     let (writer, mut reader) = session_stream.split();
 
     // Single unified event channel for all session-scoped async sources, plus a dedicated
@@ -4663,7 +4722,14 @@ async fn drive_ox_session_once(
                                     }
                                     EscapeEvent::PrintHelp => {
                                         let mut help = format_escape_help(opts.escape_char);
-                                        help.push_str(&enhance.status_summary());
+                                        help.push_str(&format_ox_quic_connection_status(
+                                            client,
+                                            session_id,
+                                            opts,
+                                            jump_specs,
+                                            *current_handoff,
+                                            enhance,
+                                        ));
                                         let _ = enhance.write_system_notice_stderr(help.as_bytes());
                                     }
                                     EscapeEvent::ToggleScreenDiff => {
@@ -4727,7 +4793,11 @@ async fn drive_ox_session_once(
                                         let _ = enhance.write_system_notice_stderr(text.as_bytes());
                                     }
                                     EscapeEvent::Suspend => {
-                                        suspend_client_tty();
+                                        {
+                                            let _pause =
+                                                escape_ctrl.map(|c| EscapePauseGuard::enter(c));
+                                            suspend_client_tty();
+                                        }
                                         escape_proc.reset_line_start();
                                         if let Ok(sz) = local_window_size() {
                                             enhance.on_resize(sz);
@@ -4738,6 +4808,7 @@ async fn drive_ox_session_once(
                                         if let Some((feature, enabled)) = handle_escape_command_line(
                                             stdin_rx,
                                             CommandTarget::Registry(forward_registry),
+                                            escape_ctrl,
                                         )
                                         .await
                                         {
@@ -5154,6 +5225,7 @@ async fn drive_ox_session_once(
 
 async fn run_ssh2_session(
     client: Ssh2Client,
+    jump_specs: &[JumpConnectSpec],
     opts: PrimarySessionOptions,
     forward_registry: ForwardRegistryHandle,
 ) -> Result<i32> {
@@ -5212,11 +5284,21 @@ async fn run_ssh2_session(
     };
 
     let (mut reader, writer) = channel.split();
-    let mut stdin_rx = if opts.stdin_null {
-        let _ = writer.eof().await;
-        None
+    let (mut stdin_rx, user_disconnect_rx, escape_ctrl) = if opts.stdin_null {
+        let (_never_tx, rx) = watch::channel(false);
+        (None, rx, None)
     } else {
-        Some(spawn_stdin_reader())
+        let effective_esc = if opts.allocate_pty {
+            opts.escape_char
+        } else {
+            EscapeChar::None
+        };
+        let handle = spawn_stdin_reader(effective_esc);
+        (
+            Some(handle.rx),
+            handle.user_disconnect_rx,
+            Some(handle.escape_ctrl),
+        )
     };
     let mut resize_rx = if opts.allocate_pty {
         Some(spawn_resize_watcher())
@@ -5224,233 +5306,313 @@ async fn run_ssh2_session(
         None
     };
 
-    let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
-        && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
-    {
-        let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-
-    let mut escape_proc = EscapeProcessor::new(opts.escape_char);
-    let mut predictor = build_local_echo_predictor(
-        &opts,
-        if opts.allocate_pty {
-            local_window_size().unwrap_or_default()
+    let close_client = client.clone();
+    let race_outcome = race_with_user_disconnect(user_disconnect_rx, async {
+        if opts.stdin_null {
+            let _ = writer.eof().await;
+        }
+        let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
+            && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
+        {
+            let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
+            (Some(tx), Some(rx))
         } else {
-            WindowSize::default()
-        },
-    );
-    let mut input_seq: u64 = 1;
-    let mut exit_code: Option<i32> = None;
-    let mut stdin_eof_sent = opts.stdin_null;
-    let mut bytes_sent: u64 = 0;
-    let mut bytes_received: u64 = 0;
+            (None, None)
+        };
 
-    loop {
-        tokio::select! {
-            biased;
+        let mut escape_proc = EscapeProcessor::new(opts.escape_char);
+        let mut predictor = build_local_echo_predictor(
+            &opts,
+            if opts.allocate_pty {
+                local_window_size().unwrap_or_default()
+            } else {
+                WindowSize::default()
+            },
+        );
+        let mut input_seq: u64 = 1;
+        let mut exit_code: Option<i32> = None;
+        let mut stdin_eof_sent = opts.stdin_null;
+        let mut bytes_sent: u64 = 0;
+        let mut bytes_received: u64 = 0;
 
-            maybe_ev = reader.next_event() => {
-                match maybe_ev {
-                    Some(SessionChannelEvent::Stdout(data)) => {
-                        bytes_received = bytes_received.saturating_add(data.len() as u64);
-                        if let Some(ref mut pred) = predictor {
-                            let out = pred.on_server_output(&data);
-                            if !out.is_empty() {
-                                write_local_stdout(&out)?;
-                            }
-                        } else {
-                            write_local_stdout(&data)?;
-                        }
-                    }
-                    Some(SessionChannelEvent::Stderr(data)) => {
-                        bytes_received = bytes_received.saturating_add(data.len() as u64);
-                        write_local_stderr(&data)?;
-                    }
-                    Some(SessionChannelEvent::ExitStatus(code)) => {
-                        exit_code = Some(code as i32);
-                    }
-                    Some(SessionChannelEvent::ExitSignal { signal, .. }) => {
-                        exit_code = Some(signal_exit_code(&russh_sig_name(&signal)));
-                    }
-                    Some(SessionChannelEvent::Closed) | None => {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        let code = exit_code.unwrap_or(0);
-                        diag_debug1!("Exit status {}", code);
-                        diag_debug1!(
-                            "Transferred: sent {}, received {} bytes, in {:.1} seconds",
-                            bytes_sent,
-                            bytes_received,
-                            session_started.elapsed().as_secs_f64()
-                        );
-                        return Ok(code);
-                    }
-                    _ => {}
-                }
-            }
+        loop {
+            tokio::select! {
+                biased;
 
-            maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
-                let Some(frame) = maybe_frame else {
-                    chaff_rx = None;
-                    continue;
-                };
-                match frame {
-                    ChaffFrame::Data { payload, .. } => {
-                        bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
-                        if writer.write_stdin(payload).await.is_err() {
-                            drop(raw_guard);
-                            drop(established_guard);
-                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
-                        }
-                    }
-                    ChaffFrame::Chaff { .. } => {
-                        let _ = client.send_ping().await;
-                    }
-                }
-            }
-
-            maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
-                if let Some(size) = maybe_size {
-                    if let Some(ref mut pred) = predictor {
-                        pred.on_resize(size);
-                    }
-                    let _ = writer.window_change(size).await;
-                } else {
-                    resize_rx = None;
-                }
-            }
-
-            maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
-                match maybe_in {
-                    Some(StdinChunk::Data(bytes)) => {
-                        if opts.allocate_pty {
-                            for ev in escape_proc.feed(&bytes) {
-                                match ev {
-                                    EscapeEvent::ForwardBytes(data) => {
-                                        if let Some(ref mut pred) = predictor {
-                                            let overlay =
-                                                pred.on_user_input(input_seq, &data, 0.0, 0.0);
-                                            input_seq = input_seq.saturating_add(1);
-                                            if !overlay.is_empty() {
-                                                write_local_stdout(&overlay)?;
-                                            }
-                                        }
-                                        if let Some(ref tx) = chaff_tx {
-                                            let _ = tx.send(data).await;
-                                        } else {
-                                            bytes_sent = bytes_sent.saturating_add(data.len() as u64);
-                                            if writer.write_stdin(data).await.is_err() {
-                                                drop(raw_guard);
-                                                drop(established_guard);
-                                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
-                                            }
-                                        }
-                                    }
-                                    EscapeEvent::Disconnect => {
-                                        let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
-                                        let _ = writer.close().await;
-                                        drop(raw_guard);
-                                        drop(established_guard);
-                                        return Ok(EXIT_CODE_ERROR);
-                                    }
-                                    EscapeEvent::PrintHelp => {
-                                        let help = format_escape_help(opts.escape_char);
-                                        let _ = write_local_stderr(help.as_bytes());
-                                    }
-                                    EscapeEvent::ToggleScreenDiff => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::ScreenDiff,
-                                            None,
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::TogglePredictiveEcho => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::PredictiveEcho,
-                                            None,
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::ToggleShellAssist => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::ShellAssist,
-                                            None,
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::DisableAllEnhancements => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::All,
-                                            Some(false),
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::ListForwards => {
-                                        let list = forward_registry.list_forwards().await.unwrap_or_default();
-                                        let text = format_active_forwards(&list);
-                                        let _ = write_local_stderr(text.as_bytes());
-                                    }
-                                    EscapeEvent::Suspend => {
-                                        suspend_client_tty();
-                                        escape_proc.reset_line_start();
-                                        if let Ok(sz) = local_window_size() {
+                // Prioritize local stdin above remote output so `~?`/`~C`/`~P` never starve!
+                maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
+                    match maybe_in {
+                        Some(StdinChunk::Data(bytes)) => {
+                            if opts.allocate_pty {
+                                for ev in escape_proc.feed(&bytes) {
+                                    match ev {
+                                        EscapeEvent::ForwardBytes(data) => {
                                             if let Some(ref mut pred) = predictor {
-                                                pred.on_resize(sz);
+                                                let overlay =
+                                                    pred.on_user_input(input_seq, &data, 0.0, 0.0);
+                                                input_seq = input_seq.saturating_add(1);
+                                                if !overlay.is_empty() {
+                                                    write_local_stdout(&overlay)?;
+                                                }
                                             }
-                                            let _ = writer.window_change(sz).await;
+                                            if let Some(ref tx) = chaff_tx {
+                                                let _ = tx.send(data).await;
+                                            } else {
+                                                bytes_sent = bytes_sent.saturating_add(data.len() as u64);
+                                                if writer.write_stdin(data).await.is_err() {
+                                                    return Ok(SessionExitOutcome::Exited {
+                                                        code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                                        tx_total: bytes_sent,
+                                                        rx_total: bytes_received,
+                                                    });
+                                                }
+                                            }
                                         }
-                                    }
-                                    EscapeEvent::OpenCommandLine => {
-                                        if let Some((feature, enabled)) = handle_escape_command_line(
-                                            &mut stdin_rx,
-                                            CommandTarget::Registry(&forward_registry),
-                                        )
-                                        .await
-                                        {
+                                        EscapeEvent::Disconnect => {
+                                            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(150),
+                                                writer.close(),
+                                            )
+                                            .await;
+                                            return Ok(SessionExitOutcome::UserDisconnect {
+                                                already_printed: true,
+                                            });
+                                        }
+                                        EscapeEvent::PrintHelp => {
+                                            let mut help = format_escape_help(opts.escape_char);
+                                            help.push_str(&format_ssh2_connection_status(
+                                                &client,
+                                                &opts,
+                                                jump_specs,
+                                                predictor.is_some(),
+                                            ));
+                                            let _ = write_local_stderr(help.as_bytes());
+                                        }
+                                        EscapeEvent::ToggleScreenDiff => {
                                             let msg = toggle_predictor_only(
                                                 &mut predictor,
                                                 &opts,
-                                                feature,
-                                                enabled,
+                                                EscapeFeature::ScreenDiff,
+                                                None,
                                             );
                                             let _ = write_local_stderr(msg.as_bytes());
                                         }
-                                        escape_proc.reset_line_start();
+                                        EscapeEvent::TogglePredictiveEcho => {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                EscapeFeature::PredictiveEcho,
+                                                None,
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
+                                        EscapeEvent::ToggleShellAssist => {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                EscapeFeature::ShellAssist,
+                                                None,
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
+                                        EscapeEvent::DisableAllEnhancements => {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                EscapeFeature::All,
+                                                Some(false),
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
+                                        EscapeEvent::ListForwards => {
+                                            let list = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                forward_registry.list_forwards(),
+                                            )
+                                            .await
+                                            .ok()
+                                            .and_then(|r| r.ok())
+                                            .unwrap_or_default();
+                                            let text = format_active_forwards(&list);
+                                            let _ = write_local_stderr(text.as_bytes());
+                                        }
+                                        EscapeEvent::Suspend => {
+                                            {
+                                                let _pause = escape_ctrl
+                                                    .as_ref()
+                                                    .map(|c| EscapePauseGuard::enter(c));
+                                                suspend_client_tty();
+                                            }
+                                            escape_proc.reset_line_start();
+                                            if let Ok(sz) = local_window_size() {
+                                                if let Some(ref mut pred) = predictor {
+                                                    pred.on_resize(sz);
+                                                }
+                                                let _ = writer.window_change(sz).await;
+                                            }
+                                        }
+                                        EscapeEvent::OpenCommandLine => {
+                                            if let Some((feature, enabled)) =
+                                                handle_escape_command_line(
+                                                    &mut stdin_rx,
+                                                    CommandTarget::Registry(&forward_registry),
+                                                    escape_ctrl.as_ref(),
+                                                )
+                                                .await
+                                            {
+                                                let msg = toggle_predictor_only(
+                                                    &mut predictor,
+                                                    &opts,
+                                                    feature,
+                                                    enabled,
+                                                );
+                                                let _ = write_local_stderr(msg.as_bytes());
+                                            }
+                                            escape_proc.reset_line_start();
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
-                            if writer.write_stdin(bytes).await.is_err() {
-                                drop(raw_guard);
-                                drop(established_guard);
-                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                            } else {
+                                bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                                if writer.write_stdin(bytes).await.is_err() {
+                                    return Ok(SessionExitOutcome::Exited {
+                                        code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                        tx_total: bytes_sent,
+                                        rx_total: bytes_received,
+                                    });
+                                }
                             }
                         }
+                        Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
+                            stdin_eof_sent = true;
+                            let _ = writer.eof().await;
+                        }
                     }
-                    Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
-                        stdin_eof_sent = true;
-                        let _ = writer.eof().await;
+                }
+
+                maybe_ev = reader.next_event() => {
+                    match maybe_ev {
+                        Some(SessionChannelEvent::Stdout(data)) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            if let Some(ref mut pred) = predictor {
+                                let out = pred.on_server_output(&data);
+                                if !out.is_empty() {
+                                    write_local_stdout(&out)?;
+                                }
+                            } else {
+                                write_local_stdout(&data)?;
+                            }
+                        }
+                        Some(SessionChannelEvent::Stderr(data)) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            write_local_stderr(&data)?;
+                        }
+                        Some(SessionChannelEvent::ExitStatus(code)) => {
+                            exit_code = Some(code as i32);
+                        }
+                        Some(SessionChannelEvent::ExitSignal { signal, .. }) => {
+                            exit_code = Some(signal_exit_code(&russh_sig_name(&signal)));
+                        }
+                        Some(SessionChannelEvent::Closed) | None => {
+                            return Ok::<SessionExitOutcome, OxError>(SessionExitOutcome::Exited {
+                                code: exit_code.unwrap_or(0),
+                                tx_total: bytes_sent,
+                                rx_total: bytes_received,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+
+                maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
+                    let Some(frame) = maybe_frame else {
+                        chaff_rx = None;
+                        continue;
+                    };
+                    match frame {
+                        ChaffFrame::Data { payload, .. } => {
+                            bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
+                            if writer.write_stdin(payload).await.is_err() {
+                                return Ok(SessionExitOutcome::Exited {
+                                    code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                    tx_total: bytes_sent,
+                                    rx_total: bytes_received,
+                                });
+                            }
+                        }
+                        ChaffFrame::Chaff { .. } => {
+                            let _ = client.send_ping().await;
+                        }
+                    }
+                }
+
+                maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
+                    if let Some(size) = maybe_size {
+                        if let Some(ref mut pred) = predictor {
+                            pred.on_resize(size);
+                        }
+                        let _ = writer.window_change(size).await;
+                    } else {
+                        resize_rx = None;
                     }
                 }
             }
+        }
+    })
+    .await;
+
+    match race_outcome {
+        DisconnectRace::UserDisconnect => {
+            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            close_client.try_disconnect();
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::Exited {
+            code,
+            tx_total,
+            rx_total,
+        })) => {
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Exit status {}", code);
+            diag_debug1!(
+                "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                tx_total,
+                rx_total,
+                session_started.elapsed().as_secs_f64()
+            );
+            Ok(code)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::UserDisconnect { already_printed })) => {
+            if !already_printed {
+                let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            }
+            close_client.try_disconnect();
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::LocalDetached)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Ok(0)
+        }
+        DisconnectRace::Completed(Err(err)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Err(err)
         }
     }
 }
 
 async fn run_ssh3_session(
     client: std::sync::Arc<Ssh3Client>,
+    jump_specs: &[JumpConnectSpec],
     opts: PrimarySessionOptions,
     forward_registry: ForwardRegistryHandle,
 ) -> Result<i32> {
@@ -5498,11 +5660,21 @@ async fn run_ssh3_session(
     };
 
     let (writer, mut reader) = session.split();
-    let mut stdin_rx = if opts.stdin_null {
-        let _ = writer.send_eof().await;
-        None
+    let (mut stdin_rx, user_disconnect_rx, escape_ctrl) = if opts.stdin_null {
+        let (_never_tx, rx) = watch::channel(false);
+        (None, rx, None)
     } else {
-        Some(spawn_stdin_reader())
+        let effective_esc = if opts.allocate_pty {
+            opts.escape_char
+        } else {
+            EscapeChar::None
+        };
+        let handle = spawn_stdin_reader(effective_esc);
+        (
+            Some(handle.rx),
+            handle.user_disconnect_rx,
+            Some(handle.escape_ctrl),
+        )
     };
     let mut resize_rx = if opts.allocate_pty {
         Some(spawn_resize_watcher())
@@ -5510,225 +5682,301 @@ async fn run_ssh3_session(
         None
     };
 
-    let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
-        && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
-    {
-        let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-
-    let mut escape_proc = EscapeProcessor::new(opts.escape_char);
-    let mut predictor = build_local_echo_predictor(
-        &opts,
-        if opts.allocate_pty {
-            local_window_size().unwrap_or_default()
+    let close_client = Arc::clone(&client);
+    let race_outcome = race_with_user_disconnect(user_disconnect_rx, async {
+        if opts.stdin_null {
+            let _ = writer.send_eof().await;
+        }
+        let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
+            && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
+        {
+            let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
+            (Some(tx), Some(rx))
         } else {
-            WindowSize::default()
-        },
-    );
-    let mut input_seq: u64 = 1;
-    let mut exit_code: Option<i32> = None;
-    let mut stdin_eof_sent = opts.stdin_null;
-    let mut bytes_sent: u64 = 0;
-    let mut bytes_received: u64 = 0;
+            (None, None)
+        };
 
-    loop {
-        tokio::select! {
-            biased;
+        let mut escape_proc = EscapeProcessor::new(opts.escape_char);
+        let mut predictor = build_local_echo_predictor(
+            &opts,
+            if opts.allocate_pty {
+                local_window_size().unwrap_or_default()
+            } else {
+                WindowSize::default()
+            },
+        );
+        let mut input_seq: u64 = 1;
+        let mut exit_code: Option<i32> = None;
+        let mut stdin_eof_sent = opts.stdin_null;
+        let mut bytes_sent: u64 = 0;
+        let mut bytes_received: u64 = 0;
 
-            maybe_ev = reader.recv_event() => {
-                match maybe_ev {
-                    Some(Ssh3SessionEvent::Stdout(data)) => {
-                        bytes_received = bytes_received.saturating_add(data.len() as u64);
-                        if let Some(ref mut pred) = predictor {
-                            let out = pred.on_server_output(&data);
-                            if !out.is_empty() {
-                                write_local_stdout(&out)?;
-                            }
-                        } else {
-                            write_local_stdout(&data)?;
-                        }
-                    }
-                    Some(Ssh3SessionEvent::Stderr(data)) => {
-                        bytes_received = bytes_received.saturating_add(data.len() as u64);
-                        write_local_stderr(&data)?;
-                    }
-                    Some(Ssh3SessionEvent::ExitStatus(code)) => {
-                        exit_code = Some(code as i32);
-                    }
-                    Some(Ssh3SessionEvent::ExitSignal { signal_name, .. }) => {
-                        exit_code = Some(signal_exit_code(&signal_name));
-                    }
-                    Some(Ssh3SessionEvent::Eof) | None => {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        let code = exit_code.unwrap_or(0);
-                        diag_debug1!("Exit status {}", code);
-                        diag_debug1!(
-                            "Transferred: sent {}, received {} bytes, in {:.1} seconds",
-                            bytes_sent,
-                            bytes_received,
-                            session_started.elapsed().as_secs_f64()
-                        );
-                        return Ok(code);
-                    }
-                }
-            }
+        loop {
+            tokio::select! {
+                biased;
 
-            maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
-                let Some(frame) = maybe_frame else {
-                    chaff_rx = None;
-                    continue;
-                };
-                if let ChaffFrame::Data { payload, .. } = frame {
-                    bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
-                    if writer.send_stdin(Bytes::from(payload)).await.is_err() {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
-                    }
-                }
-            }
-
-            maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
-                if let Some(size) = maybe_size {
-                    if let Some(ref mut pred) = predictor {
-                        pred.on_resize(size);
-                    }
-                    let _ = writer.window_change(size).await;
-                } else {
-                    resize_rx = None;
-                }
-            }
-
-            maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
-                match maybe_in {
-                    Some(StdinChunk::Data(bytes)) => {
-                        if opts.allocate_pty {
-                            for ev in escape_proc.feed(&bytes) {
-                                match ev {
-                                    EscapeEvent::ForwardBytes(data) => {
-                                        if let Some(ref mut pred) = predictor {
-                                            let rtt_ms =
-                                                client.connection().rtt().as_secs_f64() * 1000.0;
-                                            let overlay =
-                                                pred.on_user_input(input_seq, &data, rtt_ms, 0.0);
-                                            input_seq = input_seq.saturating_add(1);
-                                            if !overlay.is_empty() {
-                                                write_local_stdout(&overlay)?;
+                maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
+                    match maybe_in {
+                        Some(StdinChunk::Data(bytes)) => {
+                            if opts.allocate_pty {
+                                for ev in escape_proc.feed(&bytes) {
+                                    match ev {
+                                        EscapeEvent::ForwardBytes(data) => {
+                                            if let Some(ref mut pred) = predictor {
+                                                let rtt_ms =
+                                                    client.connection().rtt().as_secs_f64() * 1000.0;
+                                                let overlay =
+                                                    pred.on_user_input(input_seq, &data, rtt_ms, 0.0);
+                                                input_seq = input_seq.saturating_add(1);
+                                                if !overlay.is_empty() {
+                                                    write_local_stdout(&overlay)?;
+                                                }
+                                            }
+                                            if let Some(ref tx) = chaff_tx {
+                                                let _ = tx.send(data).await;
+                                            } else {
+                                                bytes_sent = bytes_sent.saturating_add(data.len() as u64);
+                                                if writer.send_stdin(Bytes::from(data)).await.is_err() {
+                                                    return Ok(SessionExitOutcome::Exited {
+                                                        code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                                        tx_total: bytes_sent,
+                                                        rx_total: bytes_received,
+                                                    });
+                                                }
                                             }
                                         }
-                                        if let Some(ref tx) = chaff_tx {
-                                            let _ = tx.send(data).await;
-                                        } else {
-                                            bytes_sent = bytes_sent.saturating_add(data.len() as u64);
-                                            if writer.send_stdin(Bytes::from(data)).await.is_err() {
-                                                drop(raw_guard);
-                                                drop(established_guard);
-                                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
-                                            }
+                                        EscapeEvent::Disconnect => {
+                                            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+                                            return Ok(SessionExitOutcome::UserDisconnect {
+                                                already_printed: true,
+                                            });
                                         }
-                                    }
-                                    EscapeEvent::Disconnect => {
-                                        let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
-                                        drop(raw_guard);
-                                        drop(established_guard);
-                                        return Ok(EXIT_CODE_ERROR);
-                                    }
-                                    EscapeEvent::PrintHelp => {
-                                        let help = format_escape_help(opts.escape_char);
-                                        let _ = write_local_stderr(help.as_bytes());
-                                    }
-                                    EscapeEvent::ToggleScreenDiff => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::ScreenDiff,
-                                            None,
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::TogglePredictiveEcho => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::PredictiveEcho,
-                                            None,
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::ToggleShellAssist => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::ShellAssist,
-                                            None,
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::DisableAllEnhancements => {
-                                        let msg = toggle_predictor_only(
-                                            &mut predictor,
-                                            &opts,
-                                            EscapeFeature::All,
-                                            Some(false),
-                                        );
-                                        let _ = write_local_stderr(msg.as_bytes());
-                                    }
-                                    EscapeEvent::ListForwards => {
-                                        let list = forward_registry.list_forwards().await.unwrap_or_default();
-                                        let text = format_active_forwards(&list);
-                                        let _ = write_local_stderr(text.as_bytes());
-                                    }
-                                    EscapeEvent::Suspend => {
-                                        suspend_client_tty();
-                                        escape_proc.reset_line_start();
-                                        if let Ok(sz) = local_window_size() {
-                                            let _ = writer.window_change(sz).await;
+                                        EscapeEvent::PrintHelp => {
+                                            let mut help = format_escape_help(opts.escape_char);
+                                            help.push_str(&format_ssh3_connection_status(
+                                                &client,
+                                                &opts,
+                                                jump_specs,
+                                                predictor.is_some(),
+                                            ));
+                                            let _ = write_local_stderr(help.as_bytes());
                                         }
-                                    }
-                                    EscapeEvent::OpenCommandLine => {
-                                        if let Some((feature, enabled)) = handle_escape_command_line(
-                                            &mut stdin_rx,
-                                            CommandTarget::Registry(&forward_registry),
-                                        )
-                                        .await
-                                        {
+                                        EscapeEvent::ToggleScreenDiff => {
                                             let msg = toggle_predictor_only(
                                                 &mut predictor,
                                                 &opts,
-                                                feature,
-                                                enabled,
+                                                EscapeFeature::ScreenDiff,
+                                                None,
                                             );
                                             let _ = write_local_stderr(msg.as_bytes());
                                         }
-                                        escape_proc.reset_line_start();
+                                        EscapeEvent::TogglePredictiveEcho => {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                EscapeFeature::PredictiveEcho,
+                                                None,
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
+                                        EscapeEvent::ToggleShellAssist => {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                EscapeFeature::ShellAssist,
+                                                None,
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
+                                        EscapeEvent::DisableAllEnhancements => {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                EscapeFeature::All,
+                                                Some(false),
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
+                                        EscapeEvent::ListForwards => {
+                                            let list = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                forward_registry.list_forwards(),
+                                            )
+                                            .await
+                                            .ok()
+                                            .and_then(|r| r.ok())
+                                            .unwrap_or_default();
+                                            let text = format_active_forwards(&list);
+                                            let _ = write_local_stderr(text.as_bytes());
+                                        }
+                                        EscapeEvent::Suspend => {
+                                            {
+                                                let _pause = escape_ctrl
+                                                    .as_ref()
+                                                    .map(|c| EscapePauseGuard::enter(c));
+                                                suspend_client_tty();
+                                            }
+                                            escape_proc.reset_line_start();
+                                            if let Ok(sz) = local_window_size() {
+                                                let _ = writer.window_change(sz).await;
+                                            }
+                                        }
+                                        EscapeEvent::OpenCommandLine => {
+                                            if let Some((feature, enabled)) =
+                                                handle_escape_command_line(
+                                                    &mut stdin_rx,
+                                                    CommandTarget::Registry(&forward_registry),
+                                                    escape_ctrl.as_ref(),
+                                                )
+                                                .await
+                                            {
+                                                let msg = toggle_predictor_only(
+                                                    &mut predictor,
+                                                    &opts,
+                                                    feature,
+                                                    enabled,
+                                                );
+                                                let _ = write_local_stderr(msg.as_bytes());
+                                            }
+                                            escape_proc.reset_line_start();
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
-                            if writer.send_stdin(Bytes::from(bytes)).await.is_err() {
-                                drop(raw_guard);
-                                drop(established_guard);
-                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                            } else {
+                                bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                                if writer.send_stdin(Bytes::from(bytes)).await.is_err() {
+                                    return Ok(SessionExitOutcome::Exited {
+                                        code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                        tx_total: bytes_sent,
+                                        rx_total: bytes_received,
+                                    });
+                                }
                             }
                         }
+                        Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
+                            stdin_eof_sent = true;
+                            let _ = writer.send_eof().await;
+                        }
                     }
-                    Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
-                        stdin_eof_sent = true;
-                        let _ = writer.send_eof().await;
+                }
+
+                maybe_ev = reader.recv_event() => {
+                    match maybe_ev {
+                        Some(Ssh3SessionEvent::Stdout(data)) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            if let Some(ref mut pred) = predictor {
+                                let out = pred.on_server_output(&data);
+                                if !out.is_empty() {
+                                    write_local_stdout(&out)?;
+                                }
+                            } else {
+                                write_local_stdout(&data)?;
+                            }
+                        }
+                        Some(Ssh3SessionEvent::Stderr(data)) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            write_local_stderr(&data)?;
+                        }
+                        Some(Ssh3SessionEvent::ExitStatus(code)) => {
+                            exit_code = Some(code as i32);
+                        }
+                        Some(Ssh3SessionEvent::ExitSignal { signal_name, .. }) => {
+                            exit_code = Some(signal_exit_code(&signal_name));
+                        }
+                        Some(Ssh3SessionEvent::Eof) | None => {
+                            return Ok::<SessionExitOutcome, OxError>(SessionExitOutcome::Exited {
+                                code: exit_code.unwrap_or(0),
+                                tx_total: bytes_sent,
+                                rx_total: bytes_received,
+                            });
+                        }
+                    }
+                }
+
+                maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
+                    let Some(frame) = maybe_frame else {
+                        chaff_rx = None;
+                        continue;
+                    };
+                    if let ChaffFrame::Data { payload, .. } = frame {
+                        bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
+                        if writer.send_stdin(Bytes::from(payload)).await.is_err() {
+                            return Ok(SessionExitOutcome::Exited {
+                                code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                tx_total: bytes_sent,
+                                rx_total: bytes_received,
+                            });
+                        }
+                    }
+                }
+
+                maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
+                    if let Some(size) = maybe_size {
+                        if let Some(ref mut pred) = predictor {
+                            pred.on_resize(size);
+                        }
+                        let _ = writer.window_change(size).await;
+                    } else {
+                        resize_rx = None;
                     }
                 }
             }
+        }
+    })
+    .await;
+
+    match race_outcome {
+        DisconnectRace::UserDisconnect => {
+            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            close_client.close();
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::Exited {
+            code,
+            tx_total,
+            rx_total,
+        })) => {
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Exit status {}", code);
+            diag_debug1!(
+                "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                tx_total,
+                rx_total,
+                session_started.elapsed().as_secs_f64()
+            );
+            Ok(code)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::UserDisconnect { already_printed })) => {
+            if !already_printed {
+                let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            }
+            close_client.close();
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::LocalDetached)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Ok(0)
+        }
+        DisconnectRace::Completed(Err(err)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Err(err)
         }
     }
 }
 
 async fn run_mux_slave_session(
     ctl_client: ControlClient,
+    control_path: &Path,
+    host: &str,
     req: OpenSessionRequest,
     allocate_pty: bool,
     escape_char: EscapeChar,
@@ -5773,164 +6021,250 @@ async fn run_mux_slave_session(
         }
     });
 
-    let mut stdin_rx = if stdin_null {
-        let _ = writer.send_stdin_eof().await;
-        None
+    let (mut stdin_rx, user_disconnect_rx, escape_ctrl) = if stdin_null {
+        let (_never_tx, rx) = watch::channel(false);
+        (None, rx, None)
     } else {
-        Some(spawn_stdin_reader())
+        let effective_esc = if allocate_pty {
+            escape_char
+        } else {
+            EscapeChar::None
+        };
+        let handle = spawn_stdin_reader(effective_esc);
+        (
+            Some(handle.rx),
+            handle.user_disconnect_rx,
+            Some(handle.escape_ctrl),
+        )
     };
     let mut resize_rx = if allocate_pty {
         Some(spawn_resize_watcher())
     } else {
         None
     };
-    let mut escape_proc = EscapeProcessor::new(escape_char);
-    let mut exit_code: Option<i32> = None;
-    let mut stdin_eof_sent = stdin_null;
-    let mut bytes_sent: u64 = 0;
-    let mut bytes_received: u64 = 0;
 
-    loop {
-        tokio::select! {
-            biased;
+    let race_outcome = race_with_user_disconnect(user_disconnect_rx, async {
+        if stdin_null {
+            let _ = writer.send_stdin_eof().await;
+        }
+        let mut escape_proc = EscapeProcessor::new(escape_char);
+        let mut exit_code: Option<i32> = None;
+        let mut stdin_eof_sent = stdin_null;
+        let mut bytes_sent: u64 = 0;
+        let mut bytes_received: u64 = 0;
 
-            maybe_frame = srv_rx.recv() => {
-                match maybe_frame {
-                    Some(Ok(Some(MuxServerFrame::Stdout(data)))) => {
-                        bytes_received = bytes_received.saturating_add(data.len() as u64);
-                        write_local_stdout(&data)?;
-                    }
-                    Some(Ok(Some(MuxServerFrame::Stderr(data)))) => {
-                        bytes_received = bytes_received.saturating_add(data.len() as u64);
-                        write_local_stderr(&data)?;
-                    }
-                    Some(Ok(Some(MuxServerFrame::ExitStatus { code }))) => {
-                        exit_code = Some(code);
-                    }
-                    Some(Ok(Some(MuxServerFrame::ExitSignal { signal, .. }))) => {
-                        exit_code = Some(signal_exit_code(&signal));
-                    }
-                    Some(Ok(Some(MuxServerFrame::Error { message }))) => {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        return Err(OxError::Transport(message));
-                    }
-                    Some(Ok(Some(MuxServerFrame::Eof))) | Some(Ok(None)) | None => {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        let code = exit_code.unwrap_or(0);
-                        diag_debug1!("Exit status {}", code);
-                        diag_debug1!(
-                            "Transferred: sent {}, received {} bytes, in {:.1} seconds",
-                            bytes_sent,
-                            bytes_received,
-                            session_started.elapsed().as_secs_f64()
-                        );
-                        return Ok(code);
-                    }
-                    Some(Err(e)) => {
-                        drop(raw_guard);
-                        drop(established_guard);
-                        return Err(e);
-                    }
-                }
-            }
+        loop {
+            tokio::select! {
+                biased;
 
-            maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
-                if let Some(size) = maybe_size {
-                    let _ = writer.resize(size).await;
-                } else {
-                    resize_rx = None;
-                }
-            }
-
-            maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
-                match maybe_in {
-                    Some(StdinChunk::Data(bytes)) => {
-                        if allocate_pty {
-                            for ev in escape_proc.feed(&bytes) {
-                                match ev {
-                                    EscapeEvent::ForwardBytes(data) => {
-                                        bytes_sent = bytes_sent.saturating_add(data.len() as u64);
-                                        if writer.send_stdin(data).await.is_err() {
-                                            drop(raw_guard);
-                                            drop(established_guard);
-                                            return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
-                                        }
-                                    }
-                                    EscapeEvent::Disconnect => {
-                                        let _ = writer.close().await;
-                                        drop(raw_guard);
-                                        drop(established_guard);
-                                        return Ok(EXIT_CODE_ERROR);
-                                    }
-                                    EscapeEvent::PrintHelp => {
-                                        let help = format_escape_help(escape_char);
-                                        let _ = write_local_stderr(help.as_bytes());
-                                    }
-                                    EscapeEvent::ToggleScreenDiff
-                                    | EscapeEvent::TogglePredictiveEcho
-                                    | EscapeEvent::ToggleShellAssist
-                                    | EscapeEvent::DisableAllEnhancements => {
-                                        let _ = write_local_stderr(
-                                            b"\r\n[oxssh: multiplexed ControlMaster channel already uses raw passthrough]\r\n",
-                                        );
-                                    }
-                                    EscapeEvent::ListForwards => {
-                                        let list = ctl_client.list_forwards().await.unwrap_or_default();
-                                        let mut out = String::from("Master active forwards:\r\n");
-                                        if list.is_empty() {
-                                            out = "No active forwarded connections.\r\n".to_owned();
-                                        } else {
-                                            for item in list {
-                                                out.push_str(&format!(
-                                                    "  #{} {} (bound: {})\r\n",
-                                                    item.id,
-                                                    format_forward_spec(&item.spec),
-                                                    item.bound_addr
-                                                ));
+                maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
+                    match maybe_in {
+                        Some(StdinChunk::Data(bytes)) => {
+                            if allocate_pty {
+                                for ev in escape_proc.feed(&bytes) {
+                                    match ev {
+                                        EscapeEvent::ForwardBytes(data) => {
+                                            bytes_sent = bytes_sent.saturating_add(data.len() as u64);
+                                            if writer.send_stdin(data).await.is_err() {
+                                                return Ok(SessionExitOutcome::Exited {
+                                                    code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                                    tx_total: bytes_sent,
+                                                    rx_total: bytes_received,
+                                                });
                                             }
                                         }
-                                        let _ = write_local_stderr(out.as_bytes());
-                                    }
-                                    EscapeEvent::Suspend => {
-                                        suspend_client_tty();
-                                        escape_proc.reset_line_start();
-                                        if let Ok(sz) = local_window_size() {
-                                            let _ = writer.resize(sz).await;
+                                        EscapeEvent::Disconnect => {
+                                            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(150),
+                                                writer.close(),
+                                            )
+                                            .await;
+                                            return Ok(SessionExitOutcome::UserDisconnect {
+                                                already_printed: true,
+                                            });
                                         }
-                                    }
-                                    EscapeEvent::OpenCommandLine => {
-                                        if handle_escape_command_line(
-                                            &mut stdin_rx,
-                                            CommandTarget::ControlClient(&ctl_client),
-                                        )
-                                        .await
-                                        .is_some()
-                                        {
+                                        EscapeEvent::PrintHelp => {
+                                            let check = tokio::time::timeout(
+                                                Duration::from_millis(300),
+                                                ctl_client.check(),
+                                            )
+                                            .await
+                                            .ok()
+                                            .and_then(|r| r.ok());
+                                            let mut help = format_escape_help(escape_char);
+                                            help.push_str(&format_mux_slave_connection_status(
+                                                host,
+                                                control_path,
+                                                check.as_ref(),
+                                            ));
+                                            let _ = write_local_stderr(help.as_bytes());
+                                        }
+                                        EscapeEvent::ToggleScreenDiff
+                                        | EscapeEvent::TogglePredictiveEcho
+                                        | EscapeEvent::ToggleShellAssist
+                                        | EscapeEvent::DisableAllEnhancements => {
                                             let _ = write_local_stderr(
                                                 b"\r\n[oxssh: multiplexed ControlMaster channel already uses raw passthrough]\r\n",
                                             );
                                         }
-                                        escape_proc.reset_line_start();
+                                        EscapeEvent::ListForwards => {
+                                            let list = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                ctl_client.list_forwards(),
+                                            )
+                                            .await
+                                            .ok()
+                                            .and_then(|r| r.ok())
+                                            .unwrap_or_default();
+                                            let mut out = String::from("Master active forwards:\r\n");
+                                            if list.is_empty() {
+                                                out = "No active forwarded connections.\r\n".to_owned();
+                                            } else {
+                                                for item in list {
+                                                    out.push_str(&format!(
+                                                        "  #{} {} (bound: {})\r\n",
+                                                        item.id,
+                                                        format_forward_spec(&item.spec),
+                                                        item.bound_addr
+                                                    ));
+                                                }
+                                            }
+                                            let _ = write_local_stderr(out.as_bytes());
+                                        }
+                                        EscapeEvent::Suspend => {
+                                            {
+                                                let _pause = escape_ctrl
+                                                    .as_ref()
+                                                    .map(|c| EscapePauseGuard::enter(c));
+                                                suspend_client_tty();
+                                            }
+                                            escape_proc.reset_line_start();
+                                            if let Ok(sz) = local_window_size() {
+                                                let _ = writer.resize(sz).await;
+                                            }
+                                        }
+                                        EscapeEvent::OpenCommandLine => {
+                                            if handle_escape_command_line(
+                                                &mut stdin_rx,
+                                                CommandTarget::ControlClient(&ctl_client),
+                                                escape_ctrl.as_ref(),
+                                            )
+                                            .await
+                                            .is_some()
+                                            {
+                                                let _ = write_local_stderr(
+                                                    b"\r\n[oxssh: multiplexed ControlMaster channel already uses raw passthrough]\r\n",
+                                                );
+                                            }
+                                            escape_proc.reset_line_start();
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
-                            if writer.send_stdin(bytes).await.is_err() {
-                                drop(raw_guard);
-                                drop(established_guard);
-                                return Ok(exit_code.unwrap_or(EXIT_CODE_ERROR));
+                            } else {
+                                bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                                if writer.send_stdin(bytes).await.is_err() {
+                                    return Ok(SessionExitOutcome::Exited {
+                                        code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                        tx_total: bytes_sent,
+                                        rx_total: bytes_received,
+                                    });
+                                }
                             }
                         }
+                        Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
+                            stdin_eof_sent = true;
+                            let _ = writer.send_stdin_eof().await;
+                        }
                     }
-                    Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
-                        stdin_eof_sent = true;
-                        let _ = writer.send_stdin_eof().await;
+                }
+
+                maybe_frame = srv_rx.recv() => {
+                    match maybe_frame {
+                        Some(Ok(Some(MuxServerFrame::Stdout(data)))) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            write_local_stdout(&data)?;
+                        }
+                        Some(Ok(Some(MuxServerFrame::Stderr(data)))) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            write_local_stderr(&data)?;
+                        }
+                        Some(Ok(Some(MuxServerFrame::ExitStatus { code }))) => {
+                            exit_code = Some(code);
+                        }
+                        Some(Ok(Some(MuxServerFrame::ExitSignal { signal, .. }))) => {
+                            exit_code = Some(signal_exit_code(&signal));
+                        }
+                        Some(Ok(Some(MuxServerFrame::Error { message }))) => {
+                            return Err(OxError::Transport(message));
+                        }
+                        Some(Ok(Some(MuxServerFrame::Eof))) | Some(Ok(None)) | None => {
+                            return Ok::<SessionExitOutcome, OxError>(SessionExitOutcome::Exited {
+                                code: exit_code.unwrap_or(0),
+                                tx_total: bytes_sent,
+                                rx_total: bytes_received,
+                            });
+                        }
+                        Some(Err(e)) => {
+                            return Err(e);
+                        }
+                    }
+                }
+
+                maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
+                    if let Some(size) = maybe_size {
+                        let _ = writer.resize(size).await;
+                    } else {
+                        resize_rx = None;
                     }
                 }
             }
+        }
+    })
+    .await;
+
+    match race_outcome {
+        DisconnectRace::UserDisconnect => {
+            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::Exited {
+            code,
+            tx_total,
+            rx_total,
+        })) => {
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Exit status {}", code);
+            diag_debug1!(
+                "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                tx_total,
+                rx_total,
+                session_started.elapsed().as_secs_f64()
+            );
+            Ok(code)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::UserDisconnect { already_printed })) => {
+            if !already_printed {
+                let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            }
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::LocalDetached)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Ok(0)
+        }
+        DisconnectRace::Completed(Err(err)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Err(err)
         }
     }
 }
@@ -6428,8 +6762,166 @@ fn open_unbuffered_stdin() -> io::Result<std::fs::File> {
     Ok(std::fs::File::from(owned))
 }
 
-fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
+const STDIN_PENDING_QUEUE_MAX: usize = 256;
+
+/// Lock-free coordination between the dedicated OS stdin thread (`oxssh-stdin`) and the
+/// async session loop so `~C` / `~^Z` pause emergency `~.` scanning cleanly.
+struct StdinEscapeControl {
+    paused: AtomicBool,
+    reset_line_start: AtomicBool,
+}
+
+impl StdinEscapeControl {
+    fn new() -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            reset_line_start: AtomicBool::new(false),
+        }
+    }
+}
+
+/// RAII guard that pauses OS-thread emergency `~.` scanning while `~C` or `~^Z` owns stdin,
+/// and resets line-start state automatically on drop.
+struct EscapePauseGuard<'a> {
+    ctrl: &'a StdinEscapeControl,
+}
+
+impl<'a> EscapePauseGuard<'a> {
+    fn enter(ctrl: &'a StdinEscapeControl) -> Self {
+        ctrl.paused.store(true, Ordering::Release);
+        Self { ctrl }
+    }
+}
+
+impl Drop for EscapePauseGuard<'_> {
+    fn drop(&mut self) {
+        self.ctrl.reset_line_start.store(true, Ordering::Release);
+        self.ctrl.paused.store(false, Ordering::Release);
+    }
+}
+
+/// Minimal byte-exact OpenSSH start-of-line `<newline><esc>.` scanner executed directly in the
+/// dedicated OS stdin reader thread so `Enter ~.` NEVER waits on Tokio scheduling, `select!`,
+/// network writes, reconnect timeouts, or `mpsc` backpressure.
+#[derive(Debug, Clone, Copy)]
+struct EmergencyDisconnectScanner {
+    esc: u8,
+    at_line_start: bool,
+    pending_esc: bool,
+}
+
+impl EmergencyDisconnectScanner {
+    fn new(esc: u8) -> Self {
+        Self {
+            esc,
+            at_line_start: true,
+            pending_esc: false,
+        }
+    }
+
+    fn reset_line_start(&mut self) {
+        self.at_line_start = true;
+        self.pending_esc = false;
+    }
+
+    /// Feed raw stdin bytes. Returns `true` the instant a valid start-of-line `<esc>.` is seen.
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &b in bytes {
+            if self.pending_esc {
+                self.pending_esc = false;
+                if b == b'.' {
+                    self.at_line_start = true;
+                    return true;
+                }
+                if matches!(b, b'C' | b'#' | 0x1a | b'D' | b'P' | b'H' | b'0' | b'?') {
+                    self.at_line_start = true;
+                } else if b == self.esc {
+                    // `~~` forwards one literal escape char and leaves line-start state (`~~.`
+                    // must pass through to nested SSH sessions without disconnecting the outer hop).
+                    self.at_line_start = false;
+                } else {
+                    self.at_line_start = matches!(b, b'\r' | b'\n');
+                }
+                continue;
+            }
+            if self.at_line_start && b == self.esc {
+                self.pending_esc = true;
+            } else {
+                self.at_line_start = matches!(b, b'\r' | b'\n');
+            }
+        }
+        false
+    }
+}
+
+/// Handle returned by [`spawn_stdin_reader`]: normal stdin chunks plus an out-of-band,
+/// non-blockable `user_disconnect_rx` signal fired directly by the OS stdin reader thread on `~.`.
+struct StdinReaderHandle {
+    rx: mpsc::Receiver<StdinChunk>,
+    user_disconnect_rx: watch::Receiver<bool>,
+    escape_ctrl: Arc<StdinEscapeControl>,
+}
+
+enum DisconnectRace<T> {
+    Completed(T),
+    UserDisconnect,
+}
+
+/// Unified session exit status returned from the inner future wrapped by [`race_with_user_disconnect`].
+enum SessionExitOutcome {
+    Exited {
+        code: i32,
+        tx_total: u64,
+        rx_total: u64,
+    },
+    UserDisconnect {
+        already_printed: bool,
+    },
+    LocalDetached,
+}
+
+/// Race any session future against the OS-thread emergency `Enter ~.` signal using direct
+/// `poll_fn` (zero `tokio::select!` starvation risk). The emergency signal is always polled first
+/// and immediately drops `fut` the instant `user_disconnect_rx` becomes `true`.
+async fn race_with_user_disconnect<F, T>(
+    mut disconnect_rx: watch::Receiver<bool>,
+    fut: F,
+) -> DisconnectRace<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *disconnect_rx.borrow() {
+        return DisconnectRace::UserDisconnect;
+    }
+    let disconnect_fut = async move {
+        loop {
+            if *disconnect_rx.borrow_and_update() {
+                return;
+            }
+            if disconnect_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::pin!(disconnect_fut);
+    tokio::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if disconnect_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(DisconnectRace::UserDisconnect);
+        }
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(val) => Poll::Ready(DisconnectRace::Completed(val)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+fn spawn_stdin_reader(escape_char: EscapeChar) -> StdinReaderHandle {
     let (tx, rx) = mpsc::channel(64);
+    let (user_disconnect_tx, user_disconnect_rx) = watch::channel(false);
+    let escape_ctrl = Arc::new(StdinEscapeControl::new());
+    let thread_escape_ctrl = Arc::clone(&escape_ctrl);
     let stdin_is_tty = io::stdin().is_terminal();
     let disconnect_chunk = move || {
         if stdin_is_tty {
@@ -6453,42 +6945,494 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
             let mut stdin = io::stdin();
 
             let mut buf = vec![0u8; STDIN_READ_CHUNK_BYTES];
-            loop {
-                if tx.is_closed() {
-                    break;
-                }
-                match poll_stdin_readable(Duration::from_millis(100)) {
-                    Ok(None) => continue,
-                    Ok(Some(StdinPollOutcome::Hangup)) => {
-                        let _ = tx.blocking_send(disconnect_chunk());
+            let mut scanner = match escape_char {
+                EscapeChar::Char(esc) => Some(EmergencyDisconnectScanner::new(esc)),
+                EscapeChar::None => None,
+            };
+
+            if let Some(ref mut scanner) = scanner {
+                // Interactive PTY mode: NEVER block in `tx.blocking_send(...)`! Keep a bounded
+                // local queue so even if the async session task is wedged on a blackholed socket,
+                // fd 0 stays continuously polled and `Enter ~.` fires in milliseconds.
+                let mut pending: VecDeque<StdinChunk> = VecDeque::new();
+                loop {
+                    while let Some(chunk) = pending.pop_front() {
+                        match tx.try_send(chunk) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(chunk)) => {
+                                pending.push_front(chunk);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        }
+                    }
+                    if tx.is_closed() {
                         break;
                     }
-                    Ok(Some(StdinPollOutcome::Readable)) => {}
-                    Err(_) => {
-                        let _ = tx.blocking_send(disconnect_chunk());
-                        break;
+                    let poll_timeout = if pending.is_empty() {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::from_millis(10)
+                    };
+                    match poll_stdin_readable(poll_timeout) {
+                        Ok(None) => continue,
+                        Ok(Some(StdinPollOutcome::Hangup)) | Err(_) => {
+                            let _ = tx.try_send(disconnect_chunk());
+                            break;
+                        }
+                        Ok(Some(StdinPollOutcome::Readable)) => {}
                     }
-                }
-                match stdin.read(&mut buf) {
-                    Ok(0) => {
-                        let _ = tx.blocking_send(StdinChunk::Eof);
-                        break;
-                    }
-                    Ok(n) => {
-                        if tx.blocking_send(StdinChunk::Data(buf[..n].to_vec())).is_err() {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx.try_send(StdinChunk::Eof);
+                            break;
+                        }
+                        Ok(n) => {
+                            let slice = &buf[..n];
+                            if thread_escape_ctrl
+                                .reset_line_start
+                                .swap(false, Ordering::AcqRel)
+                            {
+                                scanner.reset_line_start();
+                            }
+                            if !thread_escape_ctrl.paused.load(Ordering::Acquire)
+                                && scanner.feed(slice)
+                            {
+                                user_disconnect_tx.send_replace(true);
+                                break;
+                            }
+                            let chunk = StdinChunk::Data(slice.to_vec());
+                            if pending.is_empty() {
+                                match tx.try_send(chunk) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(chunk)) => {
+                                        pending.push_back(chunk);
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
+                            } else {
+                                if pending.len() >= STDIN_PENDING_QUEUE_MAX {
+                                    pending.pop_front();
+                                }
+                                pending.push_back(chunk);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            let _ = tx.try_send(disconnect_chunk());
                             break;
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        let _ = tx.blocking_send(disconnect_chunk());
+                }
+            } else {
+                // Non-PTY / piped binary transfer mode (e.g. `nix copy`, `scp`, `sftp`, `tar`):
+                // preserve strict lossless backpressure with zero dropped chunks.
+                loop {
+                    if tx.is_closed() {
                         break;
+                    }
+                    match poll_stdin_readable(Duration::from_millis(100)) {
+                        Ok(None) => continue,
+                        Ok(Some(StdinPollOutcome::Hangup)) => {
+                            let _ = tx.blocking_send(disconnect_chunk());
+                            break;
+                        }
+                        Ok(Some(StdinPollOutcome::Readable)) => {}
+                        Err(_) => {
+                            let _ = tx.blocking_send(disconnect_chunk());
+                            break;
+                        }
+                    }
+                    match stdin.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx.blocking_send(StdinChunk::Eof);
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx.blocking_send(StdinChunk::Data(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            let _ = tx.blocking_send(disconnect_chunk());
+                            break;
+                        }
                     }
                 }
             }
         })
         .ok();
-    rx
+    StdinReaderHandle {
+        rx,
+        user_disconnect_rx,
+        escape_ctrl,
+    }
+}
+
+fn format_jump_chain(jump_specs: &[JumpConnectSpec], target_host: &str, target_port: u16) -> Option<String> {
+    if jump_specs.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = jump_specs
+        .iter()
+        .map(|j| format!("{}:{}", j.params.host, j.params.port))
+        .collect();
+    parts.push(format!("{target_host}:{target_port}"));
+    Some(parts.join(" -> "))
+}
+
+fn format_transport_kind_label(kind: OxTransportKind, qmux_links: Option<usize>) -> String {
+    match kind {
+        OxTransportKind::DirectUdp => "direct UDP QUIC".to_owned(),
+        OxTransportKind::TcpQmux => match qmux_links {
+            Some(n) => format!("TCP QMUX ({n} TCP links)"),
+            None => "TCP QMUX".to_owned(),
+        },
+    }
+}
+
+fn format_quic_path_metrics(
+    rtt_ms: u64,
+    tx_dgrams: u64,
+    rx_dgrams: u64,
+    lost_pkts: u64,
+    raw_loss_rate: Option<f64>,
+    redundancy_factor: Option<u8>,
+) -> String {
+    let mut out = format!("rtt={rtt_ms}ms, tx={tx_dgrams}, rx={rx_dgrams} dgrams");
+    if lost_pkts > 0 && tx_dgrams > 0 {
+        let pct = (lost_pkts as f64 / tx_dgrams as f64) * 100.0;
+        out.push_str(&format!(", drops={lost_pkts} ({pct:.1}%)"));
+    } else if lost_pkts > 0 {
+        out.push_str(&format!(", drops={lost_pkts}"));
+    } else {
+        out.push_str(", drops=0");
+    }
+    if let Some(loss) = raw_loss_rate
+        && loss > 0.0005
+    {
+        out.push_str(&format!(", loss_ewma={:.1}%", loss * 100.0));
+    }
+    if let Some(rf) = redundancy_factor
+        && rf > 1
+    {
+        out.push_str(&format!(", redundancy={rf}x"));
+    }
+    out
+}
+
+fn format_split_policy(policy: &SplitPolicy) -> String {
+    match policy {
+        SplitPolicy::Auto => "auto".to_owned(),
+        SplitPolicy::FastestOnly => "fastest".to_owned(),
+        SplitPolicy::EqualSplit => "equal".to_owned(),
+        SplitPolicy::Weighted(_) => "weighted".to_owned(),
+    }
+}
+
+struct OxConnectionStatusSnapshot {
+    host: String,
+    port: u16,
+    remote_addr: SocketAddr,
+    alpn: String,
+    direct_holder: bool,
+    used_zero_rtt: bool,
+    persist_session: bool,
+    server_banner: Option<String>,
+    jump_chain: Option<String>,
+    primary_kind: OxTransportKind,
+    primary_qmux_links: Option<usize>,
+    primary_rtt_ms: u64,
+    primary_tx_dgrams: u64,
+    primary_rx_dgrams: u64,
+    primary_lost_pkts: u64,
+    flaky: FlakyMetrics,
+    siblings: Vec<BondedPathInfo>,
+    multipath_policy: SplitPolicy,
+    handoff: Option<SessionHandoffInfo>,
+}
+
+fn format_ox_quic_status_snapshot(snap: &OxConnectionStatusSnapshot) -> String {
+    let mut out = String::from("Connection status:\r\n");
+    out.push_str(&format!(
+        "  Endpoint: {} ({})\r\n",
+        snap.host, snap.remote_addr
+    ));
+    if let Some(ref route) = snap.jump_chain {
+        out.push_str(&format!("  ProxyJump route: {route}\r\n"));
+    }
+    let mode_tag = if snap.direct_holder {
+        ", direct session-holder survival"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "  Protocol: QuicOxSSH (alpn={}{}, 0-RTT={}, persist={})\r\n",
+        snap.alpn,
+        mode_tag,
+        if snap.used_zero_rtt { "yes" } else { "no" },
+        if snap.persist_session { "yes" } else { "no" },
+    ));
+    match snap.server_banner.as_deref().filter(|s| !s.is_empty()) {
+        Some(banner) => out.push_str(&format!("  Server supports QuicOxSSH: yes ({banner})\r\n")),
+        None => out.push_str("  Server supports QuicOxSSH: yes\r\n"),
+    }
+
+    let total_paths = 1 + snap.siblings.len();
+    if total_paths > 1 {
+        out.push_str(&format!(
+            "  Active paths ({total_paths}, multipath policy={}):\r\n",
+            format_split_policy(&snap.multipath_policy),
+        ));
+    } else {
+        out.push_str("  Active paths (1):\r\n");
+    }
+
+    let primary_label = format_transport_kind_label(snap.primary_kind, snap.primary_qmux_links);
+    let primary_metrics = format_quic_path_metrics(
+        snap.primary_rtt_ms,
+        snap.primary_tx_dgrams,
+        snap.primary_rx_dgrams,
+        snap.primary_lost_pkts,
+        (snap.primary_kind == OxTransportKind::DirectUdp).then_some(snap.flaky.raw_loss_rate),
+        (snap.primary_kind == OxTransportKind::DirectUdp).then_some(snap.flaky.redundancy_factor),
+    );
+    out.push_str(&format!(
+        "    - primary: {primary_label} -> {} ({primary_metrics})\r\n",
+        snap.remote_addr
+    ));
+
+    for sib in &snap.siblings {
+        let role = if sib.is_tcp_companion {
+            "warm TCP companion"
+        } else {
+            "multipath"
+        };
+        let label = format_transport_kind_label(sib.transport_kind, sib.qmux_links);
+        let metrics = format_quic_path_metrics(
+            sib.rtt_ms,
+            sib.tx_datagrams,
+            sib.rx_datagrams,
+            sib.lost_packets,
+            None,
+            None,
+        );
+        out.push_str(&format!(
+            "    - sibling #{} ({role}): {label} -> {} ({metrics})\r\n",
+            sib.path_id.0, sib.remote_addr
+        ));
+    }
+
+    if let Some(h) = snap.handoff
+        && (h.direct_udp_port != 0 || h.direct_tcp_port != 0)
+    {
+        let mut ports = Vec::new();
+        if h.direct_udp_port != 0 {
+            ports.push(format!("UDP :{}", h.direct_udp_port));
+        }
+        if h.direct_tcp_port != 0 {
+            ports.push(format!("TCP :{}", h.direct_tcp_port));
+        }
+        out.push_str(&format!("  Survival handoff ports: {}\r\n", ports.join(", ")));
+    }
+    let _ = snap.port;
+    out
+}
+
+fn format_ox_quic_connection_status(
+    client: &OxQuicClient,
+    session_id: SessionId,
+    opts: &PrimarySessionOptions,
+    jump_specs: &[JumpConnectSpec],
+    current_handoff: Option<SessionHandoffInfo>,
+    enhance: &InteractiveEnhanceState,
+) -> String {
+    let conn = client.connection();
+    let stats = conn.stats();
+    let alpn = negotiated_alpn(conn)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_else(|| "oxssh/1".to_owned());
+    let snap = OxConnectionStatusSnapshot {
+        host: opts.host.clone(),
+        port: opts.quic_port,
+        remote_addr: conn.remote_address(),
+        alpn,
+        direct_holder: peer_host_key_binding(conn).is_err(),
+        used_zero_rtt: client.used_zero_rtt(),
+        persist_session: opts.persist_session,
+        server_banner: client.server_banner().map(str::to_owned),
+        jump_chain: format_jump_chain(jump_specs, &opts.host, opts.quic_port),
+        primary_kind: client.transport_kind(),
+        primary_qmux_links: client.qmux_links(),
+        primary_rtt_ms: stats.path.rtt.as_millis() as u64,
+        primary_tx_dgrams: stats.udp_tx.datagrams,
+        primary_rx_dgrams: stats.udp_rx.datagrams,
+        primary_lost_pkts: stats.path.lost_packets,
+        flaky: *client.flaky_metrics().borrow(),
+        siblings: client.bonded_sibling_paths(),
+        multipath_policy: client.multipath_policy(),
+        handoff: current_handoff.or_else(|| client.session_handoff(session_id)),
+    };
+    let mut out = format_ox_quic_status_snapshot(&snap);
+    out.push_str(&enhance.status_summary());
+    out
+}
+
+fn format_ssh2_status_details(
+    host: &str,
+    peer_addr: Option<SocketAddr>,
+    jump_chain: Option<&str>,
+    remote_sshid: Option<&str>,
+    kex_summary: Option<(&str, &str, bool)>,
+    predict_mode: PredictiveEchoConfigMode,
+    predictor_active: bool,
+) -> String {
+    let mut out = String::from("Connection status:\r\n");
+    match peer_addr {
+        Some(addr) => out.push_str(&format!("  Endpoint: {host} ({addr})\r\n")),
+        None => out.push_str(&format!("  Endpoint: {host} (stream/ProxyCommand)\r\n")),
+    }
+    if let Some(route) = jump_chain {
+        out.push_str(&format!("  ProxyJump route: {route}\r\n"));
+    }
+    match kex_summary {
+        Some((kex, cipher, is_pq)) => out.push_str(&format!(
+            "  Protocol: SSHv2 over TCP (kex={kex}, cipher={cipher}, PQ={})\r\n",
+            if is_pq { "yes" } else { "no" },
+        )),
+        None => out.push_str("  Protocol: SSHv2 over TCP\r\n"),
+    }
+    match remote_sshid.filter(|s| !s.is_empty()) {
+        Some(banner) if banner.to_ascii_lowercase().contains("oxssh") => {
+            out.push_str(&format!(
+                "  Server supports QuicOxSSH: yes (banner: {banner}; currently connected via SSHv2/TCP)\r\n"
+            ));
+        }
+        Some(banner) => {
+            out.push_str(&format!(
+                "  Server supports QuicOxSSH: no (banner: {banner})\r\n"
+            ));
+        }
+        None => out.push_str("  Server supports QuicOxSSH: unknown\r\n"),
+    }
+    let path_desc = match peer_addr {
+        Some(addr) => format!("TCP -> {addr} (kernel TCP retransmission; no QUIC UDP drop counters)"),
+        None => "stream/ProxyCommand (no QUIC UDP drop counters)".to_owned(),
+    };
+    out.push_str(&format!("  Active paths (1):\r\n    - primary: {path_desc}\r\n"));
+    let pred = if predictor_active {
+        match predict_mode {
+            PredictiveEchoConfigMode::Auto => "auto",
+            PredictiveEchoConfigMode::Yes => "on",
+            PredictiveEchoConfigMode::No => "off",
+        }
+    } else {
+        "off"
+    };
+    out.push_str(&format!(
+        "Active terminal features: screen-diff=off (SSHv2), predict={pred}, shell-assist=off (SSHv2)\r\n"
+    ));
+    out
+}
+
+fn format_ssh2_connection_status(
+    client: &Ssh2Client,
+    opts: &PrimarySessionOptions,
+    jump_specs: &[JumpConnectSpec],
+    predictor_active: bool,
+) -> String {
+    let info = client.connection_info();
+    let peer_addr = client.peer_addr();
+    let jump_chain = format_jump_chain(
+        jump_specs,
+        &opts.host,
+        peer_addr.map(|a| a.port()).unwrap_or(22),
+    );
+    let kex_summary = info.as_ref().map(|i| {
+        (
+            i.negotiated.kex.as_str(),
+            i.negotiated.client_to_server_cipher.as_str(),
+            i.negotiated.is_post_quantum,
+        )
+    });
+    format_ssh2_status_details(
+        &opts.host,
+        peer_addr,
+        jump_chain.as_deref(),
+        info.as_ref().and_then(|i| i.remote_sshid.as_deref()),
+        kex_summary,
+        opts.predictive_echo,
+        predictor_active,
+    )
+}
+
+fn format_ssh3_connection_status(
+    client: &Ssh3Client,
+    opts: &PrimarySessionOptions,
+    jump_specs: &[JumpConnectSpec],
+    predictor_active: bool,
+) -> String {
+    let conn = client.connection();
+    let remote_addr = conn.remote_address();
+    let stats = conn.stats();
+    let mut out = String::from("Connection status:\r\n");
+    out.push_str(&format!("  Endpoint: {} ({remote_addr})\r\n", opts.host));
+    if let Some(route) = format_jump_chain(jump_specs, &opts.host, remote_addr.port()) {
+        out.push_str(&format!("  ProxyJump route: {route}\r\n"));
+    }
+    out.push_str("  Protocol: SSH3 (HTTP/3 over UDP QUIC)\r\n");
+    out.push_str("  Server supports QuicOxSSH: unknown (connected via SSH3/h3)\r\n");
+    let metrics = format_quic_path_metrics(
+        stats.path.rtt.as_millis() as u64,
+        stats.udp_tx.datagrams,
+        stats.udp_rx.datagrams,
+        stats.path.lost_packets,
+        None,
+        None,
+    );
+    out.push_str(&format!(
+        "  Active paths (1):\r\n    - primary: direct UDP QUIC (SSH3/h3) -> {remote_addr} ({metrics})\r\n"
+    ));
+    let pred = if predictor_active {
+        match opts.predictive_echo {
+            PredictiveEchoConfigMode::Auto => "auto",
+            PredictiveEchoConfigMode::Yes => "on",
+            PredictiveEchoConfigMode::No => "off",
+        }
+    } else {
+        "off"
+    };
+    out.push_str(&format!(
+        "Active terminal features: screen-diff=off (SSH3), predict={pred}, shell-assist=off (SSH3)\r\n"
+    ));
+    out
+}
+
+fn format_mux_slave_connection_status(
+    host: &str,
+    control_path: &Path,
+    check: Option<&MasterCheckInfo>,
+) -> String {
+    let mut out = String::from("Connection status:\r\n");
+    out.push_str(&format!(
+        "  Endpoint: {host} (multiplexed via ControlMaster {})\r\n",
+        control_path.display()
+    ));
+    match check {
+        Some(info) => out.push_str(&format!(
+            "  Protocol: ControlMaster mux channel (master PID {}, sessions={}, forwards={})\r\n",
+            info.master_pid, info.active_sessions, info.forwards
+        )),
+        None => out.push_str("  Protocol: ControlMaster mux channel\r\n"),
+    }
+    out.push_str("  Server supports QuicOxSSH: managed by primary ControlMaster connection\r\n");
+    out.push_str(&format!(
+        "  Active paths (1):\r\n    - primary: local IPC -> {}\r\n",
+        control_path.display()
+    ));
+    out.push_str("Active terminal features: raw passthrough (ControlMaster channel)\r\n");
+    out
 }
 
 fn spawn_resize_watcher() -> mpsc::Receiver<WindowSize> {
@@ -6545,7 +7489,9 @@ enum CommandTarget<'a> {
 async fn handle_escape_command_line(
     stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
     target: CommandTarget<'_>,
+    escape_ctrl: Option<&Arc<StdinEscapeControl>>,
 ) -> Option<(EscapeFeature, Option<bool>)> {
+    let pause_guard = escape_ctrl.map(|c| EscapePauseGuard::enter(c));
     let _ = crossterm::terminal::disable_raw_mode();
     diag::set_raw_mode_active(false);
     let _ = write_local_stderr(b"\r\noxssh> ");
@@ -6573,6 +7519,8 @@ async fn handle_escape_command_line(
             }
         }
     }
+    // Re-arm OS-thread emergency `~.` before executing any potentially slow forward RPC!
+    drop(pause_guard);
 
     let mut feature_action: Option<(EscapeFeature, Option<bool>)> = None;
     let line_str = String::from_utf8_lossy(&line);
@@ -8064,5 +9012,184 @@ mod tests {
             writer_rx.try_recv(),
             Ok(SessionWriteCmd::ShellAssistConfig { enabled: false, .. })
         ));
+    }
+
+    #[test]
+    fn emergency_disconnect_scanner_matches_openssh_rules() {
+        // Immediate `~.` at session start triggers.
+        let mut sc = EmergencyDisconnectScanner::new(b'~');
+        assert!(sc.feed(b"~."));
+
+        // Split across reads after `\r` or `\n` triggers.
+        let mut sc = EmergencyDisconnectScanner::new(b'~');
+        assert!(!sc.feed(b"ls -la"));
+        assert!(!sc.feed(b"~."));
+        assert!(!sc.feed(b"\r"));
+        assert!(!sc.feed(b"~"));
+        assert!(sc.feed(b"."));
+
+        // `~~.` must NOT trigger so nested SSH hops still receive `~.`.
+        let mut sc = EmergencyDisconnectScanner::new(b'~');
+        assert!(!sc.feed(b"~~."));
+        assert!(!sc.feed(b"foo\n~~."));
+        assert!(sc.feed(b"\n~."));
+
+        // Recognized escapes (`~?`, `~D`, `~P`, `~H`, `~0`) keep line-start state.
+        let mut sc = EmergencyDisconnectScanner::new(b'~');
+        assert!(!sc.feed(b"~?"));
+        assert!(!sc.feed(b"~D~P~H~0"));
+        assert!(sc.feed(b"~."));
+
+        // Unrecognized `~x` leaves line-start state unless followed by `\r`/`\n`.
+        let mut sc = EmergencyDisconnectScanner::new(b'~');
+        assert!(!sc.feed(b"~x~."));
+        assert!(sc.feed(b"~\r~."));
+
+        // RAII `EscapePauseGuard` toggles `paused` and arms `reset_line_start` on drop.
+        let ctrl = StdinEscapeControl::new();
+        assert!(!ctrl.paused.load(Ordering::Acquire));
+        {
+            let _guard = EscapePauseGuard::enter(&ctrl);
+            assert!(ctrl.paused.load(Ordering::Acquire));
+        }
+        assert!(!ctrl.paused.load(Ordering::Acquire));
+        assert!(ctrl.reset_line_start.swap(false, Ordering::AcqRel));
+    }
+
+    #[tokio::test]
+    async fn race_with_user_disconnect_aborts_stalled_future_immediately() {
+        // Pre-triggered signal returns immediately without blocking.
+        let (tx, rx) = watch::channel(true);
+        let outcome = race_with_user_disconnect(rx, std::future::pending::<()>()).await;
+        assert!(matches!(outcome, DisconnectRace::UserDisconnect));
+        drop(tx);
+
+        // Signal fired while inner future is permanently stalled aborts immediately.
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            tx.send_replace(true);
+        });
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            race_with_user_disconnect(rx, std::future::pending::<()>()),
+        )
+        .await
+        .expect("race_with_user_disconnect must abort stalled future promptly");
+        assert!(matches!(outcome, DisconnectRace::UserDisconnect));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
+        let primary_addr: SocketAddr = "100.64.0.10:23".parse().unwrap();
+        let sibling_udp_addr: SocketAddr = "192.168.1.10:23".parse().unwrap();
+        let snap = OxConnectionStatusSnapshot {
+            host: "tspapa".into(),
+            port: 23,
+            remote_addr: primary_addr,
+            alpn: "oxssh/1".into(),
+            direct_holder: false,
+            used_zero_rtt: true,
+            persist_session: true,
+            server_banner: Some("OxSSH-0.1.0".into()),
+            jump_chain: Some("bastion:22 -> tspapa:23".into()),
+            primary_kind: OxTransportKind::DirectUdp,
+            primary_qmux_links: None,
+            primary_rtt_ms: 42,
+            primary_tx_dgrams: 200,
+            primary_rx_dgrams: 195,
+            primary_lost_pkts: 6,
+            flaky: FlakyMetrics {
+                srtt_ms: 42.0,
+                raw_loss_rate: 0.03,
+                redundancy_factor: 2,
+                ..FlakyMetrics::default()
+            },
+            siblings: vec![
+                BondedPathInfo {
+                    path_id: oxssh_multipath::PathId(2),
+                    transport_kind: OxTransportKind::TcpQmux,
+                    remote_addr: primary_addr,
+                    is_tcp_companion: true,
+                    qmux_links: Some(2),
+                    rtt_ms: 48,
+                    lost_packets: 0,
+                    tx_datagrams: 20,
+                    rx_datagrams: 20,
+                },
+                BondedPathInfo {
+                    path_id: oxssh_multipath::PathId(3),
+                    transport_kind: OxTransportKind::DirectUdp,
+                    remote_addr: sibling_udp_addr,
+                    is_tcp_companion: false,
+                    qmux_links: None,
+                    rtt_ms: 19,
+                    lost_packets: 1,
+                    tx_datagrams: 50,
+                    rx_datagrams: 49,
+                },
+            ],
+            multipath_policy: SplitPolicy::Auto,
+            handoff: Some(SessionHandoffInfo {
+                session_id: SessionId([1u8; 16]),
+                direct_udp_port: 41234,
+                direct_tcp_port: 41235,
+                holder_cert_sha256: [0u8; 32],
+            }),
+        };
+
+        let text = format_ox_quic_status_snapshot(&snap);
+        assert!(text.contains("Protocol: QuicOxSSH (alpn=oxssh/1, 0-RTT=yes, persist=yes)"));
+        assert!(text.contains("Server supports QuicOxSSH: yes (OxSSH-0.1.0)"));
+        assert!(text.contains("ProxyJump route: bastion:22 -> tspapa:23"));
+        assert!(text.contains("Active paths (3, multipath policy=auto):"));
+        assert!(text.contains("primary: direct UDP QUIC -> 100.64.0.10:23"));
+        assert!(text.contains("drops=6 (3.0%)"));
+        assert!(text.contains("loss_ewma=3.0%"));
+        assert!(text.contains("redundancy=2x"));
+        assert!(text.contains("sibling #2 (warm TCP companion): TCP QMUX (2 TCP links)"));
+        assert!(text.contains("sibling #3 (multipath): direct UDP QUIC -> 192.168.1.10:23"));
+        assert!(text.contains("Survival handoff ports: UDP :41234, TCP :41235"));
+
+        // SSHv2 to an OxSSH server detects QuicOxSSH support from banner.
+        let ssh2_ox = format_ssh2_status_details(
+            "tspapa",
+            Some("100.64.0.10:22".parse().unwrap()),
+            None,
+            Some("SSH-2.0-OxSSH_0.1.0"),
+            Some(("mlkem768x25519-sha256", "chacha20-poly1305@openssh.com", true)),
+            PredictiveEchoConfigMode::Auto,
+            true,
+        );
+        assert!(ssh2_ox.contains("Protocol: SSHv2 over TCP"));
+        assert!(ssh2_ox.contains("PQ=yes"));
+        assert!(ssh2_ox.contains("Server supports QuicOxSSH: yes (banner: SSH-2.0-OxSSH_0.1.0"));
+
+        // SSHv2 to a plain OpenSSH server reports QuicOxSSH unsupported.
+        let ssh2_open = format_ssh2_status_details(
+            "hetzner1",
+            Some("1.2.3.4:22".parse().unwrap()),
+            None,
+            Some("SSH-2.0-OpenSSH_9.9"),
+            None,
+            PredictiveEchoConfigMode::No,
+            false,
+        );
+        assert!(ssh2_open.contains("Server supports QuicOxSSH: no (banner: SSH-2.0-OpenSSH_9.9)"));
+
+        // ControlMaster mux slave reports socket path and master info.
+        let mux = format_mux_slave_connection_status(
+            "tspapa",
+            Path::new("/tmp/oxssh-ctl.sock"),
+            Some(&MasterCheckInfo {
+                master_pid: 4242,
+                active_sessions: 3,
+                forwards: 1,
+            }),
+        );
+        assert!(mux.contains("master PID 4242, sessions=3, forwards=1"));
+        assert!(mux.contains("local IPC -> /tmp/oxssh-ctl.sock"));
     }
 }

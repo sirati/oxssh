@@ -906,6 +906,20 @@ pub enum OxTransportKind {
     TcpQmux,
 }
 
+/// Live metadata for an active bonded multipath or companion sibling path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BondedPathInfo {
+    pub path_id: PathId,
+    pub transport_kind: OxTransportKind,
+    pub remote_addr: SocketAddr,
+    pub is_tcp_companion: bool,
+    pub qmux_links: Option<usize>,
+    pub rtt_ms: u64,
+    pub lost_packets: u64,
+    pub tx_datagrams: u64,
+    pub rx_datagrams: u64,
+}
+
 /// Direct survival endpoint advertised by `oxsshd` for an attached persistent session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionHandoffInfo {
@@ -1395,7 +1409,8 @@ enum ClientControlCmd {
         metrics: PathMetrics,
         out_tx: mpsc::Sender<StripeFrame>,
         keep_alive: Arc<dyn Any + Send + Sync>,
-        is_tcp_companion: bool,
+        info: BondedPathInfo,
+        conn: quinn::Connection,
         reply: oneshot::Sender<SiblingBondAttachResult>,
     },
     SiblingClosed {
@@ -1458,6 +1473,27 @@ enum PendingControlRpc {
     ZeroRttChallengeReplenish(oneshot::Sender<ZeroRttChallengeReply>),
 }
 
+#[derive(Clone)]
+struct BondedPathSnapshot {
+    info: BondedPathInfo,
+    conn: quinn::Connection,
+}
+
+struct ActiveSibling {
+    _keep_alive: Arc<dyn Any + Send + Sync>,
+    snapshot: BondedPathSnapshot,
+}
+
+fn publish_bonded_siblings(
+    siblings: &HashMap<PathId, ActiveSibling>,
+    tx: &watch::Sender<Vec<BondedPathSnapshot>>,
+) {
+    let mut snapshots: Vec<BondedPathSnapshot> =
+        siblings.values().map(|s| s.snapshot.clone()).collect();
+    snapshots.sort_by_key(|s| s.info.path_id.0);
+    tx.send_replace(snapshots);
+}
+
 struct ClientMultipathState {
     group_id: MultipathGroupId,
     group_secret: [u8; 32],
@@ -1467,7 +1503,7 @@ struct ClientMultipathState {
     delivered_rx: Option<mpsc::Receiver<DeliveredFrame>>,
     primary_out_rx: mpsc::Receiver<StripeFrame>,
     primary_metrics_task: JoinHandle<()>,
-    active_siblings: HashMap<PathId, (Arc<dyn Any + Send + Sync>, bool)>,
+    active_siblings: HashMap<PathId, ActiveSibling>,
 }
 
 fn normalize_host_key(host: &str) -> String {
@@ -1656,6 +1692,7 @@ fn spawn_client_control_actor(
     metrics_tx: watch::Sender<FlakyMetrics>,
     socket_watch_tx: watch::Sender<Option<Arc<AdaptiveRedundancySocket>>>,
     bonded_paths_tx: watch::Sender<usize>,
+    bonded_sibling_paths_tx: watch::Sender<Vec<BondedPathSnapshot>>,
     tcp_companion_tx: watch::Sender<bool>,
     policy_tx: watch::Sender<SplitPolicy>,
     group_id_tx: watch::Sender<Option<MultipathGroupId>>,
@@ -1792,19 +1829,32 @@ fn spawn_client_control_actor(
                             metrics,
                             out_tx,
                             keep_alive,
-                            is_tcp_companion,
+                            info,
+                            conn: sibling_conn,
                             reply,
                         } => {
                             if let Some(ref mut mp) = multipath {
                                 match mp.bond.add_path(path_id, metrics, out_tx).await {
                                     Ok(()) => {
-                                        mp.active_siblings
-                                            .insert(path_id, (keep_alive, is_tcp_companion));
+                                        mp.active_siblings.insert(
+                                            path_id,
+                                            ActiveSibling {
+                                                _keep_alive: keep_alive,
+                                                snapshot: BondedPathSnapshot {
+                                                    info,
+                                                    conn: sibling_conn,
+                                                },
+                                            },
+                                        );
                                         bonded_paths_tx.send_replace(1 + mp.active_siblings.len());
+                                        publish_bonded_siblings(
+                                            &mp.active_siblings,
+                                            &bonded_sibling_paths_tx,
+                                        );
                                         let has_tcp = mp
                                             .active_siblings
                                             .values()
-                                            .any(|(_, is_tcp)| *is_tcp);
+                                            .any(|sib| sib.snapshot.info.is_tcp_companion);
                                         tcp_companion_tx.send_replace(has_tcp);
                                         let _ = reply.send(Ok((
                                             mp.bond.clone(),
@@ -1826,10 +1876,14 @@ fn spawn_client_control_actor(
                             if let Some(ref mut mp) = multipath {
                                 mp.active_siblings.remove(&path_id);
                                 bonded_paths_tx.send_replace(1 + mp.active_siblings.len());
+                                publish_bonded_siblings(
+                                    &mp.active_siblings,
+                                    &bonded_sibling_paths_tx,
+                                );
                                 let has_tcp = mp
                                     .active_siblings
                                     .values()
-                                    .any(|(_, is_tcp)| *is_tcp);
+                                    .any(|sib| sib.snapshot.info.is_tcp_companion);
                                 tcp_companion_tx.send_replace(has_tcp);
                                 let _ = mp.bond.mark_path_dead(path_id).await;
                             }
@@ -2154,6 +2208,7 @@ fn spawn_client_control_actor(
             drop(mp.active_siblings);
         }
         bonded_paths_tx.send_replace(0);
+        bonded_sibling_paths_tx.send_replace(Vec::new());
         tcp_companion_tx.send_replace(false);
         if let Some(feeder) = loss_feeder.take() {
             feeder.abort();
@@ -2198,6 +2253,7 @@ pub struct OxQuicClient {
     metrics_rx: watch::Receiver<FlakyMetrics>,
     socket_rx: watch::Receiver<Option<Arc<AdaptiveRedundancySocket>>>,
     bonded_paths_rx: watch::Receiver<usize>,
+    bonded_sibling_paths_rx: watch::Receiver<Vec<BondedPathSnapshot>>,
     tcp_companion_rx: watch::Receiver<bool>,
     multipath_policy_rx: watch::Receiver<SplitPolicy>,
     multipath_group_rx: watch::Receiver<Option<MultipathGroupId>>,
@@ -2517,6 +2573,8 @@ impl OxQuicClient {
         let (metrics_tx, metrics_rx) = watch::channel(initial_metrics);
         let (socket_watch_tx, socket_rx) = watch::channel(adaptive_socket.clone());
         let (bonded_paths_tx, bonded_paths_rx) = watch::channel(1usize);
+        let (bonded_sibling_paths_tx, bonded_sibling_paths_rx) =
+            watch::channel(Vec::<BondedPathSnapshot>::new());
         let (tcp_companion_tx, tcp_companion_rx) = watch::channel(false);
         let (policy_tx, multipath_policy_rx) = watch::channel(options.multipath_policy.clone());
         let (group_id_tx, multipath_group_rx) = watch::channel(None);
@@ -2542,6 +2600,7 @@ impl OxQuicClient {
             metrics_tx,
             socket_watch_tx,
             bonded_paths_tx,
+            bonded_sibling_paths_tx,
             tcp_companion_tx,
             policy_tx,
             group_id_tx,
@@ -2575,6 +2634,7 @@ impl OxQuicClient {
             metrics_rx,
             socket_rx,
             bonded_paths_rx,
+            bonded_sibling_paths_rx,
             tcp_companion_rx,
             multipath_policy_rx,
             multipath_group_rx,
@@ -2723,6 +2783,24 @@ impl OxQuicClient {
         self.bonded_paths_rx.clone()
     }
 
+    /// Snapshot of every currently bonded sibling path (multipath UDP or warm TCP `QMUX`
+    /// companion) with freshly sampled RTT and packet-loss counters (lock-free).
+    pub fn bonded_sibling_paths(&self) -> Vec<BondedPathInfo> {
+        self.bonded_sibling_paths_rx
+            .borrow()
+            .iter()
+            .map(|snap| {
+                let stats = snap.conn.stats();
+                let mut info = snap.info.clone();
+                info.rtt_ms = stats.path.rtt.as_millis() as u64;
+                info.lost_packets = stats.path.lost_packets;
+                info.tx_datagrams = stats.udp_tx.datagrams;
+                info.rx_datagrams = stats.udp_rx.datagrams;
+                info
+            })
+            .collect()
+    }
+
     /// Current multipath split-tunneling policy (`Auto`, `FastestOnly`, `EqualSplit`, `Weighted`).
     pub fn multipath_policy(&self) -> SplitPolicy {
         self.multipath_policy_rx.borrow().clone()
@@ -2802,6 +2880,37 @@ impl OxQuicClient {
         attempt_idx: u8,
         extra_guard: Option<Arc<dyn Any + Send + Sync>>,
         is_tcp_companion: bool,
+    ) -> Result<u16> {
+        self.attach_sibling_path_with_meta(
+            conn,
+            endpoint,
+            adaptive_socket,
+            path_id,
+            group_id,
+            group_secret,
+            attempt_idx,
+            extra_guard,
+            is_tcp_companion,
+            None,
+        )
+        .await
+    }
+
+    /// Authenticate and bond an already-established sibling QUIC connection (UDP or TCP `QMUX`)
+    /// onto this client's multipath group with optional `QMUX` TCP link-count metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_sibling_path_with_meta(
+        &self,
+        conn: quinn::Connection,
+        endpoint: Option<quinn::Endpoint>,
+        adaptive_socket: Option<Arc<AdaptiveRedundancySocket>>,
+        path_id: PathId,
+        group_id: MultipathGroupId,
+        group_secret: [u8; 32],
+        attempt_idx: u8,
+        extra_guard: Option<Arc<dyn Any + Send + Sync>>,
+        is_tcp_companion: bool,
+        qmux_links: Option<usize>,
     ) -> Result<u16> {
         let (mut send, mut recv) =
             tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, conn.open_bi())
@@ -2893,13 +3002,32 @@ impl OxQuicClient {
             Arc::new((endpoint, adaptive_socket, extra_guard));
         let metrics = quinn_path_metrics(&conn);
 
+        let stats = conn.stats();
+        let sibling_info = BondedPathInfo {
+            path_id,
+            transport_kind: if is_tcp_companion || qmux_links.is_some() {
+                OxTransportKind::TcpQmux
+            } else {
+                OxTransportKind::DirectUdp
+            },
+            remote_addr: conn.remote_address(),
+            is_tcp_companion,
+            qmux_links,
+            rtt_ms: stats.path.rtt.as_millis() as u64,
+            lost_packets: stats.path.lost_packets,
+            tx_datagrams: stats.udp_tx.datagrams,
+            rx_datagrams: stats.udp_rx.datagrams,
+        };
+        let sibling_conn_for_snapshot = conn.clone();
+
         let (bond, inbound_tx) = ask(&self.ctrl_tx, |reply| {
             ClientControlCmd::RegisterSiblingPath {
                 path_id,
                 metrics,
                 out_tx: path_out_tx,
                 keep_alive,
-                is_tcp_companion,
+                info: sibling_info,
+                conn: sibling_conn_for_snapshot,
                 reply,
             }
         })

@@ -3557,7 +3557,7 @@ fn spawn_tcp_companion_bonding_task(
         let guard_any: Arc<dyn Any + Send + Sync> = raw.guard;
 
         match client
-            .attach_sibling_path_with_guard(
+            .attach_sibling_path_with_meta(
                 raw.conn,
                 Some(raw.endpoint),
                 None,
@@ -3567,6 +3567,7 @@ fn spawn_tcp_companion_bonding_task(
                 100,
                 Some(guard_any),
                 true,
+                Some(raw.qmux_links),
             )
             .await
         {
