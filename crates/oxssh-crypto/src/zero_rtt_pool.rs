@@ -1092,11 +1092,23 @@ pub fn open_forward_secret_zero_rtt_inner(
 // Server-Side Single-Use Challenge Pool Actor (ZERO LOCKS!)
 // ============================================================================
 
+fn write_challenge_vault(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_file_atomic(path, bytes, true)?;
+    // The temporary file was synced before rename. Commit the directory entry
+    // too before acknowledging any burn, revocation or issuance.
+    #[cfg(unix)]
+    {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Configuration for [`ServerChallengePool`].
 #[derive(Debug, Clone)]
 pub struct ServerChallengePoolConfig {
     /// Directory for host-key-bound encrypted persistence (`zero_rtt_challenges.bin`, mode `0600`).
-    /// `None` keeps the pool purely in memory.
+    /// Requires Unix advisory locking and directory sync. `None` keeps the pool purely in memory.
     pub data_dir: Option<PathBuf>,
     /// Sibling-route grace window after the first valid arrival (`AcceptPrimary`), after which
     /// the challenge's ephemeral key and secret are permanently zeroized & burned.
@@ -1271,7 +1283,7 @@ enum ServerPoolCmd {
     },
     RevokeUser {
         username: String,
-        reply: oneshot::Sender<usize>,
+        reply: oneshot::Sender<Result<usize>>,
     },
     RevokeSession {
         session_id: SessionId,
@@ -1281,7 +1293,7 @@ enum ServerPoolCmd {
         reply: oneshot::Sender<ChallengePoolStats>,
     },
     Shutdown {
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<()>>,
     },
 }
 
@@ -1289,9 +1301,15 @@ enum ServerPoolCmd {
 #[derive(Clone, Debug)]
 pub struct ServerChallengePoolHandle {
     tx: mpsc::Sender<ServerPoolCmd>,
+    host_key_fingerprint: String,
 }
 
 impl ServerChallengePoolHandle {
+    /// SSH host identity used for proof verification and vault encryption.
+    pub fn host_key_fingerprint(&self) -> &str {
+        &self.host_key_fingerprint
+    }
+
     /// Issue `count` fresh single-use forward-secret 0-RTT challenges bound to
     /// `(username, client_ssh_pubkey_openssh, client_device_binding)`.
     pub async fn issue_challenges(
@@ -1371,7 +1389,7 @@ impl ServerChallengePoolHandle {
             .await
             .map_err(|_| OxError::ActorClosed("server challenge pool actor closed".into()))?;
         rx.await
-            .map_err(|_| OxError::ActorClosed("server challenge pool dropped reply".into()))
+            .map_err(|_| OxError::ActorClosed("server challenge pool dropped reply".into()))?
     }
 
     /// Immediately zeroize and burn all in-memory session-scoped challenges bound to `session_id`.
@@ -1404,7 +1422,7 @@ impl ServerChallengePoolHandle {
             .await
             .map_err(|_| OxError::ActorClosed("server challenge pool actor closed".into()))?;
         rx.await
-            .map_err(|_| OxError::ActorClosed("server challenge pool dropped reply".into()))
+            .map_err(|_| OxError::ActorClosed("server challenge pool dropped reply".into()))?
     }
 }
 
@@ -1413,6 +1431,8 @@ pub struct ServerChallengePool {
     server_host_x25519_secret: Zeroizing<[u8; 32]>,
     host_key_fingerprint: String,
     vault_key: Zeroizing<[u8; 32]>,
+    // Lock a stable inode across vault replacements and release before shutdown returns.
+    _vault_lock: Option<fs::File>,
     config: ServerChallengePoolConfig,
     records: HashMap<[u8; 16], StoredChallenge>,
     /// Sharded 1x-RAM lookup index (`shard_id: 0..1024` -> active `challenge_id`s in that shard).
@@ -1437,9 +1457,11 @@ impl ServerChallengePool {
         let host_key_fingerprint = host_key.fingerprint_sha256().to_owned();
         let vault_key = derive_server_vault_key(&server_host_x25519_secret, &host_key_fingerprint)?;
 
+        let vault_lock = config.data_dir.as_deref().map(Self::lock_vault).transpose()?;
         let mut actor = Self {
+            _vault_lock: vault_lock,
             server_host_x25519_secret,
-            host_key_fingerprint,
+            host_key_fingerprint: host_key_fingerprint.clone(),
             vault_key,
             config,
             records: HashMap::new(),
@@ -1448,14 +1470,38 @@ impl ServerChallengePool {
             total_issued: 0,
             total_burned: 0,
         };
-        actor.load_vault_if_present();
+        actor.load_vault_if_present()?;
 
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
             actor.run(rx).await;
         });
 
-        Ok(ServerChallengePoolHandle { tx })
+        Ok(ServerChallengePoolHandle {
+            tx,
+            host_key_fingerprint,
+        })
+    }
+
+    #[cfg(unix)]
+    fn lock_vault(dir: &Path) -> Result<fs::File> {
+        use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+        fs::create_dir_all(dir)?;
+        let lock = open(
+            dir.join("zero_rtt_challenges.lock"),
+            OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?;
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(std::io::Error::from)?;
+        Ok(lock.into())
+    }
+
+    #[cfg(not(unix))]
+    fn lock_vault(_dir: &Path) -> Result<fs::File> {
+        Err(OxError::Config(
+            "durable challenge vault locking unavailable; use a RAM-only pool".into(),
+        ))
     }
 
     /// Insert a challenge record into `records` and its 10-bit `shards` bucket (1x RAM).
@@ -1502,17 +1548,14 @@ impl ServerChallengePool {
         aad
     }
 
-    fn load_vault_if_present(&mut self) {
+    fn load_vault_if_present(&mut self) -> Result<()> {
         let Some(path) = self.vault_path() else {
-            return;
+            return Ok(());
         };
         let raw = match fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "failed to read 0-RTT challenge vault");
-                return;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
 
         if raw.len() < SERVER_VAULT_MAGIC.len() + 12 + AEAD_TAG_BYTES
@@ -1522,17 +1565,15 @@ impl ServerChallengePool {
                 path = %path.display(),
                 "invalid 0-RTT server vault header; invalidating stale challenges"
             );
-            let _ = fs::remove_file(&path);
-            return;
+            return self.persist_vault();
         }
 
         let nonce = &raw[SERVER_VAULT_MAGIC.len()..SERVER_VAULT_MAGIC.len() + 12];
         let ct = &raw[SERVER_VAULT_MAGIC.len() + 12..];
         let aad = self.vault_aad();
 
-        let Ok(cipher) = ChaCha20Poly1305::new_from_slice(&*self.vault_key) else {
-            return;
-        };
+        let cipher = ChaCha20Poly1305::new_from_slice(&*self.vault_key)
+            .map_err(|e| OxError::Crypto(format!("vault chacha init: {e}")))?;
         let pt = match cipher.decrypt(
             Nonce::from_slice(nonce),
             Payload { msg: ct, aad: &aad },
@@ -1544,8 +1585,7 @@ impl ServerChallengePool {
                     path = %path.display(),
                     "0-RTT challenge vault decryption failed (host key rotated?); invalidating all prior challenges"
                 );
-                let _ = fs::remove_file(&path);
-                return;
+                return self.persist_vault();
             }
         };
 
@@ -1560,8 +1600,7 @@ impl ServerChallengePool {
                     path = %path.display(),
                     "0-RTT challenge vault metadata mismatch; invalidating stale challenges"
                 );
-                let _ = fs::remove_file(&path);
-                return;
+                return self.persist_vault();
             }
         };
 
@@ -1588,6 +1627,7 @@ impl ServerChallengePool {
                 state: ChallengeState::Unused,
             });
         }
+        Ok(())
     }
 
     /// Persist ONLY `Unused` [`ChallengeScope::GeneralLogin`] challenges encrypted under `K_vault`
@@ -1651,7 +1691,7 @@ impl ServerChallengePool {
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ct);
 
-        write_file_atomic(&path, &blob, true)
+        write_challenge_vault(&path, &blob)
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<ServerPoolCmd>) {
@@ -1713,8 +1753,9 @@ impl ServerChallengePool {
                             let _ = reply.send(self.compute_stats());
                         }
                         Some(ServerPoolCmd::Shutdown { reply }) => {
-                            let _ = self.persist_vault();
-                            let _ = reply.send(());
+                            let result = self.persist_vault();
+                            drop(self);
+                            let _ = reply.send(result);
                             break;
                         }
                         None => {
@@ -2089,7 +2130,14 @@ impl ServerChallengePool {
                             client_ssh_pubkey_openssh: client_ssh_pubkey_openssh.clone(),
                             ssh_pubkey_fingerprint: ssh_pubkey_fingerprint.clone(),
                         },
-                        true,
+                        match &body.intent {
+                            // v2 carries the live proof separately. Never accept a second,
+                            // potentially conflicting legacy authentication identity.
+                            ZeroRttIntent::FreshConnect {
+                                public_key_openssh, signature_blob, ..
+                            } => public_key_openssh.is_empty() && signature_blob.is_empty(),
+                            ZeroRttIntent::ResumeSession { .. } => true,
+                        },
                         sig_ok,
                     )
                 }
@@ -2192,7 +2240,10 @@ impl ServerChallengePool {
                         // Immediately persist vault WITHOUT this claimed challenge so a server
                         // restart can never replay it.
                         if let Err(e) = self.persist_vault() {
-                            tracing::warn!(error = %e, "failed to scrub claimed 0-RTT challenge from disk");
+                            // Never leave a sibling-eligible claim after a failed commit.
+                            self.remove_record(&challenge_id);
+                            self.total_burned = self.total_burned.saturating_add(1);
+                            return Err(e);
                         }
                         Ok(ChallengeVerifyOutcome::AcceptPrimary {
                             body,
@@ -2266,42 +2317,34 @@ impl ServerChallengePool {
             })
             .collect();
         let mut removed = 0usize;
-        let mut removed_general = false;
         for id in expired_ids {
-            if let Some(is_general) = self.remove_record(&id) {
+            if self.remove_record(&id).is_some() {
                 removed += 1;
-                removed_general |= is_general;
             }
         }
         if removed > 0 {
             self.total_burned = self.total_burned.saturating_add(removed as u64);
-            if removed_general {
-                let _ = self.persist_vault();
-            }
         }
     }
 
-    fn handle_revoke_user(&mut self, username: &str) -> usize {
+    fn handle_revoke_user(&mut self, username: &str) -> Result<usize> {
         let revoked_ids: Vec<[u8; 16]> = self
             .records
             .iter()
             .filter_map(|(&id, rec)| (rec.username == username).then_some(id))
             .collect();
         let mut removed = 0usize;
-        let mut removed_general = false;
         for id in revoked_ids {
-            if let Some(is_general) = self.remove_record(&id) {
+            if self.remove_record(&id).is_some() {
                 removed += 1;
-                removed_general |= is_general;
             }
         }
         if removed > 0 {
             self.total_burned = self.total_burned.saturating_add(removed as u64);
-            if removed_general {
-                let _ = self.persist_vault();
-            }
         }
-        removed
+        // Retry even if a previous failed flush already removed the records in RAM.
+        self.persist_vault()?;
+        Ok(removed)
     }
 
     fn handle_revoke_session(&mut self, session_id: SessionId) -> usize {
@@ -2742,7 +2785,7 @@ impl ClientChallengeVault {
         sealer: Arc<dyn VaultSealer>,
     ) -> Result<Self> {
         let vault_path = config_dir.as_ref().join(CLIENT_CHALLENGE_VAULT_FILENAME);
-        if vault_path.exists() {
+        if vault_path.try_exists()? {
             let ct = fs::read(&vault_path)?;
             let pt = Zeroizing::new(sealer.unseal(&ct)?);
             let data: ClientVaultPlaintext = decode_payload(&pt)?;
@@ -3046,7 +3089,7 @@ impl ClientChallengeVault {
         };
         let plaintext = Zeroizing::new(encode_payload(&pt_struct)?);
         let sealed = self.sealer.seal(&plaintext)?;
-        write_file_atomic(&self.vault_path, &sealed, true)
+        write_challenge_vault(&self.vault_path, &sealed)
     }
 }
 
@@ -3530,6 +3573,90 @@ mod tests {
         pool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_vault_commit_never_accepts_primary_or_sibling() {
+        let dir = unique_temp_dir("burn-failure");
+        let host = HostKeyPair::generate_ed25519("host").unwrap();
+        let key = gen_ed25519_key("alice");
+        let cfg = ServerChallengePoolConfig {
+            data_dir: Some(dir.clone()),
+            ..ServerChallengePoolConfig::default()
+        };
+        let pool = ServerChallengePool::spawn(&host, cfg.clone()).unwrap();
+        let binding = [4; 32];
+        let issued = pool
+            .issue_challenges("alice", key.public_key().to_openssh().unwrap(), binding, 2)
+            .await
+            .unwrap();
+        assert!(ServerChallengePool::spawn(&host, cfg.clone()).is_err());
+        let hid = HandshakeId([9; 16]);
+        let seal = |intent, attempt| {
+            let sig = sign_zero_rtt_challenge_proof(
+                &key, &issued[0].challenge_id, &hid, host.fingerprint_sha256(), "alice", &intent,
+            )
+            .unwrap();
+            seal_forward_secret_zero_rtt(
+                &issued[0], &host.x25519_public_bytes(), &binding, hid, attempt, "alice", sig, intent,
+            )
+            .unwrap()
+        };
+        let conflicting = ZeroRttIntent::FreshConnect {
+            public_key_openssh: gen_ed25519_key("other").public_key().to_openssh().unwrap(),
+            signature_blob: Vec::new(),
+            initial_command: None,
+            pty: None,
+        };
+        assert_eq!(
+            pool.verify_envelope(seal(conflicting, 0)).await.unwrap(),
+            ChallengeVerifyOutcome::InvalidEnvelope
+        );
+        assert_eq!(pool.stats().await.unwrap().unused_count, 2);
+
+        // A directory at the destination forces rename to fail even when running as root.
+        let path = dir.join(SERVER_CHALLENGE_VAULT_FILENAME);
+        let saved = dir.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(pool.verify_envelope(seal(sample_resume_intent(), 0)).await.is_err());
+        assert_eq!(
+            pool.verify_envelope(seal(sample_resume_intent(), 1)).await.unwrap(),
+            ChallengeVerifyOutcome::UnknownOrBurned
+        );
+        assert!(pool.revoke_user("alice").await.is_err());
+        assert!(pool.revoke_user("alice").await.is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(saved, &path).unwrap();
+        assert_eq!(pool.revoke_user("alice").await.unwrap(), 0);
+        pool.shutdown().await.unwrap();
+        let restarted = ServerChallengePool::spawn(&host, cfg).unwrap();
+        assert_eq!(restarted.stats().await.unwrap().unused_count, 0);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(restarted.shutdown().await.is_err());
+        assert!(ServerChallengePool::spawn(
+            &host,
+            ServerChallengePoolConfig {
+                data_dir: Some(dir.clone()),
+                ..ServerChallengePoolConfig::default()
+            }
+        )
+        .is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn unsupported_persistence_fails_closed() {
+        let host = HostKeyPair::generate_ed25519("host").unwrap();
+        let config = ServerChallengePoolConfig {
+            data_dir: Some(std::env::temp_dir()),
+            ..ServerChallengePoolConfig::default()
+        };
+        assert!(ServerChallengePool::spawn(&host, config).is_err());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn host_key_rotation_invalidates_all_persisted_server_challenges() {
         let dir = unique_temp_dir("host-rotation");
@@ -3602,6 +3729,28 @@ mod tests {
             pool_a2.verify_envelope(env0.clone()).await.unwrap(),
             ChallengeVerifyOutcome::AcceptPrimary { .. }
         ));
+        // Inspect exactly what a restart would see before shutdown can flush again.
+        let snapshot = unique_temp_dir("pre-shutdown");
+        fs::copy(
+            dir.join(SERVER_CHALLENGE_VAULT_FILENAME),
+            snapshot.join(SERVER_CHALLENGE_VAULT_FILENAME),
+        )
+        .unwrap();
+        let recovered = ServerChallengePool::spawn(
+            &host_a,
+            ServerChallengePoolConfig {
+                data_dir: Some(snapshot.clone()),
+                ..ServerChallengePoolConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered.stats().await.unwrap().unused_count, 1);
+        assert_eq!(
+            recovered.verify_envelope(env0.clone()).await.unwrap(),
+            ChallengeVerifyOutcome::UnknownOrBurned
+        );
+        recovered.shutdown().await.unwrap();
+        fs::remove_dir_all(snapshot).unwrap();
         pool_a2.shutdown().await.unwrap();
 
         // Reload again under Host A -> claimed challenge 0 MUST NOT resurrect; only challenge 1 remains!
@@ -4097,6 +4246,7 @@ mod tests {
         pool.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_scoped_challenges_strict_scoping_siblings_no_disk_and_revoke() {
         let dir = unique_temp_dir("session-scoped-pool");

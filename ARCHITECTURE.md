@@ -31,6 +31,7 @@ When connecting to a host:
    - `client_nonce: [u8; 16]`
    - `intent`: session resume token (with last acked byte offset) or pre-authenticated fresh session proof.
 3. On `oxsshd`, a lock-free **Replay & Dedup Actor** tracks:
+   - Legacy early messages must carry a timestamp after cache initialization and no later than server time. This assumes a non-regressing clock. The default forward-secret challenge pool is RAM-only.
    - Single-use `(handshake_id, attempt_idx)` replay set within the time window.
    - Winner deduplication map keyed by `handshake_id`.
    - First valid attempt creates or attaches the session; the second redundant attempt with the same `handshake_id` is gracefully discarded as a benign duplicate (no second session, no DDoS penalty). Any replay of either packet is rejected.
@@ -53,11 +54,11 @@ When jumping `oxssh -> plain sshd bastion -> oxsshd target`:
 
 ## Zero-locks concurrency invariant
 
-No `Mutex`, `RwLock`, or `parking_lot` lock is permitted anywhere in the workspace (`scripts/check_no_locks.sh` enforces this). All mutable shared state is owned exclusively by single-owner Tokio actor tasks communicating via typed `mpsc`, `oneshot`, `watch`, and `broadcast` channels.
+No `Mutex`, `RwLock`, or `parking_lot` lock is permitted anywhere in the workspace (`scripts/check_no_locks.sh` enforces this). Tokio actors own shared protocol state and communicate through typed channels. Atomic counters enforce local invariants such as monotonically increasing direct-encryption nonces. The optional persistent challenge vault uses an OS file lock for exclusive process ownership.
 
 ## Security & privilege separation
 
 - `#![forbid(unsafe_code)]` workspace-wide (only `oxssh-platform` allows explicitly scoped OS syscall wrappers).
 - Optional two-process privilege separation on Unix for the UDP-only network child: unprivileged network/QUIC/SSH parser child vs privileged parent holding host keys and performing user drops (`setgroups`/`setgid`/`setuid`), `closefrom`, and `StrictModes` realpath checks.
-- Detached per-session holder processes (`oxsshd --session-holder`) running as the authenticated user over private IPC sockets/named pipes, surviving network drops, IP changes, and `oxsshd` daemon restarts (assisted by persistent QUIC stateless reset keys).
+- Detached session holders retain the daemon identity for private IPC. On Unix they drop privileges for the authenticated account’s command. The parent binds exec grants to a configuration generation and account, and checks authorized keys again before spawning. See [SECURITY.md](SECURITY.md) for deployment assumptions and limitations.
 - DDoS protection actor: QUIC Stateless Retry tokens under flood, `MaxStartups`, per-IP connection rate limiting, OpenSSH-style `PerSourcePenalties` with IPv6 `/64` bucketing, and bounded protocol frames.

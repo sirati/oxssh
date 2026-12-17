@@ -809,14 +809,22 @@ impl BulkSender {
         if ack.transfer_id != self.transfer_id || !ack.ok {
             return;
         }
-        self.committed_objects.insert(ack.object_id);
-        if let Some(&oidx) = self.index.by_id.get(&ack.object_id) {
-            let start = self.index.objects[oidx].start_cid;
-            let end = self.index.objects[oidx].end_cid;
-            for cid in start..end {
-                self.mark_acked(cid);
-                self.chunks.remove(&cid);
-            }
+        let Some(&oidx) = self.index.by_id.get(&ack.object_id) else {
+            return;
+        };
+        let object = &self.index.objects[oidx];
+        // Authentication of the MAC belongs to the caller with the E2E key.
+        if ack.bytes_committed != object.manifest.total_raw_bytes
+            || ack.verified_blake3 != object.manifest.blake3_hash
+            || ack.e2e_mac.is_some() != object.manifest.e2e_encrypted
+            || ack.error_code != 0
+            || !self.committed_objects.insert(ack.object_id)
+        {
+            return;
+        }
+        for cid in object.start_cid..object.end_cid {
+            self.mark_acked(cid);
+            self.chunks.remove(&cid);
         }
     }
 
@@ -2460,7 +2468,13 @@ impl BulkReceiver {
             return Ok(RxHandleOutcome::Duplicate);
         };
 
-        if payload.len() != self.index.objects[oidx].chunk_expected_wire_len(header.chunk_id) {
+        let object = &self.index.objects[oidx];
+        if header.is_e2e_encrypted() != object.manifest.e2e_encrypted {
+            return Err(BulkError::InvalidWireFormat(
+                "data encryption flag differs from manifest".into(),
+            ));
+        }
+        if payload.len() != object.chunk_expected_wire_len(header.chunk_id) {
             return Err(BulkError::InvalidWireFormat(
                 "incorrect data payload length".into(),
             ));

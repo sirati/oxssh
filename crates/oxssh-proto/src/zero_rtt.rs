@@ -37,7 +37,9 @@ pub enum ZeroRttIntent {
         last_acked_offset: u64,
     },
     /// 0-RTT fresh connect carrying client public-key signature over
-    /// `(handshake_id || attempt_idx || timestamp_ms || client_nonce || server_x25519_pub)`.
+    /// `(handshake_id || attempt_idx || timestamp_ms || client_nonce || server_x25519_pub || username)`.
+    /// In a forward-secret v2 envelope both legacy credential fields must be empty.
+    /// The challenge supplies the key and the separate live signature covers the intent.
     FreshConnect {
         public_key_openssh: String,
         signature_blob: Vec<u8>,

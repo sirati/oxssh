@@ -666,8 +666,8 @@ async fn quinn_e2e_encrypt_then_code_and_tamper_detection() {
     )
     .await;
 
-    let cipher_tx = Arc::new(E2eChunkCipher::from_exporter_secret(exporter_secret, 401));
-    let cipher_rx = Arc::new(E2eChunkCipher::from_exporter_secret(exporter_secret, 401));
+    let cipher_tx = Arc::new(E2eChunkCipher::from_exporter_secret(exporter_secret, 402));
+    let cipher_rx = Arc::new(E2eChunkCipher::from_exporter_secret(exporter_secret, 402));
 
     // Direct unit check on AAD/nonce/tag tamper & CommitAck MAC forgery.
     let ct = cipher_tx
@@ -686,6 +686,9 @@ async fn quinn_e2e_encrypt_then_code_and_tamper_detection() {
     bad_mac[0] ^= 0x80;
     assert!(!cipher_tx.verify_commit_mac(0, expected.as_bytes(), 320 * 1024, &bad_mac));
 
+    // Keep the live transfer independent from the direct cipher checks above.
+    let cipher_tx = E2eChunkCipher::from_exporter_secret(exporter_secret, 401);
+    let cipher_rx = Arc::new(E2eChunkCipher::from_exporter_secret(exporter_secret, 401));
     // Live QUIC connection test: compromised sender/relay sends valid manifest + 1-bit flipped ciphertext datagram!
     let rx_tamper = tokio::spawn({
         let recv_drv2 = BulkSidecarDriver::from_single(s_conn2, cfg).with_e2e_cipher(cipher_rx);
@@ -1090,6 +1093,10 @@ async fn pipelined_transfers_do_not_wait_for_prior_commits() {
         compression: ObjectCompression::Raw,
         ..Default::default()
     };
+    // A cancelled, partial control stream must not terminate the router.
+    let (mut partial, _) = c.open_bi().await.unwrap();
+    partial.write_all(&[0, 0]).await.unwrap();
+    partial.finish().unwrap();
     let a = BulkSidecarDriver::from_single(c, config.clone()).pipeline(4);
     let b = BulkSidecarDriver::from_single(s, config).pipeline(4);
     assert_eq!(a.pipeline_depth(), 4);
@@ -1249,7 +1256,9 @@ fn memory_sink_limits_sparse_growth_across_objects() {
     sink.write_at(2, 0, b"x").unwrap();
     assert!(sink.write_at(2, 1, b"y").is_err());
     let hash = sink.verify_blake3(1).unwrap().unwrap();
+    assert!(sink.finish_object(1, [0; 32], 4).is_err());
     sink.finish_object(1, hash, 4).unwrap();
+    assert!(sink.finish_object(1, hash, 4).is_err());
     assert!(sink.write_at(1, 0, b"z").is_err());
     assert_eq!(sink.get(1).unwrap(), b"abcd");
 }
@@ -1262,7 +1271,54 @@ fn file_sink_rejects_mixed_objects_and_post_commit_writes() {
     assert!(sink.write_at(2, 0, b"xyz").is_err());
     let hash = sink.verify_blake3(1).unwrap().unwrap();
     assert!(sink.finish_object(1, hash, 2).is_err());
+    assert!(sink.finish_object(1, [0; 32], 3).is_err());
+    assert_eq!(sink.verified_blake3(), None);
     sink.finish_object(1, hash, 3).unwrap();
     assert!(sink.write_at(1, 0, b"xyz").is_err());
     assert_eq!(std::fs::read(sink.path()).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn unverifiable_sink_never_commits_or_acknowledges() {
+    struct Unverified;
+    impl BulkSink for Unverified {
+        fn write_at(&mut self, _: u32, _: u64, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn finish_object(&mut self, _: u32, _: [u8; 32], _: u64) -> std::io::Result<()> {
+            panic!("unverified object committed")
+        }
+    }
+
+    let budget = MemoryBudget::new(4 << 20, 4 << 20);
+    let tc = BulkTransportConfig::new(Duration::from_millis(10), budget);
+    let (_cep, _sep, c, s, _bridge, _udp) = establish_pair(
+        tc.clone(),
+        tc,
+        BridgeConfig {
+            seed: 33,
+            c2s_loss: 0.0,
+            s2c_loss: 0.0,
+            one_way_delay_ms: 0,
+            jitter_ms: 0,
+        },
+    )
+    .await;
+    let sender = BulkSidecarDriver::from_single(c, BulkConfig::default());
+    let receiver = BulkSidecarDriver::from_single(s, BulkConfig::default());
+    for id in 0..=1 {
+        let mut sink = Unverified;
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                sender.send_object(id, MemoryBulkSource::new(1, vec![1; id as usize])),
+                receiver.receive_into_sink(&mut sink),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(sent.is_err());
+        assert!(
+            matches!(received, Err(QuinnBulkError::Protocol(reason)) if reason.contains("sink did not verify"))
+        );
+    }
 }

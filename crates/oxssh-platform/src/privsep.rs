@@ -7,9 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-use oxssh_core::OxError;
-use oxssh_core::Result;
+use oxssh_core::{OxError, Result};
 
 /// OS user account identity resolved from the system user database (Unix
 /// `passwd` + supplementary groups, or current-user fallback on Windows).
@@ -50,6 +48,16 @@ impl UserIdentity {
         }
     }
 
+    // Darwin treats the first setgroups entry as the effective group.
+    // Prepare the list before fork, including when callers supply their own groups.
+    #[cfg(unix)]
+    pub(crate) fn drop_groups(&self) -> Vec<libc::gid_t> {
+        let mut groups = self.supplementary_gids.clone();
+        groups.retain(|&gid| gid != self.gid);
+        groups.insert(0, self.gid);
+        groups
+    }
+
     /// Look up a user account by numeric UID on Unix.
     #[cfg(unix)]
     pub fn lookup_by_uid(uid: u32) -> Result<Self> {
@@ -85,16 +93,24 @@ pub fn current_euid() -> u32 {
 /// security order (`setgroups`, then `setgid`, then `setuid`) and verify
 /// `getuid() == uid && geteuid() == uid` and that root cannot be regained.
 ///
-/// On Windows this is a no-op returning `Ok(())`.
+/// Refuse root as a privilege-separation target. Windows has no supported
+/// account switch here, so it cannot report a successful privilege drop.
 pub fn drop_privileges(identity: &UserIdentity) -> Result<()> {
     #[cfg(unix)]
     {
+        if identity.uid == 0 {
+            return Err(OxError::PermissionDenied(
+                "cannot drop privileges to UID zero".into(),
+            ));
+        }
         unix_impl::drop_privileges(identity)
     }
     #[cfg(windows)]
     {
         let _ = identity;
-        Ok(())
+        Err(OxError::PermissionDenied(
+            "process privilege drop is unsupported on Windows".into(),
+        ))
     }
 }
 
@@ -154,12 +170,28 @@ pub fn check_private_key_modes(path: &Path, expected_uid: u32) -> Result<()> {
     }
 }
 
-/// Verify via `SO_PEERCRED` (`tokio::net::UnixStream::peer_cred`) that the
-/// connected Unix domain socket peer has UID `expected_uid`.
+/// Darwin's getpeereid returns the effective UID without requiring a peer PID.
+#[cfg(unix)]
+pub(crate) fn peer_uid(stream: &tokio::net::UnixStream) -> Result<u32> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: stream owns a live socket and both outputs are writable.
+        #[allow(unsafe_code)]
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(uid)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    Ok(stream.peer_cred()?.uid())
+}
+
+/// Verify the effective UID of the connected Unix socket peer.
 #[cfg(unix)]
 pub fn verify_peer_uid(stream: &tokio::net::UnixStream, expected_uid: u32) -> Result<()> {
-    let cred = stream.peer_cred()?;
-    let peer_uid = cred.uid();
+    let peer_uid = peer_uid(stream)?;
     if peer_uid != expected_uid {
         return Err(OxError::PermissionDenied(format!(
             "Unix socket peer UID {peer_uid} does not match expected UID {expected_uid}"
@@ -168,12 +200,11 @@ pub fn verify_peer_uid(stream: &tokio::net::UnixStream, expected_uid: u32) -> Re
     Ok(())
 }
 
-/// Verify via `SO_PEERCRED` that the connected Unix domain socket peer has UID
+/// Verify that the connected Unix domain socket peer has UID
 /// `expected_uid` or is `root` (UID `0`).
 #[cfg(unix)]
 pub fn verify_peer_uid_or_root(stream: &tokio::net::UnixStream, expected_uid: u32) -> Result<()> {
-    let cred = stream.peer_cred()?;
-    let peer_uid = cred.uid();
+    let peer_uid = peer_uid(stream)?;
     if peer_uid != expected_uid && peer_uid != 0 {
         return Err(OxError::PermissionDenied(format!(
             "Unix socket peer UID {peer_uid} is neither expected UID {expected_uid} nor root"
@@ -225,12 +256,8 @@ pub fn lookup_group_gid(group_name: &str) -> Option<u32> {
     }
 }
 
-/// Configure a `std::process::Command` to permanently drop privileges to
-/// `identity` (`setgroups` -> `setgid` -> `setuid`) in the child process before
-/// `exec` when the current process is running as root (`euid == 0`) on Unix.
-///
-/// No-op on non-Unix platforms, when not running as root, or when
-/// `identity.uid == 0`.
+/// Apply and verify the requested Unix identity before exec. A caller
+/// lacking permission to switch accounts must fail the spawn. No-op on Windows.
 pub fn configure_command_user_drop(cmd: &mut std::process::Command, identity: &UserIdentity) {
     #[cfg(unix)]
     {
@@ -268,20 +295,9 @@ mod unix_impl {
     ) {
         use std::os::unix::process::CommandExt;
 
-        if current_euid() != 0 || identity.uid == 0 {
-            return;
-        }
         let target_uid = identity.uid;
         let target_gid = identity.gid;
-        let groups: Vec<libc::gid_t> = if identity.supplementary_gids.is_empty() {
-            vec![target_gid as libc::gid_t]
-        } else {
-            identity
-                .supplementary_gids
-                .iter()
-                .map(|&g| g as libc::gid_t)
-                .collect()
-        };
+        let groups = identity.drop_groups();
 
         // SAFETY: Runs in the freshly forked child immediately before `exec()`.
         // Performs zero heap allocations and only invokes async-signal-safe POSIX
@@ -545,8 +561,10 @@ mod unix_impl {
         target_gid: u32,
         groups: &[libc::gid_t],
     ) -> io::Result<()> {
-        // SAFETY: `getuid`/`geteuid`/`getgid`/`getegid` are async-signal-safe
-        // read-only syscalls with no preconditions.
+        if target_uid == u32::MAX || target_gid == u32::MAX || groups.contains(&u32::MAX) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: these read-only credential queries have no preconditions.
         let cur_uid = unsafe { libc::getuid() };
         let cur_euid = unsafe { libc::geteuid() };
         let cur_gid = unsafe { libc::getgid() };
@@ -572,7 +590,8 @@ mod unix_impl {
                 target_os = "openbsd",
                 target_os = "netbsd",
             ))]
-            let ngroups = grp_len as libc::c_int;
+            let ngroups = libc::c_int::try_from(grp_len)
+                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
             #[cfg(not(any(
                 target_os = "macos",
                 target_os = "freebsd",
@@ -618,7 +637,11 @@ mod unix_impl {
         if target_uid != 0 {
             // SAFETY: Attempting `seteuid(0)` / `setuid(0)` after a permanent
             // drop must fail with EPERM; succeeding indicates a fatal privsep failure.
-            if unsafe { libc::seteuid(0) } == 0 || unsafe { libc::setuid(0) } == 0 {
+            if unsafe { libc::seteuid(0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                || unsafe { libc::setuid(0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
                 return Err(io::Error::from_raw_os_error(libc::EPERM));
             }
         }
@@ -628,15 +651,7 @@ mod unix_impl {
 
     #[allow(unsafe_code)]
     pub(super) fn drop_privileges(identity: &UserIdentity) -> Result<()> {
-        let groups: Vec<libc::gid_t> = if identity.supplementary_gids.is_empty() {
-            vec![identity.gid as libc::gid_t]
-        } else {
-            identity
-                .supplementary_gids
-                .iter()
-                .map(|&g| g as libc::gid_t)
-                .collect()
-        };
+        let groups = identity.drop_groups();
 
         // SAFETY: `groups` is a valid slice of GIDs for `drop_privileges_pre_exec`.
         unsafe { drop_privileges_pre_exec(identity.uid, identity.gid, &groups) }.map_err(|err| {
@@ -1114,22 +1129,64 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn drop_privileges_to_self_succeeds_and_wrong_uid_fails_when_unprivileged() {
-        let me = UserIdentity::current().expect("current");
-        drop_privileges(&me).expect("drop_privileges to self should succeed");
+    fn drop_groups_puts_primary_first_and_rejects_sentinel_ids() {
+        let mut me = UserIdentity::current().unwrap();
+        me.supplementary_gids = vec![42, 17, 17, 23];
+        me.gid = 17;
+        assert_eq!(me.drop_groups(), [17, 42, 23]);
+        me.supplementary_gids.clear();
+        assert_eq!(me.drop_groups(), [17]);
+        me.uid = u32::MAX;
+        assert!(drop_privileges(&me).is_err());
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn command_cannot_silently_run_under_the_wrong_uid() {
+        if current_euid() == 0 {
+            return;
+        }
+        let mut other = UserIdentity::current().unwrap();
+        other.uid = 0;
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exit 0"]);
+        configure_command_user_drop(&mut cmd, &other);
+        assert_eq!(
+            cmd.status().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn privilege_drop_refuses_uid_zero_even_when_running_as_root() {
+        let mut identity = UserIdentity::current().unwrap();
+        identity.uid = 0;
+        assert!(matches!(
+            drop_privileges(&identity),
+            Err(OxError::PermissionDenied(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unprivileged_drop_to_self_succeeds() {
+        let me = UserIdentity::current().unwrap();
         if me.uid != 0 {
-            let mut other = me.clone();
-            other.uid = 0;
-            let err = drop_privileges(&other).expect_err("unprivileged drop to root must fail");
-            assert!(matches!(err, OxError::PermissionDenied(_)));
+            drop_privileges(&me).expect("drop_privileges to self should succeed");
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn verify_peer_uid_accepts_self_and_rejects_mismatch() {
-        let (a, _b) = tokio::net::UnixStream::pair().expect("UnixStream::pair");
+        let dir =
+            TempDirGuard(std::env::temp_dir().join(format!("ox-{:016x}", rand::random::<u64>())));
+        create_private_dir(&dir.0).unwrap();
+        let path = dir.0.join("s");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (a, _) = listener.accept().await.unwrap();
+        verify_peer_uid(&client, current_euid()).unwrap();
         let uid = current_euid();
         verify_peer_uid(&a, uid).expect("self UID should pass");
         verify_peer_uid_or_root(&a, uid).expect("self UID should pass or_root");

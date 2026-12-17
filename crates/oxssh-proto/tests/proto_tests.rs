@@ -274,6 +274,13 @@ fn replay_cache_preserves_live_entries_under_pressure_and_at_expiry() {
     );
     assert_eq!(table.check_and_record(id(16), 0, 21, 21), DedupOutcome::AcceptFirst);
     assert_eq!(table.len(), 1);
+
+    // Rewinding time after GC cannot revive the packet accepted at time zero.
+    assert_eq!(
+        table.check_and_record(id(0), 0, 10, 10),
+        DedupOutcome::ExpiredTimestamp
+    );
+    assert_eq!(table.check_and_record(id(17), 0, 11, 11), DedupOutcome::AcceptFirst);
 }
 
 #[test]

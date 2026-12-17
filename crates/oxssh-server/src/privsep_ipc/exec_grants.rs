@@ -35,12 +35,15 @@ impl Proof {
         self,
         early: &mut oxssh_proto::ReplayDedupTable,
         tls: &mut std::collections::HashSet<[u8; 32]>,
+        started_ms: u64,
         now_ms: u64,
     ) -> bool {
         match self {
             Self::Early(id, attempt, timestamp) => {
-                early.check_and_record(id, attempt, timestamp, now_ms)
-                    == oxssh_proto::DedupOutcome::AcceptFirst
+                timestamp > started_ms
+                    && timestamp <= now_ms
+                    && early.check_and_record(id, attempt, timestamp, now_ms)
+                        == oxssh_proto::DedupOutcome::AcceptFirst
             }
             // TLS proofs have no signed expiry. Never evict a valid entry
             // while this network child can still present its old transcript.
@@ -53,9 +56,29 @@ impl Proof {
 #[derive(Clone)]
 pub(super) struct Login {
     proof: Proof,
+    generation: std::sync::Weak<ServerConfig>,
+    account: UserAccountSummary,
+    presented_key: Option<String>,
     user: String,
     peer: SocketAddr,
     permissions: AuthorizedPermissions,
+}
+
+impl Login {
+    pub(super) fn check_binding(
+        &self,
+        cfg: &InProcessPrivsepConfig,
+        account: &UserAccountSummary,
+    ) -> Result<()> {
+        if self.account != *account
+            || !self
+                .generation
+                .ptr_eq(&Arc::downgrade(&cfg.config_rx.borrow()))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
 }
 
 pub(super) enum Action {
@@ -82,6 +105,7 @@ fn denied() -> OxError {
 }
 
 pub(super) fn registry() -> mpsc::Sender<Action> {
+    let started_ms = oxssh_transport::now_unix_ms();
     let (tx, mut rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut active = HashMap::<[u8; 32], (Instant, Box<Login>)>::new();
@@ -94,9 +118,12 @@ pub(super) fn registry() -> mpsc::Sender<Action> {
                 Action::Issue(login, reply) => {
                     active.retain(|_, (last, _)| now.duration_since(*last) < IDLE);
                     if active.len() >= MAX_LOGINS
-                        || !login
-                            .proof
-                            .claim(&mut early, &mut tls, oxssh_transport::now_unix_ms())
+                        || !login.proof.claim(
+                            &mut early,
+                            &mut tls,
+                            started_ms,
+                            oxssh_transport::now_unix_ms(),
+                        )
                     {
                         let _ = reply.send(Err(denied()));
                         continue;
@@ -170,13 +197,36 @@ pub(super) async fn dispatch(
     grants: &mpsc::Sender<Action>,
     req: PrivsepRequest,
 ) -> Result<PrivsepResponse> {
+    let cfg = auth.authority.as_deref().ok_or_else(denied)?;
     match req {
         PrivsepRequest::VerifyAuth {
             username,
             peer_addr,
             method,
         } => {
+            let generation = Arc::downgrade(&cfg.config_rx.borrow());
+            let presented_key = match &method {
+                PrivsepAuthMethod::PublicKey {
+                    public_key_openssh,
+                    certificate_openssh,
+                    ..
+                } => Some(
+                    certificate_openssh
+                        .as_ref()
+                        .unwrap_or(public_key_openssh)
+                        .clone(),
+                ),
+                PrivsepAuthMethod::ZeroRttFresh {
+                    public_key_openssh, ..
+                } => Some(public_key_openssh.clone()),
+                _ => None,
+            };
             let proof = Proof::from_method(&method);
+            let account = crate::auth::resolve_user_account(
+                &username,
+                cfg.single_user,
+                cfg.overrides.allow_virtual_users,
+            );
             let probe = matches!(method, PrivsepAuthMethod::PublicKeyProbe { .. });
             let mut out = auth.verify_auth(&username, peer_addr, method).await?;
             if !probe && out.accepted && !out.probe_ok && out.challenge.is_none() {
@@ -186,12 +236,20 @@ pub(super) async fn dispatch(
                     return Err(denied());
                 }
                 crate::backend::privsep_exec_policy(&username, eff, &permissions)?;
+                let policy = auth.get_effective_policy(&username, peer_addr.ip()).await?;
+                if &policy.effective != eff || policy.account != account? {
+                    return Err(denied());
+                }
                 let login = Box::new(Login {
+                    generation,
+                    account: policy.account,
+                    presented_key,
                     proof,
                     user: username,
                     peer: peer_addr,
                     permissions,
                 });
+                login.check_binding(cfg, &login.account)?;
                 out.exec_grant = Some(ask(grants, |reply| Action::Issue(login, reply)).await??);
             }
             Ok(PrivsepResponse::AuthVerified(out))
@@ -219,7 +277,21 @@ pub(super) async fn dispatch(
             let policy = auth
                 .get_effective_policy(&login.user, login.peer.ip())
                 .await?;
+            login.check_binding(cfg, &policy.account)?;
             let eff = &policy.effective;
+            if let Some(key) = &login.presented_key {
+                let (verifier, current) = auth
+                    .resolve_authorized_keys(&login.user, login.peer.ip())
+                    .await?;
+                let presented = parse_openssh_pubkey(key)?;
+                if !current.pubkey_authentication
+                    || current != *eff
+                    || verifier.authorize(&login.user, &presented, login.peer.ip())?
+                        != login.permissions
+                {
+                    return Err(denied());
+                }
+            }
             if !eff.login_allowed || policy.account.username != login.user {
                 return Err(denied());
             }
@@ -243,7 +315,7 @@ pub(super) async fn dispatch(
             s.require_post_quantum = eff.require_post_quantum;
             s.idle_timeout_secs = eff.session_timeout_secs;
             s.ring_capacity = DEFAULT_SESSION_RING_BYTES;
-            auth.spawn_session(s)
+            spawn_session_in_parent(cfg, s, Some(&login))
                 .await
                 .map(PrivsepResponse::SessionSpawned)
         }
@@ -272,11 +344,14 @@ mod tests {
         let mut tls = std::collections::HashSet::new();
         let id = HandshakeId([1; 16]);
         let now = 100_000;
-        assert!(!Proof::Early(id, 0, 0).claim(&mut early, &mut tls, now));
-        assert!(Proof::Early(id, 0, now).claim(&mut early, &mut tls, now));
-        assert!(!Proof::Early(id, 1, now).claim(&mut early, &mut tls, now));
-        assert!(!Proof::Early(id, 0, now).claim(&mut early, &mut tls, now));
-        assert!(Proof::Tls([2; 32]).claim(&mut early, &mut tls, now));
-        assert!(!Proof::Tls([2; 32]).claim(&mut early, &mut tls, now + 100_000));
+        for invalid in [now - 11, now - 10, now + 1] {
+            assert!(!Proof::Early(id, 0, invalid).claim(&mut early, &mut tls, now - 10, now));
+        }
+        assert!(!Proof::Early(id, 0, 0).claim(&mut early, &mut tls, now - 10, now));
+        assert!(Proof::Early(id, 0, now).claim(&mut early, &mut tls, now - 10, now));
+        assert!(!Proof::Early(id, 1, now).claim(&mut early, &mut tls, now - 10, now));
+        assert!(!Proof::Early(id, 0, now).claim(&mut early, &mut tls, now - 10, now));
+        assert!(Proof::Tls([2; 32]).claim(&mut early, &mut tls, now - 10, now));
+        assert!(!Proof::Tls([2; 32]).claim(&mut early, &mut tls, now - 10, now + 100_000));
     }
 }

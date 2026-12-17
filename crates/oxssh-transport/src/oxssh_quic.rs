@@ -6328,7 +6328,13 @@ impl fmt::Debug for OxQuicServer {
 }
 
 impl OxQuicServer {
-    pub fn new(config: OxQuicServerConfig) -> Self {
+    pub fn new(mut config: OxQuicServerConfig) -> Self {
+        if let Some(pool) = &config.challenge_pool
+            && pool.host_key_fingerprint() != config.host_key.fingerprint_sha256()
+        {
+            tracing::error!("disabling 0-RTT challenge pool bound to a different SSH host key");
+            config.challenge_pool = None;
+        }
         let multipath_hub = config
             .multipath_hub
             .clone()
@@ -7309,7 +7315,7 @@ impl OxQuicServer {
             }
 
             let outcome = ddos
-                .check_and_record_handshake(pt.handshake_id, pt.attempt_idx, pt.timestamp_ms, now_ms)
+                .check_and_record_zero_rtt(pt.handshake_id, pt.attempt_idx, pt.timestamp_ms, now_ms)
                 .await?;
             match outcome {
                 DedupOutcome::AcceptFirst => {}

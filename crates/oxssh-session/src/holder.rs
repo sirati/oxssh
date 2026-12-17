@@ -727,13 +727,15 @@ fn spawn_session_process(cmd: SessionCommand) -> Result<SessionProcess> {
                     .as_ref()
                     .map(|u| u.uid)
                     .unwrap_or_else(oxssh_platform::current_euid);
-                apply_linux_user_runtime_env(&mut env, target_uid);
+                apply_linux_user_runtime_env_with_base(&mut env, target_uid, Path::new("/run/user"), false, false);
             }
             let mut c = Command::new(program);
             c.args(args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            #[cfg(unix)]
+            c.env_clear().env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin");
             if let Some(dir) = cwd {
                 c.current_dir(dir);
             }
@@ -757,7 +759,7 @@ fn spawn_session_process(cmd: SessionCommand) -> Result<SessionProcess> {
                     .as_ref()
                     .map(|u| u.uid)
                     .unwrap_or_else(oxssh_platform::current_euid);
-                apply_linux_user_runtime_env(&mut env, target_uid);
+                apply_linux_user_runtime_env_with_base(&mut env, target_uid, Path::new("/run/user"), false, false);
             }
             #[cfg(unix)]
             let mut c = {
@@ -777,6 +779,8 @@ fn spawn_session_process(cmd: SessionCommand) -> Result<SessionProcess> {
             c.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            #[cfg(unix)]
+            c.env_clear().env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin");
             if let Some(dir) = cwd {
                 c.current_dir(dir);
             }
@@ -3851,6 +3855,30 @@ mod tests {
     use super::*;
     use tokio::time::timeout;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn piped_processes_receive_only_session_environment() {
+        let env = vec![("SESSION_VALUE".to_owned(), "selected".to_owned())];
+        let script = r#"printf '%s' "${CARGO_MANIFEST_DIR-unset}:$SESSION_VALUE""#.to_owned();
+        for cmd in [
+            SessionCommand::Piped {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.clone()],
+                env: env.clone(),
+                cwd: None,
+                user_drop: None,
+            },
+            SessionCommand::PipedShell { command: script, env, cwd: None, user_drop: None },
+        ] {
+            let SessionProcess::Piped(child) = spawn_session_process(cmd).unwrap() else {
+                panic!("expected piped child");
+            };
+            let output = child.wait_with_output().await.unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"unset:selected");
+        }
+    }
+
     async fn read_until_contains(
         att: &mut SessionAttachment,
         needle: &str,
@@ -5195,15 +5223,18 @@ mod tests {
         let holder = SessionHolder::spawn(
             cfg,
             SessionCommand::Pty {
-                command: PtyCommand::Shell(Some(PathBuf::from("/bin/sh"))),
+                // Drive a real PTY without an interactive shell emitting
+                // asynchronous bracketed-paste toggles between test markers.
+                command: PtyCommand::Exec {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        r#"stty -echo || exit 1
+                           while IFS= read -r line; do printf '%b' "$line"; done"#.into(),
+                    ],
+                },
                 size: init_size,
-                env: vec![
-                    ("TERM".to_owned(), "xterm-256color".to_owned()),
-                    ("PS1".to_owned(), "".to_owned()),
-                    ("HISTFILE".to_owned(), "/dev/null".to_owned()),
-                    ("HISTFILESIZE".to_owned(), "0".to_owned()),
-                    ("SAVEHIST".to_owned(), "0".to_owned()),
-                ],
+                env: vec![("TERM".to_owned(), "xterm-256color".to_owned())],
                 cwd: None,
                 user_drop: None,
             },
@@ -5213,13 +5244,9 @@ mod tests {
         let mut att1 = holder.resume(secret.clone(), 0).await.expect("attach 1");
         let _ = att1.take_replay_chunks();
 
-        att1.send_raw_pty_input(b"stty -echo\n".to_vec())
-            .await
-            .expect("stty -echo");
-        att1.send_raw_pty_input(b"printf 'VISIBLE_BEFORE\\n'\n".to_vec())
+        att1.send_raw_pty_input(b"VISIBLE_BEFORE\\n\n".to_vec())
             .await
             .expect("visible before");
-
         let mut before_acc = Vec::new();
         timeout(Duration::from_secs(3), async {
             while !String::from_utf8_lossy(&before_acc).contains("VISIBLE_BEFORE\r\n") {
@@ -5247,7 +5274,7 @@ mod tests {
         att1.set_probe_suppression(true)
             .await
             .expect("enable probe suppression");
-        att1.send_raw_pty_input(b"printf 'PROBE_SECRET_MARKER_9911'\n".to_vec())
+        att1.send_raw_pty_input(b"PROBE_SECRET_MARKER_9911\n".to_vec())
             .await
             .expect("send probe output");
 
@@ -5291,7 +5318,7 @@ mod tests {
         att1.set_probe_suppression(false)
             .await
             .expect("disable probe suppression");
-        att1.send_raw_pty_input(b"printf '\\nVISIBLE_AFTER\\n'\n".to_vec())
+        att1.send_raw_pty_input(b"\\nVISIBLE_AFTER\\n\n".to_vec())
             .await
             .expect("visible after");
 
@@ -5349,7 +5376,7 @@ mod tests {
             .await
             .expect("enable probe suppression in screen_diff");
         att2.send_raw_pty_input(
-            b"printf 'PROBE_SDIFF_SECRET_7722'; printf '\\r\\033[2K'\n".to_vec(),
+            b"PROBE_SDIFF_SECRET_7722\\r\\033[2K\n".to_vec(),
         )
         .await
         .expect("send sdiff probe");

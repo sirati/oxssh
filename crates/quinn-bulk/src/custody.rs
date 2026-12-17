@@ -178,6 +178,7 @@ mod tests {
         let parity = Gf256Codec::new()
             .encode_single_parity(&[&first, &other], 0, 20)
             .unwrap();
+        let cipher = Arc::new(E2eChunkCipher::from_exporter_secret(&[1; 32], 99));
         for tamper in [false, true] {
             let mut d = Decoder::new(cipher.clone(), &[], 1 << 20);
             d.bounds.insert(2, (100, 2));

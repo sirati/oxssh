@@ -313,7 +313,7 @@ mod tests {
         let (socket, _peer) = tokio::net::UnixStream::pair()?;
         let policy = Policy {
             cmd: "internal-sftp -R".into(),
-            jail: Some(std::env::temp_dir()),
+            jail: cfg!(target_os = "linux").then(std::env::temp_dir),
             username: "test".into(),
             home_dir: PathBuf::from("/"),
             uid: current_uid(),

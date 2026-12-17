@@ -4,7 +4,7 @@
 //! - [`connect_local_agent`]: connects to `SSH_AUTH_SOCK` on Unix or
 //!   `\\.\pipe\openssh-ssh-agent` on Windows (or an explicit override path).
 //! - [`AgentForwardListener`]: creates a private `0700` directory + `0600`
-//!   Unix socket (or Windows named pipe), enforces `SO_PEERCRED` peer UID
+//!   Unix socket (or Windows named pipe), enforces peer UID
 //!   matching on Unix, streams accepted connections over an `mpsc::Receiver`,
 //!   and removes the socket and private directory on [`Drop`].
 //!
@@ -36,6 +36,10 @@ pub type AgentStream = LocalIpcStream;
 ///   `SSH_AUTH_SOCK` if set, otherwise [`WINDOWS_DEFAULT_AGENT_PIPE`].
 pub async fn connect_local_agent(override_path: Option<&Path>) -> Result<AgentStream> {
     let path = resolve_local_agent_path(override_path)?;
+    #[cfg(windows)]
+    let stream =
+        LocalIpcStream::connect_pipe(&path, path.as_os_str() == WINDOWS_DEFAULT_AGENT_PIPE).await?;
+    #[cfg(unix)]
     let stream = LocalIpcStream::connect(&path).await?;
     // Forwarded sockets may be served by a privileged sshd.
     #[cfg(unix)]
@@ -113,7 +117,7 @@ impl Drop for AgentForwardGuard {
 }
 
 /// Local listener that accepts forwarded SSH agent connections on a fresh
-/// private endpoint, verifies `SO_PEERCRED` matches the authenticated user UID
+/// private endpoint, verifies the peer UID matches the authenticated user UID
 /// on Unix, and delivers streams over an `mpsc::Receiver`.
 pub struct AgentForwardListener {
     /// Receiver yielding peer-verified incoming agent connections.

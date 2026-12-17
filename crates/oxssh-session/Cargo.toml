@@ -34,3 +34,6 @@ quinn-bulk.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

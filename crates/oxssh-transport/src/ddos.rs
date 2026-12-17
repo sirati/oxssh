@@ -193,6 +193,7 @@ pub struct DdosHandle {
     retry_threshold: usize,
     exempt_list: Arc<Vec<String>>,
     replay: ReplayHandle,
+    replay_started_ms: u64,
 }
 
 impl std::fmt::Debug for DdosHandle {
@@ -258,6 +259,26 @@ impl DdosHandle {
     #[inline]
     pub fn replay_handle(&self) -> &ReplayHandle {
         &self.replay
+    }
+
+    /// Legacy 0-RTT has no durable challenge. Under a non-regressing server clock,
+    /// adjacent cache lifetimes must accept disjoint timestamp ranges. Accepting a
+    /// future timestamp would let it survive a subsequent restart.
+    pub async fn check_and_record_zero_rtt(
+        &self,
+        handshake_id: HandshakeId,
+        attempt_idx: u8,
+        packet_timestamp_ms: u64,
+        now_ms: u64,
+    ) -> Result<DedupOutcome> {
+        if self.replay_started_ms == 0
+            || packet_timestamp_ms <= self.replay_started_ms
+            || packet_timestamp_ms > now_ms
+        {
+            return Ok(DedupOutcome::ExpiredTimestamp);
+        }
+        self.check_and_record_handshake(handshake_id, attempt_idx, packet_timestamp_ms, now_ms)
+            .await
     }
 
     /// Validate and record a `(handshake_id, attempt_idx, packet_timestamp_ms)` tuple via the
@@ -387,6 +408,7 @@ impl DdosActor {
             retry_threshold,
             exempt_list,
             replay,
+            replay_started_ms: crate::oxssh_quic::now_unix_ms(),
         }
     }
 
@@ -872,6 +894,30 @@ mod tests {
         assert_eq!(final_snap.active_startups, 0);
 
         ddos.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_zero_rtt_rejects_replays_across_cache_restarts() {
+        let mut first = DdosActor::spawn(DdosConfig::default());
+        first.replay_started_ms = 100;
+        let hid = HandshakeId([7; 16]);
+        for ts in [99, 100, 102] {
+            assert_eq!(
+                first.check_and_record_zero_rtt(hid, 0, ts, 101).await.unwrap(),
+                DedupOutcome::ExpiredTimestamp
+            );
+        }
+        assert_eq!(
+            first.check_and_record_zero_rtt(hid, 0, 101, 101).await.unwrap(),
+            DedupOutcome::AcceptFirst
+        );
+        let mut restarted = DdosActor::spawn(DdosConfig::default());
+        restarted.replay_started_ms = 101;
+        assert_eq!(
+            restarted.check_and_record_zero_rtt(hid, 0, 101, 102).await.unwrap(),
+            DedupOutcome::ExpiredTimestamp
+        );
+        assert_eq!(restarted.replay_handle().cached_count().await.unwrap(), 0);
     }
 
     #[tokio::test]

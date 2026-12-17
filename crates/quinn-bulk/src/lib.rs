@@ -1,16 +1,16 @@
 //! Standalone reusable high-BDP, loss-resilient bulk file transfer crate for `quinn`.
 //!
-//! Zero OxSSH dependencies, `#![forbid(unsafe_code)]`, and zero locks (`Mutex`/`RwLock`).
+//! Zero OxSSH dependencies, `#![forbid(unsafe_code)]`, and per-cipher synchronization for nonce claims.
 
 #![forbid(unsafe_code)]
 
 pub mod cc;
 pub mod config;
 mod custody;
-mod pipeline;
 pub mod driver;
 pub mod e2e_crypto;
 pub mod error;
+mod pipeline;
 
 pub use cc::{
     CcTelemetryBridge, CcTelemetrySnapshot, LossTolerantBbrController, LossTolerantBbrFactory,

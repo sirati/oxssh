@@ -1093,6 +1093,14 @@ fn receiver_80_20_ram_split_no_nack_poisoning() {
     };
     let payload = Bytes::from(vec![0x42u8; 1200]);
 
+    let mut inconsistent = make_hdr(0, 0, 0);
+    inconsistent.flags = oxbulk_core::FLAG_IS_E2E_ENCRYPTED;
+    assert!(
+        rx.handle_datagram(0, 0, &inconsistent, None, payload.clone(), false)
+            .is_err()
+    );
+    assert!(!rx.has_chunk_linear(0));
+
     // Open Frame 0 (chunks 1,2,3 -> missing 0,4 -> 3 chunks buffered = 3600 B)
     // Open Frame 1 (chunks 5,6,7,8 -> missing 9 -> 4 chunks buffered = 4800 B)
     // Open Frame 2 (chunk 10 -> 1 chunk buffered = 1200 B). Total = 9600 B = exactly 80%!
@@ -1523,4 +1531,55 @@ fn control_frame_rejects_internal_trailing_bytes_but_allows_next_frame() {
     );
     stream[..4].copy_from_slice(&6u32.to_be_bytes());
     assert!(ControlMessage::decode_frame(&stream).is_err());
+}
+
+#[test]
+fn commit_must_match_registered_object_before_release() {
+    let mut sender = BulkSender::new(
+        1,
+        MemoryBudget::new(1 << 20, 1 << 20),
+        vec![PathConfig::direct_udp(0, 10_000)],
+        1024,
+    )
+    .unwrap();
+    let data = Bytes::from_static(b"abc");
+    let digest = *blake3::hash(&data).as_bytes();
+    sender
+        .add_object_bytes(
+            BulkObjectSpec::raw(2, 3, 1024, ObjectDeliveryMode::IndependentFrames, digest),
+            data,
+        )
+        .unwrap();
+    let ack = CommitAck {
+        transfer_id: 1,
+        object_id: 2,
+        ok: true,
+        bytes_committed: 3,
+        verified_blake3: digest,
+        e2e_mac: None,
+        error_code: 0,
+    };
+    for bad in [
+        CommitAck {
+            bytes_committed: 2,
+            ..ack.clone()
+        },
+        CommitAck {
+            verified_blake3: [0; 32],
+            ..ack.clone()
+        },
+        CommitAck {
+            error_code: 1,
+            ..ack.clone()
+        },
+        CommitAck {
+            e2e_mac: Some([0; 32]),
+            ..ack.clone()
+        },
+    ] {
+        sender.handle_commit_ack(&bad);
+        assert!(!sender.is_complete());
+    }
+    sender.handle_commit_ack(&ack);
+    assert!(sender.is_complete());
 }

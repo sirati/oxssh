@@ -34,7 +34,7 @@ use oxssh_platform::{
 };
 use oxssh_proto::{
     AuthMethodPayload, Capabilities, DedupOutcome, OXSSH_PROTO_VERSION, OxMessage, SessionSummary,
-    ZeroRttIntent, read_message, write_message,
+    read_message, write_message,
 };
 use oxssh_session::{
     DirectSurvivalEndpoint, InternalSftpServer, SessionAttachment, SessionEvent,
@@ -4244,8 +4244,11 @@ async fn handle_privsep_ox_connection(
                     return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
                 }
             };
-            if !ct_eq_sha256(pt.username.as_bytes(), username.as_bytes()) {
-                debug!(%peer_addr, "privsep 0-RTT username mismatch");
+            if pt.handshake_id != handshake_id
+                || pt.attempt_idx != attempt_idx
+                || !ct_eq_sha256(pt.username.as_bytes(), username.as_bytes())
+            {
+                debug!(%peer_addr, "privsep 0-RTT handshake mismatch");
                 let _ = ddos.record_auth_fail(peer_ip).await;
                 tokio::time::sleep_until(auth_failure_deadline(z_started, auth_failure_floor))
                     .await;
@@ -4271,7 +4274,7 @@ async fn handle_privsep_ox_connection(
                 return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
             }
             let dedup = ddos
-                .check_and_record_handshake(pt.handshake_id, pt.attempt_idx, pt.timestamp_ms, now_ms)
+                .check_and_record_zero_rtt(pt.handshake_id, pt.attempt_idx, pt.timestamp_ms, now_ms)
                 .await?;
             match dedup {
                 DedupOutcome::AcceptFirst => {}
@@ -4306,12 +4309,7 @@ async fn handle_privsep_ox_connection(
                     return Err(OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into()));
                 }
             }
-            if let ZeroRttIntent::FreshConnect {
-                public_key_openssh,
-                signature_blob,
-                ..
-            } = pt.intent
-            {
+            if let Some((public_key_openssh, signature_blob)) = pt.fresh_proof {
                 let out = privsep
                     .verify_auth(
                         &username,

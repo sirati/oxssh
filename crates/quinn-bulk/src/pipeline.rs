@@ -148,7 +148,11 @@ async fn dispatch(
                     continue;
                 }
                 if let Some(ctrl) = pending.remove(&id) {
-                    let Some(init) = route.init.take() else { break };
+                    let Some(init) = route.init.take() else {
+                        let _ = ready.send(Err(QuinnBulkError::Protocol("conflicting transfer ID".into())));
+                        pending.insert(id, ctrl);
+                        continue;
+                    };
                     let _ = init.send(ctrl);
                 }
                 early.retain(|(tid,pkt)| {
@@ -166,13 +170,15 @@ async fn dispatch(
                 streams.spawn(tokio::time::timeout(Duration::from_secs(30), preamble(stream)));
             }
             result = streams.join_next(), if !streams.is_empty() => {
-                let Some(Ok(Ok(Ok((id,ctrl))))) = result else {break};
+                // A peer may cancel before finishing its preamble. Only
+                // the stream involved is lost, the other routes stay live.
+                let Some(Ok(Ok(Ok((id,ctrl))))) = result else {continue};
                 if let Some(route) = routes.get_mut(&id) {
                     if route.data.is_closed() {continue;}
-                    let Some(init) = route.init.take() else {break};
+                    let Some(init) = route.init.take() else {continue};
                     let _ = init.send(ctrl);
-                } else if pending.len() >= depth || pending.insert(id,ctrl).is_some() {
-                    break;
+                } else if pending.len() < depth {
+                    pending.entry(id).or_insert(ctrl);
                 }
             }
             packet = packets.recv() => {

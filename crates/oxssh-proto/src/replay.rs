@@ -40,6 +40,8 @@ struct HandshakeRecord {
 pub struct ReplayDedupTable {
     window_ms: u64,
     max_entries: usize,
+    // Once records have expired, a clock rollback must never reopen their validity window.
+    oldest_valid_ms: u64,
     records: HashMap<HandshakeId, HandshakeRecord>,
     expiry_queue: VecDeque<(u64, HandshakeId)>,
 }
@@ -49,6 +51,7 @@ impl ReplayDedupTable {
         Self {
             window_ms,
             max_entries: max_entries.max(16),
+            oldest_valid_ms: 0,
             records: HashMap::new(),
             expiry_queue: VecDeque::new(),
         }
@@ -87,10 +90,11 @@ impl ReplayDedupTable {
             return DedupOutcome::ReplayAttack;
         }
         let delta = now_ms.abs_diff(packet_timestamp_ms);
-        if delta > self.window_ms {
+        if delta > self.window_ms || packet_timestamp_ms < self.oldest_valid_ms {
             return DedupOutcome::ExpiredTimestamp;
         }
 
+        self.oldest_valid_ms = self.oldest_valid_ms.max(now_ms.saturating_sub(self.window_ms));
         self.gc(now_ms);
         let bit = 1u8 << attempt_idx;
 

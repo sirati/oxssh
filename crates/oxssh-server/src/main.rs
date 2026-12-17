@@ -208,6 +208,7 @@ async fn run_two_process_privsep_parent(
     });
 
     let mut cmd = Command::new(&exe);
+    cmd.env_clear().env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin");
     cmd.arg("--privsep-net-child")
         .arg("--data-dir")
         .arg(&data_dir)

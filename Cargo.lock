@@ -2172,6 +2172,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "oxssh-core",
+ "oxssh-platform",
  "oxssh-proto",
  "serde",
  "serde_json",
@@ -2196,6 +2197,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tun-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2242,6 +2244,7 @@ dependencies = [
  "quinn-bulk",
  "rand 0.9.5",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

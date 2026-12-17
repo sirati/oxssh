@@ -801,6 +801,44 @@ mod unix_spawn {
         Ok(())
     }
 
+    fn configure_environment(
+        cmd: &mut Command,
+        identity: &UserIdentity,
+        default_shell: &Path,
+        env_vars: &[(String, String)],
+    ) {
+        if identity.uid != privsep::current_euid() || identity.uid != privsep::current_uid() {
+            cmd.env_clear().env("PATH", "/usr/bin:/bin");
+        }
+        cmd.env("USER", &identity.username);
+        cmd.env("LOGNAME", &identity.username);
+        cmd.env("HOME", &identity.home_dir);
+        cmd.env("SHELL", default_shell);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+    }
+
+    #[test]
+    fn cross_uid_environment_starts_clean_and_applies_explicit_values() {
+        let mut identity = UserIdentity::current().unwrap();
+        identity.uid = privsep::current_euid().wrapping_add(1);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("DAEMON_SECRET", "private");
+        configure_environment(
+            &mut cmd,
+            &identity,
+            Path::new("/bin/sh"),
+            &[("SESSION_VAR".into(), "explicit".into())],
+        );
+        let output = cmd
+            .args(["-c", r#"printf '%s' "$DAEMON_SECRET|$PATH|$SESSION_VAR""#])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"|/usr/bin:/bin|explicit");
+    }
+
     #[allow(unsafe_code)]
     pub(super) fn spawn_with_user_drop(
         command: &PtyCommand,
@@ -860,13 +898,7 @@ mod unix_spawn {
             cmd.current_dir(&identity.home_dir);
         }
 
-        cmd.env("USER", &identity.username);
-        cmd.env("LOGNAME", &identity.username);
-        cmd.env("HOME", &identity.home_dir);
-        cmd.env("SHELL", default_shell);
-        for (k, v) in env_vars {
-            cmd.env(k, v);
-        }
+        configure_environment(&mut cmd, identity, default_shell, env_vars);
 
         cmd.stdin(Stdio::from(stdin_file))
             .stdout(Stdio::from(stdout_file))
@@ -874,15 +906,7 @@ mod unix_spawn {
 
         let target_uid = identity.uid;
         let target_gid = identity.gid;
-        let groups: Vec<libc::gid_t> = if identity.supplementary_gids.is_empty() {
-            vec![identity.gid as libc::gid_t]
-        } else {
-            identity
-                .supplementary_gids
-                .iter()
-                .map(|&g| g as libc::gid_t)
-                .collect()
-        };
+        let groups = identity.drop_groups();
 
         // SAFETY: Closure executes in the forked child before `exec` and uses
         // exclusively async-signal-safe syscalls with zero heap allocations.

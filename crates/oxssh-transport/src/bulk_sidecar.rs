@@ -1022,6 +1022,7 @@ mod tests {
         assert!(relay_outcome_accepted(&outcome));
 
         // Untampered ciphertext decrypts identically at C.
+        let cipher = E2eChunkCipher::from_exporter_secret(&[0x55u8; 32], 55);
         let pt = verify_and_decrypt_relayed_chunk(&cipher, &header, &ct).expect("decrypt");
         assert_eq!(pt.as_ref(), plaintext);
 

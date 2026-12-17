@@ -74,8 +74,8 @@ pub trait BulkSource: Send {
 pub trait BulkSink: Send {
     fn write_at(&mut self, object_id: u32, offset: u64, data: &[u8]) -> std::io::Result<()>;
 
-    /// Optional whole-object BLAKE3 computation (e.g. from memory buffer or file readback).
-    /// Returning `Ok(None)` relies on per-frame BLAKE3 verification performed by the driver.
+    /// Whole-object BLAKE3 computation (e.g. from memory buffer or file readback).
+    /// Returning `Ok(None)` prevents commitment, including for empty objects.
     fn verify_blake3(&mut self, _object_id: u32) -> std::io::Result<Option<[u8; 32]>> {
         Ok(None)
     }
@@ -223,6 +223,11 @@ impl BulkSink for MemoryBulkSink {
         verified_blake3: [u8; 32],
         total_bytes: u64,
     ) -> std::io::Result<()> {
+        if self.committed.contains_key(&object_id)
+            || self.verify_blake3(object_id)? != Some(verified_blake3)
+        {
+            return Err(std::io::Error::other("invalid memory sink commit"));
+        }
         let buf = self.objects.entry(object_id).or_default();
         if buf.len() as u64 != total_bytes {
             return Err(std::io::Error::other("object length mismatch"));
@@ -378,7 +383,9 @@ impl BulkSink for FileBulkReceiver {
         if self.file.metadata()?.len() != total_bytes {
             return Err(std::io::Error::other("object length mismatch"));
         }
-        self.file.flush()?;
+        if self.verify_blake3(object_id)? != Some(verified_blake3) {
+            return Err(std::io::Error::other("invalid file sink commit"));
+        }
         self.verified_blake3 = Some(verified_blake3);
         Ok(())
     }
@@ -651,6 +658,9 @@ impl BulkSidecarDriver {
         let derived;
         let driver = if self.custody_leg.is_some() && self.e2e_cipher.is_none() {
             derived = self.for_stream(ctrl_tx.id(), transfer_id)?;
+            if let Some(cipher) = &derived.e2e_cipher {
+                cipher.begin_send()?;
+            }
             &derived
         } else {
             self
@@ -1246,6 +1256,10 @@ impl BulkSidecarDriver {
             return Err(QuinnBulkError::Crypto(
                 "E2E cipher negotiation mismatch".into(),
             ));
+        }
+
+        if let Some(cipher) = &driver.e2e_cipher {
+            cipher.begin_receive()?;
         }
 
         // Read all declared ObjectManifests upfront.
@@ -1869,7 +1883,7 @@ impl BulkSidecarDriver {
                     if is_compressed {
                         flags |= FLAG_IS_COMPRESSED_FRAME;
                     }
-                    cipher.encrypt_chunk(
+                    cipher.seal_chunk(
                         obj_id,
                         local_cid,
                         plain_chunk.len() as u32,
@@ -2040,7 +2054,11 @@ impl BulkSidecarDriver {
                 }
                 h
             }
-            None => manifest.blake3_hash,
+            None => {
+                return Err(QuinnBulkError::Protocol(
+                    "sink did not verify whole-object BLAKE3".into(),
+                ));
+            }
         };
 
         sink.finish_object(manifest.object_id, verified, manifest.total_raw_bytes)?;
@@ -2099,7 +2117,10 @@ impl BulkSidecarDriver {
             )));
         };
         if ack.transfer_id != manifest.transfer_id
-            || (ack.ok && ack.bytes_committed != manifest.total_raw_bytes)
+            || (ack.ok
+                && (ack.bytes_committed != manifest.total_raw_bytes
+                    || ack.error_code != 0
+                    || ack.e2e_mac.is_some() != manifest.e2e_encrypted))
         {
             return Err(QuinnBulkError::Protocol(
                 "CommitAck transfer or byte count mismatch".into(),
@@ -2331,6 +2352,9 @@ fn validate_frames(manifest: &ObjectManifest, config: &BulkConfig) -> Result<()>
     if manifest.delivery_mode != ObjectDeliveryMode::IndependentFrames || manifest.chunk_size == 0 {
         return Err(bad());
     }
+    if manifest.total_raw_bytes == 0 && manifest.blake3_hash != *blake3::hash(&[]).as_bytes() {
+        return Err(bad());
+    }
     for f in &manifest.frames {
         if f.raw_offset != raw
             || f.start_chunk != chunks
@@ -2427,6 +2451,13 @@ mod tests {
             blake3_hash: *blake3::hash(&[]).as_bytes(),
             frames: Vec::new(),
         }
+    }
+
+    #[test]
+    fn empty_manifest_requires_empty_digest() {
+        let mut object = empty(1, vec![]);
+        object.blake3_hash = [0; 32];
+        assert!(validate_frames(&object, &BulkConfig::default()).is_err());
     }
 
     #[test]

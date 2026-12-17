@@ -2035,6 +2035,7 @@ async fn test10_session_wire_helpers_screen_diff_and_shell_assist_roundtrip() {
 // Test 11: Single-Use Forward-Secret Challenge-Pool 0-RTT Full Lifecycle
 // ============================================================================
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
     let base_dir = std::env::temp_dir().join(format!(
@@ -2061,6 +2062,14 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
         ..ServerChallengePoolConfig::default()
     };
     let pool1 = ServerChallengePool::spawn(&host_key_1, pool_cfg.clone()).unwrap();
+    let wrong_host = Arc::new(HostKeyPair::generate_ed25519("unrelated").unwrap());
+    let mismatched = OxQuicServerConfig::new(
+        wrong_host,
+        OxServerAuth::authorized_keys(verifier.clone()),
+    )
+    .with_challenge_pool(pool1.clone());
+    assert!(oxssh_transport::oxssh_quic::OxQuicServer::new(mismatched).challenge_pool().is_none());
+
 
     let ddos_cfg = DdosConfig {
         exempt_list: vec!["127.0.0.0/8".into()],

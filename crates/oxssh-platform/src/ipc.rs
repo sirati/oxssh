@@ -1,9 +1,9 @@
 //! Cross-platform local IPC listener and stream shared by `oxssh-session`,
 //! `oxssh-mux`, and `agent`.
 //!
-//! - On Unix: `0600` Unix domain sockets with `SO_PEERCRED` (`peer_cred`)
+//! - On Unix: `0600` Unix domain sockets with peer UID
 //!   verification on every accepted connection.
-//! - On Windows: Tokio named pipes (`reject_remote_clients(true)`).
+//! - On Windows: local named pipes with a user-only DACL and owner checks.
 //!
 //! Zero locks are used anywhere in this module.
 
@@ -17,6 +17,21 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[cfg(unix)]
 use crate::privsep;
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(any(windows, test))]
+fn validate_pipe_path(path: &Path) -> Result<()> {
+    let name = path.to_str().and_then(|s| s.strip_prefix(r"\\.\pipe\"));
+    if !matches!(name, Some(n) if !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', '\0', ':']))
+    {
+        return Err(OxError::Config(
+            "expected a local named pipe with a single name".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Cross-platform local IPC stream (Unix domain socket on Unix, named pipe on
 /// Windows).
@@ -47,30 +62,38 @@ impl LocalIpcStream {
             })
         }
         #[cfg(windows)]
-        {
-            use tokio::net::windows::named_pipe::ClientOptions;
-            use tokio::time::{Duration, sleep};
+        Self::connect_pipe(path, false).await
+    }
 
-            const ERROR_PIPE_BUSY: i32 = 231;
+    #[cfg(windows)]
+    pub(crate) async fn connect_pipe(path: &Path, allow_system: bool) -> Result<Self> {
+        validate_pipe_path(path)?;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::time::{Duration, sleep};
 
-            for attempt in 0..20 {
-                match ClientOptions::new().open(path) {
-                    Ok(client) => {
-                        return Ok(Self {
-                            inner: PlatformIpcStream::PipeClient(client),
-                        });
-                    }
-                    Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 19 => {
-                        sleep(Duration::from_millis(25)).await;
-                    }
-                    Err(err) => return Err(OxError::Io(err)),
+        const ERROR_PIPE_BUSY: i32 = 231;
+
+        for attempt in 0..20 {
+            match ClientOptions::new().open(path) {
+                Ok(client) => {
+                    windows::verify_owner(&client, allow_system)?;
+                    return Ok(Self {
+                        inner: PlatformIpcStream::PipeClient(client),
+                    });
                 }
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    if attempt == 19 {
+                        break;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) => return Err(OxError::Io(err)),
             }
-            Err(OxError::Timeout(format!(
-                "named pipe busy while connecting to {}",
-                path.display()
-            )))
         }
+        Err(OxError::Timeout(format!(
+            "named pipe busy while connecting to {}",
+            path.display()
+        )))
     }
 
     /// Wrap an already-connected Tokio `UnixStream`.
@@ -90,11 +113,11 @@ impl LocalIpcStream {
         }
     }
 
-    /// Query the peer's UID via `SO_PEERCRED`.
+    /// Query the peer's UID via OS credentials.
     #[cfg(unix)]
     pub fn peer_uid(&self) -> Result<u32> {
         match &self.inner {
-            PlatformIpcStream::Unix(s) => Ok(s.peer_cred()?.uid()),
+            PlatformIpcStream::Unix(s) => privsep::peer_uid(s),
         }
     }
 
@@ -312,7 +335,7 @@ impl LocalIpcListener {
     /// - Removes an existing stale socket file at `path` (refuses to clobber a
     ///   live listener or non-socket file).
     /// - Sets socket permissions to `0600`.
-    /// - Verifies every accepted connection's `SO_PEERCRED` UID against
+    /// - Verifies every accepted connection's effective UID against
     ///   `expected_peer_uid` (defaulting to the current effective UID).
     pub fn bind(path: &Path, expected_peer_uid: Option<u32>) -> Result<Self> {
         #[cfg(unix)]
@@ -357,13 +380,13 @@ impl LocalIpcListener {
 
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ServerOptions;
-
-            let _ = expected_peer_uid;
-            let server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(path)?;
+            validate_pipe_path(path)?;
+            if expected_peer_uid.is_some_and(|uid| uid != 0) {
+                return Err(OxError::PermissionDenied(
+                    "Windows IPC supports only the current user".into(),
+                ));
+            }
+            let server = windows::create(path, true)?;
 
             Ok(Self {
                 path: path.to_path_buf(),
@@ -385,7 +408,7 @@ impl LocalIpcListener {
 
     /// Accept the next authorized client connection.
     ///
-    /// On Unix, connections whose `SO_PEERCRED` UID does not match
+    /// On Unix, connections whose effective UID does not match
     /// `expected_peer_uid` are logged and immediately dropped without exiting
     /// the accept loop.
     pub async fn accept(&mut self) -> Result<LocalIpcStream> {
@@ -413,12 +436,8 @@ impl LocalIpcListener {
 
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ServerOptions;
-
             self.next_server.connect().await?;
-            let replacement = ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.path)?;
+            let replacement = windows::create(&self.path, false)?;
             let connected = std::mem::replace(&mut self.next_server, replacement);
             Ok(LocalIpcStream {
                 inner: PlatformIpcStream::PipeServer(connected),
@@ -438,6 +457,41 @@ impl Drop for LocalIpcListener {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn pipe_path_requires_one_local_name() {
+        assert!(validate_pipe_path(Path::new(r"\\.\pipe\oxssh-test")).is_ok());
+        for path in [
+            r"\\host\pipe\agent",
+            r"\\?\pipe\agent",
+            r"\\.\pipe\",
+            r"\\.\pipe\..",
+            r"\\.\pipe\a\b",
+            r"\\.\pipe\a/b",
+            "\\\\.\\pipe\\agent\0suffix",
+            "agent",
+        ] {
+            assert!(validate_pipe_path(Path::new(path)).is_err(), "{path:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_instances_are_exclusive_and_accept_same_user() {
+        let path = PathBuf::from(format!(
+            r"\\.\pipe\oxssh-test-{:016x}",
+            rand::random::<u64>()
+        ));
+        assert!(LocalIpcListener::bind(&path, Some(1)).is_err());
+        let mut listener = LocalIpcListener::bind(&path, None).unwrap();
+        for byte in [1, 2] {
+            assert!(LocalIpcListener::bind(&path, None).is_err());
+            let mut client = LocalIpcStream::connect(&path).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            client.write_u8(byte).await.unwrap();
+            assert_eq!(server.read_u8().await.unwrap(), byte);
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

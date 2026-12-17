@@ -358,12 +358,42 @@ pub enum PrivsepErrorKind {
     Io,
 }
 
+/// The limited exec child can authenticate a fresh login or request a
+/// full handshake. Its IPC response cannot carry a resume credential.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EarlyLogin {
+    pub handshake_id: HandshakeId,
+    pub attempt_idx: u8,
+    pub timestamp_ms: u64,
+    pub client_nonce: [u8; 16],
+    pub username: String,
+    pub fresh_proof: Option<(String, Vec<u8>)>,
+}
+
+impl From<ZeroRttPlaintext> for EarlyLogin {
+    fn from(pt: ZeroRttPlaintext) -> Self {
+        let fresh_proof = match pt.intent {
+            oxssh_proto::ZeroRttIntent::FreshConnect { public_key_openssh, signature_blob, .. } =>
+                Some((public_key_openssh, signature_blob)),
+            oxssh_proto::ZeroRttIntent::ResumeSession { .. } => None,
+        };
+        Self {
+            handshake_id: pt.handshake_id,
+            attempt_idx: pt.attempt_idx,
+            timestamp_ms: pt.timestamp_ms,
+            client_nonce: pt.client_nonce,
+            username: pt.username,
+            fresh_proof,
+        }
+    }
+}
+
 /// Privileged parent IPC response vocabulary.
 #[derive(Clone, Serialize, Deserialize)]
 pub enum PrivsepResponse {
     HostPublicInfo(HostPublicInfo),
     SignedHostTranscript(SignedHostTranscript),
-    UnsealedZeroRtt(ZeroRttPlaintext),
+    UnsealedZeroRtt(EarlyLogin),
     AuthVerified(VerifyAuthOutcome),
     AuthorizedKeys {
         bundle: AuthorizedKeysBundle,
@@ -507,6 +537,7 @@ enum PrivsepActorCmd {
 /// Windows) or an IPC multiplexer talking to the privileged parent (`--privsep-net-child`).
 #[derive(Clone)]
 pub struct PrivsepAuthHandle {
+    authority: Option<Arc<InProcessPrivsepConfig>>,
     tx: mpsc::Sender<PrivsepActorCmd>,
 }
 
@@ -519,6 +550,7 @@ impl std::fmt::Debug for PrivsepAuthHandle {
 impl PrivsepAuthHandle {
     /// Spawn an in-process single-owner privilege authority actor (zero locks).
     pub fn in_process(cfg: InProcessPrivsepConfig) -> Self {
+        let authority = Some(Arc::new(cfg.clone()));
         let (tx, mut rx) = mpsc::channel::<PrivsepActorCmd>(256);
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
@@ -552,7 +584,7 @@ impl PrivsepAuthHandle {
                 }
             }
         });
-        Self { tx }
+        Self { tx, authority }
     }
 
     /// Spawn a multiplexed IPC client actor over separate `reader` and `writer` halves
@@ -655,7 +687,7 @@ impl PrivsepAuthHandle {
             }
         });
 
-        Self { tx: cmd_tx }
+        Self { tx: cmd_tx, authority: None }
     }
 
     async fn send_request(&self, req: PrivsepRequest) -> Result<PrivsepResponse> {
@@ -697,7 +729,7 @@ impl PrivsepAuthHandle {
     }
 
     /// Ask the privileged parent to unseal a 0-RTT envelope using its derived static X25519 secret.
-    pub async fn unseal_zero_rtt(&self, envelope: ZeroRttEnvelope) -> Result<ZeroRttPlaintext> {
+    pub async fn unseal_zero_rtt(&self, envelope: ZeroRttEnvelope) -> Result<EarlyLogin> {
         match self
             .send_request(PrivsepRequest::UnsealZeroRtt { envelope })
             .await?
@@ -921,7 +953,7 @@ async fn execute_privileged_request(
         }
         PrivsepRequest::UnsealZeroRtt { envelope } => {
             let pt = open_zero_rtt(&envelope, cfg.host_key.x25519_secret_bytes())?;
-            Ok(PrivsepResponse::UnsealedZeroRtt(pt))
+            Ok(PrivsepResponse::UnsealedZeroRtt(pt.into()))
         }
         PrivsepRequest::VerifyAuth {
             username,
@@ -960,7 +992,7 @@ async fn execute_privileged_request(
         }
         PrivsepRequest::ExecIo(..) | PrivsepRequest::ReserveExec(_) | PrivsepRequest::ReleaseExecGrant(_) => Err(OxError::Protocol("invalid grant context".into())),
         PrivsepRequest::SpawnSession(spawn_req) => {
-            let spawned = spawn_session_in_parent(cfg, spawn_req).await?;
+            let spawned = spawn_session_in_parent(cfg, spawn_req, None).await?;
             Ok(PrivsepResponse::SessionSpawned(spawned))
         }
     }
@@ -1364,7 +1396,7 @@ pub struct SessionHolderLaunchSpec {
     pub cwd: Option<PathBuf>,
     pub idle_timeout_secs: u64,
     pub ring_capacity: usize,
-    pub drop_to_user: bool,
+    pub account: UserAccountSummary,
     pub expected_peer_uid: Option<u32>,
     #[serde(default)]
     pub enable_direct_survival: bool,
@@ -1457,6 +1489,7 @@ fn build_session_command(
 async fn spawn_session_in_parent(
     cfg: &InProcessPrivsepConfig,
     req: SpawnSessionRequest,
+    login: Option<&exec_grants::Login>,
 ) -> Result<SpawnedSessionInfo> {
     let account = crate::auth::resolve_user_account(
         &req.username,
@@ -1464,6 +1497,9 @@ async fn spawn_session_in_parent(
         cfg.overrides.allow_virtual_users,
     )?;
 
+    if let Some(login) = login {
+        login.check_binding(cfg, &account)?;
+    }
     let session_id = match req.session_id {
         Some(id) => id,
         None => generate_session_id()?,
@@ -1504,7 +1540,6 @@ async fn spawn_session_in_parent(
             })?,
         };
 
-        let drop_to_user = current_euid() == 0 && account.uid != 0;
         let launch_spec = SessionHolderLaunchSpec {
             session_id,
             resume_secret: resume_secret.clone(),
@@ -1516,7 +1551,7 @@ async fn spawn_session_in_parent(
             cwd: cwd.clone(),
             idle_timeout_secs: req.idle_timeout_secs,
             ring_capacity,
-            drop_to_user,
+            account: account.clone(),
             expected_peer_uid: Some(current_euid()),
             enable_direct_survival: req.persist,
             survival_bind_ip: req.survival_bind_ip,
@@ -1573,7 +1608,10 @@ pub async fn spawn_detached_holder_subprocess(
 ) -> Result<SpawnedSessionInfo> {
     oxssh_platform::create_private_dir(sessions_dir)?;
 
-    let mut child = Command::new(oxsshd_exe)
+    let mut holder = Command::new(oxsshd_exe);
+    #[cfg(unix)]
+    holder.env_clear().env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin");
+    let mut child = holder
         .arg("--session-holder")
         .arg("--sessions-dir")
         .arg(sessions_dir)
@@ -1654,32 +1692,18 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     // constructing the Tokio runtime so we never close Tokio's own epoll/kqueue reactor FDs.
     let _ = detach_daemon_session();
 
-    let user_drop = if spec.drop_to_user && current_euid() == 0 {
-        match UserIdentity::lookup(&spec.username) {
-            Ok(identity) => {
-                // Keep `--session-holder` able to bind `<sessions_dir>/<sid>.sock` inside the
-                // root-owned `0700` sessions directory; both PTY and piped commands drop
-                // privileges to `identity` (`setgroups`/`setgid`/`setuid`) in child `pre_exec`.
-                let _ = oxssh_platform::create_private_dir(sessions_dir);
-                Some(identity)
-            }
-            Err(err) => {
-                let _ = write_framed(
-                    &mut stdout,
-                    &SessionHolderReady {
-                        ok: false,
-                        session_id: spec.session_id,
-                        ipc_path: None,
-                        direct_endpoint: None,
-                        error: Some(err.to_string()),
-                    },
-                )
-                .await;
-                return Err(err);
-            }
-        }
-    } else {
+    // Keep the IPC holder under the daemon UID. Only the command adopts
+    // the account selected by the parent, including supplementary groups.
+    if spec.username != spec.account.username || spec.expected_peer_uid != Some(current_euid()) {
+        return Err(OxError::PermissionDenied("holder identity mismatch".into()));
+    }
+    let user_drop = if spec.account.uid == current_euid() {
         None
+    } else {
+        if current_euid() != 0 || UserIdentity::lookup(&spec.username)? != spec.account.to_user_identity() {
+            return Err(OxError::PermissionDenied("holder account changed".into()));
+        }
+        Some(spec.account.to_user_identity())
     };
 
     let direct_resume_secret = spec.resume_secret.clone();
@@ -1823,6 +1847,9 @@ pub fn drop_to_privsep_user(privsep_user: &str) -> Result<()> {
                 "unable to locate privsep user '{privsep_user}' (or fallback 'sshd'/'nobody'): {e}"
             ))
         })?;
+    if identity.uid == 0 {
+        return Err(OxError::PermissionDenied("privsep requires a non-root account".into()));
+    }
     drop_privileges(&identity)
 }
 
@@ -1979,20 +2006,25 @@ mod tests {
         let mut rng = UnwrapErr(SysRng);
         let user_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
         let verifier = AuthorizedKeysVerifier::parse(&format!(
-            "restrict,command=\"only-this\" {}",
+            "restrict,command=\"read input\" {}",
             user_key.public_key().to_openssh().unwrap()
         ));
 
+        let dir = std::env::temp_dir().join(format!("oxp-{}", generate_session_id().unwrap()));
+        oxssh_platform::create_private_dir(&dir).unwrap();
+        let revoked = dir.join("revoked");
+        std::fs::write(&revoked, "").unwrap();
         let cfg = ServerConfig {
+            revoked_keys: Some(revoked.clone()),
             allow_users: vec!["alice".into()],
             ..Default::default()
         };
-        let (_cfg_tx, cfg_rx) = watch::channel(Arc::new(cfg));
+        let (cfg_tx, cfg_rx) = watch::channel(Arc::new(cfg));
 
         let parent_auth = PrivsepAuthHandle::in_process(InProcessPrivsepConfig {
             host_key: Arc::clone(&host_key),
             config_rx: cfg_rx,
-            sessions_dir: std::env::temp_dir().join("oxssh-privsep-unit-sessions"),
+            sessions_dir: dir.clone(),
             single_user: false,
             strict_modes: false,
             use_subprocess_holders: false,
@@ -2025,6 +2057,23 @@ mod tests {
         let extracted = extract_and_verify_host_key_binding(cert_der.as_ref())
             .expect("client verifier must accept parent-signed TLS cert");
         assert_eq!(extracted.fingerprint_sha256, host_key.fingerprint_sha256());
+
+        let resume = ZeroRttPlaintext {
+            handshake_id: HandshakeId([3; 16]),
+            attempt_idx: 0,
+            timestamp_ms: oxssh_transport::now_unix_ms(),
+            client_nonce: [7; 16],
+            username: "alice".into(),
+            intent: oxssh_proto::ZeroRttIntent::ResumeSession {
+                session_id: generate_session_id().unwrap(),
+                resume_secret: generate_resume_secret().unwrap(),
+                last_acked_offset: 42,
+            },
+        };
+        let envelope = oxssh_proto::seal_zero_rtt(&resume, &host_key.x25519_public_bytes()).unwrap();
+        let fallback = child_client.unseal_zero_rtt(envelope).await.unwrap();
+        assert_eq!(fallback.handshake_id, resume.handshake_id);
+        assert!(fallback.fresh_proof.is_none());
 
         // 2. Child verifies user auth via parent IPC (`AllowUsers` enforced!).
         let exporter = [0x55u8; 32];
@@ -2086,10 +2135,29 @@ mod tests {
         let (sid, secret) = reserve().await.unwrap();
         request.session_id = Some(sid);
         request.resume_secret = Some(secret);
+        // A live grant can start the forced command. Revocation without
+        // a config reload must prevent the next execution on this connection.
+        let info = child_client.spawn_session(request.clone()).await.unwrap();
+        let key = info.relay.unwrap();
+        child_client.send_request(PrivsepRequest::ExecIo(key, broker::Input::Terminate))
+            .await.unwrap();
+        std::fs::write(&revoked, user_key.public_key().to_openssh().unwrap()).unwrap();
+        let (sid, secret) = reserve().await.unwrap();
+        request.session_id = Some(sid);
+        request.resume_secret = Some(secret);
+        assert!(child_client.spawn_session(request.clone()).await.is_err());
+        std::fs::write(&revoked, "").unwrap();
+        let (sid, secret) = reserve().await.unwrap();
+        request.session_id = Some(sid);
+        request.resume_secret = Some(secret);
+        // A reload invalidates even grants with an unchanged policy value.
+        let replacement = Arc::new((**cfg_tx.borrow()).clone());
+        cfg_tx.send_replace(replacement);
+        assert!(child_client.spawn_session(request.clone()).await.is_err());
         child_client.release_exec_grant(ticket).await;
         assert!(child_client.spawn_session(request).await.is_err());
         let perms = ok.permissions.expect("verified key permissions");
-        assert_eq!(perms.force_command.as_deref(), Some("only-this"));
+        assert_eq!(perms.force_command.as_deref(), Some("read input"));
         assert!(!perms.allow_port_forwarding);
         // A raw-key bundle cannot represent these options. Fail closed instead
         // of silently exporting an unrestricted verifier to the child.
@@ -2113,6 +2181,7 @@ mod tests {
 
         drop(child_client);
         parent_task.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
