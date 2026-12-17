@@ -23,11 +23,11 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+quinn-flaky = { workspace = true, features = ["runtime"] }
 oxssh-core.workspace = true
 oxssh-proto.workspace = true
 oxssh-crypto.workspace = true
 oxssh-config.workspace = true
-oxssh-flaky.workspace = true
 oxssh-multipath.workspace = true
 oxssh-udpmux.workspace = true
 oxssh-ssh2.workspace = true

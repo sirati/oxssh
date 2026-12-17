@@ -28,7 +28,7 @@ use oxssh_crypto::{
     HostKeyPair, ServerTlsOptions, build_server_tls_config_with_pq,
     load_or_create_stateless_reset_key,
 };
-use oxssh_flaky::{
+use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
     flaky_transport_config,
 };
@@ -499,7 +499,7 @@ fn bind_shared_tcp_udp(
             match AdaptiveRedundancySocket::bind(bound_addr, RedundancyConfig::server()) {
                 Ok(udp) => return Ok((Some(tcp), Some(udp), bound_addr)),
                 Err(e) => {
-                    last_err = Some(e);
+                    last_err = Some(OxError::Io(e));
                 }
             }
         }

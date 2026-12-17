@@ -6,8 +6,8 @@
 //!   communicating over `mpsc`, `oneshot`, and `watch` channels plus lock-free atomics.
 //! - Stream prioritization: every QUIC stream explicitly sets `StreamPriority`
 //!   (`Control(30) > Shell(20) > Agent(15) > Forward(10) > Tunnel(8) > X11(5) > Bulk(-10)`).
-//! - Adaptive flaky-link resilience: spawns [`oxssh_flaky::spawn_quinn_loss_feeder`] and
-//!   supports proactive connection migration via [`oxssh_flaky::migrate_adaptive_endpoint`].
+//! - Adaptive flaky-link resilience: spawns [`quinn_flaky::spawn_quinn_loss_feeder`] and
+//!   supports proactive connection migration via [`quinn_flaky::migrate_adaptive_endpoint`].
 //! - Full authentication: 0-RTT pre-encrypted `ResumeSession` & `FreshConnect`, TLS-exporter-bound
 //!   `PublicKey` (with `PublicKeyProbe` first) & OpenSSH user certs, `Password`, and
 //!   `KeyboardInteractive`.
@@ -41,7 +41,7 @@ use oxssh_crypto::{
     ssh_fingerprint_sha256, tls_binding_signed_data, validate_certificate_keys,
     validate_private_key, validate_public_key, verify_tls_binding, verify_zero_rtt_fresh,
 };
-use oxssh_flaky::{
+use quinn_flaky::{
     AdaptiveRedundancySocket, migrate_adaptive_endpoint, spawn_quinn_loss_feeder,
 };
 use oxssh_multipath::{
@@ -1902,13 +1902,13 @@ fn spawn_client_control_actor(
                                             socket_watch_tx.send_replace(Some(new_sock));
                                             Ok(bound)
                                         }
-                                        Err(e) => Err(e),
+                                        Err(e) => Err(OxError::Io(e)),
                                     }
                                 }
                                 (Some(ep), None) => {
-                                    match oxssh_flaky::rebind_endpoint_for_migration(ep, new_addr) {
+                                    match quinn_flaky::rebind_endpoint_for_migration(ep, new_addr) {
                                         Ok(()) => Ok(ep.local_addr().unwrap_or(new_addr)),
-                                        Err(e) => Err(e),
+                                        Err(e) => Err(OxError::Io(e)),
                                     }
                                 }
                                 (None, _) => Err(OxError::Unsupported(

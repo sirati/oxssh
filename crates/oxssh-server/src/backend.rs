@@ -24,7 +24,7 @@ use oxssh_crypto::{
     AuthorizedPermissions, HostKeyPair, ServerChallengePool, ServerChallengePoolConfig,
     ServerChallengePoolHandle, ServerTlsOptions, ct_eq_sha256, load_or_create_stateless_reset_key,
 };
-use oxssh_flaky::{
+use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
     flaky_transport_config,
 };

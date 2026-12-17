@@ -258,7 +258,7 @@ async fn dial(
     secret: [u8; 32],
     mux: bool,
     pool: Option<&oxssh_udpmux::MuxPoolHandle>,
-    adaptive: Option<Arc<oxssh_flaky::AdaptiveRedundancySocket>>,
+    adaptive: Option<Arc<quinn_flaky::AdaptiveRedundancySocket>>,
 ) -> Result<Connection> {
     let tls = build_pinned_client_tls_config_with_pq(pin, vec![ALPN_OXSSH_BULK_V1.to_vec()], pq)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
@@ -350,7 +350,7 @@ async fn downstream(
         );
         (
             Endpoint::new(
-                oxssh_flaky::flaky_endpoint_config(),
+                quinn_flaky::flaky_endpoint_config(),
                 None,
                 std::net::UdpSocket::bind(bind)?,
                 Arc::new(quinn::TokioRuntime),
@@ -370,7 +370,7 @@ async fn downstream(
         let group = spawn_link_supervisors(pool.clone(), connector, links);
         let socket = Arc::new(VirtualUdpSocket::new(pool.clone(), rx, addr).await?);
         (
-            socket.into_quinn_endpoint(oxssh_flaky::flaky_endpoint_config(), None)?,
+            socket.into_quinn_endpoint(quinn_flaky::flaky_endpoint_config(), None)?,
             Some((group, pool)),
         )
     };

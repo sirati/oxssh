@@ -3,7 +3,7 @@
 //! UDP redundancy framing.
 
 pub mod message;
-pub mod redundancy;
+pub use quinn_flaky::redundancy;
 pub mod replay;
 pub mod wire;
 pub mod zero_rtt;

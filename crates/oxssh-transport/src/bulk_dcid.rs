@@ -9,7 +9,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use oxssh_flaky::AdaptiveRedundancySocket;
+use quinn_flaky::AdaptiveRedundancySocket;
 use quinn_proto::{
     ConnectError, ConnectionId, Side, TransportError,
     crypto::{self, HeaderKey, KeyPair, Keys, PacketKey, Session},
@@ -19,7 +19,7 @@ use quinn_proto::{
 pub(crate) struct Registration {
     enabled: AtomicBool,
     current: AtomicU64,
-    table: Option<Arc<oxssh_flaky::AtomicBulkDcidTable>>,
+    table: Option<Arc<quinn_flaky::AtomicBulkDcidTable>>,
 }
 
 impl Registration {

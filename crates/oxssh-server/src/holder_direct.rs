@@ -26,7 +26,7 @@ use oxssh_core::{
     WindowSize,
 };
 use oxssh_crypto::build_pinned_server_tls_config_with_pq;
-use oxssh_flaky::{
+use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
     flaky_transport_config,
 };
@@ -212,7 +212,7 @@ fn bind_ephemeral_survival_sockets(
         {
             Ok(udp) => return Ok((tcp, udp)),
             Err(e) => {
-                last_err = Some(e);
+                last_err = Some(OxError::Io(e));
             }
         }
     }

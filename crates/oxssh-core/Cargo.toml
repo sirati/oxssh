@@ -15,6 +15,7 @@ description = "Core types, errors, and lock-free primitives for OxSSH"
 workspace = true
 
 [dependencies]
+quinn-flaky = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 serde.workspace = true
 tokio.workspace = true

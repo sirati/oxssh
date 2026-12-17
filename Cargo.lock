@@ -2026,6 +2026,8 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "oxbulk-core"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdab227ed20cb3a9b1cac846e42a59db7178f63ec14084d835ca444ccc783d1f"
 dependencies = [
  "blake3",
  "bytes",
@@ -2049,7 +2051,6 @@ dependencies = [
  "oxssh-config",
  "oxssh-core",
  "oxssh-crypto",
- "oxssh-flaky",
  "oxssh-multipath",
  "oxssh-mux",
  "oxssh-platform",
@@ -2096,6 +2097,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "hex",
+ "quinn-flaky",
  "serde",
  "subtle",
  "thiserror 2.0.21",
@@ -2130,24 +2132,6 @@ dependencies = [
  "tracing",
  "x25519-dalek",
  "zeroize",
-]
-
-[[package]]
-name = "oxssh-flaky"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "oxssh-core",
- "oxssh-proto",
- "quinn",
- "quinn-proto",
- "quinn-udp 0.6.3",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "socket2",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2208,6 +2192,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "oxssh-core",
+ "quinn-flaky",
  "rand 0.9.5",
  "serde",
  "tokio",
@@ -2334,7 +2319,6 @@ dependencies = [
  "oxssh-config",
  "oxssh-core",
  "oxssh-crypto",
- "oxssh-flaky",
  "oxssh-multipath",
  "oxssh-proto",
  "oxssh-ssh2",
@@ -2342,6 +2326,7 @@ dependencies = [
  "oxssh-udpmux",
  "quinn",
  "quinn-bulk",
+ "quinn-flaky",
  "quinn-proto",
  "rand 0.9.5",
  "rustls",
@@ -2385,7 +2370,6 @@ dependencies = [
  "oxssh-config",
  "oxssh-core",
  "oxssh-crypto",
- "oxssh-flaky",
  "oxssh-multipath",
  "oxssh-platform",
  "oxssh-proto",
@@ -2399,6 +2383,7 @@ dependencies = [
  "oxssh-udpmux",
  "quinn",
  "quinn-bulk",
+ "quinn-flaky",
  "rand 0.9.5",
  "rcgen",
  "russh-sftp",
@@ -2763,7 +2748,7 @@ dependencies = [
  "futures-io",
  "pin-project-lite",
  "quinn-proto",
- "quinn-udp 0.5.16",
+ "quinn-udp",
  "rustc-hash",
  "rustls",
  "socket2",
@@ -2776,6 +2761,8 @@ dependencies = [
 [[package]]
 name = "quinn-bulk"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5da2c93afda9f32d98cb91b337a5529e0829e5ba4854ffd06dcf5bf0336ebf1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2783,15 +2770,25 @@ dependencies = [
  "oxbulk-core",
  "quinn",
  "quinn-proto",
- "rand 0.9.5",
- "rcgen",
- "rustls",
- "rustls-pki-types",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "quinn-flaky"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6ffb953a6c91bdc8a77b27a2d5e07275c0eb4b9b776a0adba2a6ad7ed1f187c"
+dependencies = [
+ "quinn",
+ "rustls",
+ "serde",
+ "socket2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2827,19 +2824,6 @@ dependencies = [
  "cfg_aliases 0.2.2",
  "libc",
  "once_cell",
- "socket2",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "quinn-udp"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47091c86514c2e11452cb228dee77037334b99d92a23e4c69aa5982261f39247"
-dependencies = [
- "cfg_aliases 0.2.2",
- "libc",
  "socket2",
  "tracing",
  "windows-sys 0.61.2",
@@ -3896,7 +3880,6 @@ version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
- "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

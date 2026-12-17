@@ -579,7 +579,7 @@ async fn dial_single_ox_attempt(
     prebuilt_env: Option<oxssh_proto::ZeroRttEnvelope>,
 ) -> oxssh_core::Result<oxssh_transport::OxQuicClient> {
     use oxssh_crypto::{ClientTlsOptions, build_client_tls_config};
-    use oxssh_flaky::{
+    use quinn_flaky::{
         AdaptiveRedundancySocket, RedundancyConfig, build_client_config, flaky_endpoint_config,
         flaky_transport_config,
     };
@@ -1643,9 +1643,9 @@ async fn test8_multi_target_alias_dialing_bypasses_dead_primary_and_config_defau
 
 async fn dial_raw_quic_for_test(
     addr: SocketAddr,
-) -> (quinn::Connection, quinn::Endpoint, Arc<oxssh_flaky::AdaptiveRedundancySocket>) {
+) -> (quinn::Connection, quinn::Endpoint, Arc<quinn_flaky::AdaptiveRedundancySocket>) {
     use oxssh_crypto::{ClientTlsOptions, build_client_tls_config};
-    use oxssh_flaky::{
+    use quinn_flaky::{
         AdaptiveRedundancySocket, RedundancyConfig, build_client_config, flaky_endpoint_config,
         flaky_transport_config,
     };
@@ -2473,7 +2473,7 @@ async fn test_ox_quic_server_broadcast_system_notice_reaches_active_clients() {
 
 #[test]
 fn flaky_mtu_upper_bound_fits_qmux_single_segment_budget() {
-    use oxssh_flaky::FLAKY_MTU_UPPER_BOUND;
+    use quinn_flaky::FLAKY_MTU_UPPER_BOUND;
     use oxssh_proto::redundancy::REDUNDANCY_HEADER_LEN;
     use oxssh_udpmux::{DEFAULT_MAX_FRAME_BYTES, Frame, HEADER_LEN};
 
@@ -2855,9 +2855,9 @@ async fn relay_fixture(bench: bool) {
     for (trusted, mode) in cases {
         let mut bastion = servers[0].local_addr();
         let udp = if bench {
-            let bridge = oxssh_flaky::LossyUdpBridge::start(
+            let bridge = quinn_flaky::LossyUdpBridge::start(
                 bastion,
-                oxssh_flaky::LossSimConfig::with_jitter(0.03, 49, 2, 1177),
+                quinn_flaky::LossSimConfig::with_jitter(0.03, 49, 2, 1177),
             )
             .await
             .unwrap();

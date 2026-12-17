@@ -100,14 +100,13 @@ skips gaps after 320 ms. Ordinary tunnels keep their existing behavior.
 
 ## Standalone use and verification
 
-[oxbulk-core](crates/oxbulk-core/src/lib.rs) implements transfer scheduling,
-feedback, coding and credit. [quinn-bulk](crates/quinn-bulk/src/lib.rs)
-adapts the engine to Quinn. See the [integration tests](crates/quinn-bulk/tests/integration_suite.rs)
+[oxbulk-core](https://docs.rs/oxbulk-core) implements transfer scheduling,
+feedback, coding and credit. [quinn-bulk](https://docs.rs/quinn-bulk)
+adapts the engine to Quinn. See the [integration tests](https://github.com/sirati/quinn-bulk/blob/main/crates/quinn-bulk/tests/integration_suite.rs)
 for direct, lossy, multipath and stream-only examples.
 
 ```sh
 nix develop -c env TMPDIR=/tmp cargo test --workspace -- --test-threads=1
-nix develop -c cargo test --release -p quinn-bulk quinn_350ms_wan_blackout_benchmark -- --ignored --nocapture
 nix develop -c cargo test --release -p oxssh-transport --test transport_e2e trusted_relay_paired_wan_benchmark -- --ignored --nocapture
 nix develop -c cargo build --release -p oxssh -p oxsshd
 nix develop -c python3 scripts/bench_sftp.py --cases ordered auto --require-overlap --probe --kib 32768 --seed 42

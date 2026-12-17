@@ -38,7 +38,7 @@ When connecting to a host:
 
 ## Adaptive flaky-link redundancy (1x / 2x / 3x)
 
-`oxssh-flaky` implements a lock-free `quinn::AsyncUdpSocket` wrapper (`AdaptiveRedundancySocket`):
+[quinn-flaky](https://docs.rs/quinn-flaky) implements a lock-free `quinn::AsyncUdpSocket` wrapper (`AdaptiveRedundancySocket`):
 - Outer redundancy envelope uses leading byte with RFC 9000 fixed bit `= 0` (`0x20..0x3f`), which never collides with valid QUIC packets (whose fixed bit is `1`). Vanilla QUIC/SSH3 peers bypass the envelope transparently on the same UDP port.
 - Receiver runs a 1024-bit sliding deduplication window per peer before passing packets to Quinn, stripping duplicates at O(1) cost while measuring true raw wire packet loss.
 - Loss estimator tracks both wire-level drop rate and QUIC path loss stats, adjusting `redundancy_factor` in `{1, 2, 3}` with hysteresis.

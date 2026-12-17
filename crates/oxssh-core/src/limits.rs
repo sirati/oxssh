@@ -55,7 +55,7 @@ pub const ZERO_RTT_REPLAY_WINDOW_MS: u64 = 30_000;
 pub const DEFAULT_UDPMUX_LINKS: usize = 20;
 
 /// Maximum adaptive packet duplication factor on high-loss links.
-pub const MAX_REDUNDANCY_FACTOR: u8 = 3;
+pub use quinn_flaky::MAX_REDUNDANCY_FACTOR;
 
 /// Default ring buffer capacity per detached session (2 MiB).
 pub const DEFAULT_SESSION_RING_BYTES: usize = 2 * 1024 * 1024;

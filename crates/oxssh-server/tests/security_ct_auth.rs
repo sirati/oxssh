@@ -28,7 +28,7 @@ use oxssh_crypto::{
     AuthorizedKeysVerifier, ClientTlsOptions, HostKeyPair, HostKeyPolicy, KnownHostsStore,
     ServerTlsOptions, build_client_tls_config_with_pq, sign_tls_binding,
 };
-use oxssh_flaky::{
+use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_client_config, flaky_endpoint_config,
     flaky_transport_config,
 };

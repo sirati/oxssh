@@ -44,7 +44,7 @@ use oxssh_crypto::{
     SealedSpearheadBatch, VerifiedServerHost, append_known_host, build_client_tls_config_with_pq,
     build_pinned_client_tls_config_with_pq, load_private_key,
 };
-use oxssh_flaky::{
+use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_client_config, flaky_endpoint_config,
     flaky_transport_config,
 };

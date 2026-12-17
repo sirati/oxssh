@@ -177,31 +177,7 @@ impl From<IpAddr> for PeerBucket {
     }
 }
 
-/// Live network flakiness & adaptive redundancy telemetry snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FlakyMetrics {
-    pub raw_loss_rate: f64,
-    pub quic_loss_rate: f64,
-    pub srtt_ms: f64,
-    pub redundancy_factor: u8,
-    pub packets_sent: u64,
-    pub duplicates_sent: u64,
-    pub duplicates_dropped_rx: u64,
-}
-
-impl Default for FlakyMetrics {
-    fn default() -> Self {
-        Self {
-            raw_loss_rate: 0.0,
-            quic_loss_rate: 0.0,
-            srtt_ms: 0.0,
-            redundancy_factor: 1,
-            packets_sent: 0,
-            duplicates_sent: 0,
-            duplicates_dropped_rx: 0,
-        }
-    }
-}
+pub use quinn_flaky::FlakyMetrics;
 
 #[cfg(test)]
 mod tests {
