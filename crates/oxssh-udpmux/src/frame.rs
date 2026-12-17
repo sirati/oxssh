@@ -51,6 +51,8 @@ pub const TELEMETRY_PAYLOAD_LEN: usize = 14;
 
 /// Frame kind: UDP/QUIC datagram payload.
 pub const KIND_DATA: u8 = 0;
+/// Dedicated custody link with an eight-byte packet order prefix.
+pub(crate) const KIND_SEQUENCED: u8 = 4;
 
 /// Frame kind: per-link liveness beat (0-byte payload).
 pub const KIND_KEEPALIVE: u8 = 1;
@@ -332,6 +334,13 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
 
     let effective_max = max_payload.min(MAX_PAYLOAD);
     match kind_of(kind) {
+        KIND_SEQUENCED => {
+            if !(9..=effective_max.min(crate::reorder::MAX_BODY + 8)).contains(&len) {
+                return Err(OxError::Protocol(
+                    "invalid sequenced QMUX payload size".into(),
+                ));
+            }
+        }
         KIND_DATA => {
             if len > effective_max {
                 return Err(OxError::FrameTooLarge {

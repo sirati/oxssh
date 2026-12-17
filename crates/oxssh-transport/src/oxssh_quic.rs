@@ -6360,7 +6360,7 @@ impl OxQuicServer {
             }
             registration.enable();
             write_message(&mut auth_send, &OxMessage::ChannelResponse {
-                ok: true, bound_port: None, message: "relay leg".into()
+                ok: true, bound_port: None, message: "relay leg + qmux-order/1".into()
             }).await?;
             let _ = auth_send.finish();
             return Ok(());

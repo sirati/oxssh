@@ -95,7 +95,7 @@ struct LossyUdpBridge {
 }
 
 impl LossyUdpBridge {
-    async fn start(server_addr: SocketAddr, cfg: BridgeConfig) -> Self {
+    async fn start(server_addr: SocketAddr, cfg: BridgeConfig, rate_mbps: Option<u64>) -> Self {
         let client_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let server_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let client_facing_addr = client_sock.local_addr().unwrap();
@@ -116,6 +116,18 @@ impl LossyUdpBridge {
             let mut s_buf = vec![0u8; 65_536];
             let mut heap: BinaryHeap<Reverse<DelayedPkt>> = BinaryHeap::new();
             let mut seq = 0u64;
+            let mut free = [Instant::now(); 2];
+            let mut schedule = |idx: usize, bytes: usize| {
+                let now = Instant::now();
+                match rate_mbps {
+                    None => now,
+                    Some(rate) => {
+                        let time = Duration::from_nanos(bytes as u64 * 8_000 / rate);
+                        free[idx] = free[idx].max(now) + time;
+                        free[idx]
+                    }
+                }
+            };
 
             loop {
                 // Flush any packets whose delivery instant has passed.
@@ -151,17 +163,18 @@ impl LossyUdpBridge {
                     res = client_sock.recv_from(&mut c_buf) => {
                         if let Ok((n, src)) = res {
                             client_peer = Some(src);
+                            let departure = schedule(0, n);
                             if blocked.load(Ordering::Relaxed) || cfg.c2s_loss > 0.0 && rng.next_f64() < cfg.c2s_loss {
                                 c2s_d.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 let jitter = if cfg.jitter_ms > 0 { rng.next_u64() % (cfg.jitter_ms + 1) } else { 0 };
                                 let delay = Duration::from_millis(cfg.one_way_delay_ms + jitter);
-                                if delay.is_zero() {
+                                if delay.is_zero() && rate_mbps.is_none() {
                                     let _ = server_sock.send_to(&c_buf[..n], server_addr).await;
                                 } else {
                                     seq += 1;
                                     heap.push(Reverse(DelayedPkt {
-                                        due: Instant::now() + delay,
+                                        due: departure + delay,
                                         seq,
                                         from_client: true,
                                         dst: server_addr,
@@ -174,17 +187,18 @@ impl LossyUdpBridge {
                     res = server_sock.recv_from(&mut s_buf) => {
                         if let Ok((n, _)) = res
                             && let Some(peer) = client_peer {
+                                let departure = schedule(1, n);
                                 if blocked.load(Ordering::Relaxed) || cfg.s2c_loss > 0.0 && rng.next_f64() < cfg.s2c_loss {
                                     s2c_d.fetch_add(1, Ordering::Relaxed);
                                 } else {
                                     let jitter = if cfg.jitter_ms > 0 { rng.next_u64() % (cfg.jitter_ms + 1) } else { 0 };
                                     let delay = Duration::from_millis(cfg.one_way_delay_ms + jitter);
-                                    if delay.is_zero() {
+                                    if delay.is_zero() && rate_mbps.is_none() {
                                         let _ = client_sock.send_to(&s_buf[..n], peer).await;
                                     } else {
                                         seq += 1;
                                         heap.push(Reverse(DelayedPkt {
-                                            due: Instant::now() + delay,
+                                            due: departure + delay,
                                             seq,
                                             from_client: false,
                                             dst: peer,
@@ -272,6 +286,22 @@ async fn establish_pair(
     Arc<CcTelemetryBridge>,
     LossyUdpBridge,
 ) {
+    establish_shaped_pair(client_tc, server_tc, bridge_cfg, None).await
+}
+
+async fn establish_shaped_pair(
+    client_tc: BulkTransportConfig,
+    server_tc: BulkTransportConfig,
+    bridge_cfg: BridgeConfig,
+    rate_mbps: Option<u64>,
+) -> (
+    Endpoint,
+    Endpoint,
+    quinn::Connection,
+    quinn::Connection,
+    Arc<CcTelemetryBridge>,
+    LossyUdpBridge,
+) {
     let (c_tcfg, c_bridge) = client_tc.build();
     let (s_tcfg, _s_bridge) = server_tc.build();
     let (client_cfg, server_cfg) = build_quic_configs(Arc::new(c_tcfg), Arc::new(s_tcfg));
@@ -279,7 +309,7 @@ async fn establish_pair(
     let server_ep = Endpoint::server(server_cfg, (Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let server_addr = server_ep.local_addr().unwrap();
 
-    let bridge = LossyUdpBridge::start(server_addr, bridge_cfg).await;
+    let bridge = LossyUdpBridge::start(server_addr, bridge_cfg, rate_mbps).await;
 
     let mut client_ep = Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     client_ep.set_default_client_config(client_cfg);
@@ -760,6 +790,8 @@ async fn quinn_datagrams_disabled_uni_stream_fallback() {
     let sender_drv = BulkSidecarDriver::from_single(c_conn, cfg.clone());
     let recv_drv = BulkSidecarDriver::from_single(s_conn, cfg);
     assert!(sender_drv.will_use_uni_fallback());
+    assert!(!sender_drv.supports_pipeline());
+    assert_eq!(sender_drv.pipeline(4).pipeline_depth(), 1);
 
     let mut rng = SplitMix64(0xdead_c0de_cafe_1234);
     let mut payload = vec![0u8; 512 * 1024 + 511];
@@ -1023,4 +1055,174 @@ async fn trusted_relay_tag_failure_falls_back_to_original_connection() {
     sent.unwrap();
     received.unwrap();
     assert_eq!(sink.get(77), Some(data.as_slice()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pipelined_transfers_do_not_wait_for_prior_commits() {
+    let budget = MemoryBudget::new(4 << 20, 4 << 20);
+    let tc = BulkTransportConfig::new(Duration::from_millis(32), budget);
+    let (_cep, _sep, c, s, _bridge, udp) = establish_pair(
+        tc.clone(),
+        tc,
+        BridgeConfig {
+            seed: 3199,
+            c2s_loss: 0.03,
+            s2c_loss: 0.03,
+            one_way_delay_ms: 15,
+            jitter_ms: 2,
+        },
+    )
+    .await;
+    let config = BulkConfig {
+        budget,
+        compression: ObjectCompression::Raw,
+        ..Default::default()
+    };
+    let a = BulkSidecarDriver::from_single(c, config.clone()).pipeline(4);
+    let b = BulkSidecarDriver::from_single(s, config).pipeline(4);
+    assert_eq!(a.pipeline_depth(), 4);
+    assert_eq!(b.memory_budget().max_rx_bytes, 1 << 20);
+    let source = |id| MemoryBulkSource::new(id, vec![id as u8; 170_000 + id as usize]);
+    tokio::time::timeout(Duration::from_secs(12), async {
+        // Leave the first reliable stream and its early datagrams unclaimed.
+        // Another transfer must commit before we even begin receiving the first.
+        let first = a.send_object(7, source(7));
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("unexpected early commit: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(90)) => {}
+        }
+        let mut second = MemoryBulkSink::new();
+        let mut reverse = MemoryBulkSink::new();
+        let others = async {
+            tokio::try_join!(
+                b.receive_transfer_into_sink(8, &mut second),
+                a.send_object(8, source(8)),
+                b.send_object(9, source(9)),
+                a.receive_transfer_into_sink(9, &mut reverse),
+            )
+            .unwrap();
+        };
+        tokio::select! {
+            result = &mut first => panic!("first overtook receiver: {result:?}"),
+            () = others => {}
+        }
+        assert_eq!(second.get(8).unwrap(), vec![8; 170_008]);
+        assert_eq!(reverse.get(9).unwrap(), vec![9; 170_009]);
+        let mut delayed = MemoryBulkSink::new();
+        tokio::try_join!(first, b.receive_transfer_into_sink(7, &mut delayed)).unwrap();
+        assert_eq!(delayed.get(7).unwrap(), vec![7; 170_007]);
+        assert!(udp.total_dropped() > 0);
+
+        // Cancel an unfulfilled request and immediately reuse all four credits.
+        let mut cancelled = MemoryBulkSink::new();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                b.receive_transfer_into_sink(10, &mut cancelled),
+            )
+            .await
+            .is_err()
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 11..15 {
+            let tx = a.clone();
+            let rx = b.clone();
+            tasks.spawn(async move {
+                let mut sink = MemoryBulkSink::new();
+                tokio::try_join!(
+                    tx.send_object(id, source(id)),
+                    rx.receive_transfer_into_sink(id, &mut sink),
+                )
+                .unwrap();
+                assert_eq!(sink.get(id).unwrap(), vec![id as u8; 170_000 + id as usize]);
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap();
+        }
+    })
+    .await
+    .expect("pipelined transfer deadlocked");
+}
+
+/// SFTP-like bounded pipelined transfers over one sidecar. Measures the sender
+/// and receiver together, including all hash verification and commit ACKs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "WAN benchmark with overlapping half-MiB transfers"]
+async fn quinn_350ms_four_lane_upload() {
+    run_pipeline(4, 512 * 1024).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "WAN benchmark with overlapping 1 MiB transfers"]
+async fn quinn_350ms_eight_lane_upload() {
+    run_pipeline(8, 1024 * 1024).await;
+}
+
+async fn run_pipeline(lanes: u32, chunk: usize) {
+    let budget = MemoryBudget::default();
+    let rtt = Duration::from_millis(350);
+    let tc = BulkTransportConfig::new(rtt, budget);
+    let (_cep, _sep, c, s, bridge, udp) = establish_shaped_pair(
+        tc.clone(),
+        tc,
+        BridgeConfig {
+            seed: 163170,
+            c2s_loss: 0.05,
+            s2c_loss: 0.05,
+            one_way_delay_ms: 175,
+            jitter_ms: 5,
+        },
+        Some(100),
+    )
+    .await;
+    let cfg = BulkConfig {
+        budget,
+        rtt_hint: rtt,
+        compression: ObjectCompression::Raw,
+        ..Default::default()
+    };
+    let tx = BulkSidecarDriver::from_single(c, cfg.clone())
+        .with_cc_bridges(vec![Some(bridge.clone())])
+        .pipeline(lanes as usize);
+    let rx = BulkSidecarDriver::from_single(s, cfg).pipeline(lanes as usize);
+    let mut tasks = tokio::task::JoinSet::new();
+    let start = Instant::now();
+    for lane in 0..lanes {
+        let tx = tx.clone();
+        let rx = rx.clone();
+        tasks.spawn(async move {
+            for id in (1 + lane..=32).step_by(lanes as usize) {
+                let mut payload = vec![0; chunk];
+                SplitMix64(id as u64).fill_bytes(&mut payload);
+                let hash = blake3::hash(&payload);
+                let mut sink = MemoryBulkSink::new();
+                let (sent, received) = tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::try_join!(
+                        tx.send_object(id, MemoryBulkSource::new(id, payload)),
+                        rx.receive_transfer_into_sink(id, &mut sink)
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                eprintln!(
+                    "window {id} {:?}, {} retx {} parities",
+                    sent.elapsed, sent.retransmits, sent.mds_parities_sent
+                );
+                assert_eq!(received.ram_drops, 0);
+                assert_eq!(blake3::hash(sink.get(id).unwrap()), hash);
+            }
+        });
+    }
+    while let Some(done) = tasks.join_next().await {
+        done.unwrap();
+    }
+    eprintln!(
+        "{lanes} lanes pipelined goodput {:.2} Mbps, UDP drops {}, CC {:?}",
+        (chunk * 32) as f64 * 8e-6 / start.elapsed().as_secs_f64(),
+        udp.total_dropped(),
+        bridge.snapshot(),
+    );
 }

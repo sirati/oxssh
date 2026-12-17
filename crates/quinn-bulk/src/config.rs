@@ -117,7 +117,17 @@ impl BulkTransportConfig {
             .reordering_threshold(VarInt::from_u32(if is_mux { 32 } else { 4 }));
         cfg.ack_frequency_config(Some(ack_freq));
 
-        cfg.packet_threshold(if is_mux { 32 } else { 6 });
+        // On a high-BDP link a few ms of reordering can span dozens of
+        // packets. Premature loss declarations hide those deliveries from
+        // Quinn's ACK-based rate estimator. Time-based loss detection still
+        // bounds recovery of dropped control frames on a sparse queue.
+        cfg.packet_threshold(if is_mux {
+            32
+        } else if self.rtt_hint >= Duration::from_millis(100) {
+            64
+        } else {
+            6
+        });
         cfg.time_threshold(if is_mux { 2.0 } else { 1.25 });
         cfg.initial_rtt(self.rtt_hint);
         cfg.persistent_congestion_threshold(3);

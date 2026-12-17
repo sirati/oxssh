@@ -77,6 +77,8 @@ pub const DEFAULT_MAX_CHANNELS_PER_CONN: usize = 512;
 
 /// Only advertised for the built-in SFTP subsystem.
 pub const EXT_SFTP_BULK_V1: &str = "sftp-bulk/1";
+/// The server can process multiple outstanding SFTP range objects.
+pub const EXT_SFTP_PIPELINE_V3: &str = "sftp-pipeline/3";
 /// Nonpersistent session names used to claim an already authenticated group of
 /// sidecars. The group identifier is scoped to the primary connection.
 pub const BULK_SESSION_PREFIX: &str = "oxssh-bulk-v1/";

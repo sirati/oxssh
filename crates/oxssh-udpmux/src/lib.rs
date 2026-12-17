@@ -18,6 +18,8 @@
 //!   non-QUIC UDP ports across the parallel TCP bundle.
 
 mod bulk_dcid;
+mod reorder;
+pub use reorder::RELAY_MIN_GAP_US;
 pub use bulk_dcid::{register_bulk_dcid, unregister_bulk_dcid};
 pub mod frame;
 pub mod pool;

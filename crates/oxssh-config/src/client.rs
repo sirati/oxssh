@@ -826,6 +826,7 @@ pub struct ResolvedHostConfig {
     /// OxSSH `BulkRamMb` per-transfer receive RAM budget in MiB (default `16`).
     pub bulk_ram_mb: u32,
     pub sftp_bulk: bool,
+    pub sftp_bulk_auto: bool,
     /// Additional standard OpenSSH compatibility directives (e.g. `ciphers`, `kexalgorithms`).
     pub compat_options: BTreeMap<String, String>,
 }
@@ -1469,7 +1470,7 @@ pub fn format_ssh_G(cfg: &ResolvedHostConfig) -> String {
         yn(cfg.require_post_quantum)
     ));
     out.push_str(&format!("tcpcompanion {}\n", cfg.tcp_companion));
-    out.push_str(&format!("sftpbulk {}\n", yn(cfg.sftp_bulk)));
+    out.push_str(&format!("sftpbulk {}\n", if cfg.sftp_bulk_auto { "auto" } else { yn(cfg.sftp_bulk) }));
     out.push_str(&format!("bulkrammb {}\n", cfg.bulk_ram_mb));
     if let Some(fd) = cfg.rich_transport_fd {
         out.push_str(&format!("richtransportfd {fd}\n"));
@@ -1639,7 +1640,7 @@ struct PartialClientConfig {
     trusted_proxy_jump: Vec<(String, bool)>,
     rich_transport_fd: Option<Option<i32>>,
     bulk_ram_mb: Option<u32>,
-    sftp_bulk: Option<bool>,
+    sftp_bulk: Option<Option<bool>>,
     compat_options: BTreeMap<String, String>,
 }
 
@@ -2119,7 +2120,8 @@ impl PartialClientConfig {
             trusted_proxy_jump: self.trusted_proxy_jump,
             rich_transport_fd: self.rich_transport_fd.flatten(),
             bulk_ram_mb: self.bulk_ram_mb.unwrap_or(DEFAULT_BULK_RAM_MB),
-            sftp_bulk: self.sftp_bulk.unwrap_or(false),
+            sftp_bulk: self.sftp_bulk.flatten().unwrap_or(false),
+            sftp_bulk_auto: self.sftp_bulk.flatten().is_none(),
             compat_options: self.compat_options,
         })
     }
@@ -3325,7 +3327,9 @@ fn apply_directive_line(
             }
         }
         "sftpbulk" => {
-            state.sftp_bulk.get_or_insert(parse_bool_option(&single_val()?)?);
+            let v = single_val()?;
+            let value = if v.eq_ignore_ascii_case("auto") { None } else { Some(parse_bool_option(&v)?) };
+            state.sftp_bulk.get_or_insert(value);
         }
         "bulkrammb" => {
             let v = single_val()?;
@@ -3645,7 +3649,7 @@ pub const CLIENT_CONFIG_OPTIONS: &[ConfigOptionSpec] = &[
 
     // ---- OxSSH extension directives ----
     ConfigOptionSpec { name: "AltHostName", value_kind: ConfigValueKind::Host, description: "Additional target endpoint dialed in parallel", is_compat: false },
-    ConfigOptionSpec { name: "SftpBulk", value_kind: ConfigValueKind::Bool, description: "Use negotiated SFTP range transfers over QUIC", is_compat: false },
+    ConfigOptionSpec { name: "SftpBulk", value_kind: ConfigValueKind::Enum(&["auto", "yes", "no"]), description: "Use negotiated SFTP range transfers over QUIC", is_compat: false },
     ConfigOptionSpec { name: "BulkRamMb", value_kind: ConfigValueKind::FreeText, description: "Per-transfer bulk receive RAM budget in MiB", is_compat: false },
     ConfigOptionSpec { name: "HostNames", value_kind: ConfigValueKind::Host, description: "Additional comma-separated target endpoints", is_compat: false },
     ConfigOptionSpec { name: "Multipath", value_kind: ConfigValueKind::Enum(&["auto", "no", "fastest", "split"]), description: "Multi-path QUIC bonding policy", is_compat: false },
@@ -4537,7 +4541,10 @@ Host tsneo-fast
         let defaults = resolve_from_str("", "target").unwrap();
         assert!(!defaults.is_trusted_proxy_jump("bastion"));
         assert_eq!(defaults.rich_transport_fd, None);
-        assert!(!defaults.sftp_bulk);
+        assert!(defaults.sftp_bulk_auto);
+        assert!(resolve_from_str("SftpBulk auto\nSftpBulk no", "target").unwrap().sftp_bulk_auto);
+        let off = resolve_from_str("SftpBulk no", "target").unwrap();
+        assert!(!off.sftp_bulk && !off.sftp_bulk_auto);
         assert!(resolve_from_str("SftpBulk yes", "target").unwrap().sftp_bulk);
         let cfg = resolve_from_str(
             "Host target\n TrustedProxyJump excluded no\n TrustedProxyJump * yes\n RichTransportFd 3\n BulkRamMb 4\n",

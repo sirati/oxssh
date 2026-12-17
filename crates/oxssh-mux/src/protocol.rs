@@ -92,6 +92,8 @@ pub enum MuxRequest {
         app_transport_sock: Option<String>,
         #[serde(default)]
         sftp_bulk: bool,
+        #[serde(default)]
+        sftp_bulk_auto: bool,
     },
 }
 
@@ -636,6 +638,7 @@ mod tests {
                 subsystem: Some("sftp".into()),
                 app_transport_sock: Some("/tmp/oxssh-app.sock".into()),
                 sftp_bulk: true,
+                sftp_bulk_auto: false,
             },
         ];
 
@@ -778,6 +781,7 @@ mod tests {
                 subsystem: None,
                 app_transport_sock: None,
                 sftp_bulk: false,
+                sftp_bulk_auto: false,
             }
         );
 
@@ -794,6 +798,7 @@ mod tests {
                 subsystem: None,
                 app_transport_sock: None,
                 sftp_bulk: false,
+                sftp_bulk_auto: false,
             }
         );
 

@@ -7,12 +7,18 @@ use quinn_bulk::{BulkConfig, BulkSidecarDriver, DelayTargetMode, MemoryBudget, P
 pub(crate) async fn prepare(
     client: &OxQuicClient,
     rich: bool,
+    auto_sftp: bool,
     ram_mb: u32,
     require_pq: bool,
     interactive: bool,
 ) -> Option<(String, BulkSidecarDriver)> {
     let purpose = if rich {
         EXT_APP_TRANSPORT_V1
+    } else if auto_sftp {
+        if ram_mb < 2 || client.connection().rtt() < std::time::Duration::from_millis(100) {
+            return None;
+        }
+        oxssh_core::EXT_SFTP_PIPELINE_V3
     } else {
         EXT_SFTP_BULK_V1
     };

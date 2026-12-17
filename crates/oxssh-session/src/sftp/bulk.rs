@@ -6,6 +6,23 @@ use quinn_bulk::{BulkSidecarDriver, BulkSink, MemoryBulkSink, MemoryBulkSource};
 use tokio::time::{Instant, timeout, timeout_at};
 
 pub(super) const RANGES: &str = "oxssh-ranges@oxssh.dev";
+mod client_pipeline;
+pub(super) const CWD_V3: &[u8] = b"oxssh-initial-cwd@oxssh.dev";
+pub(super) const RANGES_V3: &str = "oxssh-pipeline@oxssh.dev";
+
+pub(super) fn pipeline_depth(driver: &BulkSidecarDriver) -> usize {
+    let budget = driver.memory_budget();
+    if !driver.supports_pipeline() {
+        return 1;
+    }
+    match budget.max_rx_bytes.min(budget.max_tx_bytes) >> 20 {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4..=15 => 4,
+        _ => 8,
+    }
+}
+
 pub(super) const RANGES_VERSION: &[u8] = b"2";
 const INLINE_REPLY: usize = 16 * 1024;
 const MAX_RANGES: usize = 128;
@@ -16,7 +33,14 @@ const MAX_HEADERS: usize = 1024 * MAX_RANGES + SFTP_BULK_TOKEN_LEN;
 // Reserve room for the original requests, encoded object, driver and output.
 fn batch_limit(driver: &BulkSidecarDriver) -> usize {
     let budget = driver.memory_budget();
-    (budget.max_rx_bytes.min(budget.max_tx_bytes) / 4).min(MAX_BATCH)
+    let credit = budget.max_rx_bytes.min(budget.max_tx_bytes);
+    if driver.pipeline_depth() > 1 {
+        // The v3 workers consume and release one object at a time. Download
+        // buffers replace their lane's in-flight data, never queue behind it.
+        (credit / 2).min(MAX_SFTP_READ_LEN)
+    } else {
+        (credit / 4).min(MAX_BATCH)
+    }
 }
 const DEADLINE: Duration = Duration::from_secs(120);
 
@@ -71,10 +95,12 @@ async fn receive(driver: &BulkSidecarDriver, id: u32, token: &Token) -> Result<V
         id,
         sink: MemoryBulkSink::new(),
     };
-    let stats = driver
-        .receive_into_sink(&mut window)
-        .await
-        .map_err(|e| OxError::Protocol(e.to_string()))?;
+    let stats = if driver.pipeline_depth() > 1 {
+        driver.receive_transfer_into_sink(id, &mut window).await
+    } else {
+        driver.receive_into_sink(&mut window).await
+    }
+    .map_err(|e| OxError::Protocol(e.to_string()))?;
     let data = window
         .sink
         .into_object(id)
@@ -119,6 +145,10 @@ struct Range {
     len: usize,
 }
 
+#[path = "server_pipeline.rs"]
+mod server_pipeline;
+pub(super) use server_pipeline::RangePipeline;
+
 impl SftpSessionState<'_> {
     pub(super) async fn handle_bulk_ranges(
         &mut self,
@@ -128,115 +158,16 @@ impl SftpSessionState<'_> {
         let driver = self
             .driver
             .ok_or_else(|| SftpErr::unsupported("no SFTP sidecar"))?;
-        let handle = cur.read_string()?;
-        let token = cur.read_bytes()?;
-        let Some(OpenHandle::File {
-            file,
-            bulk_lease: Some(lease),
-            append,
-            ..
-        }) = self.handles.get(&handle)
-        else {
-            return Err(SftpErr::permission_denied("unleased SFTP handle"));
-        };
-        if token != lease.transfer_token {
-            return Err(SftpErr::permission_denied("wrong SFTP lease token"));
-        }
-        let upload = lease.direction == SftpBulkDirection::Upload;
-        if upload {
-            self.check_writable()?;
-        }
-        let count = cur.read_u32()? as usize;
-        if !(1..=MAX_RANGES).contains(&count) {
-            return Err(SftpErr::bad_message("invalid SFTP range count"));
-        }
-        let mut ranges = Vec::with_capacity(count);
-        let mut total = 0usize;
-        for _ in 0..count {
-            let item = Range {
-                id: cur.read_u32()?,
-                offset: cur.read_u64()?,
-                len: cur.read_u32()? as usize,
-            };
-            total = total.saturating_add(item.len);
-            let end = item
-                .offset
-                .checked_add(item.len as u64)
-                .ok_or_else(|| SftpErr::bad_message("SFTP offset overflow"))?;
-            if total > batch_limit(driver)
-                || item.len == 0
-                || item.len > MAX_SFTP_READ_LEN
-                || (lease.expected_size != 0 && end > lease.expected_size)
-            {
-                return Err(SftpErr::bad_message("invalid SFTP range"));
-            }
-            ranges.push(item);
-        }
-        if cur.remaining() != 0 {
-            return Err(SftpErr::bad_message("trailing SFTP range bytes"));
-        }
-        let token = lease.transfer_token;
-        let file = Arc::clone(file);
-        let append = *append;
-        let max_read = self.server.max_read_len;
-        let payload = if upload {
-            let bytes = timeout(DEADLINE, receive(driver, id, &token))
-                .await
-                .map_err(|_| SftpErr::failure("SFTP upload timed out"))?
-                .map_err(|e| SftpErr::failure(e.to_string()))?;
-            if bytes.len() != total + token.len() {
-                return Err(SftpErr::bad_message("SFTP upload length mismatch"));
-            }
-            Some(bytes)
-        } else {
-            None
-        };
-        let replies = tokio::task::spawn_blocking(move || {
-            let mut replies = BytesMut::from(token.as_slice());
-            let mut pos = token.len();
-            for item in ranges {
-                let result = if let Some(ref bytes) = payload {
-                    let data = &bytes[pos..pos + item.len];
-                    pos += item.len;
-                    let off = if append {
-                        file.metadata().map(|m| m.len())
-                    } else {
-                        Ok(item.offset)
-                    };
-                    off.and_then(|off| write_all_at_portable(&file, data, off))
-                        .map(|_| status_reply(item.id, SSH_FX_OK, "ok"))
-                } else {
-                    let mut buf = vec![0; item.len.min(max_read)];
-                    read_at_portable(&file, &mut buf, item.offset).map(|n| {
-                        if n == 0 {
-                            return status_reply(item.id, SSH_FX_EOF, "EOF");
-                        }
-                        let mut out = BytesMut::new();
-                        out.put_u32(item.id);
-                        put_bytes(&mut out, &buf[..n]);
-                        (SSH_FXP_DATA, out)
-                    })
-                };
-                let (ty, body) = result.unwrap_or_else(|e| {
-                    let err = SftpErr::from_io(e);
-                    status_reply(item.id, err.code, &err.message)
-                });
-                replies.put_u8(ty);
-                put_bytes(&mut replies, &body);
-            }
-            replies
-        })
-        .await
-        .map_err(|e| SftpErr::failure(e.to_string()))?;
+        let batch = server_pipeline::Batch::parse(self, driver, cur)?;
+        let upload = batch.upload;
+        let replies = batch.execute(driver, id).await?.data;
         let mut out = BytesMut::new();
         out.put_u32(id);
-        // EOF and short final reads should not incur another transfer setup
-        // or a gap-repair round trip. The same ordered response format works
-        // for write acknowledgements and compact download replies.
+        // Keep v2's inline short-read and EOF replies for older clients.
         if upload || replies.len() <= INLINE_REPLY {
-            out.extend_from_slice(&replies[token.len()..]);
+            out.extend_from_slice(&replies[SFTP_BULK_TOKEN_LEN..]);
         } else {
-            self.pending_download = Some((id, replies.to_vec()));
+            self.pending_download = Some((id, replies.into()));
         }
         Ok((SSH_FXP_EXTENDED_REPLY, out))
     }
@@ -267,20 +198,41 @@ fn protocol(e: SftpErr) -> OxError {
     OxError::Protocol(e.message)
 }
 
-fn supports_ranges(body: &[u8]) -> std::result::Result<bool, SftpErr> {
+#[derive(Default)]
+struct Negotiated {
+    version: u8,
+    open_lease: bool,
+    cwd: Option<Vec<u8>>,
+}
+
+fn range_version(body: &[u8]) -> std::result::Result<Negotiated, SftpErr> {
     let mut cur = WireReader::new(body);
     if cur.read_u32()? != 3 {
-        return Ok(false);
+        return Ok(Negotiated::default());
     }
+    let mut cwd = None;
+    let mut open = false;
     let mut lease = false;
-    let mut ranges = false;
+    let mut ranges = 0;
     while cur.remaining() != 0 {
         let key = cur.read_bytes()?;
         let version = cur.read_bytes()?;
+        if key == CWD_V3 && version.starts_with(b"/") && version.len() <= 4096 {
+            cwd = Some(version.to_vec());
+        }
+        open |= key == OPEN_V3.as_bytes() && version == b"1";
         lease |= key == SFTP_EXT_OXSSH_BULK.as_bytes() && version == b"1";
-        ranges |= key == RANGES.as_bytes() && version == RANGES_VERSION;
+        if key == RANGES.as_bytes() && version == RANGES_VERSION {
+            ranges = ranges.max(2);
+        } else if key == RANGES_V3.as_bytes() && version == b"3" {
+            ranges = 3;
+        }
     }
-    Ok(lease && ranges)
+    Ok(Negotiated {
+        version: if lease { ranges } else { 0 },
+        open_lease: open,
+        cwd,
+    })
 }
 
 async fn write<W: AsyncWrite + Unpin>(writer: &mut W, ty: u8, body: &[u8]) -> Result<()> {
@@ -570,11 +522,36 @@ pub async fn pump<
         return Ok(());
     };
     write(&mut remote.stream, ty, &body).await?;
-    let (ty, body) = remote.read().await?;
-    write(&mut output, ty, &body).await?;
+    let (ty, mut body) = remote.read().await?;
+    let Negotiated {
+        version,
+        open_lease,
+        mut cwd,
+    } = if ty == SSH_FXP_VERSION {
+        range_version(&body).unwrap_or_default()
+    } else {
+        Negotiated::default()
+    };
+    let depth = pipeline_depth(&driver);
+    let driver = if version == 3 && depth > 1 {
+        driver.pipeline(depth)
+    } else {
+        driver
+    };
+    let pipelined = driver.pipeline_depth() > 1;
     let limit = batch_limit(&driver);
-    let enabled =
-        limit >= MIN_BATCH && ty == SSH_FXP_VERSION && supports_ranges(&body).unwrap_or(false);
+    let enabled = limit >= MIN_BATCH && version >= 2;
+    // OpenSSH chooses its request size from the standard limits extension.
+    // Answer locally: this endpoint owns the staging window and is able to
+    // split larger requests irrespective of the server's individual read cap.
+    const LIMITS: &[u8] = b"limits@openssh.com";
+    if pipelined {
+        let mut extension = BytesMut::new();
+        put_bytes(&mut extension, LIMITS);
+        put_bytes(&mut extension, b"1");
+        body.extend_from_slice(&extension);
+    }
+    write(&mut output, ty, &body).await?;
     let mut pending = 0usize;
     let mut carry = None;
     loop {
@@ -594,6 +571,67 @@ pub async fn pump<
                 }
             }
         };
+        if pipelined
+            && first.0 == SSH_FXP_EXTENDED
+            && first.1.len() >= 8
+            && WireReader::new(&first.1[4..]).read_bytes().ok() == Some(LIMITS)
+        {
+            let mut answer = BytesMut::from(&first.1[..4]);
+            let chunk = limit.min(128 * 1024) as u64;
+            answer.put_u64(MAX_SFTP_PACKET_BYTES as u64);
+            answer.put_u64(chunk);
+            answer.put_u64(chunk);
+            answer.put_u64(0); // No additional handle limit imposed by the bridge.
+            write(&mut output, SSH_FXP_EXTENDED_REPLY, &answer).await?;
+            continue;
+        }
+        // Consume the startup directory hint at most once, before any file
+        // operation could have invalidated it. Later REALPATHs go to the server.
+        if let Some(path) = cwd.take()
+            && pipelined
+            && first.0 == SSH_FXP_REALPATH
+            && first.1.get(4..) == Some(&[0, 0, 0, 1, b'.'][..])
+        {
+            let mut answer = BytesMut::from(&first.1[..4]);
+            answer.put_u32(1);
+            put_bytes(&mut answer, &path);
+            put_bytes(&mut answer, &path);
+            FileAttrs::default().encode(&mut answer);
+            write(&mut output, SSH_FXP_NAME, &answer).await?;
+            continue;
+        }
+        if pipelined
+            && open_lease
+            && pending == 0
+            && remote.lease.is_none()
+            && first.0 == SSH_FXP_OPEN
+            && first.1.len() >= 4
+            && first.1.len() + OPEN_V3.len() + 5 <= MAX_SFTP_PACKET_BYTES
+        {
+            // Never replay OPEN: the plain handle is the server's fallback
+            // when it could open the file but not grant an exclusive lease.
+            let mut request = BytesMut::from(&first.1[..4]);
+            put_bytes(&mut request, OPEN_V3.as_bytes());
+            request.extend_from_slice(&first.1[4..]);
+            write(&mut remote.stream, SSH_FXP_EXTENDED, &request).await?;
+            let (ty, response) = remote.read().await?;
+            if !response.starts_with(&first.1[..4]) {
+                return Err(OxError::Protocol("SFTP OPEN reply id mismatch".into()));
+            }
+            if ty == SSH_FXP_EXTENDED_REPLY {
+                let lease = SftpBulkLeaseReply::decode(&mut WireReader::new(&response[4..]))
+                    .map_err(protocol)?;
+                let mut handle = BytesMut::from(&response[..4]);
+                put_bytes(&mut handle, lease.handle.as_bytes());
+                remote.lease = Some(lease);
+                write(&mut output, SSH_FXP_HANDLE, &handle).await?;
+            } else if matches!(ty, SSH_FXP_HANDLE | SSH_FXP_STATUS) {
+                write(&mut output, ty, &response).await?;
+            } else {
+                return Err(OxError::Protocol("unexpected SFTP OPEN reply".into()));
+            }
+            continue;
+        }
         let mut batch = vec![first];
         if enabled
             && let Some((handle, range, _)) = parse_request(&batch[0])
@@ -616,11 +654,33 @@ pub async fn pump<
                 write(&mut output, SSH_FXP_DATA, &body).await?;
                 continue;
             }
+            if pipelined {
+                while pending != 0 {
+                    let (ty, body) = remote.read().await?;
+                    write(&mut output, ty, &body).await?;
+                    pending -= 1;
+                }
+                if remote.acquire(&handle, direction).await? {
+                    carry = client_pipeline::run(
+                        &driver,
+                        &mut remote,
+                        &mut reader,
+                        &mut input,
+                        &mut output,
+                        batch.pop().expect("initial request"),
+                    )
+                    .await?;
+                    if carry.is_none() {
+                        break;
+                    }
+                    continue;
+                }
+            }
             let mut size = range.len;
             let span =
                 (driver.rtt() / 8).clamp(Duration::from_millis(3), Duration::from_millis(50));
             let end = Instant::now() + span;
-            while batch.len() < MAX_RANGES && size < limit {
+            while !pipelined && batch.len() < MAX_RANGES && size < limit {
                 let gap = end.min(Instant::now() + Duration::from_millis(4));
                 let Ok(next) = timeout_at(gap, reader.read_next(&mut input)).await else {
                     break;
@@ -640,12 +700,13 @@ pub async fn pump<
                     break;
                 }
             }
-            if size >= MIN_BATCH
-                || (ty == SSH_FXP_READ && batch.len() >= 2 && size >= 64 * 1024)
-                || remote
-                    .lease
-                    .as_ref()
-                    .is_some_and(|l| l.handle == handle && l.direction == direction)
+            if !pipelined
+                && (size >= MIN_BATCH
+                    || (ty == SSH_FXP_READ && batch.len() >= 2 && size >= 64 * 1024)
+                    || remote
+                        .lease
+                        .as_ref()
+                        .is_some_and(|l| l.handle == handle && l.direction == direction))
             {
                 while pending != 0 {
                     let (ty, body) = remote.read().await?;
@@ -659,6 +720,12 @@ pub async fn pump<
                     continue;
                 }
             }
+        }
+        if pipelined && batch[0].0 == SSH_FXP_FSTAT && remote.lease.is_some() {
+            write(&mut remote.stream, SSH_FXP_FSTAT, &batch[0].1).await?;
+            let (ty, answer) = remote.read().await?;
+            write(&mut output, ty, &answer).await?;
+            continue;
         }
         // SSH_FXP_CLOSE already revokes a matching active lease, without an
         // extra release round trip. Other operations need a separate barrier.

@@ -110,6 +110,9 @@ pub const SFTP_EXT_FSYNC: &str = "fsync@openssh.com";
 /// SFTP v3 extension name for OxSSH bulk sidecar handle leasing.
 pub const SFTP_EXT_OXSSH_BULK: &str = "oxssh-bulk@oxssh.dev";
 
+/// Open a file and try to acquire a unidirectional lease in one request.
+pub(super) const OPEN_V3: &str = "oxssh-open-lease@oxssh.dev";
+
 /// Sub-operation byte for `oxssh-bulk@oxssh.dev`: acquire an exclusive bulk lease.
 pub const SFTP_BULK_OP_ACQUIRE: u8 = 1;
 
@@ -674,13 +677,25 @@ impl InternalSftpServer {
 
         // Reply with `SSH_FXP_VERSION` (3) + advertised extensions.
         let mut version_body = build_version_response();
-        if driver.is_some() {
+        if let Some(driver) = driver {
             put_bytes(&mut version_body, bulk::RANGES.as_bytes());
             put_bytes(&mut version_body, bulk::RANGES_VERSION);
+            if bulk::pipeline_depth(driver) > 1 {
+                put_bytes(&mut version_body, bulk::RANGES_V3.as_bytes());
+                put_bytes(&mut version_body, b"3");
+                if let Ok((_, cwd)) = self.resolve_path(".", true) {
+                    put_bytes(&mut version_body, bulk::CWD_V3);
+                    put_bytes(&mut version_body, cwd.as_bytes());
+                }
+                put_bytes(&mut version_body, OPEN_V3.as_bytes());
+                put_bytes(&mut version_body, b"1");
+                state.open_lease_enabled = true;
+            }
         }
         pkt_writer.enqueue(SSH_FXP_VERSION, &version_body)?;
         pkt_writer.flush_all(&mut writer).await?;
 
+        let mut pipeline = bulk::RangePipeline::default();
         let mut in_flight: JoinSet<InFlightResult> = JoinSet::new();
         let mut pending_barrier: Option<(u8, Vec<u8>)> = None;
         let mut reader_eof = false;
@@ -695,16 +710,24 @@ impl InternalSftpServer {
                 bulk::send_download(driver, id, data).await?;
             }
             if in_flight.is_empty()
-                && let Some((pkt_type, payload)) = pending_barrier.take()
+                && let Some((pkt_type, payload)) = pending_barrier.as_ref()
             {
-                let (resp_type, resp_body) = state.dispatch_barrier(pkt_type, &payload).await;
-                pkt_writer.enqueue(resp_type, &resp_body)?;
-                continue;
+                if pipeline.dispatch(&mut state, *pkt_type, payload, &mut pkt_writer)? {
+                    pending_barrier = None;
+                    continue;
+                }
+                if pipeline.is_empty() {
+                    let (resp_type, resp_body) = state.dispatch_barrier(*pkt_type, payload).await;
+                    pending_barrier = None;
+                    pkt_writer.enqueue(resp_type, &resp_body)?;
+                    continue;
+                }
             }
 
             if reader_eof
                 && pending_barrier.is_none()
                 && in_flight.is_empty()
+                && pipeline.is_empty()
                 && pkt_writer.is_empty()
             {
                 break;
@@ -712,11 +735,18 @@ impl InternalSftpServer {
 
             let can_read = !reader_eof
                 && pending_barrier.is_none()
+                && pipeline.has_capacity()
                 && in_flight.len() < MAX_PIPELINED_OPS
                 && pkt_writer.pending_packets() < MAX_PIPELINED_OPS * 2;
 
             tokio::select! {
                 biased;
+
+                completed = pipeline.complete(), if !pipeline.is_empty() => {
+                    if let Some(body) = completed? {
+                        pkt_writer.enqueue(SSH_FXP_EXTENDED_REPLY, &body)?;
+                    }
+                }
 
                 Some(join_res) = in_flight.join_next(), if !in_flight.is_empty() => {
                     let completed = join_res
@@ -731,6 +761,11 @@ impl InternalSftpServer {
 
                 read_res = pkt_reader.read_next(&mut reader), if can_read => {
                     match read_res? {
+                        Some(packet) if !pipeline.is_empty() => {
+                            // Only another disjoint v3 range may bypass active
+                            // work. CLOSE, RELEASE, fsync and ordinary I/O wait.
+                            pending_barrier = Some(packet);
+                        }
                         Some((pkt_type, payload)) => {
                             match state.try_start_pipelined(pkt_type, &payload, &mut in_flight) {
                                 DispatchOutcome::Spawned => {}
@@ -738,13 +773,7 @@ impl InternalSftpServer {
                                     pkt_writer.enqueue(resp_type, &resp_body)?;
                                 }
                                 DispatchOutcome::NeedsBarrier => {
-                                    if in_flight.is_empty() {
-                                        let (resp_type, resp_body) =
-                                            state.dispatch_barrier(pkt_type, &payload).await;
-                                        pkt_writer.enqueue(resp_type, &resp_body)?;
-                                    } else {
-                                        pending_barrier = Some((pkt_type, payload));
-                                    }
+                                    pending_barrier = Some((pkt_type, payload));
                                 }
                             }
                         }
@@ -1151,6 +1180,7 @@ enum DispatchOutcome {
 
 struct SftpSessionState<'a> {
     driver: Option<&'a quinn_bulk::BulkSidecarDriver>,
+    open_lease_enabled: bool,
     pending_download: Option<(u32, Vec<u8>)>,
     server: &'a InternalSftpServer,
     handles: HashMap<String, OpenHandle>,
@@ -1164,6 +1194,7 @@ impl<'a> SftpSessionState<'a> {
         Self {
             server,
             driver: None,
+            open_lease_enabled: false,
             pending_download: None,
             handles: HashMap::new(),
             next_handle_id: 1,
@@ -1447,7 +1478,7 @@ impl<'a> SftpSessionState<'a> {
         };
 
         let result = match pkt_type {
-            SSH_FXP_OPEN => self.handle_open(id, &mut cur).await,
+            SSH_FXP_OPEN => self.handle_open(id, &mut cur, false).await,
             SSH_FXP_CLOSE => self.handle_close(id, &mut cur).await,
             SSH_FXP_READ => self.handle_read_sync(id, &mut cur).await,
             SSH_FXP_WRITE => self.handle_write_sync(id, &mut cur).await,
@@ -1481,10 +1512,14 @@ impl<'a> SftpSessionState<'a> {
         &mut self,
         id: u32,
         cur: &mut WireReader<'_>,
+        try_lease: bool,
     ) -> std::result::Result<(u8, BytesMut), SftpErr> {
         let raw_path = cur.read_string()?;
         let pflags = cur.read_u32()?;
         let attrs = FileAttrs::decode(cur)?;
+        if try_lease && cur.remaining() != 0 {
+            return Err(SftpErr::bad_message("trailing OPEN lease bytes"));
+        }
 
         let readable = (pflags & SSH_FXF_READ) != 0;
         let append = (pflags & SSH_FXF_APPEND) != 0;
@@ -1564,6 +1599,22 @@ impl<'a> SftpSessionState<'a> {
             bulk_lease: None,
         })?;
 
+        // OPEN may already have created or truncated the file. On lease
+        // denial return the original handle so the client never replays OPEN.
+        if try_lease {
+            let direction = match (readable, writable) {
+                (true, false) => Some(SftpBulkDirection::Download),
+                (false, true) if pflags & SSH_FXF_WRITE != 0 => Some(SftpBulkDirection::Upload),
+                _ => None,
+            };
+            if let Some(direction) = direction
+                && let Ok(reply) = self
+                    .handle_bulk_acquire(id, handle_id.clone(), String::new(), direction, 0)
+                    .await
+            {
+                return Ok(reply);
+            }
+        }
         let mut out = BytesMut::with_capacity(16 + handle_id.len());
         out.put_u32(id);
         put_bytes(&mut out, handle_id.as_bytes());
@@ -2111,6 +2162,7 @@ impl<'a> SftpSessionState<'a> {
             SFTP_EXT_POSIX_RENAME => self.handle_rename(id, cur, true).await,
             SFTP_EXT_FSYNC => self.handle_fsync(id, cur).await,
             SFTP_EXT_OXSSH_BULK => self.handle_bulk_ext(id, cur).await,
+            OPEN_V3 if self.open_lease_enabled => self.handle_open(id, cur, true).await,
             bulk::RANGES => self.handle_bulk_ranges(id, cur).await,
             _ => Err(SftpErr::unsupported(format!(
                 "unsupported SFTP extension '{ext_name}'"
@@ -3564,10 +3616,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
-    async fn sftp_sidecar_pipelined_upload_fsync_download_and_close() {
+    async fn sidecar_pair() -> (
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::Connection,
+    ) {
         use quinn::{ClientConfig, Endpoint, ServerConfig};
-        use quinn_bulk::{BulkConfig, BulkSidecarDriver};
         use rustls::pki_types::PrivatePkcs8KeyDer;
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -3584,6 +3639,204 @@ mod tests {
         let connecting = peer.connect(ep.local_addr().unwrap(), "localhost").unwrap();
         let (client_side, server_side) =
             tokio::try_join!(connecting, async { ep.accept().await.unwrap().await }).unwrap();
+        (ep, peer, client_side, server_side)
+    }
+
+    #[tokio::test]
+    async fn ranges_make_progress_in_both_directions_with_first_transfer_held_back() {
+        tokio::time::timeout(Duration::from_secs(15), exercise_out_of_order_ranges())
+            .await
+            .expect("independent ranges must not await the held transfer");
+    }
+
+    async fn exercise_out_of_order_ranges() {
+        use quinn_bulk::{BulkConfig, BulkSidecarDriver, MemoryBulkSink, MemoryBulkSource};
+        let (_ep, _peer, client, server) = sidecar_pair().await;
+        let driver = BulkSidecarDriver::from_single(client, BulkConfig::default());
+        let driver = driver.pipeline(bulk::pipeline_depth(&driver));
+        assert!(driver.pipeline_depth() > 1);
+        let root = make_temp_dir("oxssh-v3-ranges");
+        let sftp = InternalSftpServer::new(SftpConfig::new(&root).with_root_jail(&root)).unwrap();
+        let (mut wire, peer) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(peer);
+        let server_task = tokio::spawn(bulk::serve(
+            sftp,
+            r,
+            w,
+            BulkSidecarDriver::from_single(server, BulkConfig::default()),
+        ));
+        send_pkt(&mut wire, SSH_FXP_INIT, &3u32.to_be_bytes()).await;
+        let (ty, version) = recv_pkt(&mut wire).await;
+        assert_eq!(ty, SSH_FXP_VERSION);
+        assert!(
+            version
+                .windows(bulk::RANGES_V3.len())
+                .any(|s| s == bulk::RANGES_V3.as_bytes())
+        );
+
+        assert!(version.windows(OPEN_V3.len()).any(|s| s == OPEN_V3.as_bytes()));
+        for direction in [SftpBulkDirection::Upload, SftpBulkDirection::Download] {
+            let upload = direction == SftpBulkDirection::Upload;
+            let mut request = BytesMut::new();
+            request.put_u32(1);
+            put_bytes(&mut request, OPEN_V3.as_bytes());
+            put_bytes(&mut request, b"/data");
+            request.put_u32(if upload {
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL
+            } else {
+                SSH_FXF_READ
+            });
+            FileAttrs::default().encode(&mut request);
+            send_pkt(&mut wire, SSH_FXP_EXTENDED, &request).await;
+            let (ty, body) = recv_pkt(&mut wire).await;
+            assert_eq!(ty, SSH_FXP_EXTENDED_REPLY, "{body:?}");
+            assert_eq!(body[..4], 1u32.to_be_bytes());
+            let lease = SftpBulkLeaseReply::decode(&mut WireReader::new(&body[4..])).unwrap();
+            assert_eq!(lease.direction, direction);
+            assert_eq!(lease.file_size, if upload { 0 } else { 8 });
+
+            let base = if upload { 10u32 } else { 20 };
+            for i in 0..if upload { 2u32 } else { 3u32 } {
+                let mut range = BytesMut::new();
+                range.put_u32(base + i);
+                put_bytes(&mut range, bulk::RANGES_V3.as_bytes());
+                put_bytes(&mut range, lease.handle.as_bytes());
+                put_bytes(&mut range, &lease.transfer_token);
+                range.put_u32(1);
+                range.put_u32(i);
+                range.put_u64(u64::from(i) * 4);
+                range.put_u32(4);
+                send_pkt(&mut wire, SSH_FXP_EXTENDED, &range).await;
+            }
+
+            // Queue CLOSE now. It cannot revoke this lease until both finish.
+            let mut close = BytesMut::new();
+            close.put_u32(30);
+            put_bytes(&mut close, lease.handle.as_bytes());
+            send_pkt(&mut wire, SSH_FXP_CLOSE, &close).await;
+            if !upload {
+                let mut expected = vec![base, base + 1, base + 2];
+                for _ in 0..3 {
+                    let (ty, body) = recv_pkt(&mut wire).await;
+                    assert_eq!(ty, SSH_FXP_EXTENDED_REPLY);
+                    let mut cur = WireReader::new(&body);
+                    let id = cur.read_u32().unwrap();
+                    expected.remove(expected.iter().position(|v| *v == id).unwrap());
+                    if id == base + 2 {
+                        // EOF is inline even with the two earlier transfers held.
+                        assert_eq!(cur.read_u8().unwrap(), SSH_FXP_STATUS);
+                        let mut reply = WireReader::new(cur.read_bytes().unwrap());
+                        assert_eq!(reply.read_u32().unwrap(), 2);
+                        assert_eq!(reply.read_u32().unwrap(), SSH_FX_EOF);
+                    }
+                    assert_eq!(cur.remaining(), 0);
+                }
+            }
+
+            // Deliberately do not start transfer zero until one finishes.
+            for i in [1u32, 0] {
+                let id = base + i;
+                let data = if i == 0 { b"abcd" } else { b"efgh" };
+                if upload {
+                    let mut payload = lease.transfer_token.to_vec();
+                    payload.extend_from_slice(data);
+                    driver
+                        .send_object(id, MemoryBulkSource::new(id, payload))
+                        .await
+                        .unwrap();
+                    let (ty, body) = recv_pkt(&mut wire).await;
+                    assert_eq!(ty, SSH_FXP_EXTENDED_REPLY);
+                    let mut cur = WireReader::new(&body);
+                    assert_eq!(cur.read_u32().unwrap(), id);
+                    assert_eq!(cur.read_u8().unwrap(), SSH_FXP_STATUS);
+                    let mut reply = WireReader::new(cur.read_bytes().unwrap());
+                    assert_eq!(reply.read_u32().unwrap(), i);
+                    assert_eq!(reply.read_u32().unwrap(), SSH_FX_OK);
+                    let content = std::fs::read(root.join("data")).unwrap();
+                    assert_eq!(&content[i as usize * 4..][..4], data);
+                } else {
+                    let mut sink = MemoryBulkSink::new();
+                    driver
+                        .receive_transfer_into_sink(id, &mut sink)
+                        .await
+                        .unwrap();
+                    let bytes = sink.into_object(id).unwrap();
+                    assert!(bytes.starts_with(&lease.transfer_token));
+                    let mut cur = WireReader::new(&bytes[SFTP_BULK_TOKEN_LEN..]);
+                    assert_eq!(cur.read_u8().unwrap(), SSH_FXP_DATA);
+                    let mut reply = WireReader::new(cur.read_bytes().unwrap());
+                    assert_eq!(reply.read_u32().unwrap(), i);
+                    assert_eq!(reply.read_bytes().unwrap(), data);
+                }
+            }
+            let (ty, body) = recv_pkt(&mut wire).await;
+            assert_eq!(ty, SSH_FXP_STATUS);
+            let mut reply = WireReader::new(&body);
+            assert_eq!(reply.read_u32().unwrap(), 30);
+            assert_eq!(reply.read_u32().unwrap(), SSH_FX_OK);
+        }
+        drop(wire);
+        server_task.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_lease_requires_negotiation_and_preserves_handle_on_denial() {
+        let root = make_temp_dir("oxssh-open-lease");
+        let (hook, rx) = SftpBulkLeaseHook::channel(1);
+        drop(rx); // Simulate a lease coordinator that refuses the request.
+        let server = InternalSftpServer::new(
+            SftpConfig::new(&root).with_root_jail(&root).with_bulk_lease_hook(hook),
+        ).unwrap();
+        let mut state = SftpSessionState::new(&server);
+        let mut request = BytesMut::new();
+        request.put_u32(17);
+        put_bytes(&mut request, OPEN_V3.as_bytes());
+        put_bytes(&mut request, b"/once");
+        request.put_u32(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL);
+        FileAttrs::default().encode(&mut request);
+
+        let (ty, body) = state.dispatch_barrier(SSH_FXP_EXTENDED, &request).await;
+        assert_eq!(ty, SSH_FXP_STATUS);
+        assert_eq!(body[4..8], SSH_FX_OP_UNSUPPORTED.to_be_bytes());
+        assert!(!root.join("once").exists());
+
+        state.open_lease_enabled = true;
+        let (ty, body) = state.dispatch_barrier(SSH_FXP_EXTENDED, &request).await;
+        assert_eq!(ty, SSH_FXP_HANDLE);
+        assert_eq!(state.handles.len(), 1);
+        let mut reply = WireReader::new(&body);
+        assert_eq!(reply.read_u32().unwrap(), 17);
+        let handle = reply.read_bytes().unwrap();
+        let mut write = BytesMut::new();
+        write.put_u32(18);
+        put_bytes(&mut write, handle);
+        write.put_u64(0);
+        put_bytes(&mut write, b"ok");
+        let (ty, body) = state.dispatch_barrier(SSH_FXP_WRITE, &write).await;
+        assert_eq!(ty, SSH_FXP_STATUS);
+        assert_eq!(body[4..8], SSH_FX_OK.to_be_bytes());
+        assert_eq!(std::fs::read(root.join("once")).unwrap(), b"ok");
+        drop(state);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_sidecar_pipelined_upload_fsync_download_and_close() {
+        exercise_sidecar(quinn_bulk::BulkConfig::default()).await;
+    }
+
+    #[tokio::test]
+    async fn sftp_sidecar_small_budget_preserves_v2_fallback() {
+        exercise_sidecar(quinn_bulk::BulkConfig {
+            budget: quinn_bulk::MemoryBudget::new(1 << 20, 1 << 20),
+            ..Default::default()
+        }).await;
+    }
+
+    async fn exercise_sidecar(config: quinn_bulk::BulkConfig) {
+        use quinn_bulk::BulkSidecarDriver;
+        let (_ep, _peer, client_side, server_side) = sidecar_pair().await;
         let root = make_temp_dir("oxssh-sftp-sidecar");
         let server = InternalSftpServer::new(SftpConfig::new(&root).with_root_jail(&root)).unwrap();
         let (app, local) = tokio::io::duplex(2 * 1024 * 1024);
@@ -3594,13 +3847,13 @@ mod tests {
             server,
             r,
             w,
-            BulkSidecarDriver::from_single(server_side.clone(), BulkConfig::default()),
+            BulkSidecarDriver::from_single(server_side.clone(), config.clone()),
         ));
         let client_task = tokio::spawn(bulk::pump(
             stdin,
             stdout,
             raw,
-            BulkSidecarDriver::from_single(client_side.clone(), BulkConfig::default()),
+            BulkSidecarDriver::from_single(client_side.clone(), config),
         ));
         tokio::time::timeout(Duration::from_secs(30), exercise_pipelined_file(app, &root))
             .await
@@ -3704,7 +3957,7 @@ mod tests {
         assert_eq!(read_data.len(), MAX_SFTP_READ_LEN);
         assert_eq!(read_data, expected.as_slice());
 
-        // Last READ is answered inline even while the download lease is active.
+        // An EOF read must still return a normal SFTP status on either transport.
         let mut eof = BytesMut::new();
         eof.put_u32(203);
         put_bytes(&mut eof, handle.as_bytes());

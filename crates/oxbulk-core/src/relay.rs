@@ -395,8 +395,19 @@ impl RelayCustodyEngine {
         }
 
         let pacer_in = PacerFeedbackInput {
-            min_owd_send_us: fb.min_owd_send_us,
-            min_owd_rx_us: fb.min_owd_rx_us,
+            // The feedback can also echo E2E bypass packets. On a
+            // reliable multiplexed leg their sender clock differs, and
+            // intentional resequencing delay is not network congestion.
+            min_owd_send_us: if self.bc_pacer.is_reliable_underlay() {
+                0
+            } else {
+                fb.min_owd_send_us
+            },
+            min_owd_rx_us: if self.bc_pacer.is_reliable_underlay() {
+                0
+            } else {
+                fb.min_owd_rx_us
+            },
             explicit_rtt_us: None,
             delivered_bytes_total: fb.delivered_bytes_total,
             n_new_acked,

@@ -2,17 +2,31 @@
 
 ## Using SFTP
 
-Run the standard OpenSSH client with `sftp -S oxssh -o SftpBulk=yes user@host` or
-`scp -S oxssh -o SftpBulk=yes file user@host:destination`. Range transfers are opt-in because setup and repair round trips can outweigh bandwidth savings. OxSSH negotiates bulk support
-when the destination runs the built-in SFTP subsystem over QuicOxSSH.
-The client groups pipelined file reads and writes. File opens, permissions,
-renames and other control operations still use SFTP. SSHv2, SSH3, external
-SFTP servers and older peers use ordinary ordered transfers.
+Run `sftp -S oxssh user@host` or `scp -S oxssh file user@host:destination`.
+The default `SftpBulk auto` selects pipelined transfers when the measured RTT
+is at least 100 ms, the client budget is at least 2 MiB and the remote OxSSH
+server advertises pipeline support for its built-in SFTP subsystem. This
+avoids extra setup on short paths. Use `-o SftpBulk=no` for ordinary SFTP,
+or `-o SftpBulk=yes` to request bulk transfers even on short paths and
+with older OxSSH servers that support only serial ranges. SSHv2, SSH3 and
+external SFTP servers retain the ordinary byte stream.
 
-`BulkRamMb` sets the client transfer budget in MiB. The default is 16.
-Each side uses the smaller advertised budget. The budget limits the transfer
-engine's in-flight data. QUIC buffers, application windows and disk spools
-are accounted for separately. Concurrent transfers each have their own budget.
+The client and server negotiate the range extension independently of the
+standard SFTP v3 protocol. Each direction can have up to eight transfers
+in flight. Each transfer has a unique ID, a share of the negotiated credit
+and a verified payload. Uploads return SFTP status only after the server
+has performed the write. Either endpoint can finish a later range while an
+earlier range is under repair. Overlapping writes, append operations, handle
+changes, close and fsync preserve their ordering. The client reads ahead
+on sequential downloads, including large requests starting at offset zero.
+This can transfer extra data if a reader stops early.
+
+`BulkRamMb` sets the transfer engine budget in MiB. The default is 16.
+Each side uses the smaller advertised budget. The driver divides the
+budget across two, four or eight concurrent transfers. Connection buffers,
+application staging and disk spools are separate. A 1 MiB budget, a
+stream-only transport or a custody route uses a single transfer at a time
+when bulk is explicitly requested.
 
 ## Application interface
 
@@ -77,6 +91,11 @@ Relay permission defaults to off. Ordinary forwarding restrictions still
 apply to the target. An approved relay can observe timing, sizes and repair
 requests. The endpoints retain the payload keys and verify completion.
 
+A dedicated trusted QMUX leg can negotiate packet sequencing before QUIC
+replay filtering. A delayed TCP link can otherwise make authentic packets
+arrive outside the replay window. The queue holds at most 2,048 packets and
+skips gaps after 320 ms. Ordinary tunnels keep their existing behavior.
+
 ## Standalone use and verification
 
 [oxbulk-core](crates/oxbulk-core/src/lib.rs) implements transfer scheduling,
@@ -85,7 +104,10 @@ adapts the engine to Quinn. See the [integration tests](crates/quinn-bulk/tests/
 for direct, lossy, multipath and stream-only examples.
 
 ```sh
-nix develop -c cargo test --workspace
+nix develop -c env TMPDIR=/tmp cargo test --workspace -- --test-threads=1
 nix develop -c cargo test --release -p quinn-bulk quinn_350ms_wan_blackout_benchmark -- --ignored --nocapture
+nix develop -c cargo test --release -p oxssh-transport --test transport_e2e trusted_relay_paired_wan_benchmark -- --ignored --nocapture
+nix develop -c cargo build --release -p oxssh -p oxsshd
+nix develop -c python3 scripts/bench_sftp.py --cases ordered auto --require-overlap --probe --kib 32768 --seed 42
 ./scripts/check_no_locks.sh
 ```

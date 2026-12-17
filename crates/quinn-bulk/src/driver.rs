@@ -396,10 +396,11 @@ impl BatchBulkSender {
 /// Single-owner Tokio actor driving loss-resilient bulk transfers across 1..N sibling
 /// `quinn::Connection`s using `send_datagram_wait`, with automatic `K = 4` unidirectional
 /// QUIC stream fallback when DATAGRAMs are disabled.
-/// Drive one transfer at a time per connection group. For full-duplex
-/// simultaneous transfers, allocate independent sidecars per direction.
+/// By default transfer one object group at a time. Use [`Self::pipeline`]
+/// when both endpoints negotiate concurrent transfer IDs on this connection.
 #[derive(Clone)]
 pub struct BulkSidecarDriver {
+    pipeline: Option<Arc<crate::pipeline::Pipeline>>,
     custody_leg: Option<quinn::Connection>,
     conns: Vec<quinn::Connection>,
     path_kinds: Vec<oxbulk_core::PathKind>,
@@ -410,6 +411,47 @@ pub struct BulkSidecarDriver {
 }
 
 impl BulkSidecarDriver {
+    /// Whether this driver can demultiplex simultaneous object transfers.
+    /// Custody has a single relay state and stream-only paths have no datagram IDs.
+    pub fn supports_pipeline(&self) -> bool {
+        self.pipeline.is_none()
+            && self.custody_leg.is_none()
+            && self.e2e_cipher.is_none()
+            && !self.will_use_uni_fallback()
+            && self
+                .config
+                .budget
+                .max_rx_bytes
+                .min(self.config.budget.max_tx_bytes)
+                >= 2 << 20
+    }
+
+    /// Start a dedicated transfer router. Both peers must negotiate the same
+    /// depth first and use only clones of the resulting driver on these paths.
+    /// Each active ID owns an equal share of the original engine credit.
+    pub fn pipeline(&self, depth: usize) -> Self {
+        let mut driver = self.clone();
+        let budget = &mut driver.config.budget;
+        let depth = depth
+            .min(8)
+            .min(budget.max_rx_bytes.min(budget.max_tx_bytes) >> 20);
+        if depth > 1 && self.supports_pipeline() {
+            driver.pipeline = Some(Arc::new(crate::pipeline::Pipeline::spawn(
+                self.conns.clone(),
+                depth,
+                budget.max_rx_bytes,
+            )));
+            budget.max_tx_bytes /= depth;
+            budget.max_rx_bytes /= depth;
+        }
+        driver
+    }
+
+    /// Maximum number of concurrent operations, counting both directions.
+    pub fn pipeline_depth(&self) -> usize {
+        self.pipeline.as_ref().map_or(1, |p| p.depth)
+    }
+
     /// Select a separately authenticated hop for opaque, fresh chunks only.
     /// Control, end-to-end acknowledgements, and repairs stay on the original connection.
     pub fn with_custody_leg(mut self, leg: quinn::Connection) -> Self {
@@ -447,6 +489,7 @@ impl BulkSidecarDriver {
             config,
             e2e_cipher: None,
             custody_leg: None,
+            pipeline: None,
         })
     }
 
@@ -460,6 +503,7 @@ impl BulkSidecarDriver {
             config,
             e2e_cipher: None,
             custody_leg: None,
+            pipeline: None,
         }
     }
 
@@ -544,6 +588,10 @@ impl BulkSidecarDriver {
             ));
         }
         let start = Instant::now();
+        let (rx_tx, mut rx_rx) = mpsc::channel::<(u16, Bytes)>(256);
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.sending(transfer_id, rx_tx.clone()).await?;
+        }
         let (mut ctrl_tx, mut ctrl_rx) = self.conns[0].open_bi().await?;
         let derived;
         let driver = if self.custody_leg.is_some() && self.e2e_cipher.is_none() {
@@ -571,6 +619,11 @@ impl BulkSidecarDriver {
                 .filter_map(|c| c.max_datagram_size())
                 .min()
                 .unwrap_or(1200)
+                .min(if driver.pipeline.is_some() {
+                    crate::pipeline::DATAGRAM_LIMIT
+                } else {
+                    usize::MAX
+                })
                 .min(if driver.custody_leg.is_some() {
                     1140
                 } else {
@@ -669,7 +722,19 @@ impl BulkSidecarDriver {
                 };
                 let ceiling =
                     driver.config.budget.rx_fresh_credit_cap_bytes() as f64 * bytes_per_second;
-                let initial_bw_bps = Some(estimated.min(ceiling).min(16_000_000.0));
+                // Startup pacing already probes at 1.75x this estimate.
+                // Apply the path cap before splitting the rate, otherwise
+                // opening more lanes multiplies the initial probe burst.
+                let depth = driver.pipeline_depth() as f64;
+                let share = if driver.pipeline.is_some() && c.stats().path.sent_packets < 128 {
+                    // Start with at most one initial congestion window per
+                    // RTT across all lanes, including the startup gain.
+                    let cwnd_rate = c.stats().path.cwnd as f64 * bytes_per_second;
+                    estimated.max(cwnd_rate / 1.75)
+                } else {
+                    estimated
+                };
+                let initial_bw_bps = Some((share.min(16_000_000.0) / depth).min(ceiling));
                 let cfg = PathConfig {
                     path_id: idx as u16,
                     kind: driver.path_kinds[idx],
@@ -689,12 +754,19 @@ impl BulkSidecarDriver {
             path_configs,
             effective_chunk_size,
         )?;
-        // A QUIC packet declared lost can merely be reordered. Seed a new
-        // batch only from receiver feedback on earlier batches on this path.
+        if driver.custody_leg.is_some() {
+            sender.enable_hop_repairs(driver.conns[0].rtt().as_micros() as u64);
+        }
         for &(idx, cfg) in &active_paths {
             let ppm = driver.path_loss_ppm[idx].load(Ordering::Relaxed);
             if ppm > 0 {
                 sender.seed_path_loss(cfg.path_id, f64::from(ppm) / 1_000_000.0);
+            } else if driver.pipeline.is_some() && cfg.base_rtt_us >= 100_000 {
+                // Initial flight only. A 1% loss prior plus a three-sigma
+                // margin for a 64-packet coding block covers uncertainty
+                // until feedback measures pre-repair loss. A clean sample
+                // immediately turns this off for subsequent windows.
+                sender.seed_path_loss(cfg.path_id, 0.01 + 3.0 * (0.01_f64 * 0.99 / 64.0).sqrt());
             }
         }
         sender.set_delay_target_mode(
@@ -716,7 +788,7 @@ impl BulkSidecarDriver {
         // Spawn lock-free per-path datagram TX (`send_datagram_wait`) & RX pump tasks.
         let mut tx_channels: HashMap<u16, mpsc::Sender<Bytes>> =
             HashMap::with_capacity(active_paths.len());
-        let (rx_tx, mut rx_rx) = mpsc::channel::<(u16, Bytes)>(256);
+
         let mut pump_handles = tokio::task::JoinSet::new();
 
         for &(conn_idx, cfg) in &active_paths {
@@ -795,6 +867,9 @@ impl BulkSidecarDriver {
                 }
             });
 
+            if driver.pipeline.is_some() {
+                continue;
+            }
             let c_rx = driver.conns[conn_idx].clone();
             let rx_tx_c = rx_tx.clone();
             pump_handles.spawn(async move {
@@ -906,12 +981,14 @@ impl BulkSidecarDriver {
                             match WireDatagram::decode(raw) {
                                 Ok(WireDatagram::Feedback(fb)) => sender.handle_feedback(start.elapsed().as_micros() as u64, &fb),
                                 Ok(WireDatagram::RelayFeedback(fb)) if fb.transfer_id == transfer_id => {
-                                    // A relay may cap pacing, but must never veto
-                                    // repairs, forge credit, or release replay state.
-                                    sender.apply_relay_rate_limit(pid, fb.bc_rate_bps);
+                                    // Advisory credit and NACKs never retire E2E replay data.
+                                    sender.handle_hop_report(pid, &fb);
                                 }
                                 _ => {}
                             }
+                        } else {
+                            result = Err(QuinnBulkError::Closed);
+                            break;
                         }
                     }
                     maybe_ctrl = ctrl_in_rx.recv() => {
@@ -937,12 +1014,14 @@ impl BulkSidecarDriver {
                             match WireDatagram::decode(raw) {
                                 Ok(WireDatagram::Feedback(fb)) => sender.handle_feedback(start.elapsed().as_micros() as u64, &fb),
                                 Ok(WireDatagram::RelayFeedback(fb)) if fb.transfer_id == transfer_id => {
-                                    // A relay may cap pacing, but must never veto
-                                    // repairs, forge credit, or release replay state.
-                                    sender.apply_relay_rate_limit(pid, fb.bc_rate_bps);
+                                    // Advisory credit and NACKs never retire E2E replay data.
+                                    sender.handle_hop_report(pid, &fb);
                                 }
                                 _ => {}
                             }
+                        } else {
+                            result = Err(QuinnBulkError::Closed);
+                            break;
                         }
                     }
                     maybe_ctrl = ctrl_in_rx.recv() => {
@@ -962,7 +1041,7 @@ impl BulkSidecarDriver {
             }
         }
 
-        // Stop reading before granting the peer permission to reuse this sidecar.
+        // Retire this transfer's pumps. Pipelined sessions keep the shared reader alive.
         drop(tx_channels);
         pump_handles.shutdown().await;
         if result.is_ok() {
@@ -984,16 +1063,28 @@ impl BulkSidecarDriver {
                     && !pacer.in_blackout()
                     && !pacer.is_reliable_underlay()
                 {
-                    let prior = driver.path_loss_ppm[idx].load(Ordering::Relaxed);
-                    // Successful proactive recovery hides raw loss from feedback.
-                    // Decay the prior gradually until a new uncoded sample arrives.
-                    let floor = if s_stats.mds_parities_sent > s_stats.fresh_sent / 12 {
-                        prior * 9 / 10
-                    } else {
-                        0
-                    };
-                    let ppm = (pacer.p_clean() * 1_000_000.0) as u32;
-                    driver.path_loss_ppm[idx].store(ppm.max(floor).min(100_000), Ordering::Relaxed);
+                    // Average measurements across concurrent lanes. A short
+                    // FEC-protected transfer may finish before even one mature
+                    // loss sample arrives. Its low NACK count cannot disprove
+                    // the measured loss on previous transfers.
+                    let measured = pacer.sampled_loss();
+                    let protected = s_stats.mds_parities_sent > s_stats.fresh_sent / 12;
+                    let sample = (measured.unwrap_or(pacer.p_clean()) * 1_000_000.0) as u32;
+                    #[allow(deprecated, reason = "try_update is newer than our Rust 1.88 MSRV")]
+                    let _ = driver.path_loss_ppm[idx].fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |prior| {
+                            let next = if prior == 0 {
+                                sample
+                            } else if measured.is_none() && protected && sample < prior {
+                                prior * 98 / 100
+                            } else {
+                                (prior * 3 + sample) / 4
+                            };
+                            Some(next.min(100_000))
+                        },
+                    );
                 }
             }
         }
@@ -1013,32 +1104,68 @@ impl BulkSidecarDriver {
     /// Receive an incoming bulk transfer into `sink`, verifying AEAD (if enabled) and BLAKE3,
     /// and issuing end-to-end [`CommitAck`]s over the reliable control bi-stream.
     pub async fn receive_into_sink(&self, sink: &mut dyn BulkSink) -> Result<TransferStats> {
+        self.receive(None, sink).await
+    }
+
+    /// Receive a specific transfer, independent of QUIC stream arrival order.
+    /// Required with [`Self::pipeline`]. IDs must be unique in both directions.
+    pub async fn receive_transfer_into_sink(
+        &self,
+        id: u32,
+        sink: &mut dyn BulkSink,
+    ) -> Result<TransferStats> {
+        self.receive(Some(id), sink).await
+    }
+
+    async fn receive(
+        &self,
+        expected: Option<u32>,
+        sink: &mut dyn BulkSink,
+    ) -> Result<TransferStats> {
         let start = Instant::now();
-        let (mut ctrl_tx, mut ctrl_rx) = self.conns[0].accept_bi().await?;
+        let capacity = if self.pipeline.is_some() {
+            (self.config.budget.max_rx_bytes / 2048).clamp(128, 4096)
+        } else {
+            512
+        };
+        let (rx_tx, mut rx_rx) = mpsc::channel::<(u16, Bytes)>(capacity);
+        let (mut ctrl_tx, mut ctrl_rx, init) = if let Some(pipeline) = &self.pipeline {
+            let id = expected.ok_or_else(|| {
+                QuinnBulkError::Protocol("pipelined receive requires a transfer ID".into())
+            })?;
+            let (tx, rx, msg) = pipeline.receiving(id, rx_tx.clone()).await?;
+            (tx, rx, Some(msg))
+        } else {
+            let (tx, mut rx) = self.conns[0].accept_bi().await?;
+            let msg = read_control_msg(&mut rx).await?;
+            (tx, rx, msg)
+        };
 
-        let (transfer_id, object_count, chunk_size, e2e_encrypted, use_uni_fallback) =
-            match read_control_msg(&mut ctrl_rx).await? {
-                Some(ControlMessage::TransferInit {
-                    transfer_id,
-                    object_count,
-                    chunk_size,
-                    e2e_encrypted,
-                    use_uni_fallback,
-                    ..
-                }) => (
-                    transfer_id,
-                    object_count as usize,
-                    usize::from(chunk_size),
-                    e2e_encrypted,
-                    use_uni_fallback,
-                ),
-                other => {
-                    return Err(QuinnBulkError::Protocol(format!(
-                        "expected TransferInit, got {other:?}"
-                    )));
-                }
-            };
+        let (transfer_id, object_count, chunk_size, e2e_encrypted, use_uni_fallback) = match init {
+            Some(ControlMessage::TransferInit {
+                transfer_id,
+                object_count,
+                chunk_size,
+                e2e_encrypted,
+                use_uni_fallback,
+                ..
+            }) => (
+                transfer_id,
+                object_count as usize,
+                usize::from(chunk_size),
+                e2e_encrypted,
+                use_uni_fallback,
+            ),
+            other => {
+                return Err(QuinnBulkError::Protocol(format!(
+                    "expected TransferInit, got {other:?}"
+                )));
+            }
+        };
 
+        if expected.is_some_and(|id| id != transfer_id) {
+            return Err(QuinnBulkError::Protocol("wrong transfer ID".into()));
+        }
         if !(1..=MAX_OBJECTS).contains(&object_count) || !(256..=16_384).contains(&chunk_size) {
             return Err(QuinnBulkError::Protocol(
                 "invalid transfer dimensions".into(),
@@ -1262,7 +1389,7 @@ impl BulkSidecarDriver {
             // DATAGRAM mode receive loop across 1..N sibling connections.
             let mut tx_channels: Vec<(u16, mpsc::Sender<Bytes>)> =
                 Vec::with_capacity(driver.conns.len());
-            let (rx_tx, mut rx_rx) = mpsc::channel::<(u16, Bytes)>(512);
+
             let mut pump_handles = tokio::task::JoinSet::new();
 
             for (idx, conn) in driver.conns.iter().enumerate() {
@@ -1310,6 +1437,9 @@ impl BulkSidecarDriver {
                     }
                 });
 
+                if driver.pipeline.is_some() {
+                    continue;
+                }
                 let c_rx = conn.clone();
                 let rx_tx_c = rx_tx.clone();
                 pump_handles.spawn(async move {
@@ -1431,7 +1561,7 @@ impl BulkSidecarDriver {
         let _ = ctrl_tx.finish();
         // The atomic commit is complete locally. Drain only this transfer's
         // reliable stream in the background so the next SFTP request does not
-        // pay another WAN RTT. No DATAGRAM or uni-stream reader survives here.
+        // pay another WAN RTT. The shared router lives until the final driver drops.
         let drain_timeout =
             (driver.rtt() * 8).clamp(Duration::from_secs(2), Duration::from_secs(30));
         tokio::spawn(async move {

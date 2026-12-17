@@ -120,7 +120,7 @@ impl VirtualUdpSocket {
 
     async fn new_inner(
         pool: MuxPoolHandle,
-        mut inbound_rx: mpsc::Receiver<Frame>,
+        inbound_rx: mpsc::Receiver<Frame>,
         remote_peer: SocketAddr,
         port_idx: u8,
         allow_bulk: bool,
@@ -141,6 +141,8 @@ impl VirtualUdpSocket {
         let bridge_peer_addr = local_bridge_b.local_addr()?;
 
         let (pump_stop, mut stop_rx) = watch::channel(false);
+        let mut inbound_rx = crate::reorder::Reorder::new(inbound_rx);
+        let sequence = pool.sequence();
 
         tokio::spawn(async move {
             loop {
@@ -151,7 +153,7 @@ impl VirtualUdpSocket {
                             break;
                         }
                     }
-                    maybe_frame = inbound_rx.recv() => {
+                    maybe_frame = inbound_rx.recv(&sequence, false) => {
                         let Some(frame) = maybe_frame else {
                             break;
                         };
@@ -715,7 +717,9 @@ impl MuxServerBridgeActor {
 
         let mut pool_cfg = self.config.pool_config.clone();
         pool_cfg.num_links = total_slots;
-        let (pool, mut inbound_rx) = MuxPool::spawn(pool_cfg)?;
+        let (pool, inbound_rx) = MuxPool::spawn(pool_cfg)?;
+        let mut inbound_rx = crate::reorder::Reorder::new(inbound_rx);
+        let sequence = pool.sequence();
 
         let (stop_tx, mut stop_rx_in) = watch::channel(false);
         let mut stop_rx_out = stop_tx.subscribe();
@@ -732,7 +736,7 @@ impl MuxServerBridgeActor {
                             break;
                         }
                     }
-                    maybe_frame = inbound_rx.recv() => {
+                    maybe_frame = inbound_rx.recv(&sequence, true) => {
                         let Some(frame) = maybe_frame else {
                             break;
                         };

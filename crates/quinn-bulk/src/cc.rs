@@ -255,6 +255,7 @@ pub struct LossTolerantBbrController {
     bw_window: VecDeque<(Instant, f64)>,
     ack_batch_bytes: u64,
     ack_batch_earliest_sent: Option<Instant>,
+    ack_batch_latest_sent: Option<Instant>,
     last_ack_time: Option<Instant>,
     congested_until: Option<Instant>,
     blackout_frozen: bool,
@@ -297,6 +298,7 @@ impl LossTolerantBbrController {
             bw_window: VecDeque::with_capacity(64),
             ack_batch_bytes: 0,
             ack_batch_earliest_sent: None,
+            ack_batch_latest_sent: None,
             last_ack_time: None,
             congested_until: None,
             blackout_frozen: false,
@@ -316,6 +318,26 @@ impl LossTolerantBbrController {
 
     fn is_congested(&self, now: Instant) -> bool {
         self.congested_until.is_some_and(|until| now < until)
+    }
+
+    /// Quinn may acknowledge a dozen packets every millisecond. Preserve the
+    /// entire byte count across those ACKs until the sampling interval closes.
+    /// Averaging across several ACK frames limits bias from ACK compression.
+    fn delivery_sample(&mut self, now: Instant) -> Option<f64> {
+        let start = self.last_ack_time.get_or_insert(now);
+        let dt = now.saturating_duration_since(*start).as_micros() as u64;
+        if dt < (self.min_rtt_us / 16).clamp(2_000, 20_000) {
+            return None;
+        }
+        let bytes = std::mem::take(&mut self.ack_batch_bytes);
+        let earliest = self.ack_batch_earliest_sent.take()?;
+        *start = now;
+        let latest = self.ack_batch_latest_sent.take()?;
+        // Bound amplification from compressed ACK trains, allowing 25%
+        // of a sample interval for reordering at the edges of the batch.
+        let send_span = latest.saturating_duration_since(earliest).as_micros() as u64;
+        let interval = dt.max(send_span.saturating_sub(dt / 4));
+        Some((bytes as f64) * 1_000_000.0 / interval as f64)
     }
 
     fn recompute_cwnd(&mut self) {
@@ -354,6 +376,7 @@ impl Controller for LossTolerantBbrController {
             None => sent,
         });
 
+        self.ack_batch_latest_sent = Some(self.ack_batch_latest_sent.map_or(sent, |t| t.max(sent)));
         let srtt = (rtt.get().as_micros() as u64).max(1_000);
         let latest = now.saturating_duration_since(sent).as_micros() as u64;
         self.srtt_us = srtt;
@@ -361,15 +384,22 @@ impl Controller for LossTolerantBbrController {
             self.last_rtt_sample_us = latest;
             // Do not corrupt min_rtt during blackout recovery probe.
             if !self.blackout_frozen {
-                self.min_rtt_window.push_back((now, latest));
-                while let Some(&(ts, _)) = self.min_rtt_window.front() {
-                    if now.saturating_duration_since(ts) > Duration::from_secs(10) {
-                        self.min_rtt_window.pop_front();
-                    } else {
-                        break;
-                    }
+                // A monotone queue retains the same rolling minimum without
+                // scanning ten seconds of ACKs for every acknowledged datagram.
+                while self
+                    .min_rtt_window
+                    .back()
+                    .is_some_and(|&(_, r)| r >= latest)
+                {
+                    self.min_rtt_window.pop_back();
                 }
-                if let Some(m) = self.min_rtt_window.iter().map(|&(_, r)| r).min() {
+                self.min_rtt_window.push_back((now, latest));
+                while self.min_rtt_window.front().is_some_and(|&(ts, _)| {
+                    now.saturating_duration_since(ts) > Duration::from_secs(10)
+                }) {
+                    self.min_rtt_window.pop_front();
+                }
+                if let Some(&(_, m)) = self.min_rtt_window.front() {
                     self.min_rtt_us = m.max(1_000);
                 }
             }
@@ -383,11 +413,7 @@ impl Controller for LossTolerantBbrController {
         app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
-        let acked = self.ack_batch_bytes;
-        self.ack_batch_bytes = 0;
-        let earliest_sent = self.ack_batch_earliest_sent.take();
-
-        if acked == 0 {
+        if self.ack_batch_bytes == 0 {
             return;
         }
 
@@ -398,6 +424,9 @@ impl Controller for LossTolerantBbrController {
             self.pacing_bps = (self.bw_est_bps * 0.70).max(MIN_BW_BPS);
             self.round_end_time = now + Duration::from_micros(self.min_rtt_us.max(50_000));
             self.last_ack_time = Some(now);
+            self.ack_batch_bytes = 0;
+            self.ack_batch_earliest_sent = None;
+            self.ack_batch_latest_sent = None;
             self.recompute_cwnd();
             self.telemetry.publish_state(
                 self.pacing_bps,
@@ -410,21 +439,7 @@ impl Controller for LossTolerantBbrController {
             return;
         }
 
-        let dt = match self.last_ack_time {
-            Some(prev) => now.saturating_duration_since(prev),
-            None => earliest_sent
-                .map(|s| now.saturating_duration_since(s))
-                .unwrap_or(Duration::from_micros(self.min_rtt_us)),
-        };
-        self.last_ack_time = Some(now);
-
-        let dt_us = dt.as_micros() as u64;
-        let deliv_bps = if dt_us >= 2_000 {
-            Some((acked as f64) * 1_000_000.0 / (dt_us as f64))
-        } else {
-            None
-        };
-
+        let deliv_bps = self.delivery_sample(now);
         let q_delay = self.last_rtt_sample_us.saturating_sub(self.min_rtt_us);
         let congested_now = self.is_congested(now) || q_delay > self.q_thresh_us();
 
@@ -559,7 +574,9 @@ impl Controller for LossTolerantBbrController {
         let q_delay = self.last_rtt_sample_us.saturating_sub(self.min_rtt_us);
         let genuine_congestion = lost_bytes == 0 || q_delay > self.q_thresh_us();
 
-        if genuine_congestion {
+        // One queue episode can trigger many per-packet loss callbacks. Do
+        // not cut the same bandwidth estimate repeatedly within one RTT.
+        if genuine_congestion && !self.is_congested(now) {
             self.congested_until = Some(now + Duration::from_micros(self.min_rtt_us.max(100_000)));
             self.in_startup = false;
             self.bw_est_bps = (self.bw_est_bps * 0.88).max(MIN_BW_BPS);
@@ -605,5 +622,59 @@ impl Controller for LossTolerantBbrController {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn controller(now: Instant) -> LossTolerantBbrController {
+        LossTolerantBbrController::new(
+            now,
+            1200,
+            Arc::new(CcTelemetryBridge::new(
+                Duration::from_millis(350),
+                false,
+                false,
+            )),
+            2 << 20,
+            false,
+        )
+    }
+
+    #[test]
+    fn frequent_acks_preserve_every_byte_across_sampling_intervals() {
+        let start = Instant::now();
+        let mut cc = controller(start);
+        let first = start + Duration::from_millis(350);
+        cc.last_ack_time = Some(first);
+        for i in 1..=20 {
+            let time = Duration::from_millis(i);
+            cc.ack_batch_bytes += 10_000;
+            cc.ack_batch_earliest_sent.get_or_insert(start + time);
+            cc.ack_batch_latest_sent = Some(start + time);
+            let sample = cc.delivery_sample(first + time);
+            if i < 20 {
+                assert!(sample.is_none());
+            } else {
+                assert_eq!(sample, Some(10_000_000.0));
+            }
+        }
+        assert_eq!(cc.ack_batch_bytes, 0);
+    }
+
+    #[test]
+    fn congestion_callbacks_reduce_bandwidth_only_once_per_rtt() {
+        let start = Instant::now();
+        let mut cc = controller(start);
+        cc.on_congestion_event(start, start, false, 0);
+        let reduced = cc.window();
+        for delay in 1..350 {
+            cc.on_congestion_event(start + Duration::from_millis(delay), start, false, 0);
+        }
+        assert_eq!(cc.window(), reduced);
+        cc.on_congestion_event(start + Duration::from_millis(350), start, false, 0);
+        assert!(cc.window() < reduced);
     }
 }

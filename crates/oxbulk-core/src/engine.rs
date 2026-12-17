@@ -533,7 +533,12 @@ pub struct BulkSender {
     acked: Vec<bool>,
     acked_count: u32,
     committed_objects: BTreeSet<u32>,
-    /// Relay custody tracking (used only when operating via TrustedProxyJump relay `B`).
+    // A cooperative hop may accelerate a first-leg repair. Its receipts
+    // are never used as end-to-end acknowledgements or to release memory.
+    hop_repair: BTreeSet<u32>,
+    hop_reordering_us: u64,
+    hop_credit_window: usize,
+    /// Legacy explicit custody mode for callers with independent replay storage.
     relay_mode: bool,
     relay_custody: Vec<bool>,
     relay_free_below_80pct: usize,
@@ -609,6 +614,9 @@ impl BulkSender {
             acked: Vec::new(),
             acked_count: 0,
             committed_objects: BTreeSet::new(),
+            hop_repair: BTreeSet::new(),
+            hop_reordering_us: 0,
+            hop_credit_window: 0,
             relay_mode: false,
             relay_custody: Vec::new(),
             relay_free_below_80pct: budget.max_rx_bytes,
@@ -812,6 +820,42 @@ impl BulkSender {
         }
     }
 
+    /// A forwarding leg has its own pacer and clock. Do not mix the
+    /// downstream hop's timestamps with local E2E retry deadlines.
+    pub fn enable_hop_repairs(&mut self, rtt_us: u64) {
+        self.hop_reordering_us = rtt_us.saturating_mul(3).clamp(100_000, 2_000_000);
+    }
+
+    /// A first-leg NACK can expedite one paced retry for a previously sent,
+    /// unacknowledged chunk. A lying hop cannot keep it from direct recovery.
+    pub fn handle_hop_report(&mut self, path_id: u16, fb: &RelayFeedback) {
+        if fb.transfer_id != self.transfer_id || self.hop_reordering_us == 0 {
+            return;
+        }
+        for &cid in &fb.nacks_ab {
+            if self.hop_repair.len() >= 256 {
+                break;
+            }
+            if cid < self.next_fresh_cid
+                && self.sender_tx_count[cid as usize] == 1
+                && !self.acked[cid as usize]
+            {
+                self.hop_repair.insert(cid);
+            }
+        }
+        // A report describes free space at the relay *before* an RTT of
+        // new data arrives. Use peak observed credit as a conservative
+        // bound on in-flight ciphertext. Only authenticated E2E ACKs can
+        // retire these bytes. A tiny or missing report never blocks repair.
+        let free = fb
+            .relay_free_below_80pct
+            .min(self.ledger.budget().max_tx_bytes as u64) as usize;
+        self.hop_credit_window = self.hop_credit_window.max(free);
+        if free < self.hop_credit_window / 2 {
+            self.apply_relay_rate_limit(path_id, fb.bc_rate_bps);
+        }
+    }
+
     /// Apply advisory hop bandwidth without accepting custody as delivery.
     pub fn apply_relay_rate_limit(&mut self, path_id: u16, rate: u64) {
         if let Some(&idx) = self.path_id_to_idx.get(&path_id)
@@ -950,8 +994,16 @@ impl BulkSender {
 
         // 7. Update per-path pacer (subtracting late cancellations from p_clean!).
         let pacer_in = PacerFeedbackInput {
-            min_owd_send_us: fb.min_owd_send_us,
-            min_owd_rx_us: fb.min_owd_rx_us,
+            min_owd_send_us: if self.hop_reordering_us == 0 {
+                fb.min_owd_send_us
+            } else {
+                0
+            },
+            min_owd_rx_us: if self.hop_reordering_us == 0 {
+                fb.min_owd_rx_us
+            } else {
+                0
+            },
             explicit_rtt_us: None,
             delivered_bytes_total: fb.delivered_bytes_total,
             n_new_acked,
@@ -963,6 +1015,13 @@ impl BulkSender {
             delay_target_mode: self.delay_target_mode,
         };
         self.pacers[pidx].on_feedback(now_us, &pacer_in);
+        if !self.relay_mode
+            && self.hop_reordering_us == 0
+            && !was_blackout
+            && let Some((lost, span)) = fb.path_sample
+        {
+            self.pacers[pidx].update_path_loss(now_us, lost, span);
+        }
 
         if was_blackout && !self.pacers[pidx].in_blackout() {
             self.events.push_back(BulkEvent::BlackoutRecovered {
@@ -1026,6 +1085,19 @@ impl BulkSender {
             });
         }
 
+        while let Some(cid) = self.hop_repair.pop_first() {
+            if !self.acked[cid as usize]
+                && self.sender_tx_count[cid as usize] == 1
+                && let Some(mut cmd) = self.build_data_cmd(now_us, path_idx, cid, true, 0, false, 0)
+            {
+                // A missing first-leg chunk is fresh data at the relay.
+                if let TransmitCmd::SendChunk { header, .. } = &mut cmd {
+                    header.flags &= !FLAG_IS_RETX;
+                }
+                return Some(cmd);
+            }
+        }
+
         // 2. Compute fastest healthy path & current regime classification.
         let fastest_idx = self.fastest_healthy_path_idx();
         let healthy_count = self.pacers.iter().filter(|p| !p.in_blackout()).count();
@@ -1049,10 +1121,18 @@ impl BulkSender {
             .sum::<u32>()
             .max(8);
 
-        // Short pipelined windows on an established lossy WAN can serialize
-        // before any feedback arrives. Protect up to one BDP of such a tail.
+        // A short transfer may finish serializing before repairs from
+        // the first loss can return. Cover two flights and an eighth of
+        // headroom for packet framing and RTT jitter, so a gap need not block the
+        // entire next object. Larger transfers retain uncoded Pass 0.
         let tiny_limit = if min_rtt_us >= 100_000 && self.pacers[path_idx].p_clean() >= 0.02 {
-            total_bdp_pkts
+            let tx_rate: f64 = self
+                .pacers
+                .iter()
+                .filter(|p| !p.in_blackout())
+                .map(PathPacer::pacing_bps)
+                .sum();
+            (2.25 * tx_rate * min_rtt_us as f64 / (self.chunk_size as f64 * 1_000_000.0)) as u32
         } else {
             total_bdp_pkts / 2
         };
@@ -1217,7 +1297,13 @@ impl BulkSender {
                 )
             };
 
+        // Reserve an extra quarter for reports crossing in flight: receiver
+        // ACKs may have reached us before the relay releases its custody.
+        let hop_credit_ok = self.hop_credit_window < self.chunk_size * 8
+            || self.ledger.tx_unacked_bytes().saturating_add(fresh_bytes)
+                <= self.hop_credit_window - self.hop_credit_window / 4;
         let can_send_fresh = fresh_available
+            && hop_credit_ok
             && !slow_path_skip
             && rx_credit_ok
             && self.pacers[path_idx].inflight_bytes() < max_inflight_bytes;
@@ -1657,6 +1743,8 @@ impl BulkSender {
                 !self.is_leg_satisfied(cid)
                     && self.chunks.contains_key(&cid)
                     && now_us.saturating_sub(rep_t) >= defer_us
+                    && now_us.saturating_sub(self.sender_last_tx_us[cid as usize])
+                        >= self.hop_reordering_us
                     && (self.sender_tx_count[cid as usize] <= 1
                         || now_us.saturating_sub(self.sender_last_tx_us[cid as usize]) >= orig_cd)
             })
@@ -1680,7 +1768,8 @@ impl BulkSender {
                     .saturating_add(fb_cadence_us);
                 if !self.is_leg_satisfied(cid)
                     && self.chunks.contains_key(&cid)
-                    && now_us.saturating_sub(self.sender_last_tx_us[cid as usize]) >= orig_cd
+                    && now_us.saturating_sub(self.sender_last_tx_us[cid as usize])
+                        >= orig_cd.max(self.hop_reordering_us)
                 {
                     gap_list.push(cid);
                     if gap_list.len() >= 192 {
@@ -1845,9 +1934,66 @@ fn is_contiguous_single_object(index: &ObjectIndex, members: &[u32]) -> bool {
 // BulkReceiver (sans-IO)
 // ---------------------------------------------------------------------------
 
+/// Sliding bitmap of source and parity packets before decoding. A successful
+/// decode conceals loss from object-level NACKs. Measure paths independently,
+/// counting only packets observed before the previous feedback interval.
+#[derive(Default)]
+struct PathSamples {
+    seen: [u64; 32],
+    highest: u32,
+    snapshot: u32,
+    snapshot_us: u64,
+    mature: u32,
+}
+
+impl PathSamples {
+    const CAP: u32 = 2048;
+
+    fn observe(&mut self, seq: u32) {
+        if seq == 0 || self.highest.saturating_sub(seq) >= Self::CAP {
+            return;
+        }
+        if seq > self.highest {
+            if seq - self.highest >= Self::CAP {
+                self.seen.fill(0);
+            } else {
+                for n in self.highest + 1..=seq {
+                    self.seen[n as usize / 64 % 32] &= !(1 << (n % 64));
+                }
+            }
+            self.highest = seq;
+        }
+        self.seen[seq as usize / 64 % 32] |= 1 << (seq % 64);
+    }
+
+    fn sample(&mut self, now_us: u64, reorder_us: u64) -> Option<(u16, u16, f64)> {
+        if self.snapshot == 0 || now_us.saturating_sub(self.snapshot_us) >= reorder_us {
+            self.mature = self.snapshot;
+            self.snapshot = self.highest;
+            self.snapshot_us = now_us;
+        }
+        let start = self.highest.saturating_sub(Self::CAP);
+        let span = self.mature.saturating_sub(start);
+        if span < 96 {
+            return None;
+        }
+        let mut missing = 0u16;
+        let mut runs = 0u16;
+        let mut prev_lost = false;
+        for n in start + 1..=self.mature {
+            let lost = self.seen[n as usize / 64 % 32] & (1 << (n % 64)) == 0;
+            runs += u16::from(lost && !prev_lost);
+            missing += u16::from(lost);
+            prev_lost = lost;
+        }
+        let burst = f64::from(missing) / f64::from(runs.max(1));
+        Some((missing, span as u16, burst.max(1.0)))
+    }
+}
+
 struct RxPathTracker {
+    samples: PathSamples,
     base_rtt_us: u64,
-    highest_tx_seq: u32,
     min_owd_window: VecDeque<(u64, i32)>,
     excess_delays: VecDeque<u64>,
     reorder_window_us: u64,
@@ -1855,8 +2001,6 @@ struct RxPathTracker {
     n_nacked: u64,
     n_late_cancels: u64,
     interval_late_cancels: u32,
-    cur_loss_run: u32,
-    mean_burst_pkts: f64,
     delivered_bytes_total: u64,
     interval_min_owd_offset: Option<i32>,
     interval_min_owd_send_us: u32,
@@ -1876,7 +2020,7 @@ impl RxPathTracker {
         };
         Self {
             base_rtt_us: cfg.base_rtt_us.max(5_000),
-            highest_tx_seq: 0,
+            samples: PathSamples::default(),
             min_owd_window: VecDeque::with_capacity(64),
             excess_delays: VecDeque::with_capacity(256),
             reorder_window_us: init_w,
@@ -1884,8 +2028,6 @@ impl RxPathTracker {
             n_nacked: 0,
             n_late_cancels: 0,
             interval_late_cancels: 0,
-            cur_loss_run: 0,
-            mean_burst_pkts: 1.0,
             delivered_bytes_total: 0,
             interval_min_owd_offset: None,
             interval_min_owd_send_us: 0,
@@ -1901,6 +2043,7 @@ impl RxPathTracker {
         wire_bytes: usize,
         ecn_ce: bool,
     ) {
+        self.samples.observe(header.path_tx_seq);
         self.delivered_bytes_total = self.delivered_bytes_total.saturating_add(wire_bytes as u64);
         if ecn_ce {
             self.ecn_seen_since_fb = true;
@@ -1919,6 +2062,15 @@ impl RxPathTracker {
             self.interval_min_owd_rx_us = now_u32;
         }
 
+        // Keep only candidate minima. A newer, smaller offset outlives
+        // every larger sample before it, even across a 32-bit clock wrap.
+        while self
+            .min_owd_window
+            .back()
+            .is_some_and(|&(_, prev)| offset.wrapping_sub(prev) <= 0)
+        {
+            self.min_owd_window.pop_back();
+        }
         self.min_owd_window.push_back((now_us, offset));
         while let Some(&(ts, _)) = self.min_owd_window.front() {
             if now_us.saturating_sub(ts) > 10_000_000 {
@@ -1927,31 +2079,13 @@ impl RxPathTracker {
                 break;
             }
         }
-        let mut min_off = offset;
-        for &(_, o) in &self.min_owd_window {
-            if o.wrapping_sub(min_off) < 0 {
-                min_off = o;
-            }
-        }
+        let min_off = self.min_owd_window.front().map_or(offset, |&(_, off)| off);
         let excess = offset.wrapping_sub(min_off).max(0) as u64;
         if excess < 1_500_000 {
             if self.excess_delays.len() >= 256 {
                 self.excess_delays.pop_front();
             }
             self.excess_delays.push_back(excess);
-        }
-
-        // Track loss burst run length `L_burst` via per-path monotonic `path_tx_seq`.
-        if header.path_tx_seq > self.highest_tx_seq {
-            let gap = header.path_tx_seq - self.highest_tx_seq - 1;
-            if gap > 0 {
-                self.cur_loss_run = self.cur_loss_run.saturating_add(gap);
-            } else if self.cur_loss_run > 0 {
-                self.mean_burst_pkts =
-                    0.85 * self.mean_burst_pkts + 0.15 * f64::from(self.cur_loss_run);
-                self.cur_loss_run = 0;
-            }
-            self.highest_tx_seq = header.path_tx_seq;
         }
     }
 
@@ -2485,8 +2619,13 @@ impl BulkReceiver {
         let min_owd_rx_us = rp.interval_min_owd_rx_us;
         let ecn_marked = rp.ecn_seen_since_fb;
         let n_late = rp.interval_late_cancels;
-        let l_burst_x100 = (rp.mean_burst_pkts * 100.0).round().clamp(100.0, 65_000.0) as u16;
         let delivered_bytes_total = rp.delivered_bytes_total;
+        let observed = rp.samples.sample(now_us, maturity_us);
+        // A reordered run looks like a burst until the missing packets
+        // arrive. Only inflate parity for settled, contiguous losses.
+        let burst = observed.map_or(1.0, |(_, _, burst)| burst);
+        let l_burst_x100 = (burst * 100.0).round().clamp(100.0, 65_000.0) as u16;
+        let path_sample = observed.map(|(lost, span, _)| (lost, span));
 
         // Reset per-interval accumulators.
         rp.interval_min_owd_offset = None;
@@ -2517,6 +2656,7 @@ impl BulkReceiver {
             all_done: self.is_complete(),
             decoded_gens: self.decoded_gens_recent.iter().copied().collect(),
             gen_deficits,
+            path_sample,
         })
     }
 
@@ -2946,5 +3086,86 @@ impl BulkReceiver {
             return Some(b.clone());
         }
         self.recent_flushed_map.get(&linear_cid).cloned()
+    }
+}
+
+#[cfg(test)]
+mod hop_repair_tests {
+    use super::*;
+
+    #[test]
+    fn hop_can_request_one_early_retry_but_not_ack_or_suppress_e2e_recovery() {
+        let path = PathConfig::reliable_underlay_mux(0, 350_000);
+        let mut sender = BulkSender::new(1, MemoryBudget::default(), vec![path], 1024).unwrap();
+        sender.enable_hop_repairs(350_000);
+        let spec = BulkObjectSpec::raw(
+            2,
+            2048,
+            1024,
+            ObjectDeliveryMode::IndependentFrames,
+            [42; 32],
+        );
+        sender
+            .add_object_bytes(spec, Bytes::from(vec![42; 2048]))
+            .unwrap();
+        assert!(sender.poll_transmit(1).is_some());
+        // Deliberately contradictory reports from an untrusted source.
+        let report = RelayFeedback {
+            transfer_id: 1,
+            b_cum_custody: u32::MAX,
+            b_sack_ranges: vec![(0, u32::MAX)],
+            relay_free_below_80pct: 10000000,
+            bc_rate_bps: 0,
+            bc_stalls: 0,
+            nacks_ab: vec![0, 0, 1, u32::MAX],
+        };
+        sender.handle_hop_report(0, &report);
+        assert!(
+            matches!(sender.poll_transmit(100_000), Some(TransmitCmd::SendChunk {header, ..}) if header.chunk_id == 0)
+        );
+        sender.handle_hop_report(0, &report);
+        assert!(
+            matches!(sender.poll_transmit(110_000), Some(TransmitCmd::SendChunk {header, ..}) if header.chunk_id == 1)
+        );
+        assert_eq!(sender.stats().retransmits, 1);
+        assert_eq!(sender.stats().acked_chunks, 0);
+        assert!(
+            sender
+                .collect_eligible_gaps(410_000, 0, 20_000, false, false)
+                .is_empty()
+        );
+        assert_eq!(
+            sender.collect_eligible_gaps(1_160_000, 0, 20_000, false, false),
+            vec![0, 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_sample_tests {
+    use super::PathSamples;
+
+    #[test]
+    fn pre_fec_loss_excludes_reordering_duplicates_and_old_bits() {
+        let mut sample = PathSamples::default();
+        for seq in 1..=256 {
+            if !matches!(seq, 3..=4 | 20 | 40) {
+                sample.observe(seq);
+            }
+        }
+        assert_eq!(sample.sample(10, 100), None);
+        sample.observe(40);
+        sample.observe(40);
+        for seq in 257..=300 {
+            sample.observe(seq);
+        }
+        assert_eq!(sample.sample(109, 100), None);
+        assert_eq!(sample.sample(110, 100), Some((3, 256, 1.5)));
+        for seq in 301..=2400 {
+            sample.observe(seq);
+        }
+        sample.observe(3);
+        assert_eq!(sample.sample(210, 100), None);
+        assert_eq!(sample.sample(310, 100), Some((0, 2048, 1.0)));
     }
 }

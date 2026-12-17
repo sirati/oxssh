@@ -7,6 +7,7 @@
 pub mod cc;
 pub mod config;
 mod custody;
+mod pipeline;
 pub mod driver;
 pub mod e2e_crypto;
 pub mod error;

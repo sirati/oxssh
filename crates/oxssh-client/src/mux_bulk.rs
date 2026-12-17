@@ -101,9 +101,11 @@ pub(crate) async fn open(
         && params.command.is_some()
         && params.subsystem.is_none()
         && params.pty.is_none();
-    let sftp = params.sftp_bulk && params.subsystem.as_deref() == Some("sftp") && params.pty.is_none();
+    let sftp = (params.sftp_bulk || params.sftp_bulk_auto)
+        && params.subsystem.as_deref() == Some("sftp")
+        && params.pty.is_none();
     let (mut name, mut driver) = if rich || sftp {
-        crate::bulk_session::prepare(ox, rich, ram_mb, require_pq, true)
+        crate::bulk_session::prepare(ox, rich, params.sftp_bulk_auto, ram_mb, require_pq, true)
             .await
             .unzip()
     } else {

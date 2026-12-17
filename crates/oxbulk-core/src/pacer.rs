@@ -110,6 +110,7 @@ pub struct PathPacer {
     congested_until_us: u64,
     /// Clean non-congestive random loss rate estimate `p_clean` in `0.0005..=0.40`.
     p_clean_est: f64,
+    sampled_loss: Option<f64>,
     p_late_est: f64,
     last_feedback_us: u64,
     first_send_us: Option<u64>,
@@ -156,6 +157,7 @@ impl PathPacer {
             last_deliv_bytes: 0,
             bw_samples: VecDeque::with_capacity(64),
             congested_until_us: 0,
+            sampled_loss: None,
             p_clean_est: if is_mux { 0.001 } else { 0.01 },
             p_late_est: 0.0,
             last_feedback_us: 0,
@@ -227,6 +229,26 @@ impl PathPacer {
         if self.first_send_us.is_none() && !self.is_reliable_underlay() && loss.is_finite() {
             self.p_clean_est = loss.clamp(0.0005, 0.10);
         }
+    }
+
+    /// Prefer pre-FEC loss over NACK counts. Use the complete rolling
+    /// observation instead of repeatedly adding overlapping samples.
+    pub(crate) fn update_path_loss(&mut self, now_us: u64, lost: u16, span: u16) {
+        if span >= 96
+            && !self.is_reliable_underlay()
+            && !self.is_congested(now_us)
+            && !self.in_blackout
+            && self.blackout_recovery_rounds == 0
+        {
+            let loss = f64::from(lost) / f64::from(span);
+            self.p_clean_est = loss.clamp(0.0005, 0.40);
+            self.sampled_loss = Some(self.p_clean_est);
+        }
+    }
+
+    /// Receiver-measured raw packet loss. None for legacy or brief transfers.
+    pub fn sampled_loss(&self) -> Option<f64> {
+        self.sampled_loss
     }
 
     pub fn p_clean(&self) -> f64 {

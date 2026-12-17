@@ -53,6 +53,7 @@ const FB_FLAG_ALL_DONE: u8 = 1 << 1;
 const FB_FLAG_NACKS_DELTA: u8 = 1 << 2;
 const FB_FLAG_HAS_DECODED_GENS: u8 = 1 << 3;
 const FB_FLAG_HAS_GEN_DEFICITS: u8 = 1 << 4;
+const FB_FLAG_HAS_PATH_SAMPLE: u8 = 1 << 5;
 
 // Control stream message tags.
 const CTRL_TAG_TRANSFER_INIT: u8 = 0x10;
@@ -323,6 +324,9 @@ pub struct BulkFeedback {
     pub decoded_gens: Vec<u16>,
     /// Open proactive FEC generation deficits `(gen_id, missing_rank)`.
     pub gen_deficits: Vec<(u16, u16)>,
+    /// (missing, observed sequence span) before FEC, excluding packets still
+    /// inside the reorder window. Older receivers omit these four bytes.
+    pub path_sample: Option<(u16, u16)>,
 }
 
 impl BulkFeedback {
@@ -351,6 +355,9 @@ impl BulkFeedback {
         }
         if !self.gen_deficits.is_empty() {
             flags |= FB_FLAG_HAS_GEN_DEFICITS;
+        }
+        if self.path_sample.is_some() {
+            flags |= FB_FLAG_HAS_PATH_SAMPLE;
         }
 
         let mut buf = BytesMut::with_capacity(
@@ -421,6 +428,11 @@ impl BulkFeedback {
             }
         }
 
+        // Trailing fields are ignored by legacy feedback decoders.
+        if let Some((lost, span)) = self.path_sample {
+            buf.put_u16(lost);
+            buf.put_u16(span);
+        }
         buf.freeze()
     }
 
@@ -530,6 +542,19 @@ impl BulkFeedback {
             Vec::new()
         };
 
+        let path_sample = if flags & FB_FLAG_HAS_PATH_SAMPLE != 0 {
+            let lost = cur.read_u16()?;
+            let span = cur.read_u16()?;
+            if lost > span || span == 0 {
+                return Err(BulkError::InvalidWireFormat(
+                    "invalid path loss sample".into(),
+                ));
+            }
+            Some((lost, span))
+        } else {
+            None
+        };
+
         Ok(Self {
             transfer_id,
             path_id,
@@ -548,6 +573,7 @@ impl BulkFeedback {
             all_done: (flags & FB_FLAG_ALL_DONE) != 0,
             decoded_gens,
             gen_deficits,
+            path_sample,
         })
     }
 }

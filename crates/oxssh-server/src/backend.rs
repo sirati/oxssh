@@ -606,7 +606,7 @@ impl OxConnEntry {
         match ext {
             oxssh_core::EXT_BULK_TRANSPORT_V1 => true,
             oxssh_core::EXT_APP_TRANSPORT_V1 => self.effective.permit_rich_transport && forced.is_none(),
-            oxssh_core::EXT_SFTP_BULK_V1 => forced
+            oxssh_core::EXT_SFTP_BULK_V1 | oxssh_core::EXT_SFTP_PIPELINE_V3 => forced
                 .or_else(|| self.effective.subsystems.get("sftp").map(String::as_str))
                 .is_some_and(is_internal_sftp_command),
             oxssh_core::EXT_TRUSTED_PROXY_V1 => self.effective.permit_bulk_relay,
@@ -962,6 +962,7 @@ impl OxServerRuntime {
                         oxssh_core::EXT_BULK_TRANSPORT_V1,
                         oxssh_core::EXT_APP_TRANSPORT_V1,
                         oxssh_core::EXT_SFTP_BULK_V1,
+                        oxssh_core::EXT_SFTP_PIPELINE_V3,
                         oxssh_core::EXT_TRUSTED_PROXY_V1,
                     ] {
                         if extensions.iter().any(|e| e == ext) && entry.permits_extension(ext) {

@@ -216,7 +216,10 @@ impl RegimeController {
         match regime {
             Regime::R1TinyProactive | Regime::R1TightRamProactive => {
                 let p_eff = self.effective_loss(regime, p_clean, l_burst);
-                calc_mds_parity(block_k, p_eff, 0.995)
+                // A short transfer can contain dozens of independent blocks.
+                // Keep the probability of *any* unrepaired block low enough
+                // to avoid introducing a full extra WAN RTT on most windows.
+                calc_mds_parity(block_k, p_eff, 0.9995)
             }
             _ => 0,
         }

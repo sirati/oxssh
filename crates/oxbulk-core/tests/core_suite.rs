@@ -99,6 +99,7 @@ fn wire_feedback_compact_size_and_roundtrip() {
         all_done: false,
         decoded_gens: vec![1, 2],
         gen_deficits: vec![(3, 2)],
+        path_sample: Some((12, 300)),
     };
     let encoded = fb.encode();
     // Compact typical feedback stays <= 160 B!
@@ -109,6 +110,17 @@ fn wire_feedback_compact_size_and_roundtrip() {
     );
     let decoded = BulkFeedback::decode(&encoded).unwrap();
     assert_eq!(decoded, fb);
+    // New peers can consume feedback from the original codec, which had
+    // neither the optional trailing sample nor its presence flag.
+    let mut legacy = fb.clone();
+    legacy.path_sample = None;
+    let legacy_bytes = legacy.encode();
+    assert_eq!(legacy_bytes.len() + 4, encoded.len());
+    assert_eq!(BulkFeedback::decode(&legacy_bytes).unwrap(), legacy);
+    assert!(BulkFeedback::decode(&encoded[..encoded.len() - 1]).is_err());
+    let mut invalid = fb.clone();
+    invalid.path_sample = Some((11, 10));
+    assert!(BulkFeedback::decode(&invalid.encode()).is_err());
 
     // 512 NACKs monotonic delta-coded fits well inside a single 1200 B datagram.
     let mut big_fb = fb.clone();

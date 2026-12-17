@@ -121,6 +121,7 @@ pub struct SessionOpenParams {
     pub subsystem: Option<String>,
     pub app_transport_sock: Option<String>,
     pub sftp_bulk: bool,
+    pub sftp_bulk_auto: bool,
 }
 
 /// Events forwarded from a slave IPC client into a backend session.
@@ -1056,6 +1057,7 @@ async fn handle_ipc_client<B: MuxBackend>(
             subsystem,
             app_transport_sock,
             sftp_bulk,
+            sftp_bulk_auto,
         } => {
             handle_open_session(
                 stream,
@@ -1070,6 +1072,7 @@ async fn handle_ipc_client<B: MuxBackend>(
                     subsystem,
                     app_transport_sock,
                     sftp_bulk,
+                    sftp_bulk_auto,
                 },
             )
             .await;

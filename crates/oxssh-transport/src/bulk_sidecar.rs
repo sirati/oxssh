@@ -701,7 +701,13 @@ fn relay_config(id: u32, limit: usize, rtt: u64, mux: bool) -> RelayCustodyConfi
             oxbulk_core::PathConfig::direct_udp(0, rtt)
         },
         ab_nack_maturity_us: 15_000,
-        bc_repair_cooldown_us: rtt.max(20_000),
+        // TCP already recovers dropped segments. Give its delayed slots
+        // time to drain before spending custody bandwidth on another copy.
+        bc_repair_cooldown_us: if mux {
+            rtt.saturating_mul(3).max(700_000)
+        } else {
+            rtt.max(20_000)
+        },
     }
 }
 
@@ -787,9 +793,17 @@ pub(crate) async fn bridge(
                     e.record_downstream_stall(u32::from(t.stalled_slots));
                 }
             }
-            let _ = up.send_datagram(
-                WireDatagram::RelayFeedback(e.build_upstream_feedback(now)).encode(),
-            );
+            let mut fb = e.build_upstream_feedback(now);
+            // Bound advisory reports even during a burst. Prioritize actual
+            // gaps; a lost cumulative report is superseded by the next one.
+            fb.nacks_ab.truncate(128);
+            fb.b_sack_ranges.truncate(40);
+            if *dir && mux.is_some() {
+                let ceiling = 1_000_000 * oxbulk_core::DEFAULT_CHUNK_PAYLOAD_BYTES as u64
+                    / oxssh_udpmux::RELAY_MIN_GAP_US;
+                fb.bc_rate_bps = fb.bc_rate_bps.min(ceiling);
+            }
+            let _ = up.send_datagram(WireDatagram::RelayFeedback(fb).encode());
             last_feedback = now;
         }
         // Catch up at most one bounded burst after timer granularity or a late wakeup.
@@ -798,10 +812,16 @@ pub(crate) async fn bridge(
             if next_send > now {
                 break;
             }
+            let send_slot = next_send;
             let cmd = e.poll_downstream_transmit(next_send);
             next_send = e.bc_pacer().next_send_us();
             match cmd {
                 Some(RelayTransmitCmd::SendChunk { header, payload }) => {
+                    if *dir && mux.is_some() {
+                        // Do not outrun the receiver's finite reordering buffer during HOL.
+                        next_send =
+                            next_send.max(send_slot.saturating_add(oxssh_udpmux::RELAY_MIN_GAP_US));
+                    }
                     let _ = down.send_datagram(WireDatagram::Data { header, payload }.encode());
                 }
                 Some(RelayTransmitCmd::SendParity {

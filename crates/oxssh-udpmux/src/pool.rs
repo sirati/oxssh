@@ -175,6 +175,7 @@ pub enum PoolCmd {
 /// Lock-free atomic counters shared with link reader tasks and handles.
 #[derive(Default)]
 struct SharedCounters {
+    seq: Arc<crate::reorder::Sequence>,
     up_count: AtomicUsize,
     recv: AtomicU64,
     recv_bytes: AtomicU64,
@@ -189,7 +190,10 @@ impl SharedCounters {
         self.rx_any.fetch_add(1, Ordering::Relaxed);
         self.peak_frame_in
             .fetch_max(frame.encoded_len() as u64, Ordering::Relaxed);
-        if kind_of(frame.kind) == KIND_DATA {
+        if matches!(
+            kind_of(frame.kind),
+            KIND_DATA | crate::frame::KIND_SEQUENCED
+        ) {
             self.recv.fetch_add(1, Ordering::Relaxed);
             self.recv_bytes
                 .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
@@ -257,6 +261,16 @@ impl std::fmt::Debug for MuxPoolHandle {
 }
 
 impl MuxPoolHandle {
+    /// Enable sequencing only on a dedicated, authenticated relay that
+    /// announced support in the QUIC setup response.
+    pub fn enable_relay_ordering(&self) {
+        self.shared.seq.enable();
+    }
+
+    pub(crate) fn sequence(&self) -> Arc<crate::reorder::Sequence> {
+        self.shared.seq.clone()
+    }
+
     /// Total configured slot count.
     #[inline]
     pub fn num_links(&self) -> usize {
@@ -345,6 +359,7 @@ impl MuxPoolHandle {
     /// Returns `Ok(true)` if accepted, `Ok(false)` if dropped because the ingress
     /// queue was full (UDP drop semantics), or `Err(OxError::ActorClosed)` if shut down.
     pub fn try_send_frame(&self, frame: Frame) -> Result<bool> {
+        let frame = self.shared.seq.wrap(frame);
         let tx = if frame.port_idx == 0 {
             &self.tx_priority
         } else {
@@ -1067,7 +1082,11 @@ impl MuxPoolActor {
         }
 
         let len = self.slots.len();
-        let is_prio = frame.port_idx == 0 || kind_of(frame.kind) != KIND_DATA;
+        let is_prio = frame.port_idx == 0
+            || !matches!(
+                kind_of(frame.kind),
+                KIND_DATA | crate::frame::KIND_SEQUENCED
+            );
         let mut excluded = [false; MAX_SLOTS as usize];
 
         while let Some(idx) = self.select_least_queued_slot(is_prio, &excluded) {
@@ -1088,7 +1107,10 @@ impl MuxPoolActor {
                     self.next_slot = (idx + 1) % len;
                     let slot = &mut self.slots[idx];
                     slot.queued.fetch_add(1, Ordering::Relaxed);
-                    if kind_of(frame.kind) == KIND_DATA {
+                    if matches!(
+                        kind_of(frame.kind),
+                        KIND_DATA | crate::frame::KIND_SEQUENCED
+                    ) {
                         slot.sent += 1;
                         self.sent += 1;
                         self.sent_bytes += frame.payload.len() as u64;
@@ -1135,7 +1157,11 @@ impl MuxPoolActor {
         let Ok(encoded) = frame.encode() else {
             return false;
         };
-        let is_prio = frame.port_idx == 0 || kind_of(frame.kind) != KIND_DATA;
+        let is_prio = frame.port_idx == 0
+            || !matches!(
+                kind_of(frame.kind),
+                KIND_DATA | crate::frame::KIND_SEQUENCED
+            );
         let try_res = match if is_prio {
             slot.prio_tx.as_ref()
         } else {
@@ -1147,7 +1173,10 @@ impl MuxPoolActor {
         match try_res {
             Ok(()) => {
                 self.slots[idx].queued.fetch_add(1, Ordering::Relaxed);
-                if kind_of(frame.kind) == KIND_DATA {
+                if matches!(
+                    kind_of(frame.kind),
+                    KIND_DATA | crate::frame::KIND_SEQUENCED
+                ) {
                     self.slots[idx].sent += 1;
                     self.sent += 1;
                     self.sent_bytes += frame.payload.len() as u64;

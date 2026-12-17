@@ -667,6 +667,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
                     forward_agent: !matches!(resolved.forward_agent, ForwardAgent::No),
                     app_transport_sock,
                     sftp_bulk: resolved.sftp_bulk,
+                    sftp_bulk_auto: resolved.sftp_bulk_auto,
                 };
                 notify_bg_ready_and_detach(resolved.fork_after_authentication);
                 return run_mux_slave_session(
@@ -3063,10 +3064,10 @@ async fn run_ox_quic_session_with_reconnect(
         && session_name.is_none() && opts.command.is_some()
     {
         let rich = !opts.is_subsystem && crate::rich::requested(resolved.rich_transport_fd);
-        let sftp = resolved.sftp_bulk && opts.is_subsystem && opts.command.as_deref() == Some("sftp");
+        let sftp = (resolved.sftp_bulk || resolved.sftp_bulk_auto) && opts.is_subsystem && opts.command.as_deref() == Some("sftp");
         if (rich || sftp)
             && let Some((name, driver)) = crate::bulk_session::prepare(
-                &client, rich, resolved.bulk_ram_mb, resolved.require_post_quantum, false,
+                &client, rich, resolved.sftp_bulk_auto, resolved.bulk_ram_mb, resolved.require_post_quantum, false,
             ).await
         {
             session_name = Some(name);

@@ -37,6 +37,7 @@ pub struct OpenSessionRequest {
     /// Optional local Unix socket path for `OxAppTransport v1` rich sideband attachment.
     pub app_transport_sock: Option<String>,
     pub sftp_bulk: bool,
+    pub sftp_bulk_auto: bool,
 }
 
 impl OpenSessionRequest {
@@ -201,6 +202,7 @@ impl ControlClient {
             subsystem: req.subsystem,
             app_transport_sock: req.app_transport_sock,
             sftp_bulk: req.sftp_bulk,
+            sftp_bulk_auto: req.sftp_bulk_auto,
         };
         write_request(&mut stream, &wire_req).await?;
 

@@ -92,6 +92,7 @@ impl Prepared {
                 self.pq,
                 ab,
                 b.is_tcp_qmux(),
+                None,
                 b.adaptive_socket(),
             ),
         )
@@ -248,6 +249,7 @@ impl BulkSidecarServerHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dial(
     ep: &Endpoint,
     addr: SocketAddr,
@@ -255,6 +257,7 @@ async fn dial(
     pq: bool,
     secret: [u8; 32],
     mux: bool,
+    pool: Option<&oxssh_udpmux::MuxPoolHandle>,
     adaptive: Option<Arc<oxssh_flaky::AdaptiveRedundancySocket>>,
 ) -> Result<Connection> {
     let tls = build_pinned_client_tls_config_with_pq(pin, vec![ALPN_OXSSH_BULK_V1.to_vec()], pq)?;
@@ -306,7 +309,16 @@ async fn dial(
     .await?;
     let _ = send.finish();
     match read_message(&mut recv).await? {
-        OxMessage::ChannelResponse { ok: true, .. } => Ok(c),
+        OxMessage::ChannelResponse {
+            ok: true, message, ..
+        } => {
+            if let Some(pool) = pool
+                && message == "relay leg + qmux-order/1"
+            {
+                pool.enable_relay_ordering();
+            }
+            Ok(c)
+        }
         _ => Err(OxError::AuthFailed("relay leg rejected".into())),
     }
 }
@@ -367,6 +379,7 @@ async fn downstream(
             ticket[1] != 0,
             ticket[34..66].try_into().unwrap(),
             links > 0,
+            group.as_ref().map(|(_, p)| p),
             None,
         )
         .await?,
