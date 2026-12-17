@@ -27,18 +27,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use oxssh_core::{
-    DEFAULT_MAX_CHANNELS_PER_CONN, FlakyMetrics, HandshakeId, OxError, Result, ResumeSecret,
-    SessionId, StreamPriority, TunnelMode, WindowSize, actor::ask,
+    ALPN_OXSSH_BULK_V1, DEFAULT_MAX_CHANNELS_PER_CONN, EXT_BULK_TRANSPORT_V1, FlakyMetrics,
+    HandshakeId, OxError, Result, ResumeSecret, SessionId, StreamPriority, TunnelMode, WindowSize,
+    actor::ask,
 };
 use oxssh_crypto::{
     AuthorizedKeysVerifier, AuthorizedPermissions, ChallengeVerifyOutcome, EmbeddedHostKeyBinding,
-    HostKeyPair, OXSSH_TLS_EXPORTER_LABEL, ServerChallengePoolHandle, build_tls_binding_sshsig,
-    ct_eq_sha256, dummy_ed25519_public_key, dummy_tls_binding_signature,
-    dummy_zero_rtt_fresh_signature, extract_and_verify_host_key_binding, format_openssh_pubkey,
-    load_public_key, parse_openssh_certificate, parse_openssh_pubkey, sign_tls_binding,
-    sign_zero_rtt_fresh, ssh_fingerprint_sha256, tls_binding_signed_data,
-    validate_certificate_keys, validate_private_key, validate_public_key, verify_tls_binding,
-    verify_zero_rtt_fresh,
+    HostKeyPair, OXSSH_TLS_EXPORTER_LABEL, ServerChallengePoolHandle,
+    build_pinned_client_tls_config_with_pq, build_tls_binding_sshsig, ct_eq_sha256,
+    dummy_ed25519_public_key, dummy_tls_binding_signature, dummy_zero_rtt_fresh_signature,
+    extract_and_verify_host_key_binding, format_openssh_pubkey, load_public_key,
+    parse_openssh_certificate, parse_openssh_pubkey, sign_tls_binding, sign_zero_rtt_fresh,
+    ssh_fingerprint_sha256, tls_binding_signed_data, validate_certificate_keys,
+    validate_private_key, validate_public_key, verify_tls_binding, verify_zero_rtt_fresh,
 };
 use oxssh_flaky::{
     AdaptiveRedundancySocket, migrate_adaptive_endpoint, spawn_quinn_loss_feeder,
@@ -50,10 +51,10 @@ use oxssh_multipath::{
     StripeAck, StripeFrame, TrafficClass, derive_group_secret,
 };
 use oxssh_proto::{
-    AuthMethodPayload, Capabilities, DedupOutcome, IssuedChallengeWire, OXSSH_PROTO_VERSION,
-    OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind, ZeroRttEnvelope,
-    ZeroRttIntent, ZeroRttPlaintext, decode_payload, encode_payload, open_zero_rtt, read_message,
-    seal_zero_rtt, write_message,
+    AuthMethodPayload, BulkSidecarGrantWire, Capabilities, DedupOutcome, IssuedChallengeWire,
+    OXSSH_PROTO_VERSION, OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind,
+    ZeroRttEnvelope, ZeroRttIntent, ZeroRttPlaintext, decode_payload, encode_payload,
+    open_zero_rtt, read_message, seal_zero_rtt, write_message,
 };
 use oxssh_ssh2::{
     AgentConnectSpec, InMemoryIdentity, KbdInteractiveCallback, KbdInteractiveChallenge,
@@ -70,6 +71,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error};
 use zeroize::Zeroizing;
 
+use crate::bulk_sidecar::{
+    BulkSidecarClientHandle, BulkSidecarRegistry, ExtensionNegotiateAnswer, NegotiatedExtensions,
+    compute_bulk_binding_mac, peer_leaf_cert_sha256,
+};
 use crate::ddos::{DdosHandle, StartupPermit};
 
 /// QUIC application error code for graceful shutdown.
@@ -163,12 +168,64 @@ fn map_write_err(e: quinn::WriteError) -> OxError {
     OxError::Transport(format!("QUIC stream write failed: {e}"))
 }
 
+/// A peer predating the append-only extension tags resets only this bi-stream.
+async fn probe_extensions(
+    send: &mut (impl AsyncWrite + Unpin),
+    recv: &mut (impl AsyncRead + Unpin),
+    requested: &[&str],
+) -> NegotiatedExtensions {
+    use tokio::io::AsyncWriteExt;
+    let req = OxMessage::ExtensionNegotiate {
+        extensions: requested.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    if write_message(send, &req).await.is_err() || send.shutdown().await.is_err() {
+        return NegotiatedExtensions::default();
+    }
+    let Ok(OxMessage::ExtensionNegotiateReply { mut supported, bulk_grant }) =
+        read_message(recv).await
+    else {
+        return NegotiatedExtensions::default();
+    };
+    supported.retain(|ext| requested.contains(&ext.as_str()));
+    let bulk_grant = bulk_grant.filter(|_| supported.iter().any(|e| e == EXT_BULK_TRANSPORT_V1));
+    NegotiatedExtensions { supported, bulk_grant }
+}
+
+#[tokio::test]
+async fn bulk_sidecar_legacy_probe_tolerates_reset_and_unrecognized_reply() {
+    for reply in [false, true] {
+        let (local, mut old) = tokio::io::duplex(128);
+        let (mut recv, mut send) = tokio::io::split(local);
+        let legacy_peer = async move {
+            assert!(matches!(read_message(&mut old).await.unwrap(), OxMessage::ExtensionNegotiate { .. }));
+            if reply {
+                write_message(&mut old, &OxMessage::ChannelResponse {
+                    ok: false, bound_port: None, message: "unsupported".into(),
+                }).await.unwrap();
+            }
+            // Legacy peers can also close the stream without a response.
+        };
+        let request = probe_extensions(&mut send, &mut recv, &[EXT_BULK_TRANSPORT_V1]);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(request, legacy_peer)
+        }).await.expect("legacy peer must not wedge extension negotiation");
+        assert_eq!(result, NegotiatedExtensions::default());
+    }
+}
+
 /// Sample live QUIC path RTT, packet loss, and congestion window into [`PathMetrics`].
 fn quinn_path_metrics(conn: &quinn::Connection) -> PathMetrics {
+    path_sample(conn, (0, 0)).0
+}
+
+// Report deltas over a rolling two-second window. Historical outage losses
+// should not keep steering traffic away from a recovered path.
+fn path_sample(conn: &quinn::Connection, baseline: (u64, u64)) -> (PathMetrics, (u64, u64)) {
     let stats = conn.stats();
     let rtt_us = (stats.path.rtt.as_micros() as u64).max(100);
-    let sent = stats.path.sent_packets;
-    let lost = stats.path.lost_packets;
+    let totals = (stats.path.sent_packets, stats.path.lost_packets);
+    let sent = totals.0.saturating_sub(baseline.0);
+    let lost = totals.1.saturating_sub(baseline.1);
     let loss_ppm = lost
         .saturating_mul(1_000_000)
         .checked_div(sent)
@@ -180,7 +237,7 @@ fn quinn_path_metrics(conn: &quinn::Connection) -> PathMetrics {
         .checked_div(rtt_us)
         .unwrap_or(1_000_000)
         .max(64_000);
-    PathMetrics {
+    (PathMetrics {
         rtt_us,
         rtt_var_us: (rtt_us / 10).max(50),
         loss_ppm,
@@ -189,7 +246,7 @@ fn quinn_path_metrics(conn: &quinn::Connection) -> PathMetrics {
         cwnd_bytes: cwnd,
         healthy: conn.close_reason().is_none(),
         last_seen_ms: now_unix_ms(),
-    }
+    }, totals)
 }
 
 /// Convert a wire `OxMessage::MultipathStripeAck` into a `MultipathBond` control [`StripeFrame`].
@@ -220,6 +277,7 @@ fn spawn_multipath_metrics_feeder(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut baseline = std::collections::VecDeque::with_capacity(8);
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -237,7 +295,13 @@ fn spawn_multipath_metrics_feeder(
                     if conn.close_reason().is_some() {
                         break;
                     }
-                    let metrics = quinn_path_metrics(&conn);
+                    let oldest = if baseline.len() == 8 {
+                        baseline.pop_front().unwrap_or_default()
+                    } else {
+                        (0, 0)
+                    };
+                    let (metrics, sample) = path_sample(&conn, oldest);
+                    baseline.push_back(sample);
                     if bond.update_path_metrics(path_id, metrics).await.is_err() {
                         break;
                     }
@@ -1410,6 +1474,8 @@ enum ClientControlCmd {
         out_tx: mpsc::Sender<StripeFrame>,
         keep_alive: Arc<dyn Any + Send + Sync>,
         info: BondedPathInfo,
+        endpoint: Option<quinn::Endpoint>,
+        socket: Option<Arc<AdaptiveRedundancySocket>>,
         conn: quinn::Connection,
         reply: oneshot::Sender<SiblingBondAttachResult>,
     },
@@ -1475,6 +1541,8 @@ enum PendingControlRpc {
 
 #[derive(Clone)]
 struct BondedPathSnapshot {
+    socket: Option<Arc<AdaptiveRedundancySocket>>,
+    endpoint: Option<quinn::Endpoint>,
     info: BondedPathInfo,
     conn: quinn::Connection,
 }
@@ -1830,6 +1898,8 @@ fn spawn_client_control_actor(
                             out_tx,
                             keep_alive,
                             info,
+                            socket: sibling_socket,
+                            endpoint: sibling_endpoint,
                             conn: sibling_conn,
                             reply,
                         } => {
@@ -1842,6 +1912,8 @@ fn spawn_client_control_actor(
                                                 _keep_alive: keep_alive,
                                                 snapshot: BondedPathSnapshot {
                                                     info,
+                                                    socket: sibling_socket,
+                                                    endpoint: sibling_endpoint,
                                                     conn: sibling_conn,
                                                 },
                                             },
@@ -2227,7 +2299,9 @@ fn spawn_client_control_actor(
 /// Lock-free, cheaply cloneable native `"oxssh/1"` QUIC client handle.
 #[derive(Clone)]
 pub struct OxQuicClient {
+    pub(crate) trusted_route: Option<Arc<crate::trusted_relay::Route>>,
     conn: quinn::Connection,
+    pub(crate) endpoint: Option<quinn::Endpoint>,
     transport_kind: OxTransportKind,
     capabilities: Capabilities,
     server_x25519_pub: Option<[u8; 32]>,
@@ -2583,6 +2657,7 @@ impl OxQuicClient {
 
         let demux = DatagramDemuxHandle::spawn(conn.clone(), shutdown_rx.clone());
         spawn_client_inbound_dispatcher(conn.clone(), inbound_cmd_rx, shutdown_rx);
+        let client_endpoint = endpoint.clone();
         spawn_client_control_actor(
             conn.clone(),
             options.handshake_id,
@@ -2609,6 +2684,8 @@ impl OxQuicClient {
 
         Ok(Self {
             conn,
+            endpoint: client_endpoint,
+            trusted_route: None,
             transport_kind,
             capabilities: negotiated_caps,
             server_x25519_pub,
@@ -2999,7 +3076,7 @@ impl OxQuicClient {
             .map(|sock| spawn_quinn_loss_feeder(conn.clone(), Arc::clone(sock)));
         let (path_out_tx, mut path_out_rx) = mpsc::channel::<StripeFrame>(256);
         let keep_alive: Arc<dyn Any + Send + Sync> =
-            Arc::new((endpoint, adaptive_socket, extra_guard));
+            Arc::new((endpoint.clone(), adaptive_socket.clone(), extra_guard));
         let metrics = quinn_path_metrics(&conn);
 
         let stats = conn.stats();
@@ -3027,6 +3104,8 @@ impl OxQuicClient {
                 out_tx: path_out_tx,
                 keep_alive,
                 info: sibling_info,
+                socket: adaptive_socket,
+                endpoint,
                 conn: sibling_conn_for_snapshot,
                 reply,
             }
@@ -3299,6 +3378,332 @@ impl OxQuicClient {
             .send(ClientControlCmd::SendKeystrokeChaff { padding })
             .await
             .map_err(|_| OxError::ActorClosed("oxssh/1 control actor closed".into()))
+    }
+
+    // ---- Post-Auth Extension Negotiation, Bulk Sidecar (`oxssh-bulk/1`), Rich Transport & Trusted Relay ----
+
+    /// Export a 32-byte E2E bulk encryption secret (`EXPORTER-oxbulk-e2e-v1`) bound to this TLS 1.3 session.
+    pub fn export_bulk_e2e_secret(&self) -> Result<[u8; 32]> {
+        let mut out = [0u8; 32];
+        self.conn
+            .export_keying_material(&mut out, quinn_bulk::EXPORTER_E2E_LABEL.as_bytes(), &[])
+            .map_err(|_| OxError::Crypto("TLS 1.3 bulk E2E exporter unavailable".into()))?;
+        Ok(out)
+    }
+
+    /// SHA-256 fingerprint of the authenticated peer's leaf TLS certificate.
+    pub fn peer_leaf_cert_sha256(&self) -> Result<[u8; 32]> {
+        peer_leaf_cert_sha256(&self.conn)
+    }
+
+    /// Negotiate optional post-auth extensions (`"bulk-transport/1"`, `"app-transport/1"`,
+    /// `"trusted-proxy/1"`) on a dedicated bi-stream.
+    ///
+    /// Strictly backwards-compatible: if an older `oxsshd` resets this bi-stream on the
+    /// unknown enum tag, this returns an empty [`NegotiatedExtensions`] cleanly without
+    /// disturbing the primary `oxssh/1` connection.
+    pub async fn negotiate_extensions(&self, requested: &[&str]) -> Result<NegotiatedExtensions> {
+        const EXT_TIMEOUT: Duration = Duration::from_secs(5);
+        let probe = async {
+            let Ok((mut send, mut recv)) = self.conn.open_bi().await else {
+                return NegotiatedExtensions::default();
+            };
+            set_stream_priority(&send, StreamPriority::Control);
+            probe_extensions(&mut send, &mut recv, requested).await
+        };
+        Ok(tokio::time::timeout(EXT_TIMEOUT, probe).await.unwrap_or_default())
+    }
+
+    /// Dial and cryptographically bind a dedicated `oxssh-bulk/1` QUIC sidecar connection to
+    /// this authenticated primary `oxssh/1` session using a server-issued [`BulkSidecarGrantWire`].
+    ///
+    /// Uses pinned leaf-certificate SHA-256 verification (zero host-key re-prompt, zero MITM risk),
+    /// `quinn_bulk::BulkTransportConfig` (`LossTolerantBbrFactory` + 8 MiB datagram buffers +
+    /// ACK coalescing), and `HMAC(exporter_main, exporter_sidecar)` channel binding.
+    pub async fn open_bulk_sidecar(
+        &self,
+        grant: &BulkSidecarGrantWire,
+        max_rx_ram_bytes: u64,
+        interactive_coexistence: bool,
+        require_post_quantum: bool,
+    ) -> Result<BulkSidecarClientHandle> {
+        let mut group_id = [0; 16];
+        group_id.copy_from_slice(&grant.grant_token[..16]);
+        let negotiated_ram = max_rx_ram_bytes.min(grant.max_rx_ram_bytes);
+        if negotiated_ram < 256 * 1024 {
+            return Err(OxError::Unsupported("bulk receive budget below 256 KiB".into()));
+        }
+        let mut primary = self.open_bulk_path(
+            grant, group_id, negotiated_ram, interactive_coexistence,
+            require_post_quantum, None,
+        ).await?;
+        if primary.has_relay() {
+            return Ok(primary);
+        }
+
+        // Authenticate each additional path with a fresh single-use grant. Sequential
+        // attachment gives both endpoints the same path indices without a reorder RPC.
+        let siblings = self.bonded_sibling_paths_rx.borrow().clone();
+        for path in siblings.iter().filter(|s| s.conn.close_reason().is_none()).take(7) {
+            let Ok(ext) = self.negotiate_extensions(&[EXT_BULK_TRANSPORT_V1]).await else {
+                continue;
+            };
+            let Some(grant) = ext.bulk_grant.filter(|g| g.max_rx_ram_bytes >= negotiated_ram) else {
+                continue;
+            };
+            match self.open_bulk_path(
+                &grant, group_id, negotiated_ram, interactive_coexistence,
+                require_post_quantum, Some(path),
+            ).await {
+                Ok(sidecar) => primary.siblings.push(sidecar),
+                Err(e) => debug!(error = %e, "could not attach optional bulk sibling"),
+            }
+        }
+        Ok(primary)
+    }
+
+    async fn open_bulk_path(
+        &self,
+        grant: &BulkSidecarGrantWire,
+        group_id: [u8; 16],
+        max_rx_ram_bytes: u64,
+        interactive_coexistence: bool,
+        require_post_quantum: bool,
+        sibling: Option<&BondedPathSnapshot>,
+    ) -> Result<BulkSidecarClientHandle> {
+        const SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
+        let (path, endpoint, is_qmux) = match sibling {
+            None => (&self.conn, &self.endpoint, self.is_tcp_qmux()),
+            Some(s) => (&s.conn, &s.endpoint, s.info.transport_kind == OxTransportKind::TcpQmux),
+        };
+        let cert_sha256 = peer_leaf_cert_sha256(path)?;
+        let tls_cfg = build_pinned_client_tls_config_with_pq(
+            cert_sha256,
+            vec![ALPN_OXSSH_BULK_V1.to_vec()],
+            require_post_quantum,
+        )?;
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+            .map_err(|e| OxError::Crypto(format!("bulk sidecar TLS config failed: {e}")))?;
+
+        let rtt_hint = path.rtt().max(Duration::from_millis(10));
+        let path_kind = if is_qmux {
+            quinn_bulk::PathKind::ReliableUnderlayMux
+        } else {
+            quinn_bulk::PathKind::DirectUdp
+        };
+        let delay_mode = if interactive_coexistence {
+            quinn_bulk::DelayTargetMode::InteractiveCoexistence
+        } else {
+            quinn_bulk::DelayTargetMode::Throughput
+        };
+        let mut mtu_upper = if is_qmux {
+            1350
+        } else {
+            quinn_bulk::BULK_MTU_UPPER_BOUND
+        };
+        if grant.max_datagram_bytes > 0 {
+            mtu_upper = mtu_upper.min(grant.max_datagram_bytes.max(quinn_bulk::BULK_INITIAL_MTU));
+        }
+
+        let ram = max_rx_ram_bytes.min(512 * 1024 * 1024) as usize;
+        let budget = quinn_bulk::MemoryBudget::new(ram, ram);
+        let (transport_cfg, cc_telemetry) = quinn_bulk::BulkTransportConfig::new(rtt_hint, budget)
+            .with_path_kind(path_kind)
+            .with_delay_target(delay_mode)
+            .with_mtu_upper_bound(mtu_upper)
+            .build();
+        let registration = crate::bulk_dcid::Registration::new(match sibling {
+            None => self.adaptive_socket(),
+            Some(path) => path.socket.clone(),
+        });
+        registration.enable();
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+            crate::bulk_dcid::Client(Arc::new(quic_crypto), registration),
+        ));
+        let token = grant.grant_token;
+        client_cfg.initial_dst_cid_provider(Arc::new(move || {
+            crate::bulk_sidecar::initial_bulk_cid(&token, is_qmux, interactive_coexistence)
+        }));
+        client_cfg.transport_config(Arc::new(transport_cfg));
+
+        let remote_addr = path.remote_address();
+        // Keep the authenticated route, including the NAT binding and ProxyJump.
+        // Never dial a direct socket to a logical address behind an intermediary.
+        let dial_ep = endpoint.as_ref().ok_or_else(||
+            OxError::Unsupported("bulk sidecar requires the authenticated QUIC endpoint".into())
+        )?;
+
+        let connecting = dial_ep
+            .connect_with(client_cfg, remote_addr, "oxssh-bulk")
+            .map_err(|e| OxError::Transport(format!("bulk sidecar dial failed: {e}")))?;
+        let sidecar_conn = tokio::time::timeout(SIDECAR_TIMEOUT, connecting)
+            .await
+            .map_err(|_| OxError::Timeout("timed out connecting oxssh-bulk/1 sidecar".into()))?
+            .map_err(|e| OxError::Transport(format!("oxssh-bulk/1 handshake failed: {e}")))?;
+
+        if negotiated_alpn(&sidecar_conn).as_deref() != Some(ALPN_OXSSH_BULK_V1) {
+            sidecar_conn.close(
+                quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                b"unexpected sidecar ALPN",
+            );
+            return Err(OxError::Protocol(
+                "server did not negotiate oxssh-bulk/1 ALPN on sidecar".into(),
+            ));
+        }
+
+        let exporter_main = export_oxssh_auth_secret(&self.conn)?;
+        let exporter_sidecar = export_oxssh_auth_secret(&sidecar_conn)?;
+        let binding_mac = compute_bulk_binding_mac(
+            &exporter_main,
+            &exporter_sidecar,
+            &grant.handshake_id,
+            &grant.grant_token,
+        );
+
+        let (mut auth_send, mut auth_recv) =
+            tokio::time::timeout(SIDECAR_TIMEOUT, sidecar_conn.open_bi())
+                .await
+                .map_err(|_| OxError::Timeout("timed out opening bulk auth stream".into()))?
+                .map_err(|e| OxError::Transport(format!("failed opening bulk auth stream: {e}")))?;
+        set_stream_priority(&auth_send, StreamPriority::Control);
+
+        let relay = if sibling.is_none() {
+            self.prepare_trusted_relay(require_post_quantum).await
+        } else {
+            None
+        };
+        write_message(
+            &mut auth_send,
+            &OxMessage::BulkSidecarAuth {
+                is_qmux,
+                group_id,
+                max_rx_ram_bytes,
+                relay_secret: relay.as_ref().map(|r| r.secret),
+                handshake_id: grant.handshake_id,
+                grant_token: grant.grant_token,
+                binding_mac,
+            },
+        )
+        .await?;
+        let _ = auth_send.finish();
+
+        let reply = tokio::time::timeout(SIDECAR_TIMEOUT, read_message(&mut auth_recv))
+            .await
+            .map_err(|_| OxError::Timeout("timed out reading BulkSidecarAuth reply".into()))??;
+
+        match reply {
+            OxMessage::ChannelResponse { ok: true, .. } => Ok(BulkSidecarClientHandle::new(
+                sidecar_conn,
+                Some(dial_ep.clone()),
+                path_kind,
+                cc_telemetry,
+                max_rx_ram_bytes,
+                grant.max_datagram_bytes,
+            ).with_relay(relay).await),
+            OxMessage::ChannelResponse {
+                ok: false, message, ..
+            } => {
+                sidecar_conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                    b"bulk auth rejected",
+                );
+                Err(OxError::AuthFailed(format!(
+                    "oxssh-bulk/1 sidecar auth rejected: {message}"
+                )))
+            }
+            other => {
+                sidecar_conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                    b"unexpected bulk auth reply",
+                );
+                Err(OxError::Protocol(format!(
+                    "unexpected BulkSidecarAuth reply: {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// Open a dedicated `OxAppTransport v1` rich-transport bi-stream (`mode = 1` SPLICE or
+    /// `mode = 2` Deliver) and await the server's [`OxMessage::RichTransportAck`].
+    pub async fn open_rich_transport(
+        &self,
+        mode: u8,
+        max_rx_ram: u64,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream, u64)> {
+        const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+        let (mut send, mut recv) = tokio::time::timeout(RPC_TIMEOUT, self.conn.open_bi())
+            .await
+            .map_err(|_| OxError::Timeout("timed out opening RichTransportOpen stream".into()))?
+            .map_err(|e| OxError::Transport(format!("failed opening rich transport stream: {e}")))?;
+        set_stream_priority(&send, StreamPriority::Shell);
+
+        write_message(&mut send, &OxMessage::RichTransportOpen { mode, max_rx_ram }).await?;
+        let reply = tokio::time::timeout(RPC_TIMEOUT, read_message(&mut recv))
+            .await
+            .map_err(|_| OxError::Timeout("timed out awaiting RichTransportAck".into()))??;
+        match reply {
+            OxMessage::RichTransportAck {
+                accepted: true,
+                max_rx_ram: srv_ram,
+                ..
+            } => Ok((send, recv, srv_ram)),
+            OxMessage::RichTransportAck {
+                accepted: false,
+                message,
+                ..
+            } => Err(OxError::Unsupported(message)),
+            other => Err(OxError::Protocol(format!(
+                "expected RichTransportAck, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Open an opt-in `TrustedProxyJump` custody relay control bi-stream toward
+    /// `(target_host, target_port)` on a jump host configured with `PermitBulkRelay yes`.
+    pub async fn open_trusted_relay(
+        &self,
+        transfer_id: u32,
+        target_host: &str,
+        target_port: u16,
+        ticket: Vec<u8>,
+        custody_ram_bytes: u64,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream, u64)> {
+        const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+        let (mut send, mut recv) = tokio::time::timeout(RPC_TIMEOUT, self.conn.open_bi())
+            .await
+            .map_err(|_| OxError::Timeout("timed out opening TrustedRelayOpen stream".into()))?
+            .map_err(|e| OxError::Transport(format!("failed opening trusted relay stream: {e}")))?;
+        set_stream_priority(&send, StreamPriority::Bulk);
+
+        write_message(
+            &mut send,
+            &OxMessage::TrustedRelayOpen {
+                transfer_id,
+                target_host: target_host.to_owned(),
+                target_port,
+                ticket,
+                custody_ram_bytes,
+            },
+        )
+        .await?;
+        let reply = tokio::time::timeout(RPC_TIMEOUT, read_message(&mut recv))
+            .await
+            .map_err(|_| OxError::Timeout("timed out awaiting TrustedRelayAck".into()))??;
+        match reply {
+            OxMessage::TrustedRelayAck {
+                accepted: true,
+                custody_ram_bytes: granted_ram,
+                ..
+            } => Ok((send, recv, granted_ram)),
+            OxMessage::TrustedRelayAck {
+                accepted: false,
+                message,
+                ..
+            } => Err(OxError::PermissionDenied(message)),
+            other => Err(OxError::Protocol(format!(
+                "expected TrustedRelayAck, got {other:?}"
+            ))),
+        }
     }
 
     // ---- Persistent Sessions ----
@@ -4898,6 +5303,9 @@ enum ServerMultipathCmd {
 /// arriving on different local addresses bond seamlessly into one logical multipath group.
 #[derive(Clone)]
 pub struct OxMultipathHub {
+    bulk_registry: BulkSidecarRegistry,
+    relay_registry: crate::trusted_relay::RelayRegistry,
+    next_conn_id: Arc<AtomicU64>,
     groups: MultipathGroupHandle,
     cmd_tx: mpsc::Sender<ServerMultipathCmd>,
 }
@@ -5082,7 +5490,12 @@ impl OxMultipathHub {
                 }
             }
         });
-        Self { groups, cmd_tx }
+        Self {
+            groups, cmd_tx,
+            bulk_registry: BulkSidecarRegistry::spawn(),
+            relay_registry: crate::trusted_relay::RelayRegistry::spawn(),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+        }
     }
 
     /// Return the underlying lock-free [`MultipathGroupHandle`].
@@ -5470,6 +5883,8 @@ impl OxControlReply {
 /// Cloneable server-side handle for an authenticated `oxssh/1` connection.
 #[derive(Clone)]
 pub struct OxServerConnectionHandle {
+    pub(crate) relay_bytes: Arc<AtomicU64>,
+    pub(crate) relay_registry: crate::trusted_relay::RelayRegistry,
     pub conn_id: OxConnectionId,
     pub username: String,
     pub peer_addr: SocketAddr,
@@ -5818,6 +6233,41 @@ pub enum OxServerEvent {
         target_port: u16,
         responder: OxUdpChannelResponder,
     },
+    /// Authenticated client negotiated optional post-auth extensions (`"bulk-transport/1"`,
+    /// `"app-transport/1"`, `"trusted-proxy/1"`).
+    ExtensionNegotiate {
+        conn: OxServerConnectionHandle,
+        extensions: Vec<String>,
+        reply: oneshot::Sender<ExtensionNegotiateAnswer>,
+    },
+    /// Authenticated `oxssh-bulk/1` sidecar QUIC connection cryptographically bound to
+    /// primary connection `conn_id` via `HMAC(exporter_main, exporter_sidecar)`.
+    BulkSidecarAttached {
+        conn_id: OxConnectionId,
+        username: String,
+        group_id: [u8; 16],
+        sidecar: crate::BulkSidecarServerHandle,
+        max_rx_ram_bytes: u64,
+    },
+    /// Client opened an `OxAppTransport v1` rich transport stream (`mode = 1` SPLICE, `2` Deliver).
+    RichTransportOpen {
+        conn: OxServerConnectionHandle,
+        mode: u8,
+        max_rx_ram: u64,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    },
+    /// Client opened an opt-in `TrustedProxyJump` custody relay stream (`PermitBulkRelay` gated).
+    TrustedRelayOpen {
+        conn: OxServerConnectionHandle,
+        transfer_id: u32,
+        target_host: String,
+        target_port: u16,
+        ticket: Vec<u8>,
+        custody_ram_bytes: u64,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    },
     /// Authenticated client disconnected.
     Disconnected {
         conn_id: OxConnectionId,
@@ -5832,6 +6282,8 @@ pub struct OxQuicServer {
     config: Arc<OxQuicServerConfig>,
     next_conn_id: Arc<AtomicU64>,
     multipath_hub: OxMultipathHub,
+    bulk_registry: BulkSidecarRegistry,
+    relay_registry: crate::trusted_relay::RelayRegistry,
     notice_tx: broadcast::Sender<SystemNoticeEvent>,
 }
 
@@ -5850,12 +6302,169 @@ impl OxQuicServer {
             .clone()
             .unwrap_or_else(OxMultipathHub::spawn_default);
         let (notice_tx, _initial_rx) = broadcast::channel(64);
+        let bulk_registry = multipath_hub.bulk_registry.clone();
+        let relay_registry = multipath_hub.relay_registry.clone();
         Self {
             config: Arc::new(config),
-            next_conn_id: Arc::new(AtomicU64::new(1)),
+            next_conn_id: multipath_hub.next_conn_id.clone(),
             multipath_hub,
+            bulk_registry,
+            relay_registry,
             notice_tx,
         }
+    }
+
+    /// Return the lock-free [`BulkSidecarRegistry`] owned by this server.
+    pub fn bulk_registry(&self) -> &BulkSidecarRegistry {
+        &self.bulk_registry
+    }
+
+    /// Authenticate and attach an incoming `oxssh-bulk/1` sidecar QUIC connection.
+    ///
+    /// Expects `OxMessage::BulkSidecarAuth` on the first client-initiated bi-stream,
+    /// constant-time verifies `HMAC(exporter_main, exporter_sidecar)` against the
+    /// single-use grant issued during `ExtensionNegotiate`, releases the pre-auth
+    /// `StartupPermit`, and emits [`OxServerEvent::BulkSidecarAttached`].
+    pub(crate) async fn handle_bulk_sidecar_connection(
+        &self,
+        registration: Arc<crate::bulk_dcid::Registration>,
+        cc_bridge: Option<Arc<quinn_bulk::CcTelemetryBridge>>,
+        conn: quinn::Connection,
+        ddos: DdosHandle,
+        permit: Option<StartupPermit>,
+        event_tx: mpsc::Sender<OxServerEvent>,
+    ) -> Result<()> {
+        let peer_addr = conn.remote_address();
+        let peer_ip = peer_addr.ip();
+
+        let (mut auth_send, mut auth_recv) =
+            tokio::time::timeout(self.config.login_grace_time, conn.accept_bi())
+                .await
+                .map_err(|_| OxError::Timeout("oxssh-bulk/1 auth stream timed out".into()))?
+                .map_err(|e| OxError::Transport(format!("oxssh-bulk/1 accept_bi failed: {e}")))?;
+
+        let msg = tokio::time::timeout(Duration::from_secs(10), read_message(&mut auth_recv))
+            .await
+            .map_err(|_| OxError::Timeout("oxssh-bulk/1 auth frame timed out".into()))??;
+
+        // A relay leg can only deliver opaque datagrams to a previously registered
+        // bulk receiver. Never emit a session or regular BulkSidecarAttached event.
+        if let OxMessage::TrustedRelayOpen { ticket, .. } = msg {
+            let accepted = self.relay_registry.attach(&ticket, &conn).await;
+            if !accepted {
+                let _ = ddos.record_auth_fail(peer_ip).await;
+                return Err(OxError::AuthFailed("invalid relay leg".into()));
+            }
+            if let Some(p) = permit {
+                p.release();
+            }
+            registration.enable();
+            write_message(&mut auth_send, &OxMessage::ChannelResponse {
+                ok: true, bound_port: None, message: "relay leg".into()
+            }).await?;
+            let _ = auth_send.finish();
+            return Ok(());
+        }
+        let (handshake_id, grant_token, binding_mac, group_id, max_rx_ram_bytes, relay_secret, is_qmux) = match msg {
+            OxMessage::BulkSidecarAuth {
+                is_qmux,
+                handshake_id,
+                grant_token,
+                binding_mac,
+                group_id,
+                max_rx_ram_bytes,
+                relay_secret,
+            } => (handshake_id, grant_token, binding_mac, group_id, max_rx_ram_bytes, relay_secret, is_qmux),
+            _ => {
+                let _ = ddos.record_no_auth(peer_ip).await;
+                let _ = write_message(
+                    &mut auth_send,
+                    &OxMessage::ChannelResponse {
+                        ok: false,
+                        bound_port: None,
+                        message: "expected BulkSidecarAuth".into(),
+                    },
+                )
+                .await;
+                let _ = auth_send.finish();
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                    b"expected BulkSidecarAuth",
+                );
+                drop(permit);
+                return Err(OxError::Protocol("unexpected oxssh-bulk/1 first message".into()));
+            }
+        };
+
+        let exporter_sidecar = export_oxssh_auth_secret(&conn)?;
+        let Some(verified) = self
+            .bulk_registry
+            .verify_and_consume(handshake_id, grant_token, exporter_sidecar, binding_mac)
+            .await
+        else {
+            let _ = ddos.record_auth_fail(peer_ip).await;
+            let _ = write_message(
+                &mut auth_send,
+                &OxMessage::ChannelResponse {
+                    ok: false,
+                    bound_port: None,
+                    message: "invalid, expired, or replayed bulk sidecar grant".into(),
+                },
+            )
+            .await;
+            let _ = auth_send.finish();
+            conn.close(
+                quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
+                b"bulk auth failed",
+            );
+            drop(permit);
+            return Err(OxError::AuthFailed("bulk sidecar auth failed".into()));
+        };
+
+        let max_rx_ram_bytes = max_rx_ram_bytes.min(verified.max_rx_ram_bytes);
+        if max_rx_ram_bytes < 256 * 1024 {
+            return Err(OxError::Protocol("invalid sidecar RAM budget".into()));
+        }
+        if let Some(p) = permit {
+            p.release();
+        }
+        let mut shutdown = verified.shutdown;
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return Err(OxError::AuthFailed("primary connection closed".into()));
+        }
+        registration.enable();
+        let kind = if is_qmux {
+            quinn_bulk::PathKind::ReliableUnderlayMux
+        } else {
+            quinn_bulk::PathKind::DirectUdp
+        };
+        let sidecar = crate::BulkSidecarServerHandle::new(conn.clone(), kind, cc_bridge, relay_secret, &self.relay_registry).await?;
+        // Reserve the backend event before acknowledging. The client's next RPC on
+        // the primary connection may be received immediately on a different worker.
+        event_tx.send(OxServerEvent::BulkSidecarAttached {
+            conn_id: verified.conn_id,
+            username: verified.username,
+            group_id,
+            sidecar,
+            max_rx_ram_bytes,
+        }).await.map_err(|_| OxError::Transport("bulk sidecar backend closed".into()))?;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.changed() => conn.close(0u32.into(), b"primary closed"),
+                _ = conn.closed() => {}
+            }
+        });
+        write_message(
+            &mut auth_send,
+            &OxMessage::ChannelResponse {
+                ok: true,
+                bound_port: None,
+                message: "ok".into(),
+            },
+        )
+        .await?;
+        let _ = auth_send.finish();
+        Ok(())
     }
 
     /// Broadcast an `OxMessage::SystemNotice` onto every active authenticated `oxssh/1`
@@ -5983,6 +6592,8 @@ impl OxQuicServer {
         let demux = DatagramDemuxHandle::spawn(conn.clone(), shutdown_tx.subscribe());
 
         let conn_handle = OxServerConnectionHandle {
+            relay_bytes: Arc::new(AtomicU64::new(0)),
+            relay_registry: self.relay_registry.clone(),
             conn_id,
             username: auth_ok.username.clone(),
             peer_addr,
@@ -6092,6 +6703,7 @@ impl OxQuicServer {
                     }
                     let this = self.clone();
                     let conn_h = conn_handle.clone();
+                    let bulk_shutdown = shutdown_tx.subscribe();
                     let ev_tx = event_tx.clone();
                     let demux_c = demux.clone();
                     let conn_c = conn.clone();
@@ -6122,6 +6734,64 @@ impl OxQuicServer {
                                 )
                                 .await;
                             }
+                            Ok(Ok(OxMessage::ExtensionNegotiate { extensions })) => {
+                                let (reply_tx, reply_rx) = oneshot::channel();
+                                let answer = if ev_tx
+                                    .send(OxServerEvent::ExtensionNegotiate {
+                                        conn: conn_h.clone(),
+                                        extensions,
+                                        reply: reply_tx,
+                                    })
+                                    .await
+                                    .is_ok()
+                                {
+                                    tokio::time::timeout(Duration::from_secs(5), reply_rx)
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                        .unwrap_or_else(ExtensionNegotiateAnswer::empty)
+                                } else {
+                                    ExtensionNegotiateAnswer::empty()
+                                };
+
+                                let bulk_grant = if answer
+                                    .supported
+                                    .iter()
+                                    .any(|ext| ext == EXT_BULK_TRANSPORT_V1)
+                                {
+                                    match export_oxssh_auth_secret(&conn_c) {
+                                        Ok(exporter_main) => this
+                                            .bulk_registry
+                                            .issue_grant(
+                                                conn_c.rtt(),
+                                                bulk_shutdown,
+                                                conn_h.conn_id,
+                                                primary_handshake_id.0,
+                                                exporter_main,
+                                                conn_h.username.clone(),
+                                                conn_h.peer_addr,
+                                                answer.max_rx_ram_bytes,
+                                                answer.max_datagram_bytes,
+                                            )
+                                            .await
+                                            .ok(),
+                                        Err(_) => None,
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                let mut s = send;
+                                let _ = write_message(
+                                    &mut s,
+                                    &OxMessage::ExtensionNegotiateReply {
+                                        supported: answer.supported,
+                                        bulk_grant,
+                                    },
+                                )
+                                .await;
+                                let _ = s.finish();
+                            }
                             Ok(Ok(hdr)) => {
                                 dispatch_stream_open(
                                     hdr, conn_h, conn_c, demux_c, send, recv, ev_tx, sock_rx_c,
@@ -6140,6 +6810,7 @@ impl OxQuicServer {
 
         ctrl_reader_task.abort();
         let _ = shutdown_tx.send(true);
+        self.bulk_registry.revoke_connection(conn_id).await;
         if let Some(mp) = primary_mp.take() {
             mp.outbound_pump.abort();
             mp.metrics_task.abort();
@@ -8678,6 +9349,35 @@ async fn dispatch_stream_open(
                     recv: Some(recv),
                     adaptive_socket,
                 },
+            }
+        }
+        OxMessage::RichTransportOpen { mode, max_rx_ram } => {
+            set_stream_priority(&send, StreamPriority::Shell);
+            OxServerEvent::RichTransportOpen {
+                conn: conn_handle,
+                mode,
+                max_rx_ram,
+                send,
+                recv,
+            }
+        }
+        OxMessage::TrustedRelayOpen {
+            transfer_id,
+            target_host,
+            target_port,
+            ticket,
+            custody_ram_bytes,
+        } => {
+            set_stream_priority(&send, StreamPriority::Bulk);
+            OxServerEvent::TrustedRelayOpen {
+                conn: conn_handle,
+                transfer_id,
+                target_host,
+                target_port,
+                ticket,
+                custody_ram_bytes,
+                send,
+                recv,
             }
         }
         other => {

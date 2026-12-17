@@ -20,8 +20,8 @@ use crate::tokens::{
     detect_local_hostname, detect_local_uid, detect_local_user, expand_hostname_tokens,
 };
 use oxssh_core::{
-    DEFAULT_OXSSH_PORT, DEFAULT_UDPMUX_LINKS, ForwardEndpoint, ForwardSpec, MAX_REDUNDANCY_FACTOR,
-    OxError, Result, TransportMode, paths,
+    DEFAULT_BULK_RAM_MB, DEFAULT_OXSSH_PORT, DEFAULT_UDPMUX_LINKS, ForwardEndpoint, ForwardSpec,
+    MAX_REDUNDANCY_FACTOR, OxError, Result, TransportMode, paths,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -638,6 +638,8 @@ pub struct CliOverrides {
     pub multipath: Option<MultipathMode>,
     pub require_post_quantum: Option<bool>,
     pub tcp_companion: Option<TcpCompanionMode>,
+    pub rich_transport_fd: Option<i32>,
+    pub bulk_ram_mb: Option<u32>,
 }
 
 /// Fully resolved client configuration for a single target host.
@@ -817,6 +819,13 @@ pub struct ResolvedHostConfig {
     pub require_post_quantum: bool,
     /// OxSSH `TcpCompanion` (`auto` default | `yes` | `no`).
     pub tcp_companion: TcpCompanionMode,
+    /// OxSSH opt-in `TrustedProxyJump <pattern> yes|no` rules (strictly OFF by default).
+    pub trusted_proxy_jump: Vec<(String, bool)>,
+    /// OxSSH `-oRichTransportFd=N` inherited Unix socket fd (`>= 3`) for `OxAppTransport v1`.
+    pub rich_transport_fd: Option<i32>,
+    /// OxSSH `BulkRamMb` per-transfer receive RAM budget in MiB (default `16`).
+    pub bulk_ram_mb: u32,
+    pub sftp_bulk: bool,
     /// Additional standard OpenSSH compatibility directives (e.g. `ciphers`, `kexalgorithms`).
     pub compat_options: BTreeMap<String, String>,
 }
@@ -825,6 +834,17 @@ impl ResolvedHostConfig {
     /// Effective QUIC/UDP port (`quic_port` if set, otherwise `port`).
     pub fn effective_quic_port(&self) -> u16 {
         self.quic_port.unwrap_or(self.port)
+    }
+
+    /// Returns `true` only when an explicit `TrustedProxyJump` rule grants
+    /// opt-in custody bulk relay trust to `jump_host` (first-match-wins; OFF by default).
+    pub fn is_trusted_proxy_jump(&self, jump_host: &str) -> bool {
+        for (pattern, trusted) in &self.trusted_proxy_jump {
+            if match_wildcard(jump_host, pattern, true) {
+                return *trusted;
+            }
+        }
+        false
     }
 
     /// All target endpoints for this alias: primary `hostname` followed by any deduplicated
@@ -1203,16 +1223,17 @@ impl ClientConfigLoader {
             return Ok(sources);
         }
 
-        for candidate in [
+        for path in [
             &self.oxssh_config_path,
             &self.user_config_path,
             &self.system_config_path,
-        ] {
-            if let Some(path) = candidate {
-                let expanded = expand_tilde(&path.to_string_lossy(), home_dir);
-                if expanded.is_file() {
-                    sources.push(ConfigSource::File(expanded));
-                }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let expanded = expand_tilde(&path.to_string_lossy(), home_dir);
+            if expanded.is_file() {
+                sources.push(ConfigSource::File(expanded));
             }
         }
 
@@ -1448,6 +1469,14 @@ pub fn format_ssh_G(cfg: &ResolvedHostConfig) -> String {
         yn(cfg.require_post_quantum)
     ));
     out.push_str(&format!("tcpcompanion {}\n", cfg.tcp_companion));
+    out.push_str(&format!("sftpbulk {}\n", yn(cfg.sftp_bulk)));
+    out.push_str(&format!("bulkrammb {}\n", cfg.bulk_ram_mb));
+    if let Some(fd) = cfg.rich_transport_fd {
+        out.push_str(&format!("richtransportfd {fd}\n"));
+    }
+    for (pat, trusted) in &cfg.trusted_proxy_jump {
+        out.push_str(&format!("trustedproxyjump {pat} {}\n", yn(*trusted)));
+    }
 
     out
 }
@@ -1607,6 +1636,10 @@ struct PartialClientConfig {
     multipath: Option<MultipathMode>,
     require_post_quantum: Option<bool>,
     tcp_companion: Option<TcpCompanionMode>,
+    trusted_proxy_jump: Vec<(String, bool)>,
+    rich_transport_fd: Option<Option<i32>>,
+    bulk_ram_mb: Option<u32>,
+    sftp_bulk: Option<bool>,
     compat_options: BTreeMap<String, String>,
 }
 
@@ -1780,6 +1813,12 @@ impl PartialClientConfig {
         }
         if let Some(tc) = cli.tcp_companion {
             self.tcp_companion = Some(tc);
+        }
+        if let Some(fd) = cli.rich_transport_fd {
+            self.rich_transport_fd = Some(Some(fd));
+        }
+        if let Some(mb) = cli.bulk_ram_mb {
+            self.bulk_ram_mb = Some(mb);
         }
     }
 
@@ -2077,6 +2116,10 @@ impl PartialClientConfig {
             multipath: self.multipath.unwrap_or_default(),
             require_post_quantum: self.require_post_quantum.unwrap_or(false),
             tcp_companion: self.tcp_companion.unwrap_or_default(),
+            trusted_proxy_jump: self.trusted_proxy_jump,
+            rich_transport_fd: self.rich_transport_fd.flatten(),
+            bulk_ram_mb: self.bulk_ram_mb.unwrap_or(DEFAULT_BULK_RAM_MB),
+            sftp_bulk: self.sftp_bulk.unwrap_or(false),
             compat_options: self.compat_options,
         })
     }
@@ -3238,6 +3281,64 @@ fn apply_directive_line(
             let parsed = parse_tcp_companion_mode(&v)?;
             state.tcp_companion.get_or_insert(parsed);
         }
+        "trustedproxyjump" => {
+            let tokens = split_config_tokens(&rest)?;
+            match tokens.as_slice() {
+                [single] => {
+                    if single.eq_ignore_ascii_case("none") {
+                        state.trusted_proxy_jump.push(("*".to_string(), false));
+                    } else if let Some((pat, flag)) = single.rsplit_once(':') {
+                        let b = parse_bool_option(flag)?;
+                        state.trusted_proxy_jump.push((pat.to_string(), b));
+                    } else {
+                        let b = parse_bool_option(single)?;
+                        state.trusted_proxy_jump.push(("*".to_string(), b));
+                    }
+                }
+                [pattern, flag] => {
+                    let b = parse_bool_option(flag)?;
+                    state.trusted_proxy_jump.push((pattern.clone(), b));
+                }
+                _ => {
+                    return Err(OxError::Config(format!(
+                        "invalid TrustedProxyJump '{rest}': expected '<pattern> yes|no' or 'yes|no'"
+                    )));
+                }
+            }
+        }
+        "richtransportfd" => {
+            let v = single_val()?;
+            if state.rich_transport_fd.is_none() {
+                if v.eq_ignore_ascii_case("none") {
+                    state.rich_transport_fd = Some(None);
+                } else {
+                    let fd: i32 = v.parse().map_err(|_| {
+                        OxError::Config(format!("invalid RichTransportFd '{v}'"))
+                    })?;
+                    if fd < 3 {
+                        return Err(OxError::Config(format!(
+                            "RichTransportFd must be >= 3, got {fd}"
+                        )));
+                    }
+                    state.rich_transport_fd = Some(Some(fd));
+                }
+            }
+        }
+        "sftpbulk" => {
+            state.sftp_bulk.get_or_insert(parse_bool_option(&single_val()?)?);
+        }
+        "bulkrammb" => {
+            let v = single_val()?;
+            let mb: u32 = v
+                .parse()
+                .map_err(|_| OxError::Config(format!("invalid BulkRamMb '{v}'")))?;
+            if !(1..=4096).contains(&mb) {
+                return Err(OxError::Config(format!(
+                    "BulkRamMb must be in 1..=4096, got {mb}"
+                )));
+            }
+            state.bulk_ram_mb.get_or_insert(mb);
+        }
 
         other => {
             if is_compat_openssh_keyword(other) {
@@ -3544,6 +3645,8 @@ pub const CLIENT_CONFIG_OPTIONS: &[ConfigOptionSpec] = &[
 
     // ---- OxSSH extension directives ----
     ConfigOptionSpec { name: "AltHostName", value_kind: ConfigValueKind::Host, description: "Additional target endpoint dialed in parallel", is_compat: false },
+    ConfigOptionSpec { name: "SftpBulk", value_kind: ConfigValueKind::Bool, description: "Use negotiated SFTP range transfers over QUIC", is_compat: false },
+    ConfigOptionSpec { name: "BulkRamMb", value_kind: ConfigValueKind::FreeText, description: "Per-transfer bulk receive RAM budget in MiB", is_compat: false },
     ConfigOptionSpec { name: "HostNames", value_kind: ConfigValueKind::Host, description: "Additional comma-separated target endpoints", is_compat: false },
     ConfigOptionSpec { name: "Multipath", value_kind: ConfigValueKind::Enum(&["auto", "no", "fastest", "split"]), description: "Multi-path QUIC bonding policy", is_compat: false },
     ConfigOptionSpec { name: "NestedTerminalPassthrough", value_kind: ConfigValueKind::Bool, description: "Allow nested terminal protocol passthrough", is_compat: false },
@@ -3555,11 +3658,13 @@ pub const CLIENT_CONFIG_OPTIONS: &[ConfigOptionSpec] = &[
     ConfigOptionSpec { name: "RedundancyMode", value_kind: ConfigValueKind::Enum(&["auto", "1", "2", "3"]), description: "Adaptive packet duplication redundancy", is_compat: false },
     ConfigOptionSpec { name: "RequirePostQuantum", value_kind: ConfigValueKind::Bool, description: "Require post-quantum hybrid key exchange", is_compat: false },
     ConfigOptionSpec { name: "RestoreSession", value_kind: ConfigValueKind::Enum(&["auto", "none"]), description: "Persistent session ID or name to reattach", is_compat: false },
+    ConfigOptionSpec { name: "RichTransportFd", value_kind: ConfigValueKind::FreeText, description: "Inherited Unix socket fd (>= 3) for OxAppTransport v1", is_compat: false },
     ConfigOptionSpec { name: "ScreenDiff", value_kind: ConfigValueKind::Enum(&["no", "auto", "yes"]), description: "Virtual terminal screen-diff sync mode", is_compat: false },
     ConfigOptionSpec { name: "ShellAssist", value_kind: ConfigValueKind::Bool, description: "Enable local shell readline/completion assist", is_compat: false },
     ConfigOptionSpec { name: "ShellAssistMaxHistory", value_kind: ConfigValueKind::FreeText, description: "Maximum shell history entries synced", is_compat: false },
     ConfigOptionSpec { name: "TcpCompanion", value_kind: ConfigValueKind::Enum(&["auto", "yes", "no"]), description: "TCP QMUX companion and UDP-blocked failover mode", is_compat: false },
     ConfigOptionSpec { name: "TransportMode", value_kind: ConfigValueKind::Enum(&["auto", "quic", "ssh3", "ssh2", "udpmux"]), description: "Transport protocol selection", is_compat: false },
+    ConfigOptionSpec { name: "TrustedProxyJump", value_kind: ConfigValueKind::FreeText, description: "Opt-in trusted ProxyJump host pattern for hop-by-hop bulk custody relay", is_compat: false },
     ConfigOptionSpec { name: "UdpLocalForward", value_kind: ConfigValueKind::FreeText, description: "Forward local UDP port to remote target", is_compat: false },
     ConfigOptionSpec { name: "UdpMuxLinks", value_kind: ConfigValueKind::FreeText, description: "Number of parallel UDP mux links", is_compat: false },
     ConfigOptionSpec { name: "UdpRemoteForward", value_kind: ConfigValueKind::FreeText, description: "Forward remote UDP port to local target", is_compat: false },
@@ -4404,7 +4509,8 @@ Host tsneo-fast
                         | "serveraliveinterval" | "serveralivecountmax" | "forwardx11timeout"
                         | "canonicalizemaxdots" | "udpmuxlinks" | "predictthresholdms"
                         | "shellassistmaxhistory" | "numberofpasswordprompts"
-                        | "requiredrsasize" => "10",
+                        | "requiredrsasize" | "bulkrammb" | "richtransportfd" => "10",
+                        "trustedproxyjump" => "bastion.example.com yes",
                         "streamlocalbindmask" => "0177",
                         "localforward" | "remoteforward" | "udplocalforward"
                         | "udpremoteforward" => "8080 127.0.0.1:80",
@@ -4423,6 +4529,26 @@ Host tsneo-fast
                         .unwrap_or_else(|e| panic!("failed to parse -o {line}: {e}"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bulk_options_are_bounded_and_trust_is_first_match() {
+        let defaults = resolve_from_str("", "target").unwrap();
+        assert!(!defaults.is_trusted_proxy_jump("bastion"));
+        assert_eq!(defaults.rich_transport_fd, None);
+        assert!(!defaults.sftp_bulk);
+        assert!(resolve_from_str("SftpBulk yes", "target").unwrap().sftp_bulk);
+        let cfg = resolve_from_str(
+            "Host target\n TrustedProxyJump excluded no\n TrustedProxyJump * yes\n RichTransportFd 3\n BulkRamMb 4\n",
+            "target",
+        ).unwrap();
+        assert!(!cfg.is_trusted_proxy_jump("excluded"));
+        assert!(cfg.is_trusted_proxy_jump("bastion"));
+        assert_eq!(cfg.rich_transport_fd, Some(3));
+        assert_eq!(cfg.bulk_ram_mb, 4);
+        for bad in ["RichTransportFd 2", "BulkRamMb 0", "BulkRamMb 4097"] {
+            assert!(resolve_from_str(bad, "target").is_err());
         }
     }
 }

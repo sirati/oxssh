@@ -31,6 +31,9 @@ use crate::wire::{
 pub const DEFAULT_SSH3_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Client authentication mechanism for an SSH3 Extended CONNECT request.
+// This public API carries one credential per connection. Boxing the key would
+// break existing callers constructing the PublicKey variant.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum Ssh3ClientAuth {
     /// Conversation-bound JWT (`EdDSA`/`RS256`/`ES256`/`ES384`/`ES512`) signed using

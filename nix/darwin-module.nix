@@ -34,6 +34,9 @@ let
     session_timeout_secs = cfg.sessionTimeoutSecs;
     zero_rtt_sibling_window_ms = cfg.zeroRttSiblingWindowMs;
     zero_rtt_challenge_pool_size = cfg.zeroRttChallengePoolSize;
+    permit_bulk_relay = cfg.permitBulkRelay;
+    relay_custody_ram_mb = cfg.relayCustodyRamMb;
+    permit_rich_transport = cfg.permitRichTransport;
   }
   // lib.optionalAttrs (cfg.allowUsers != [ ]) { allow_users = cfg.allowUsers; };
 
@@ -191,6 +194,24 @@ in
         type = lib.types.ints.positive;
         default = 16;
         description = "Per-client forward-secret 0-RTT challenge pool size.";
+      };
+
+      permitBulkRelay = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow authenticated clients to use this host as an opt-in TrustedProxyJump custody bulk relay (disabled by default).";
+      };
+
+      relayCustodyRamMb = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 16;
+        description = "Maximum per-transfer custody RAM budget in MiB when `permitBulkRelay` is enabled.";
+      };
+
+      permitRichTransport = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Allow authenticated clients to negotiate `OxAppTransport v1` rich bulk transport (`SPLICE` / `Deliver`).";
       };
 
       extraSettings = lib.mkOption {

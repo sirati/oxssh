@@ -1707,8 +1707,7 @@ enum ClientCmd {
     },
     AuthenticatePrivateKey {
         user: String,
-        private_key: PrivateKey,
-        certificate: Option<Certificate>,
+        credentials: Box<(PrivateKey, Option<Certificate>)>,
         reply: oneshot::Sender<Result<AuthOutcome>>,
     },
     AuthenticateAgent {
@@ -1851,10 +1850,10 @@ impl ClientActor {
                 }
                 ClientCmd::AuthenticatePrivateKey {
                     user,
-                    private_key,
-                    certificate,
+                    credentials,
                     reply,
                 } => {
+                    let (private_key, certificate) = *credentials;
                     let res = self
                         .do_auth_private_key(&user, private_key, certificate)
                         .await;
@@ -3215,8 +3214,7 @@ impl Ssh2Client {
         self.cmd_tx
             .send(ClientCmd::AuthenticatePrivateKey {
                 user: user.to_owned(),
-                private_key,
-                certificate,
+                credentials: Box::new((private_key, certificate)),
                 reply,
             })
             .await

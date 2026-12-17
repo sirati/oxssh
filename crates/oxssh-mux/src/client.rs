@@ -18,6 +18,7 @@ pub struct MasterCheckInfo {
     pub master_pid: u32,
     pub active_sessions: usize,
     pub forwards: usize,
+    pub supports_subsystems: bool,
 }
 
 /// Request options for opening a multiplexed session via `ControlClient::open_session()`.
@@ -31,6 +32,11 @@ pub struct OpenSessionRequest {
     pub env: Vec<(String, String)>,
     /// Whether to request SSH agent forwarding for this session.
     pub forward_agent: bool,
+    /// Optional SSH subsystem name (e.g. `"sftp"`).
+    pub subsystem: Option<String>,
+    /// Optional local Unix socket path for `OxAppTransport v1` rich sideband attachment.
+    pub app_transport_sock: Option<String>,
+    pub sftp_bulk: bool,
 }
 
 impl OpenSessionRequest {
@@ -41,6 +47,13 @@ impl OpenSessionRequest {
     pub fn exec(command: impl Into<String>) -> Self {
         Self {
             command: Some(command.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn subsystem(name: impl Into<String>) -> Self {
+        Self {
+            subsystem: Some(name.into()),
             ..Self::default()
         }
     }
@@ -57,6 +70,16 @@ impl OpenSessionRequest {
 
     pub fn with_forward_agent(mut self, enabled: bool) -> Self {
         self.forward_agent = enabled;
+        self
+    }
+
+    pub fn with_subsystem(mut self, subsystem: impl Into<String>) -> Self {
+        self.subsystem = Some(subsystem.into());
+        self
+    }
+
+    pub fn with_app_transport_sock(mut self, sock_path: impl Into<String>) -> Self {
+        self.app_transport_sock = Some(sock_path.into());
         self
     }
 }
@@ -93,10 +116,12 @@ impl ControlClient {
                 master_pid,
                 active_sessions,
                 forwards,
+                supports_subsystems,
             } => Ok(MasterCheckInfo {
                 master_pid,
                 active_sessions,
                 forwards,
+                supports_subsystems,
             }),
             MuxResponse::Error { message } => Err(OxError::Transport(message)),
             other => Err(OxError::Protocol(format!(
@@ -173,14 +198,21 @@ impl ControlClient {
             pty: req.pty,
             env: req.env,
             forward_agent: req.forward_agent,
+            subsystem: req.subsystem,
+            app_transport_sock: req.app_transport_sock,
+            sftp_bulk: req.sftp_bulk,
         };
         write_request(&mut stream, &wire_req).await?;
 
         match read_response(&mut stream).await? {
-            MuxResponse::SessionOpened { session_id } => {
+            MuxResponse::SessionOpened {
+                session_id,
+                rich_accepted,
+            } => {
                 let (read_half, write_half) = ipc::split_client_stream(stream);
                 Ok(MuxSessionStream {
                     session_id,
+                    rich_accepted,
                     writer: MuxSessionWriter { write_half },
                     reader: MuxSessionReader { read_half },
                 })
@@ -203,6 +235,7 @@ impl ControlClient {
 /// concurrent full-duplex I/O without any locks.
 pub struct MuxSessionStream {
     session_id: u64,
+    rich_accepted: bool,
     writer: MuxSessionWriter,
     reader: MuxSessionReader,
 }
@@ -210,6 +243,11 @@ pub struct MuxSessionStream {
 impl MuxSessionStream {
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    /// Whether the master accepted and attached the requested `app_transport_sock`.
+    pub fn rich_accepted(&self) -> bool {
+        self.rich_accepted
     }
 
     /// Split into independent write (stdin/resize/signal) and read (stdout/stderr/exit) halves.
@@ -455,7 +493,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
     padded.push(0x80);
     while padded.len() % 64 != 56 {
@@ -463,11 +501,10 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            let o = i * 4;
-            w[i] = u32::from_be_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+        for (word, bytes) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

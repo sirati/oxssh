@@ -35,6 +35,9 @@ let
     session_timeout_secs = cfg.sessionTimeoutSecs;
     zero_rtt_sibling_window_ms = cfg.zeroRttSiblingWindowMs;
     zero_rtt_challenge_pool_size = cfg.zeroRttChallengePoolSize;
+    permit_bulk_relay = cfg.permitBulkRelay;
+    relay_custody_ram_mb = cfg.relayCustodyRamMb;
+    permit_rich_transport = cfg.permitRichTransport;
     privsep_user = cfg.privsepUser;
   }
   // lib.optionalAttrs (cfg.allowUsers != [ ]) { allow_users = cfg.allowUsers; }
@@ -58,6 +61,12 @@ in
         defaultText = lib.literalExpression "pkgs.oxssh";
         description = "The OxSSH package providing oxssh and oxsshd.";
       };
+
+      enableNixRichTransport = lib.mkEnableOption ''
+        Nix 2.35 with OxAppTransport support for SSH stores. Nix probes the
+        selected ssh executable and falls back to ordinary SSH when unavailable.
+        Enable replaceOpenSsh to use OxSSH for both CLI and daemon operations
+      '';
 
       replaceOpenSsh = lib.mkOption {
         type = lib.types.bool;
@@ -236,6 +245,24 @@ in
         description = "Per-client forward-secret 0-RTT challenge pool size.";
       };
 
+      permitBulkRelay = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow authenticated clients to use this host as an opt-in TrustedProxyJump custody bulk relay (disabled by default).";
+      };
+
+      relayCustodyRamMb = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 16;
+        description = "Maximum per-transfer custody RAM budget in MiB when `permitBulkRelay` is enabled.";
+      };
+
+      permitRichTransport = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Allow authenticated clients to negotiate `OxAppTransport v1` rich bulk transport (`SPLICE` / `Deliver`).";
+      };
+
       privsepUser = lib.mkOption {
         type = lib.types.str;
         default = "_oxssh";
@@ -260,6 +287,14 @@ in
     (lib.mkIf cliCfg.enable {
       environment.systemPackages =
         if cliCfg.replaceOpenSsh then [ dropinPackage ] else [ cliCfg.package ];
+
+      # Ensure `nix-daemon` invokes OxSSH `ssh` ahead of OpenSSH `ssh` so
+      # daemon-side `nix copy` / remote builds use OxSSH rich transport too.
+      systemd.services.nix-daemon.path = lib.mkIf cliCfg.replaceOpenSsh (lib.mkBefore [ dropinPackage ]);
+    })
+
+    (lib.mkIf (cliCfg.enable && cliCfg.enableNixRichTransport) {
+      nix.package = (pkgs.extend (import ./nix-oxssh-overlay.nix)).nix-oxssh;
     })
 
     (lib.mkIf cfg.enable {

@@ -822,8 +822,10 @@ async fn require_post_quantum_enforces_pq_only_tls_and_ssh2_end_to_end() {
     // 4. Classical-only SSHv2 client (only curve25519-sha256) MUST fail KEX!
     let mut ssh2_classical_cfg = Ssh2ClientConfig::new("127.0.0.1", port);
     ssh2_classical_cfg.host_key_policy = HostKeyPolicy::AcceptNew;
-    let mut classical_pref = Preferred::default();
-    classical_pref.kex = Cow::Borrowed(&[russh::kex::CURVE25519]);
+    let classical_pref = Preferred {
+        kex: Cow::Borrowed(&[russh::kex::CURVE25519]),
+        ..Default::default()
+    };
     ssh2_classical_cfg.preferred = Some(classical_pref);
     ssh2_classical_cfg.connect_timeout = Duration::from_secs(3);
     assert!(
@@ -892,9 +894,11 @@ async fn ssh2_trusted_ca_uniform_probe_and_group_policy_enforcement() {
     std::fs::write(&ca_path, format!("{}\n", ca_key.public_key().to_openssh().unwrap())).unwrap();
 
     // Policy: TrustedUserCAKeys configured + AllowGroups = ["ops"].
-    let mut policy = ServerConfig::default();
-    policy.trusted_user_ca_keys = Some(ca_path);
-    policy.allow_groups = vec!["ops".into()];
+    let policy = ServerConfig {
+        trusted_user_ca_keys: Some(ca_path),
+        allow_groups: vec!["ops".into()],
+        ..Default::default()
+    };
 
     let alice_verifier = Arc::new(
         verifier_for_keys(&[&alice_key])

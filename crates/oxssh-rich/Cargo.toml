@@ -1,0 +1,25 @@
+[package]
+name = "oxssh-rich"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["ssh", "ipc", "bulk-transfer", "splice", "streaming"]
+categories = ["network-programming", "asynchronous"]
+description = "Generic Nix-agnostic OxAppTransport v1 local IPC protocol, ordered SPLICE reassembler, and bounded disk spool"
+
+[lints]
+workspace = true
+
+[dependencies]
+oxbulk-core.workspace = true
+quinn-bulk.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zstd.workspace = true

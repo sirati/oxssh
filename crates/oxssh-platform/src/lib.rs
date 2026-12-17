@@ -36,6 +36,10 @@ pub use agent::{
     connect_local_agent,
 };
 pub use ipc::{LocalIpcListener, LocalIpcStream};
+#[cfg(unix)]
+pub use ipc::{
+    set_fd_cloexec, unix_stream_from_inherited_fd,
+};
 pub use netmon::{
     ClockJumpDetector, DEFAULT_NETMON_POLL_INTERVAL, DEFAULT_WAKE_JUMP_THRESHOLD,
     NetworkChangeEvent, current_network_fingerprint, probe_route_local_ip,

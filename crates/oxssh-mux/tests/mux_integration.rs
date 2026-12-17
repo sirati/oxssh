@@ -69,8 +69,24 @@ fn spawn_mock_backend() -> (ChannelMuxBackend, watch::Receiver<MockBackendStats>
                     let env = params.env.clone();
                     let pty = params.pty.clone();
                     let forward_agent = params.forward_agent;
+                    let subsystem = params.subsystem.clone();
+                    let app_transport_sock = params.app_transport_sock.clone();
+                    let rich_accepted = app_transport_sock.is_some();
 
                     tokio::spawn(async move {
+                        if let Some(sub) = subsystem {
+                            let summary = format!(
+                                "subsystem={sub} rich_sock={}",
+                                app_transport_sock.as_deref().unwrap_or("none")
+                            );
+                            let _ = output_tx
+                                .send(SessionOutputEvent::Stdout(summary.into_bytes()))
+                                .await;
+                            let _ = output_tx.send(SessionOutputEvent::ExitStatus(0)).await;
+                            let _ = output_tx.send(SessionOutputEvent::Eof).await;
+                            return;
+                        }
+
                         if let Some(rest) = cmd_str.strip_prefix("exec:") {
                             let _ = output_tx
                                 .send(SessionOutputEvent::Stdout(rest.as_bytes().to_vec()))
@@ -148,6 +164,7 @@ fn spawn_mock_backend() -> (ChannelMuxBackend, watch::Receiver<MockBackendStats>
                     let _ = reply.send(Ok(BackendSessionIo {
                         input_tx,
                         output_rx,
+                        rich_accepted,
                     }));
                 }
                 BackendCmd::AddForward { spec, reply, .. } => {
@@ -755,6 +772,63 @@ async fn resolve_control_path_end_to_end_with_master() {
     let client = ControlClient::new(&resolved);
     let info = client.check().await.unwrap();
     assert_eq!(info.master_pid, std::process::id());
+
+    client.exit().await.unwrap();
+    assert_eq!(handle.wait_exit().await, MasterExitReason::ExitCommand);
+    assert_eq!(join.await.unwrap(), MasterExitReason::ExitCommand);
+}
+
+#[tokio::test]
+async fn subsystem_and_app_transport_sock_propagate_to_backend_with_rich_accepted() {
+    let tmp = TempSocketDir::new("rich-sub");
+    let sock = tmp.socket_path("ctl.sock");
+    let (backend, _stats_rx) = spawn_mock_backend();
+
+    let (mut handle, join) = ControlMasterActor::spawn(
+        ControlMasterConfig::new(&sock, ControlPersist::Yes),
+        backend,
+    )
+    .await
+    .unwrap();
+
+    let client = ControlClient::new(&sock);
+
+    // 1. Subsystem + app_transport_sock -> propagated to backend and returns rich_accepted = true!
+    let mut sess = client
+        .open_session(
+            OpenSessionRequest::subsystem("sftp")
+                .with_app_transport_sock("/run/user/1000/oxssh-rich.sock"),
+        )
+        .await
+        .unwrap();
+    assert!(sess.rich_accepted());
+    assert_eq!(
+        sess.recv().await.unwrap(),
+        Some(MuxServerFrame::Stdout(
+            b"subsystem=sftp rich_sock=/run/user/1000/oxssh-rich.sock".to_vec()
+        ))
+    );
+    assert_eq!(
+        sess.recv().await.unwrap(),
+        Some(MuxServerFrame::ExitStatus { code: 0 })
+    );
+    assert_eq!(sess.recv().await.unwrap(), Some(MuxServerFrame::Eof));
+
+    // 2. Subsystem without app_transport_sock -> returns rich_accepted = false.
+    let mut sess_plain = client
+        .open_session(OpenSessionRequest::subsystem("sftp"))
+        .await
+        .unwrap();
+    assert!(!sess_plain.rich_accepted());
+    assert_eq!(
+        sess_plain.recv().await.unwrap(),
+        Some(MuxServerFrame::Stdout(b"subsystem=sftp rich_sock=none".to_vec()))
+    );
+    assert_eq!(
+        sess_plain.recv().await.unwrap(),
+        Some(MuxServerFrame::ExitStatus { code: 0 })
+    );
+    assert_eq!(sess_plain.recv().await.unwrap(), Some(MuxServerFrame::Eof));
 
     client.exit().await.unwrap();
     assert_eq!(handle.wait_exit().await, MasterExitReason::ExitCommand);

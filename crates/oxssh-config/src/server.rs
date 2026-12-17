@@ -10,7 +10,7 @@ use crate::pattern::{
 };
 use oxssh_core::{
     DEFAULT_MAX_STARTUPS, DEFAULT_MAX_STARTUPS_PER_IP, DEFAULT_OXSSH_PORT,
-    DEFAULT_SESSION_TIMEOUT_SECS, OxError, Result, paths,
+    DEFAULT_RELAY_CUSTODY_RAM_MB, DEFAULT_SESSION_TIMEOUT_SECS, OxError, Result, paths,
 };
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -612,6 +612,9 @@ pub struct ServerMatchBlock {
     pub max_auth_tries: Option<usize>,
     pub session_timeout_secs: Option<u64>,
     pub require_post_quantum: Option<bool>,
+    pub permit_bulk_relay: Option<bool>,
+    pub relay_custody_ram_mb: Option<u32>,
+    pub permit_rich_transport: Option<bool>,
     // Table fields last for TOML serialization compatibility.
     pub set_env: Option<BTreeMap<String, String>>,
     pub subsystems: Option<BTreeMap<String, String>>,
@@ -633,10 +636,10 @@ impl ServerMatchBlock {
         {
             return false;
         }
-        if let Some(ref group_pats) = self.group {
-            if !match_groups_list(groups, group_pats) {
-                return false;
-            }
+        if let Some(ref group_pats) = self.group
+            && !match_groups_list(groups, group_pats)
+        {
+            return false;
         }
         if let Some(ref addr_pats) = self.address
             && !match_address_list(addr, addr_pats, true)
@@ -698,6 +701,9 @@ pub struct ServerConfig {
     pub session_timeout_secs: u64,
     pub zero_rtt_sibling_window_ms: u64,
     pub zero_rtt_challenge_pool_size: usize,
+    pub permit_bulk_relay: bool,
+    pub relay_custody_ram_mb: u32,
+    pub permit_rich_transport: bool,
     pub require_post_quantum: bool,
     pub ssh3_enabled: bool,
     pub ssh3_url_path: String,
@@ -772,6 +778,9 @@ impl Default for ServerConfig {
             session_timeout_secs: DEFAULT_SESSION_TIMEOUT_SECS,
             zero_rtt_sibling_window_ms: DEFAULT_ZERO_RTT_SIBLING_WINDOW_MS,
             zero_rtt_challenge_pool_size: DEFAULT_ZERO_RTT_CHALLENGE_POOL_SIZE,
+            permit_bulk_relay: false,
+            relay_custody_ram_mb: DEFAULT_RELAY_CUSTODY_RAM_MB,
+            permit_rich_transport: true,
             require_post_quantum: false,
             ssh3_enabled: false,
             ssh3_url_path: DEFAULT_SERVER_SSH3_URL_PATH.into(),
@@ -832,6 +841,9 @@ pub struct EffectiveServerConfig {
     pub session_timeout_secs: u64,
     pub zero_rtt_sibling_window_ms: u64,
     pub zero_rtt_challenge_pool_size: usize,
+    pub permit_bulk_relay: bool,
+    pub relay_custody_ram_mb: u32,
+    pub permit_rich_transport: bool,
     pub require_post_quantum: bool,
     pub ssh3_enabled: bool,
     pub ssh3_url_path: String,
@@ -1210,6 +1222,24 @@ impl ServerConfig {
                 eff.require_post_quantum = v;
                 set.require_post_quantum = true;
             }
+            if !set.permit_bulk_relay
+                && let Some(v) = block.permit_bulk_relay
+            {
+                eff.permit_bulk_relay = v;
+                set.permit_bulk_relay = true;
+            }
+            if !set.relay_custody_ram_mb
+                && let Some(v) = block.relay_custody_ram_mb
+            {
+                eff.relay_custody_ram_mb = v;
+                set.relay_custody_ram_mb = true;
+            }
+            if !set.permit_rich_transport
+                && let Some(v) = block.permit_rich_transport
+            {
+                eff.permit_rich_transport = v;
+                set.permit_rich_transport = true;
+            }
         }
 
         // `DisableForwarding yes` overrides all individual forwarding toggles.
@@ -1232,6 +1262,12 @@ impl ServerConfig {
 
     /// Validates configuration invariants (used by `oxsshd -t`).
     pub fn validate(&self) -> Result<()> {
+        if !(1..=4096).contains(&self.relay_custody_ram_mb)
+            || self.match_blocks.iter().filter_map(|m| m.relay_custody_ram_mb)
+                .any(|mb| !(1..=4096).contains(&mb))
+        {
+            return Err(OxError::Config("RelayCustodyRamMb must be in 1..=4096".into()));
+        }
         if !self.udp_enabled && !self.tcp_enabled {
             return Err(OxError::Config(
                 "at least one of udp_enabled or tcp_enabled must be true".into(),
@@ -1317,6 +1353,12 @@ impl ServerConfig {
                 self.zero_rtt_challenge_pool_size,
                 MIN_ZERO_RTT_CHALLENGE_POOL_SIZE,
                 MAX_ZERO_RTT_CHALLENGE_POOL_SIZE
+            )));
+        }
+        if !(1..=4096).contains(&self.relay_custody_ram_mb) {
+            return Err(OxError::Config(format!(
+                "relay_custody_ram_mb {} must be in 1..=4096",
+                self.relay_custody_ram_mb
             )));
         }
         if self.x11_display_offset > 60_000 {
@@ -1443,6 +1485,9 @@ impl ServerConfig {
             session_timeout_secs: self.session_timeout_secs,
             zero_rtt_sibling_window_ms: self.zero_rtt_sibling_window_ms,
             zero_rtt_challenge_pool_size: self.zero_rtt_challenge_pool_size,
+            permit_bulk_relay: self.permit_bulk_relay,
+            relay_custody_ram_mb: self.relay_custody_ram_mb,
+            permit_rich_transport: self.permit_rich_transport,
             require_post_quantum: self.require_post_quantum,
             ssh3_enabled: self.ssh3_enabled,
             ssh3_url_path: self.ssh3_url_path.clone(),
@@ -1704,6 +1749,18 @@ impl EffectiveServerConfig {
             self.zero_rtt_challenge_pool_size
         ));
         out.push_str(&format!(
+            "permitbulkrelay {}\n",
+            yn(self.permit_bulk_relay)
+        ));
+        out.push_str(&format!(
+            "relaycustodyrammb {}\n",
+            self.relay_custody_ram_mb
+        ));
+        out.push_str(&format!(
+            "permitrichtransport {}\n",
+            yn(self.permit_rich_transport)
+        ));
+        out.push_str(&format!(
             "requirepostquantum {}\n",
             yn(self.require_post_quantum)
         ));
@@ -1754,6 +1811,9 @@ struct MatchedFields {
     max_auth_tries: bool,
     session_timeout_secs: bool,
     require_post_quantum: bool,
+    permit_bulk_relay: bool,
+    relay_custody_ram_mb: bool,
+    permit_rich_transport: bool,
 }
 
 fn normalize_none_string(s: &str) -> Option<String> {
@@ -2055,6 +2115,9 @@ struct GlobalSetFlags {
     session_timeout_secs: bool,
     zero_rtt_sibling_window_ms: bool,
     zero_rtt_challenge_pool_size: bool,
+    permit_bulk_relay: bool,
+    relay_custody_ram_mb: bool,
+    permit_rich_transport: bool,
     require_post_quantum: bool,
     ssh3_enabled: bool,
     ssh3_url_path: bool,
@@ -2521,6 +2584,26 @@ impl SshdConfigParser {
                     self.global_set.zero_rtt_challenge_pool_size = true;
                 }
             }
+            "permitbulkrelay" => {
+                if !self.global_set.permit_bulk_relay {
+                    self.cfg.permit_bulk_relay = parse_bool_option(&first()?)?;
+                    self.global_set.permit_bulk_relay = true;
+                }
+            }
+            "relaycustodyrammb" => {
+                if !self.global_set.relay_custody_ram_mb {
+                    self.cfg.relay_custody_ram_mb = first()?.parse().map_err(|_| {
+                        OxError::Config(format!("invalid RelayCustodyRamMb '{rest}'"))
+                    })?;
+                    self.global_set.relay_custody_ram_mb = true;
+                }
+            }
+            "permitrichtransport" => {
+                if !self.global_set.permit_rich_transport {
+                    self.cfg.permit_rich_transport = parse_bool_option(&first()?)?;
+                    self.global_set.permit_rich_transport = true;
+                }
+            }
             "requirepostquantum" => {
                 if !self.global_set.require_post_quantum {
                     self.cfg.require_post_quantum = parse_bool_option(&first()?)?;
@@ -2766,6 +2849,23 @@ impl SshdConfigParser {
             "requirepostquantum" => {
                 if block.require_post_quantum.is_none() {
                     block.require_post_quantum = Some(parse_bool_option(&first()?)?);
+                }
+            }
+            "permitbulkrelay" => {
+                if block.permit_bulk_relay.is_none() {
+                    block.permit_bulk_relay = Some(parse_bool_option(&first()?)?);
+                }
+            }
+            "relaycustodyrammb" => {
+                if block.relay_custody_ram_mb.is_none() {
+                    block.relay_custody_ram_mb = Some(first()?.parse().map_err(|_| {
+                        OxError::Config(format!("invalid RelayCustodyRamMb '{rest}'"))
+                    })?);
+                }
+            }
+            "permitrichtransport" => {
+                if block.permit_rich_transport.is_none() {
+                    block.permit_rich_transport = Some(parse_bool_option(&first()?)?);
                 }
             }
             other => {
@@ -3194,22 +3294,30 @@ Match !User admin
 
     #[test]
     fn validation_catches_invalid_server_configs() {
-        let mut cfg = ServerConfig::default();
-        cfg.udp_enabled = false;
-        cfg.tcp_enabled = false;
+        let cfg = ServerConfig {
+            udp_enabled: false,
+            tcp_enabled: false,
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
 
-        let mut cfg = ServerConfig::default();
-        cfg.authorized_keys_command = Some("/usr/bin/fetch-keys".into());
-        cfg.authorized_keys_command_user = None;
+        let cfg = ServerConfig {
+            authorized_keys_command: Some("/usr/bin/fetch-keys".into()),
+            authorized_keys_command_user: None,
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
 
-        let mut cfg = ServerConfig::default();
-        cfg.per_source_penalty_exempt_list = vec!["10.0.0.0/99".into()];
+        let cfg = ServerConfig {
+            per_source_penalty_exempt_list: vec!["10.0.0.0/99".into()],
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
 
-        let mut cfg = ServerConfig::default();
-        cfg.ssh3_url_path = "no-leading-slash".into();
+        let cfg = ServerConfig {
+            ssh3_url_path: "no-leading-slash".into(),
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
 
         let mut cfg = ServerConfig::default();
@@ -3355,5 +3463,19 @@ banner = "none"
             ..Default::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn relay_and_rich_transport_obey_match_policy() {
+        let cfg = ServerConfig::from_sshd_config_str(
+            "PermitRichTransport no\nMatch User alice\n PermitBulkRelay yes\n RelayCustodyRamMb 4\n PermitRichTransport yes\n",
+        ).unwrap();
+        let ip = "127.0.0.1".parse().unwrap();
+        let alice = cfg.resolve_for_login("alice", &[], ip);
+        let bob = cfg.resolve_for_login("bob", &[], ip);
+        assert!(alice.permit_bulk_relay && alice.permit_rich_transport);
+        assert_eq!(alice.relay_custody_ram_mb, 4);
+        assert!(!bob.permit_bulk_relay && !bob.permit_rich_transport);
+        assert!(ServerConfig::from_sshd_config_str("RelayCustodyRamMb 0").unwrap().validate().is_err());
     }
 }

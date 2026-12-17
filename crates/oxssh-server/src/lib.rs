@@ -8,8 +8,11 @@
 
 #![forbid(unsafe_code)]
 
+use oxssh_session::sftp::bulk as sftp_bulk;
+
 pub mod auth;
 pub mod backend;
+mod rich;
 pub mod cli;
 pub mod completions;
 pub mod forwarding;

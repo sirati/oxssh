@@ -39,9 +39,27 @@ use tracing::{debug, warn};
 
 use crate::frame::{
     Frame, Hello, KIND_DATA, KIND_KEEPALIVE, KIND_SHUTDOWN, KIND_TELEMETRY, MAX_PAYLOAD,
-    SESSION_TOKEN_LEN, kind_of, read_hello, read_hello_after_magic,
+    MuxTelemetry, SESSION_TOKEN_LEN, kind_of, read_hello, read_hello_after_magic,
 };
 use crate::pool::{BoxRead, BoxWrite, MuxPool, MuxPoolConfig, MuxPoolHandle, MuxStats};
+
+/// Target loopback UDP socket buffer size (4 MiB) to absorb post-HOL TCP bursts.
+pub const LOOPBACK_UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bind a non-blocking loopback UDP socket requesting `SO_RCVBUF`/`SO_SNDBUF >= 4 MiB`
+/// (best-effort so kernel `rmem_max`/`wmem_max` caps never fail socket creation).
+fn bind_loopback_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let _ = sock.set_recv_buffer_size(LOOPBACK_UDP_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(LOOPBACK_UDP_BUF_BYTES);
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
+}
 
 /// Default idle timeout before `MuxServerBridge` reaps an inactive client session.
 pub const DEFAULT_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -62,6 +80,7 @@ pub struct VirtualUdpSocket {
     bridge_peer_addr: SocketAddr,
     remote_peer: SocketAddr,
     port_idx: u8,
+    allow_bulk: bool,
     pump_stop: watch::Sender<bool>,
 }
 
@@ -86,15 +105,25 @@ impl VirtualUdpSocket {
         inbound_rx: mpsc::Receiver<Frame>,
         remote_peer: SocketAddr,
     ) -> Result<Self> {
-        Self::new_with_port_idx(pool, inbound_rx, remote_peer, 0).await
+        Self::new_inner(pool, inbound_rx, remote_peer, 0, true).await
     }
 
     /// Create a new [`VirtualUdpSocket`] pinned to a specific mux `port_idx`.
     pub async fn new_with_port_idx(
         pool: MuxPoolHandle,
+        inbound_rx: mpsc::Receiver<Frame>,
+        remote_peer: SocketAddr,
+        port_idx: u8,
+    ) -> Result<Self> {
+        Self::new_inner(pool, inbound_rx, remote_peer, port_idx, false).await
+    }
+
+    async fn new_inner(
+        pool: MuxPoolHandle,
         mut inbound_rx: mpsc::Receiver<Frame>,
         remote_peer: SocketAddr,
         port_idx: u8,
+        allow_bulk: bool,
     ) -> Result<Self> {
         let loopback_bind = if remote_peer.is_ipv6() {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
@@ -102,13 +131,13 @@ impl VirtualUdpSocket {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
         };
 
-        let std_a = std::net::UdpSocket::bind(loopback_bind)?;
-        std_a.set_nonblocking(true)?;
+        let std_a = bind_loopback_udp_std(loopback_bind)?;
         let inner = UdpSocketState::new((&std_a).into())?;
         let local_bridge_a = UdpSocket::from_std(std_a)?;
         let local_addr = local_bridge_a.local_addr()?;
 
-        let local_bridge_b = UdpSocket::bind(loopback_bind).await?;
+        let std_b = bind_loopback_udp_std(loopback_bind)?;
+        let local_bridge_b = UdpSocket::from_std(std_b)?;
         let bridge_peer_addr = local_bridge_b.local_addr()?;
 
         let (pump_stop, mut stop_rx) = watch::channel(false);
@@ -126,7 +155,7 @@ impl VirtualUdpSocket {
                         let Some(frame) = maybe_frame else {
                             break;
                         };
-                        if kind_of(frame.kind) != KIND_DATA || frame.port_idx != port_idx {
+                        if kind_of(frame.kind) != KIND_DATA || (frame.port_idx != port_idx && !(allow_bulk && frame.port_idx == 1)) {
                             continue;
                         }
                         if let Err(e) = local_bridge_b.send_to(&frame.payload, local_addr).await {
@@ -145,6 +174,7 @@ impl VirtualUdpSocket {
             bridge_peer_addr,
             remote_peer,
             port_idx,
+            allow_bulk,
             pump_stop,
         })
     }
@@ -161,6 +191,12 @@ impl VirtualUdpSocket {
         &self.pool
     }
 
+    /// Subscribe to live peer [`MuxTelemetry`] frames received on the underlying [`MuxPool`].
+    #[inline]
+    pub fn telemetry_rx(&self) -> watch::Receiver<MuxTelemetry> {
+        self.pool.telemetry_rx()
+    }
+
     /// Wrap this socket directly into a [`quinn::Endpoint`] using the Tokio runtime.
     pub fn into_quinn_endpoint(
         self: Arc<Self>,
@@ -174,7 +210,7 @@ impl VirtualUdpSocket {
 
     fn send_single_datagram(&self, payload: &[u8]) -> io::Result<()> {
         let frame = Frame::data(
-            self.port_idx,
+            if self.allow_bulk { crate::bulk_dcid::queue_port(payload) } else { self.port_idx },
             Bytes::copy_from_slice(payload),
             self.remote_peer.is_ipv6(),
         );
@@ -673,7 +709,8 @@ impl MuxServerBridgeActor {
 
         // Dedicated ephemeral loopback UDP socket for this client session so the
         // local QUIC endpoint sees each muxed client as a distinct UDP peer.
-        let udp_sock = Arc::new(UdpSocket::bind(loopback_bind).await?);
+        let std_udp = bind_loopback_udp_std(loopback_bind)?;
+        let udp_sock = Arc::new(UdpSocket::from_std(std_udp)?);
         let udp_local_addr = udp_sock.local_addr()?;
 
         let mut pool_cfg = self.config.pool_config.clone();
@@ -742,7 +779,7 @@ impl MuxServerBridgeActor {
                                     continue;
                                 }
                                 let frame = Frame::data(
-                                    0,
+                                    crate::bulk_dcid::queue_port(&buf[..n]),
                                     Bytes::copy_from_slice(&buf[..n]),
                                     from.is_ipv6(),
                                 );

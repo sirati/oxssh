@@ -149,7 +149,7 @@ fn setup_test_keys_and_dir(prefix: &str) -> (PathBuf, PathBuf, Arc<HostKeyPair>,
     (tmp_dir, key_path, host_key, verifier)
 }
 
-fn base_oxssh_command(tmp_dir: &PathBuf, key_path: &PathBuf, port: u16) -> Command {
+fn base_oxssh_command(tmp_dir: &std::path::Path, key_path: &std::path::Path, port: u16) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxssh"));
     cmd.env_remove("RUST_LOG")
         .env_remove("SSH_AUTH_SOCK")

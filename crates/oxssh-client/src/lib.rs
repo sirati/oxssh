@@ -8,12 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+use oxssh_session::sftp::bulk as sftp_bulk;
+
+mod rich;
+mod bulk_session;
 pub mod cli;
 pub mod completions;
 pub mod diag;
 pub mod escape;
 pub mod forwards;
 pub mod macos_restore;
+mod mux_bulk;
 pub mod overlay_input;
 pub mod runner;
 pub mod session_reconnect;

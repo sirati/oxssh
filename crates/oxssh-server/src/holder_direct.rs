@@ -116,19 +116,16 @@ impl DirectSurvivalServer {
             holder_cert_sha256,
         };
 
-        let mut tasks = Vec::new();
-        tasks.push(spawn_direct_tcp_qmux_loop(
-            tcp_listener,
-            mux_bridge.clone(),
-            shutdown_tx.subscribe(),
-        ));
-        tasks.push(spawn_direct_udp_quic_loop(
-            quic_endpoint.clone(),
-            ddos.clone(),
-            cfg,
-            endpoint_info,
-            shutdown_tx.subscribe(),
-        ));
+        let tasks = vec![
+            spawn_direct_tcp_qmux_loop(tcp_listener, mux_bridge.clone(), shutdown_tx.subscribe()),
+            spawn_direct_udp_quic_loop(
+                quic_endpoint.clone(),
+                ddos.clone(),
+                cfg,
+                endpoint_info,
+                shutdown_tx.subscribe(),
+            ),
+        ];
 
         Ok(Self {
             endpoint_info,

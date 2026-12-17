@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::future::Future;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -46,6 +46,12 @@ pub const DEFAULT_TELEMETRY_CAPACITY: usize = 2048;
 
 /// Default number of open-addressed peer slots in the lock-free peer table (server mode).
 pub const DEFAULT_PEER_TABLE_CAPACITY: usize = 256;
+
+/// Default sliding deduplication window size per peer (16,384 packets = 128 KiB heap-allocated).
+pub const DEFAULT_DEDUP_WINDOW_SIZE: usize = 16_384;
+
+/// Maximum number of simultaneously registered bulk sidecar QUIC DCID prefixes.
+pub const BULK_DCID_TABLE_CAPACITY: usize = 8;
 
 /// Stack buffer size for zero-allocation hot-path redundancy header prepending.
 const STACK_TX_BUF_LEN: usize = 2048;
@@ -269,7 +275,6 @@ impl<const N: usize> AtomicDedupWindow<N> {
         let boxed: Box<[AtomicU64; N]> = vec
             .into_boxed_slice()
             .try_into()
-            .ok()
             .expect("exact length N");
         Self {
             highest: AtomicU64::new(0),
@@ -378,8 +383,8 @@ struct AtomicPeerSlot {
     tx_seq: AtomicU32,
     /// Monotonic milliseconds since socket creation when this peer was last active.
     last_seen_ms: AtomicU64,
-    /// Per-peer O(1) lock-free sliding deduplication window.
-    dedup: AtomicDedupWindow<512>,
+    /// Per-peer O(1) lock-free sliding deduplication window (heap-allocated 16,384 slots).
+    dedup: AtomicDedupWindow<DEFAULT_DEDUP_WINDOW_SIZE>,
 }
 
 impl AtomicPeerSlot {
@@ -436,9 +441,7 @@ impl AtomicPeerTable {
     #[inline]
     fn hash_addr(&self, addr: SocketAddr) -> u64 {
         let canon = canonical_addr(addr);
-        let mut h = self.hasher.build_hasher();
-        canon.hash(&mut h);
-        let raw = h.finish();
+        let raw = self.hasher.hash_one(canon);
         if raw == 0 || raw == RECLAIMING_HASH {
             1
         } else {
@@ -599,6 +602,143 @@ impl AtomicNoDupRing {
     }
 }
 
+/// Lock-free fixed-capacity table of registered bulk sidecar QUIC DCID prefixes (8 bytes each).
+///
+/// Uses `[AtomicU64; 8]` (with `0` meaning empty slot) plus a dedicated `zero_registered`
+/// flag for the all-zero 8-byte DCID prefix and an `active_count` fast-path atomic so
+/// interactive-only sockets pay a single atomic load when no bulk sidecar is registered.
+pub struct AtomicBulkDcidTable {
+    active_count: AtomicU8,
+    zero_registered: AtomicBool,
+    slots: [AtomicU64; BULK_DCID_TABLE_CAPACITY],
+}
+
+impl fmt::Debug for AtomicBulkDcidTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AtomicBulkDcidTable")
+            .field("active_count", &self.active_count.load(Ordering::Relaxed))
+            .field("capacity", &BULK_DCID_TABLE_CAPACITY)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AtomicBulkDcidTable {
+    fn new() -> Self {
+        Self {
+            active_count: AtomicU8::new(0),
+            zero_registered: AtomicBool::new(false),
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) > 0
+    }
+
+    fn try_reserve_capacity(&self) -> bool {
+        let mut cur = self.active_count.load(Ordering::Acquire);
+        loop {
+            if cur >= BULK_DCID_TABLE_CAPACITY as u8 {
+                return false;
+            }
+            match self.active_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn register(&self, dcid_prefix: [u8; 8]) -> bool {
+        let raw = u64::from_be_bytes(dcid_prefix);
+        if raw == 0 {
+            if self.zero_registered.load(Ordering::Acquire) {
+                return true;
+            }
+            if !self.try_reserve_capacity() {
+                return self.zero_registered.load(Ordering::Acquire);
+            }
+            if self
+                .zero_registered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                self.active_count.fetch_sub(1, Ordering::Release);
+            }
+            return true;
+        }
+
+        // Fast duplicate check before consuming capacity.
+        if self.slots.iter().any(|s| s.load(Ordering::Acquire) == raw) {
+            return true;
+        }
+
+        if !self.try_reserve_capacity() {
+            return self.slots.iter().any(|s| s.load(Ordering::Acquire) == raw);
+        }
+
+        loop {
+            for slot in &self.slots {
+                let cur = slot.load(Ordering::Acquire);
+                if cur == raw {
+                    // Concurrent registration already inserted `raw`; undo our extra count.
+                    self.active_count.fetch_sub(1, Ordering::Release);
+                    return true;
+                }
+                if cur == 0
+                    && slot
+                        .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    return true;
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    pub fn unregister(&self, dcid_prefix: [u8; 8]) {
+        let raw = u64::from_be_bytes(dcid_prefix);
+        if raw == 0 {
+            if self.zero_registered.swap(false, Ordering::AcqRel) {
+                self.active_count.fetch_sub(1, Ordering::Release);
+            }
+            return;
+        }
+
+        for slot in &self.slots {
+            if slot
+                .compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.active_count.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_short_header_packet(&self, buf: &[u8]) -> bool {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if buf.len() < 9 || (buf[0] & 0x80) != 0 {
+            return false;
+        }
+        let raw = u64::from_be_bytes([
+            buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8],
+        ]);
+        if raw == 0 {
+            return self.zero_registered.load(Ordering::Acquire);
+        }
+        self.slots.iter().any(|s| s.load(Ordering::Acquire) == raw)
+    }
+}
+
 /// Shared atomic state accessed lock-free by both the hot UDP datapath and the background
 /// Telemetry & Adaptation Actor (no strong cycle to `telemetry_tx`).
 #[derive(Debug)]
@@ -608,9 +748,11 @@ struct SocketSharedState {
     tx_seq: AtomicU32,
     peers: AtomicPeerTable,
     no_dup_ring: AtomicNoDupRing,
+    bulk_dcids: Arc<AtomicBulkDcidTable>,
     packets_sent: AtomicU64,
     duplicates_sent: AtomicU64,
     unreliable_nodup_sent: AtomicU64,
+    bulk_bypass_packets_sent: AtomicU64,
     duplicates_dropped_rx: AtomicU64,
     raw_packets_received: AtomicU64,
     wrapped_packets_received: AtomicU64,
@@ -875,10 +1017,18 @@ impl AdaptiveRedundancySocket {
     /// Wrap an existing `std::net::UdpSocket` with adaptive redundancy framing and spawn the
     /// background lock-free Telemetry & Adaptation Actor on the current Tokio runtime.
     pub fn new(std_socket: std::net::UdpSocket, config: RedundancyConfig) -> Result<Arc<Self>> {
+        Self::new_with_dcids(std_socket, config, Arc::new(AtomicBulkDcidTable::new()))
+    }
+
+    pub(crate) fn new_with_dcids(
+        std_socket: std::net::UdpSocket,
+        config: RedundancyConfig,
+        bulk_dcids: Arc<AtomicBulkDcidTable>,
+    ) -> Result<Arc<Self>> {
         std_socket.set_nonblocking(true)?;
         let inner = UdpSocketState::new((&std_socket).into())?;
         let io = tokio::net::UdpSocket::from_std(std_socket)?;
-        Ok(Self::from_parts(io, inner, config))
+        Ok(Self::from_parts(io, inner, config, bulk_dcids))
     }
 
     /// Bind a new UDP socket (enabling dual-stack on IPv6 where supported) and wrap it in an
@@ -902,6 +1052,7 @@ impl AdaptiveRedundancySocket {
         io: tokio::net::UdpSocket,
         inner: UdpSocketState,
         config: RedundancyConfig,
+        bulk_dcids: Arc<AtomicBulkDcidTable>,
     ) -> Arc<Self> {
         let initial_factor = config.initial_factor.clamp(1, MAX_REDUNDANCY_FACTOR);
         let shared = Arc::new(SocketSharedState {
@@ -910,9 +1061,11 @@ impl AdaptiveRedundancySocket {
             tx_seq: AtomicU32::new(0),
             peers: AtomicPeerTable::new(config.peer_table_capacity),
             no_dup_ring: AtomicNoDupRing::new(),
+            bulk_dcids,
             packets_sent: AtomicU64::new(0),
             duplicates_sent: AtomicU64::new(0),
             unreliable_nodup_sent: AtomicU64::new(0),
+            bulk_bypass_packets_sent: AtomicU64::new(0),
             duplicates_dropped_rx: AtomicU64::new(0),
             raw_packets_received: AtomicU64::new(0),
             wrapped_packets_received: AtomicU64::new(0),
@@ -1079,6 +1232,42 @@ impl AdaptiveRedundancySocket {
     /// Number of unreliable UDP-tunnel datagrams sent at 1x (duplication suppressed).
     pub fn unreliable_nodup_sent(&self) -> u64 {
         self.shared.unreliable_nodup_sent.load(Ordering::Relaxed)
+    }
+
+    /// Keep a registration alive across endpoint migration without retaining the old socket.
+    pub fn bulk_dcid_table(&self) -> Arc<AtomicBulkDcidTable> {
+        Arc::clone(&self.shared.bulk_dcids)
+    }
+
+    /// Register an 8-byte QUIC Destination Connection ID (DCID) prefix belonging to a bulk
+    /// sidecar connection so its short-header packets completely bypass `RedundancyHeader`
+    /// wrapping, duplication, and `AtomicDedupWindow`, while preserving UDP GSO.
+    ///
+    /// Returns `true` if registered (or already present), or `false` if all
+    /// [`BULK_DCID_TABLE_CAPACITY`] (8) slots are occupied.
+    pub fn register_bulk_dcid(&self, dcid_prefix: [u8; 8]) -> bool {
+        self.shared.bulk_dcids.register(dcid_prefix)
+    }
+
+    /// Unregister a previously registered bulk sidecar QUIC DCID prefix.
+    pub fn unregister_bulk_dcid(&self, dcid_prefix: [u8; 8]) {
+        self.shared.bulk_dcids.unregister(dcid_prefix);
+    }
+
+    /// Returns `true` if at least one bulk sidecar DCID prefix is currently registered.
+    #[inline]
+    pub fn has_bulk_dcids(&self) -> bool {
+        self.shared.bulk_dcids.has_any()
+    }
+
+    /// Number of bulk sidecar datagrams transmitted verbatim (1x, bypassing redundancy framing).
+    pub fn bulk_bypass_packets_sent(&self) -> u64 {
+        self.shared.bulk_bypass_packets_sent.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_bulk_bypass_packet(&self, payload: &[u8]) -> bool {
+        self.shared.bulk_dcids.matches_short_header_packet(payload)
     }
 
     #[inline]
@@ -1270,7 +1459,12 @@ impl AdaptiveRedundancySocket {
 
             if orig_len <= orig_stride {
                 // Fast path: single UDP datagram in this buffer slot.
-                let decoded = RedundancyHeader::decode(&bufs[read_idx][..orig_len]).map(|(h, _)| h);
+                // Registered bulk sidecar packets bypass redundancy decoding and AtomicDedupWindow.
+                let decoded = if self.is_bulk_bypass_packet(&bufs[read_idx][..orig_len]) {
+                    None
+                } else {
+                    RedundancyHeader::decode(&bufs[read_idx][..orig_len]).map(|(h, _)| h)
+                };
                 match decoded {
                     Some(hdr) => {
                         if !self.handle_wrapped_rx(orig_meta.addr, hdr, now_ms) {
@@ -1345,7 +1539,11 @@ impl AdaptiveRedundancySocket {
         while src_off < total {
             let end = (src_off + orig_stride).min(total);
             let chunk_len = end - src_off;
-            let decoded = RedundancyHeader::decode(&buf[src_off..end]).map(|(h, _)| h);
+            let decoded = if self.is_bulk_bypass_packet(&buf[src_off..end]) {
+                None
+            } else {
+                RedundancyHeader::decode(&buf[src_off..end]).map(|(h, _)| h)
+            };
 
             let (payload_start, payload_len, expected_stride) = match decoded {
                 Some(hdr) => {
@@ -1443,7 +1641,19 @@ impl AsyncUdpSocket for AdaptiveRedundancySocket {
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         let (wrap, factor, peer_slot) = self.resolve_outbound_mode(transmit.destination);
-        if !wrap {
+        let all_bulk_bypass = if self.has_bulk_dcids() {
+            match transmit.segment_size {
+                Some(seg) if seg > 0 && seg < transmit.contents.len() => transmit
+                    .contents
+                    .chunks(seg)
+                    .all(|chunk| self.is_bulk_bypass_packet(chunk)),
+                _ => self.is_bulk_bypass_packet(transmit.contents),
+            }
+        } else {
+            false
+        };
+
+        if !wrap || all_bulk_bypass {
             self.io
                 .try_io(Interest::WRITABLE, || self.inner.send((&self.io).into(), transmit))?;
             let datagrams = match transmit.segment_size {
@@ -1455,13 +1665,39 @@ impl AsyncUdpSocket for AdaptiveRedundancySocket {
             self.shared
                 .packets_sent
                 .fetch_add(datagrams, Ordering::Relaxed);
+            if all_bulk_bypass {
+                self.shared
+                    .bulk_bypass_packets_sent
+                    .fetch_add(datagrams, Ordering::Relaxed);
+            }
             return Ok(());
         }
 
         match transmit.segment_size {
             Some(seg) if seg > 0 && seg < transmit.contents.len() => {
                 for (idx, chunk) in transmit.contents.chunks(seg).enumerate() {
-                    if let Err(e) = self.send_wrapped_datagram(transmit, chunk, factor, peer_slot) {
+                    let res = if self.is_bulk_bypass_packet(chunk) {
+                        let raw_tx = Transmit {
+                            destination: transmit.destination,
+                            ecn: transmit.ecn,
+                            contents: chunk,
+                            segment_size: None,
+                            src_ip: transmit.src_ip,
+                        };
+                        let send_res = self.io.try_io(Interest::WRITABLE, || {
+                            self.inner.send((&self.io).into(), &raw_tx)
+                        });
+                        if send_res.is_ok() {
+                            self.shared.packets_sent.fetch_add(1, Ordering::Relaxed);
+                            self.shared
+                                .bulk_bypass_packets_sent
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        send_res
+                    } else {
+                        self.send_wrapped_datagram(transmit, chunk, factor, peer_slot)
+                    };
+                    if let Err(e) = res {
                         if idx == 0 {
                             return Err(e);
                         }
@@ -1505,12 +1741,15 @@ impl AsyncUdpSocket for AdaptiveRedundancySocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        if self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed) || self.has_bulk_dcids() {
+            // Preserve UDP GSO when redundancy framing is disabled or bulk DCID bypass is active.
+            // Framed interactive sends are still split into individual 1-segment writes inside
+            // `try_send` so `RedundancyHeader` never spans GSO segments.
+            self.inner.max_gso_segments()
+        } else {
             // Split segments in Quinn when redundancy framing is active so each datagram
             // receives its own 5-byte RedundancyHeader and clean WouldBlock semantics.
             1
-        } else {
-            self.inner.max_gso_segments()
         }
     }
 
@@ -1990,5 +2229,210 @@ mod tests {
 
         // At 25% loss: even 1200B bulk packets upgrade to 3x!
         assert_eq!(redundancy_copies_for_packet(&bulk, 1, 250_000, 512, true).0, 3);
+    }
+
+    #[tokio::test]
+    async fn bulk_dcid_registration_survives_socket_migration() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let old = AdaptiveRedundancySocket::bind(addr, RedundancyConfig::client()).unwrap();
+        let table = old.bulk_dcid_table();
+        assert!(table.register([9; 8]));
+        let new = AdaptiveRedundancySocket::new_with_dcids(
+            std::net::UdpSocket::bind(addr).unwrap(), old.config(), old.bulk_dcid_table()
+        ).unwrap();
+        drop(old);
+        assert!(new.has_bulk_dcids());
+        table.unregister([9; 8]);
+        assert!(!new.has_bulk_dcids());
+    }
+
+    #[tokio::test]
+    async fn bulk_dcid_bypass_sends_raw_1x_while_interactive_duplicates_and_rx_skips_dedup() {
+        let raw_rx = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let rx_addr = raw_rx.local_addr().unwrap();
+
+        let mut tx_cfg = RedundancyConfig::client();
+        tx_cfg.initial_factor = 3;
+        let tx_sock = AdaptiveRedundancySocket::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            tx_cfg,
+        )
+        .unwrap();
+
+        // Without bulk DCIDs registered, enabled framing keeps max_transmit_segments at 1.
+        assert!(!tx_sock.has_bulk_dcids());
+        assert_eq!(tx_sock.max_transmit_segments(), 1);
+
+        // Register bulk DCID prefix (plus verify capacity = 8, idempotency, and all-zero DCID).
+        let bulk_dcid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        assert!(tx_sock.register_bulk_dcid(bulk_dcid));
+        assert!(tx_sock.register_bulk_dcid(bulk_dcid)); // idempotent
+        assert!(tx_sock.has_bulk_dcids());
+        assert_eq!(
+            tx_sock.max_transmit_segments(),
+            tx_sock.inner.max_gso_segments()
+        );
+
+        // Fill remaining 7 slots including all-zero DCID; 9th distinct DCID must return false.
+        assert!(tx_sock.register_bulk_dcid([0u8; 8]));
+        for i in 2u8..8 {
+            assert!(tx_sock.register_bulk_dcid([i; 8]));
+        }
+        assert!(!tx_sock.register_bulk_dcid([0xfe; 8]));
+        for i in 2u8..8 {
+            tx_sock.unregister_bulk_dcid([i; 8]);
+        }
+        tx_sock.unregister_bulk_dcid([0u8; 8]);
+
+        // 1. Small QUIC short-header packet with registered bulk DCID:
+        //    even though size <= 512B and initial_factor == 3, MUST bypass wrapping & send 1x raw!
+        let mut bulk_pkt = vec![0x40u8; 64];
+        bulk_pkt[1..9].copy_from_slice(&bulk_dcid);
+        bulk_pkt[9..13].copy_from_slice(b"BULK");
+        send_one(
+            &tx_sock,
+            &Transmit {
+                destination: rx_addr,
+                ecn: None,
+                contents: &bulk_pkt,
+                segment_size: None,
+                src_ip: None,
+            },
+        )
+        .await;
+        assert_eq!(tx_sock.bulk_bypass_packets_sent(), 1);
+        assert_eq!(tx_sock.metrics().duplicates_sent, 0);
+
+        let mut wire = [0u8; 2048];
+        let (n, _) = raw_rx.recv_from(&mut wire).await.unwrap();
+        assert_eq!(&wire[..n], &bulk_pkt);
+        assert!(RedundancyHeader::decode(&wire[..n]).is_none());
+
+        // 2. Interactive short-header packet with a different DCID (even differing only in LSB):
+        //    MUST still be wrapped and duplicated 3x!
+        let mut interactive_pkt = vec![0x40u8; 64];
+        let mut other_dcid = bulk_dcid;
+        other_dcid[7] ^= 1;
+        interactive_pkt[1..9].copy_from_slice(&other_dcid);
+        send_one(
+            &tx_sock,
+            &Transmit {
+                destination: rx_addr,
+                ecn: None,
+                contents: &interactive_pkt,
+                segment_size: None,
+                src_ip: None,
+            },
+        )
+        .await;
+        assert_eq!(tx_sock.metrics().duplicates_sent, 2);
+        for copy in 0..3u8 {
+            let (n, _) = raw_rx.recv_from(&mut wire).await.unwrap();
+            let (hdr, inner) = RedundancyHeader::decode(&wire[..n]).expect("wrapped");
+            assert_eq!(hdr.copy_idx, copy);
+            assert_eq!(hdr.total_copies, 3);
+            assert_eq!(inner, interactive_pkt.as_slice());
+        }
+
+        // 3. QUIC long-header packet (bit 7 = 1) with matching bytes 1..9 MUST NOT bypass!
+        let mut long_hdr = vec![0xC0u8; 64];
+        long_hdr[1..9].copy_from_slice(&bulk_dcid);
+        send_one(
+            &tx_sock,
+            &Transmit {
+                destination: rx_addr,
+                ecn: None,
+                contents: &long_hdr,
+                segment_size: None,
+                src_ip: None,
+            },
+        )
+        .await;
+        assert_eq!(tx_sock.metrics().duplicates_sent, 4);
+        for _ in 0..3 {
+            let (n, _) = raw_rx.recv_from(&mut wire).await.unwrap();
+            assert!(RedundancyHeader::decode(&wire[..n]).is_some());
+        }
+
+        // 4. Inbound RX verification: registered bulk packets (even if fixed bit is greased to 0x28!)
+        //    must pass through verbatim and never enter AtomicDedupWindow.
+        let srv_sock = AdaptiveRedundancySocket::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            RedundancyConfig::server(),
+        )
+        .unwrap();
+        assert!(srv_sock.register_bulk_dcid(bulk_dcid));
+        let srv_addr = srv_sock.local_addr().unwrap();
+
+        let mut greased_bulk = vec![0x28u8; 32]; // bit 7 = 0, matches RedundancyHeader magic 0x20!
+        greased_bulk[1..9].copy_from_slice(&bulk_dcid);
+        // Send twice: if it wrongly entered AtomicDedupWindow, the second would be dropped.
+        raw_rx.send_to(&greased_bulk, srv_addr).await.unwrap();
+        raw_rx.send_to(&greased_bulk, srv_addr).await.unwrap();
+
+        let (d1, _) = recv_one(&srv_sock).await;
+        let (d2, _) = recv_one(&srv_sock).await;
+        assert_eq!(d1, greased_bulk);
+        assert_eq!(d2, greased_bulk);
+        assert_eq!(srv_sock.wrapped_packets_received(), 0);
+        assert_eq!(srv_sock.metrics().duplicates_dropped_rx, 0);
+        assert_eq!(srv_sock.raw_packets_received(), 2);
+
+        // 5. Unregistering bulk DCID restores wrapping and resets max_transmit_segments to 1.
+        tx_sock.unregister_bulk_dcid(bulk_dcid);
+        assert!(!tx_sock.has_bulk_dcids());
+        assert_eq!(tx_sock.max_transmit_segments(), 1);
+        send_one(
+            &tx_sock,
+            &Transmit {
+                destination: rx_addr,
+                ecn: None,
+                contents: &bulk_pkt,
+                segment_size: None,
+                src_ip: None,
+            },
+        )
+        .await;
+        let (n, _) = raw_rx.recv_from(&mut wire).await.unwrap();
+        assert!(RedundancyHeader::decode(&wire[..n]).is_some());
+    }
+
+    #[test]
+    fn atomic_dedup_window_16384_reordering_and_wrap_safety() {
+        // Construct on a small-stack thread (512 KiB) to verify heap allocation never overflows stack.
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let w = AtomicDedupWindow::<DEFAULT_DEDUP_WINDOW_SIZE>::new();
+                assert_eq!(DEFAULT_DEDUP_WINDOW_SIZE, 16_384);
+
+                // Receive seq 0, jump ahead by 16,000 packets (well past old 512 limit!),
+                // and verify delayed packets within the 16,384 window are still accepted.
+                assert!(w.check_and_insert(0));
+                assert!(w.check_and_insert(16_000));
+                assert!(!w.check_and_insert(0)); // duplicate
+                assert!(w.check_and_insert(1)); // delayed by 15,999 -> accepted!
+                assert!(!w.check_and_insert(1)); // duplicate
+                assert!(w.check_and_insert(8_192));
+                assert!(!w.check_and_insert(8_192));
+
+                // Advance to 16_385: seq 1 (age 16_384) is now outside window, seq 2 (age 16_383) is inside.
+                assert!(w.check_and_insert(16_385));
+                assert!(!w.check_and_insert(1));
+                assert!(w.check_and_insert(2));
+
+                // Wraparound across u32::MAX with 16,384 window.
+                let wrap = AtomicDedupWindow::<DEFAULT_DEDUP_WINDOW_SIZE>::new();
+                assert!(wrap.check_and_insert(u32::MAX - 10_000));
+                assert!(wrap.check_and_insert(5_000)); // diff = 15_001 < 16_384
+                assert!(wrap.check_and_insert(u32::MAX)); // delayed across wrap, age = 5_001
+                assert!(!wrap.check_and_insert(u32::MAX));
+                assert!(!wrap.check_and_insert(u32::MAX - 10_000)); // already seen
+                assert!(wrap.check_and_insert(u32::MAX - 9_999)); // unseen within window
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

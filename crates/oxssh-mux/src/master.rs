@@ -118,6 +118,9 @@ pub struct SessionOpenParams {
     pub pty: Option<PtySpec>,
     pub env: Vec<(String, String)>,
     pub forward_agent: bool,
+    pub subsystem: Option<String>,
+    pub app_transport_sock: Option<String>,
+    pub sftp_bulk: bool,
 }
 
 /// Events forwarded from a slave IPC client into a backend session.
@@ -149,6 +152,26 @@ pub enum SessionOutputEvent {
 pub struct BackendSessionIo {
     pub input_tx: mpsc::Sender<SessionInputEvent>,
     pub output_rx: mpsc::Receiver<SessionOutputEvent>,
+    /// Whether the backend accepted and attached `params.app_transport_sock`.
+    pub rich_accepted: bool,
+}
+
+impl BackendSessionIo {
+    pub fn new(
+        input_tx: mpsc::Sender<SessionInputEvent>,
+        output_rx: mpsc::Receiver<SessionOutputEvent>,
+    ) -> Self {
+        Self {
+            input_tx,
+            output_rx,
+            rich_accepted: false,
+        }
+    }
+
+    pub fn with_rich_accepted(mut self, rich_accepted: bool) -> Self {
+        self.rich_accepted = rich_accepted;
+        self
+    }
 }
 
 /// Command sent over an `mpsc::Sender<BackendCmd>` to an underlying transport
@@ -954,6 +977,7 @@ async fn handle_ipc_client<B: MuxBackend>(
                     master_pid: status.master_pid,
                     active_sessions: status.active_sessions,
                     forwards: status.active_forwards,
+                    supports_subsystems: true,
                 },
                 Err(err) => MuxResponse::Error {
                     message: err.to_string(),
@@ -1029,6 +1053,9 @@ async fn handle_ipc_client<B: MuxBackend>(
             pty,
             env,
             forward_agent,
+            subsystem,
+            app_transport_sock,
+            sftp_bulk,
         } => {
             handle_open_session(
                 stream,
@@ -1040,6 +1067,9 @@ async fn handle_ipc_client<B: MuxBackend>(
                     pty,
                     env,
                     forward_agent,
+                    subsystem,
+                    app_transport_sock,
+                    sftp_bulk,
                 },
             )
             .await;
@@ -1113,9 +1143,15 @@ async fn handle_open_session<B: MuxBackend>(
         return;
     }
 
-    if write_response(&mut stream, &MuxResponse::SessionOpened { session_id })
-        .await
-        .is_err()
+    if write_response(
+        &mut stream,
+        &MuxResponse::SessionOpened {
+            session_id,
+            rich_accepted: session_io.rich_accepted,
+        },
+    )
+    .await
+    .is_err()
     {
         let _ = session_io.input_tx.try_send(SessionInputEvent::Close);
         guard.finish().await;
@@ -1126,6 +1162,7 @@ async fn handle_open_session<B: MuxBackend>(
     let BackendSessionIo {
         input_tx,
         mut output_rx,
+        rich_accepted: _,
     } = session_io;
 
     let (client_gone_tx, mut client_gone_rx) = watch::channel(false);

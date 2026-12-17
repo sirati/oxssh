@@ -493,6 +493,14 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         });
     }
 
+    // Prevent proxy commands and local hooks from inheriting application IPC.
+    #[cfg(unix)]
+    if let Some(fd) = resolved.rich_transport_fd.or_else(|| {
+        std::env::var(oxssh_rich::RICH_ENV_FD).ok()?.parse().ok().filter(|n| *n >= 3)
+    }) {
+        oxssh_platform::set_fd_cloexec(fd, true)?;
+    }
+
     // Handle `-O check|forward|cancel|exit|stop` against an existing ControlMaster.
     if let Some(ctl_cmd) = args.control_command {
         let ctl_path = resolved.control_path.as_deref().ok_or_else(|| {
@@ -584,6 +592,11 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         );
         let ctl_client = ControlClient::new(ctl_path);
         match ctl_client.check().await {
+            Ok(info) if resolved.session_type == SessionType::Subsystem
+                && !info.supports_subsystems =>
+            {
+                diag_debug2!("Legacy master lacks subsystem support; connecting directly.");
+            }
             Ok(info) => {
                 diag_debug1!(
                     "Control socket \"{}\" active (pid={}, sessions={}, forwards={}); reusing master.",
@@ -631,21 +644,38 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
                     None
                 };
                 let env_vars = collect_forwarded_env(&resolved);
+                let is_subsystem = resolved.session_type == SessionType::Subsystem;
+                let (mux_cmd, mux_subsystem) = if is_subsystem {
+                    (None, effective_command.clone())
+                } else {
+                    (effective_command.clone(), None)
+                };
+                // Each invoking process owns its own inherited descriptors.
+                let listener = if !is_subsystem && !allocate_pty && mux_cmd.is_some()
+                    && crate::rich::requested(resolved.rich_transport_fd)
+                {
+                    crate::mux_bulk::rendezvous().ok()
+                } else {
+                    None
+                };
+                let app_transport_sock = listener.as_ref().map(|l| l.path().display().to_string());
                 let req = OpenSessionRequest {
-                    command: effective_command.clone(),
+                    command: mux_cmd,
+                    subsystem: mux_subsystem,
                     pty,
                     env: env_vars,
                     forward_agent: !matches!(resolved.forward_agent, ForwardAgent::No),
+                    app_transport_sock,
+                    sftp_bulk: resolved.sftp_bulk,
                 };
                 notify_bg_ready_and_detach(resolved.fork_after_authentication);
                 return run_mux_slave_session(
                     ctl_client,
-                    &ctl_path,
-                    &resolved.hostname,
+                    ctl_path,
+                    &resolved,
                     req,
                     allocate_pty,
-                    resolved.escape_char,
-                    resolved.stdin_null,
+                    listener,
                 )
                 .await;
             }
@@ -903,9 +933,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
     let (transport_watch_tx, transport_watch_rx) = watch::channel(transport.clone());
 
     // Wire automatic QUIC socket migration on IP/interface changes via `oxssh_platform::netmon`.
-    let netmon_persist_enabled = if resolved.session_type == SessionType::None {
-        resolved.persist_session
-    } else if resolved.persist_session_explicit {
+    let netmon_persist_enabled = if resolved.session_type == SessionType::None || resolved.persist_session_explicit {
         resolved.persist_session
     } else {
         allocate_pty
@@ -933,6 +961,8 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             backend_rx,
             transport_watch_rx.clone(),
             forward_registry.clone(),
+            resolved.bulk_ram_mb,
+            resolved.require_post_quantum,
         );
         let mux_cfg = ControlMasterConfig::new(ctl_path, map_control_persist(resolved.control_persist))
             .with_primary_attached(resolved.session_type != SessionType::None);
@@ -1035,6 +1065,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
                 .await?
             }
             ClientTransport::Ssh2(ssh2_client) => {
+                crate::rich::decline(resolved.rich_transport_fd).await;
                 run_ssh2_session(
                     ssh2_client,
                     &jump_specs,
@@ -1044,6 +1075,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
                 .await?
             }
             ClientTransport::Ssh3(ssh3_client) => {
+                crate::rich::decline(resolved.rich_transport_fd).await;
                 run_ssh3_session(
                     ssh3_client,
                     &jump_specs,
@@ -1119,7 +1151,9 @@ async fn connect_with_config(
                 .resolve(&hop.host)?;
             let hop_params = build_connect_params(&hop_resolved, None)?;
             jump_specs.push(
-                JumpConnectSpec::new(hop_params).with_udpmux_links(resolved.udpmux_links),
+                JumpConnectSpec::new(hop_params)
+                    .with_udpmux_links(resolved.udpmux_links)
+                    .with_trusted_relay(resolved.is_trusted_proxy_jump(&hop.host)),
             );
         }
     }
@@ -2026,6 +2060,7 @@ impl InteractiveEnhanceState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_live_feature_toggle(
         &mut self,
         feature: EscapeFeature,
@@ -2687,7 +2722,7 @@ fn enqueue_prefetch_hint(writer_tx: &mpsc::Sender<SessionWriteCmd>, hint: Prefet
 
 const MAX_RECENT_INPUT_ENTRIES: usize = 256;
 const MAX_RECENT_INPUT_BYTES: usize = 256 * 1024;
-const STDIN_READ_CHUNK_BYTES: usize = 32 * 1024;
+const STDIN_READ_CHUNK_BYTES: usize = 256 * 1024;
 /// Probe interval for background UDP path health checks (QUIC handles transient jitter natively).
 const UDP_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(3);
 const UDP_HEALTH_STALL_MIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2766,6 +2801,7 @@ fn drain_session_reconnect_replenish(
     }
 }
 
+#[allow(clippy::large_enum_variant, reason = "move the live transport directly during handoff")]
 enum ReconnectLoopOutcome {
     Connected(OxQuicClient, SessionResumedInfo, OxSessionStream),
     UserDisconnect,
@@ -2797,6 +2833,7 @@ enum SessionWriteCmd {
     Finish,
 }
 
+#[allow(clippy::large_enum_variant, reason = "move the live transport directly during handoff")]
 enum OxSessionEvent {
     RemoteMessage(Result<Option<OxMessage>>),
     WriteFailed(OxError),
@@ -2980,6 +3017,7 @@ impl RecentInputBuffer {
     }
 }
 
+#[allow(clippy::large_enum_variant, reason = "move the live transport directly during handoff")]
 enum OxIoOutcome {
     Exited(i32),
     UserDisconnect,
@@ -3018,6 +3056,28 @@ async fn run_ox_quic_session_with_reconnect(
                 .and_then(|s| s.host_key_fingerprint.clone())
         });
 
+    let mut session_name = opts.attach_name.clone();
+    let mut rich_driver = None;
+    let mut sftp_driver = None;
+    if !opts.persist_session && opts.saved_attach.is_none() && !opts.allocate_pty
+        && session_name.is_none() && opts.command.is_some()
+    {
+        let rich = !opts.is_subsystem && crate::rich::requested(resolved.rich_transport_fd);
+        let sftp = resolved.sftp_bulk && opts.is_subsystem && opts.command.as_deref() == Some("sftp");
+        if (rich || sftp)
+            && let Some((name, driver)) = crate::bulk_session::prepare(
+                &client, rich, resolved.bulk_ram_mb, resolved.require_post_quantum, false,
+            ).await
+        {
+            session_name = Some(name);
+            if rich {
+                rich_driver = Some(driver);
+            } else {
+                sftp_driver = Some(driver);
+            }
+        }
+    }
+
     // Open a new session or attach/resume an existing persistent session.
     let (session_id, resume_secret, mut session_stream, is_resumed, initial_last_input_seq) =
         if let Some(ref saved) = opts.saved_attach {
@@ -3053,7 +3113,7 @@ async fn run_ox_quic_session_with_reconnect(
                         e
                     );
                     let (sid, secret, stream) = client
-                        .open_session(opts.attach_name.clone(), opts.persist_session)
+                        .open_session(session_name, opts.persist_session)
                         .await?;
                     diag_debug1!(
                         "Opened session {} (persist={}, 0-RTT={}).",
@@ -3071,7 +3131,7 @@ async fn run_ox_quic_session_with_reconnect(
                 if opts.allocate_pty { "yes" } else { "no" }
             );
             let (sid, secret, stream) = client
-                .open_session(opts.attach_name.clone(), opts.persist_session)
+                .open_session(session_name, opts.persist_session)
                 .await?;
             diag_debug1!(
                 "Opened session {} (persist={}, 0-RTT={}).",
@@ -3146,12 +3206,37 @@ async fn run_ox_quic_session_with_reconnect(
         let _ = session_stream.window_change(initial_size).await;
     }
 
+    if let Some(driver) = rich_driver {
+        let _established = diag::SessionEstablishedGuard::enter();
+        let ipc = crate::rich::connect(resolved.rich_transport_fd).await?;
+        let (send, recv) = session_stream.into_raw_streams();
+        return crate::rich::run(ipc, send, recv, driver, |stderr, bytes| async move {
+            use tokio::io::AsyncWriteExt;
+            if stderr {
+                let mut out = tokio::io::stderr();
+                out.write_all(&bytes).await?;
+                out.flush().await?;
+            } else {
+                let mut out = tokio::io::stdout();
+                out.write_all(&bytes).await?;
+                out.flush().await?;
+            }
+            Ok(())
+        })
+        .await;
+    }
+    crate::rich::decline(resolved.rich_transport_fd).await;
+
     // Subsystems on `oxssh/1` (e.g. `scp`/`sftp` invoking `oxssh -s -- host sftp`) switch the
     // QUIC stream directly to raw bidirectional bytes after `SubsystemRequest`.
     if opts.is_subsystem {
         let established_guard = diag::SessionEstablishedGuard::enter();
         let (send, recv) = session_stream.into_raw_streams();
         let raw = oxssh_transport::OxByteStream::new(send, recv);
+        if let Some(driver) = sftp_driver {
+            crate::sftp_bulk::pump(tokio::io::stdin(), tokio::io::stdout(), raw, driver).await?;
+            return Ok(0);
+        }
         crate::forwards::pump_stdio(
             tokio::io::stdin(),
             tokio::io::stdout(),
@@ -3987,10 +4072,10 @@ async fn reconnect_ox_session_loop(
                 // an idle connection (and can fall back to it cleanly if the winner fails resume).
                 let mut backup: Option<(&'static str, OxQuicClient)> = None;
                 while let Ok((src, res)) = win_rx.try_recv() {
-                    if let Ok(c) = res {
-                        if let Some((_, prev)) = backup.replace((src, c)) {
-                            prev.close();
-                        }
+                    if let Ok(c) = res
+                        && let Some((_, prev)) = backup.replace((src, c))
+                    {
+                        prev.close();
                     }
                 }
 
@@ -5463,7 +5548,7 @@ async fn drive_ox_session_once(
                         if let Some(kind) = enhance.active_overlay_kind() {
                             enhance.overlay_refresh_ticks =
                                 enhance.overlay_refresh_ticks.wrapping_add(1);
-                            if enhance.overlay_refresh_ticks % 3 == 0 {
+                            if enhance.overlay_refresh_ticks.is_multiple_of(3) {
                                 let updated = match kind {
                                     OverlayKind::HelpModal => build_help_modal_overlay(
                                         client,
@@ -6429,12 +6514,14 @@ async fn run_ssh3_session(
 async fn run_mux_slave_session(
     ctl_client: ControlClient,
     control_path: &Path,
-    host: &str,
+    resolved: &ResolvedHostConfig,
     req: OpenSessionRequest,
     allocate_pty: bool,
-    escape_char: EscapeChar,
-    stdin_null: bool,
+    listener: Option<oxssh_platform::LocalIpcListener>,
 ) -> Result<i32> {
+    let host = resolved.hostname.as_str();
+    let escape_char = resolved.escape_char;
+    let rich_fd = resolved.rich_transport_fd;
     let session_started = Instant::now();
     for (k, v) in &req.env {
         diag_debug2!("Sending env {}", diag::format_env_for_diag(k, v));
@@ -6447,15 +6534,73 @@ async fn run_mux_slave_session(
             pty.size.rows
         );
     }
-    if let Some(ref cmd) = req.command {
+    if let Some(ref sub) = req.subsystem {
+        diag_debug1!("Sending subsystem: {}", sub);
+    } else if let Some(ref cmd) = req.command {
         diag_debug1!("Sending command: {}", cmd);
     } else {
         diag_debug1!("Entering interactive session.");
     }
+    let is_subsystem = req.subsystem.is_some();
     let session = ctl_client.open_session(req).await?;
-    let (mut writer, mut reader) = session.split();
-
+    let bridge = if session.rich_accepted() {
+        let listener = listener.ok_or_else(|| {
+            OxError::Protocol("unsolicited rich channel from control master".into())
+        })?;
+        Some(crate::mux_bulk::bridge(listener, rich_fd).await?)
+    } else {
+        drop(listener);
+        crate::rich::decline(rich_fd).await;
+        None
+    };
+    let stdin_null = resolved.stdin_null || session.rich_accepted();
     let established_guard = diag::SessionEstablishedGuard::enter();
+    if is_subsystem && !allocate_pty {
+        // Keep both directions live even if the master is blocked writing a
+        // response while the SFTP client fills its request pipeline.
+        let (mut writer, mut reader) = session.split();
+        let upload = async {
+            if !stdin_null {
+                let mut rx = spawn_stdin_reader(EscapeChar::None).rx;
+                while let Some(StdinChunk::Data(bytes)) = rx.recv().await {
+                    writer.send_stdin(bytes).await?;
+                }
+            }
+            writer.send_stdin_eof().await
+        };
+        let download = async {
+            use tokio::io::AsyncWriteExt;
+            let mut stdout = tokio::io::stdout();
+            let mut stderr = tokio::io::stderr();
+            let mut code = 0;
+            while let Some(frame) = reader.recv().await? {
+                match frame {
+                    MuxServerFrame::Stdout(data) => {
+                        stdout.write_all(&data).await?;
+                        stdout.flush().await?;
+                    }
+                    MuxServerFrame::Stderr(data) => {
+                        stderr.write_all(&data).await?;
+                        stderr.flush().await?;
+                    }
+                    MuxServerFrame::ExitStatus { code: c } => code = c,
+                    MuxServerFrame::ExitSignal { signal, .. } => code = signal_exit_code(&signal),
+                    MuxServerFrame::Error { message } => return Err(OxError::Transport(message)),
+                    MuxServerFrame::Eof => return Ok(code),
+                }
+            }
+            Err(OxError::Transport("control master closed during subsystem transfer".into()))
+        };
+        tokio::pin!(download);
+        return tokio::select! {
+            result = &mut download => result,
+            result = upload => {
+                result?;
+                download.await
+            }
+        };
+    }
+    let (mut writer, mut reader) = session.split();
     let raw_guard = if allocate_pty {
         diag::RawModeDiagGuard::enter()
     } else {
@@ -6691,6 +6836,12 @@ async fn run_mux_slave_session(
     })
     .await;
 
+    if let Some(bridge) = bridge
+        && matches!(race_outcome, DisconnectRace::Completed(Ok(SessionExitOutcome::Exited { .. })))
+    {
+        bridge.finish().await?;
+    }
+
     match race_outcome {
         DisconnectRace::UserDisconnect => {
             let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
@@ -6905,6 +7056,8 @@ fn spawn_transport_mux_backend(
     mut rx: mpsc::Receiver<BackendCmd>,
     transport_rx: watch::Receiver<ClientTransport>,
     forwards: ForwardRegistryHandle,
+    ram_mb: u32,
+    require_pq: bool,
 ) {
     tokio::spawn(async move {
         while let Some(cmd) = rx.recv().await {
@@ -6912,7 +7065,7 @@ fn spawn_transport_mux_backend(
                 BackendCmd::OpenSession { params, reply } => {
                     let transport = transport_rx.borrow().clone();
                     tokio::spawn(async move {
-                        let res = open_mux_backend_session(transport, params).await;
+                        let res = open_mux_backend_session(transport, params, ram_mb, require_pq).await;
                         let _ = reply.send(res);
                     });
                 }
@@ -6941,13 +7094,16 @@ fn spawn_transport_mux_backend(
 async fn open_mux_backend_session(
     transport: ClientTransport,
     params: oxssh_mux::SessionOpenParams,
+    ram_mb: u32,
+    require_pq: bool,
 ) -> Result<BackendSessionIo> {
     let (input_tx, mut input_rx) = mpsc::channel::<SessionInputEvent>(128);
     let (output_tx, output_rx) = mpsc::channel::<SessionOutputEvent>(128);
 
     match transport {
         ClientTransport::OxQuic(ox) => {
-            let (_sid, _secret, mut stream) = ox.open_session(None, false).await?;
+            let (mut stream, driver, ipc) =
+                crate::mux_bulk::open(&ox, &params, ram_mb, require_pq).await?;
             for (k, v) in &params.env {
                 let _ = stream.set_env(k, v).await;
             }
@@ -6956,8 +7112,18 @@ async fn open_mux_backend_session(
                     .request_pty(&pty.term, pty.size, pty.modes.clone())
                     .await?;
             }
-            if let Some(ref cmd) = params.command {
+            if let Some(ref sub) = params.subsystem {
+                stream.request_subsystem(sub).await?;
+                // Native subsystems switch to raw QUIC bytes after the request.
+                let (send, recv) = stream.into_raw_streams();
+                return Ok(crate::mux_bulk::subsystem(
+                    oxssh_transport::OxByteStream::new(send, recv), driver,
+                ));
+            } else if let Some(ref cmd) = params.command {
                 stream.request_exec(cmd).await?;
+                if let (Some(ipc), Some(driver)) = (ipc, driver) {
+                    return Ok(crate::mux_bulk::rich(ipc, stream, driver));
+                }
             } else {
                 stream.request_shell().await?;
             }
@@ -7064,7 +7230,9 @@ async fn open_mux_backend_session(
             if let Some(ref pty) = params.pty {
                 ch.request_pty(&pty.term, pty.size, &[], true).await?;
             }
-            if let Some(ref cmd) = params.command {
+            if let Some(ref sub) = params.subsystem {
+                ch.request_subsystem(sub, true).await?;
+            } else if let Some(ref cmd) = params.command {
                 ch.exec(cmd.as_bytes(), true).await?;
             } else {
                 ch.request_shell(true).await?;
@@ -7141,7 +7309,9 @@ async fn open_mux_backend_session(
                 sess.request_pty(&pty.term, pty.size, Bytes::from(pty.modes.clone()))
                     .await?;
             }
-            if let Some(ref cmd) = params.command {
+            if let Some(ref sub) = params.subsystem {
+                sess.request_subsystem(sub).await?;
+            } else if let Some(ref cmd) = params.command {
                 sess.request_exec(cmd).await?;
             } else {
                 sess.request_shell().await?;
@@ -7203,6 +7373,7 @@ async fn open_mux_backend_session(
     Ok(BackendSessionIo {
         input_tx,
         output_rx,
+        rich_accepted: false,
     })
 }
 
@@ -9245,8 +9416,12 @@ fn run_query_option(query: &str) -> Result<i32> {
             }
             Ok(0)
         }
+        "oxssh-rich" => {
+            println!("oxssh-rich 1 splice,objects,fdpass");
+            Ok(0)
+        }
         other => Err(OxError::Config(format!(
-            "unsupported query option '-Q {other}' (supported: kex, cipher, mac, key, sig)"
+            "unsupported query option '-Q {other}' (supported: kex, cipher, mac, key, sig, oxssh-rich)"
         ))),
     }
 }
@@ -9783,6 +9958,7 @@ mod tests {
                 master_pid: 4242,
                 active_sessions: 3,
                 forwards: 1,
+                supports_subsystems: true,
             }),
         );
         assert!(mux.contains("master PID 4242, sessions=3, forwards=1"));

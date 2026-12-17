@@ -61,7 +61,15 @@ pub struct ShortOptionSpec {
 pub const CONTROL_COMMANDS: &[&str] = &["check", "forward", "cancel", "exit", "stop"];
 
 /// Supported `-Q <query_option>` values (matches `run_query_option`).
-pub const QUERY_OPTIONS: &[&str] = &["kex", "cipher", "mac", "key", "sig", "key-sig"];
+pub const QUERY_OPTIONS: &[&str] = &[
+    "kex",
+    "cipher",
+    "mac",
+    "key",
+    "sig",
+    "key-sig",
+    "oxssh-rich",
+];
 
 /// Supported `shell-init` shell names (matches `parse_shell_init_kind`).
 pub const SHELL_INIT_TARGETS: &[&str] = &["bash", "zsh"];
@@ -2156,7 +2164,7 @@ Host included-box blocked.ad.example
         );
         assert_eq!(
             run_case("COMP_WORDS=(ssh -Q ''); COMP_CWORD=2; _oxssh_complete"),
-            vec!["kex", "cipher", "mac", "key", "sig", "key-sig"]
+            vec!["kex", "cipher", "mac", "key", "sig", "key-sig", "oxssh-rich"]
         );
 
         // 8. Host completion from config + Include + known_hosts (excluding wildcards/negations/hashed/revoked)

@@ -407,6 +407,8 @@ mod unix_impl {
             }
 
             let count = (ngroups.max(0) as usize).min(groups.len());
+            // getgrouplist writes signed c_int on macOS and unsigned gid_t on Linux.
+            #[allow(clippy::unnecessary_cast)]
             let mut out: Vec<u32> = groups[..count].iter().map(|&g| g as u32).collect();
             if !out.contains(&primary_gid) {
                 out.insert(0, primary_gid);
@@ -673,22 +675,17 @@ mod unix_impl {
                 next_start = keep_u.saturating_add(1);
             }
 
-            if next_start <= u32::MAX {
-                // SAFETY: `SYS_close_range(first, u32::MAX, 0)` closes every open
-                // descriptor from `next_start` up to the highest open FD.
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_close_range,
-                        next_start as libc::c_uint,
-                        u32::MAX as libc::c_uint,
-                        0 as libc::c_uint,
-                    )
-                };
-                if rc != 0 {
-                    return false;
-                }
-            }
-            true
+            // SAFETY: `SYS_close_range(first, u32::MAX, 0)` closes every open
+            // descriptor from `next_start` up to the highest open FD.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    next_start as libc::c_uint,
+                    u32::MAX as libc::c_uint,
+                    0 as libc::c_uint,
+                )
+            };
+            rc == 0
         }
         #[cfg(not(target_os = "linux"))]
         {

@@ -266,15 +266,15 @@ impl MuxRawUdpBridge {
                 local_addrs.push(sock.local_addr()?);
                 v4 = Some((sock, target));
 
-                if config.dual_stack_loopback && target.ip().is_loopback() {
-                    if let Ok(sock6) =
+                if config.dual_stack_loopback
+                    && target.ip().is_loopback()
+                    && let Ok(sock6) =
                         UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)).await
-                    {
-                        v6 = Some((
-                            Arc::new(sock6),
-                            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), target.port()),
-                        ));
-                    }
+                {
+                    v6 = Some((
+                        Arc::new(sock6),
+                        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), target.port()),
+                    ));
                 }
             } else {
                 let bind = if target.ip().is_loopback() {
@@ -286,15 +286,15 @@ impl MuxRawUdpBridge {
                 local_addrs.push(sock.local_addr()?);
                 v6 = Some((sock, target));
 
-                if config.dual_stack_loopback && target.ip().is_loopback() {
-                    if let Ok(sock4) =
+                if config.dual_stack_loopback
+                    && target.ip().is_loopback()
+                    && let Ok(sock4) =
                         UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
-                    {
-                        v4 = Some((
-                            Arc::new(sock4),
-                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target.port()),
-                        ));
-                    }
+                {
+                    v4 = Some((
+                        Arc::new(sock4),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target.port()),
+                    ));
                 }
             }
 
@@ -378,10 +378,10 @@ impl MuxRawUdpBridge {
                                     (false, Some(p), None) => Some(p),
                                     (_, None, None) => None,
                                 };
-                                if let Some((sock, dest)) = chosen {
-                                    if let Err(e) = sock.send_to(&frame.payload, *dest).await {
-                                        debug!(port_idx = frame.port_idx, %dest, error = %e, "raw UDP server send_to failed");
-                                    }
+                                if let Some((sock, dest)) = chosen
+                                    && let Err(e) = sock.send_to(&frame.payload, *dest).await
+                                {
+                                    debug!(port_idx = frame.port_idx, %dest, error = %e, "raw UDP server send_to failed");
                                 }
                             }
                             KIND_SHUTDOWN => break,
@@ -499,7 +499,7 @@ mod tests {
             for _ in 0..LINKS {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let hello = read_hello(&mut stream).await.unwrap();
-                let _ = srv_accept_pool
+                let _link = srv_accept_pool
                     .install_tcp_link(hello.slot_idx as usize, stream)
                     .await
                     .unwrap();

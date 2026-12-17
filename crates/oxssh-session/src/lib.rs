@@ -46,5 +46,9 @@ pub use ring::{
 };
 pub use sftp::{
     DEFAULT_MAX_OPEN_HANDLES, DEFAULT_MAX_READ_LEN, FileAttrs, InternalSftpServer,
-    SFTP_PROTOCOL_VERSION, SftpConfig, SftpErr,
+    MAX_PIPELINED_OPS, MAX_SFTP_READ_LEN, SFTP_BULK_OP_ACQUIRE, SFTP_BULK_OP_RELEASE,
+    SFTP_BULK_TOKEN_LEN, SFTP_EXT_FSYNC, SFTP_EXT_OXSSH_BULK, SFTP_EXT_POSIX_RENAME,
+    SFTP_PROTOCOL_VERSION, SftpBulkDirection, SftpBulkExtRequest, SftpBulkLeaseEvent,
+    SftpBulkLeaseHook, SftpBulkLeaseReply, SftpBulkLeaseRequest, SftpBulkRevokeReason, SftpConfig,
+    SftpErr,
 };

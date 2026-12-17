@@ -103,6 +103,8 @@ pub const MAX_CONCURRENT_DIAL_ENDPOINTS: usize = 8;
 const DEFAULT_SIBLING_BOND_WINDOW: Duration = Duration::from_secs(5);
 
 /// Winning authenticated connection returned by [`HandshakeRacer`].
+// One winner per login. Keep the public variants directly usable by callers.
+#[allow(clippy::large_enum_variant)]
 pub enum RacedConnection {
     OxQuic(OxQuicClient),
     Ssh3(Ssh3Client),
@@ -730,6 +732,8 @@ impl DirectHolderConnectParams {
 /// Specification for a single `ProxyJump` hop passed to [`HandshakeRacer::connect_with_proxy_jump`].
 #[derive(Debug, Clone)]
 pub struct JumpConnectSpec {
+    /// Explicit opt-in for this bastion only. Never inherited by another hop.
+    pub trusted_relay: bool,
     /// Connection parameters for reaching this jump bastion.
     pub params: ConnectParams,
     /// Optional override for the number of parallel `oxssh-udpmux` TCP links opened through
@@ -738,10 +742,16 @@ pub struct JumpConnectSpec {
 }
 
 impl JumpConnectSpec {
+    pub fn with_trusted_relay(mut self, enabled: bool) -> Self {
+        self.trusted_relay = enabled;
+        self
+    }
+
     pub fn new(params: ConnectParams) -> Self {
         Self {
             params,
             udpmux_links: None,
+            trusted_relay: false,
         }
     }
 
@@ -2537,7 +2547,22 @@ async fn hop_through_bastion(
 ) -> Result<RacedConnection> {
     match bastion {
         // ---- Topologies 1 & 2: QUIC (OxQuic) Bastion ----
-        RacedConnection::OxQuic(bastion_quic) => hop_through_ox_quic(bastion_quic, target).await,
+        RacedConnection::OxQuic(bastion_quic) => {
+            let route = bastion_spec.trusted_relay.then(|| {
+                let mux = target.transport_mode == TransportMode::QuicOverUdpMux;
+                crate::trusted_relay::Route {
+                    bastion: bastion_quic.clone(),
+                    host: target.effective_dial_host().to_owned(),
+                    port: if mux { target.port } else { target.effective_quic_port() },
+                    links: if mux { target.udpmux_links.clamp(1, 20) as u8 } else { 0 },
+                }
+            });
+            let mut session = hop_through_ox_quic(bastion_quic, target).await?;
+            if let RacedConnection::OxQuic(ref mut client) = session {
+                client.trusted_route = route.map(Arc::new);
+            }
+            Ok(session)
+        }
 
         // ---- SSH3 Bastion (also supports both UDP relay and direct TCP!) ----
         RacedConnection::Ssh3(bastion_ssh3) => hop_through_ssh3(bastion_ssh3, target).await,
@@ -3869,7 +3894,7 @@ async fn dial_quic_over_mux_tls_only(
 
         let conn = tokio::select! {
             biased;
-            res = async {
+            () = async {
                 loop {
                     if *qmux_rejected_rx.borrow() {
                         return;
@@ -3879,7 +3904,6 @@ async fn dial_quic_over_mux_tls_only(
                     }
                 }
             } => {
-                let _ = res;
                 return Err(OxError::Protocol(format!(
                     "peer at {tcp_addr} rejected QMUX during QUIC handshake"
                 )));

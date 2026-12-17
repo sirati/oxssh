@@ -10,10 +10,21 @@
 
 #![forbid(unsafe_code)]
 
+mod bulk_dcid;
+pub mod bulk_sidecar;
 pub mod ddos;
 pub mod dual_listener;
 pub mod oxssh_quic;
 pub mod racer;
+mod trusted_relay;
+pub use trusted_relay::{BulkSidecarServerHandle, serve_trusted_relay};
+
+pub use bulk_sidecar::{
+    BulkSidecarClientHandle, BulkSidecarRegistry, DEFAULT_BULK_GRANT_TTL,
+    ExtensionNegotiateAnswer, NegotiatedExtensions, TrustedRelayTicket, VerifiedBulkSidecarGrant,
+    compute_bulk_binding_mac, compute_relay_ticket_mac, peer_leaf_cert_sha256,
+    relay_outcome_accepted, run_trusted_relay_bridge, verify_and_decrypt_relayed_chunk,
+};
 
 pub use ddos::{DdosActor, DdosConfig, DdosHandle, DdosMetrics, PenaltyKind, PenaltyStatus, StartupPermit};
 pub use dual_listener::{

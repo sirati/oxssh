@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/oxssh-core",
+    "crates/oxbulk-core",
+    "crates/quinn-bulk",
+    "crates/oxssh-rich",
     "crates/oxssh-proto",
     "crates/oxssh-crypto",
     "crates/oxssh-config",
@@ -40,6 +43,9 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Internal crates
 oxssh-core = { version = "0.1.0", path = "crates/oxssh-core" }
+oxbulk-core = { version = "0.1.0", path = "crates/oxbulk-core" }
+quinn-bulk = { version = "0.1.0", path = "crates/quinn-bulk" }
+oxssh-rich = { version = "0.1.0", path = "crates/oxssh-rich" }
 oxssh-proto = { version = "0.1.0", path = "crates/oxssh-proto" }
 oxssh-crypto = { version = "0.1.0", path = "crates/oxssh-crypto" }
 oxssh-config = { version = "0.1.0", path = "crates/oxssh-config" }

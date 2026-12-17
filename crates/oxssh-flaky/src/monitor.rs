@@ -139,5 +139,11 @@ pub fn migrate_adaptive_endpoint(
     let mut cfg = previous.config();
     cfg.enabled = previous.is_enabled();
     cfg.initial_factor = previous.redundancy_factor();
-    rebind_endpoint_with_redundancy(endpoint, new_local_addr, cfg)
+    let socket = AdaptiveRedundancySocket::new_with_dcids(
+        bind_migration_udp_socket(new_local_addr)?,
+        cfg,
+        previous.bulk_dcid_table(),
+    )?;
+    endpoint.rebind_abstract(socket.clone())?;
+    Ok(socket)
 }

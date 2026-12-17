@@ -46,6 +46,9 @@ pub const MAX_PAYLOAD: usize = MAX_UDP_DATAGRAM_BYTES;
 /// Maximum payload size permitted for `KIND_TELEMETRY` control frames.
 pub const MAX_TELEMETRY_PAYLOAD: usize = 4096;
 
+/// Fixed wire payload size (bytes) for compact [`MuxTelemetry`] (`KIND_TELEMETRY = 3`) frames.
+pub const TELEMETRY_PAYLOAD_LEN: usize = 14;
+
 /// Frame kind: UDP/QUIC datagram payload.
 pub const KIND_DATA: u8 = 0;
 
@@ -230,6 +233,50 @@ impl Frame {
         buf.put_u8(self.kind);
         buf.put_slice(&self.payload);
         Ok(buf.freeze())
+    }
+}
+
+/// Compact 14-byte tunnel health telemetry carried inside `KIND_TELEMETRY = 3` frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuxTelemetry {
+    pub dropped_full: u64,
+    pub stalled_slots: u16,
+    pub max_queue_depth: u16,
+    pub active_links: u16,
+}
+
+impl MuxTelemetry {
+    /// Encode into its compact 14-byte big-endian wire representation.
+    pub fn encode(&self) -> [u8; TELEMETRY_PAYLOAD_LEN] {
+        let mut buf = [0u8; TELEMETRY_PAYLOAD_LEN];
+        buf[0..8].copy_from_slice(&self.dropped_full.to_be_bytes());
+        buf[8..10].copy_from_slice(&self.stalled_slots.to_be_bytes());
+        buf[10..12].copy_from_slice(&self.max_queue_depth.to_be_bytes());
+        buf[12..14].copy_from_slice(&self.active_links.to_be_bytes());
+        buf
+    }
+
+    /// Decode from a 14-byte big-endian wire payload.
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        if buf.len() != TELEMETRY_PAYLOAD_LEN {
+            return Err(OxError::Protocol(format!(
+                "invalid MuxTelemetry payload length: {} (expected {TELEMETRY_PAYLOAD_LEN})",
+                buf.len()
+            )));
+        }
+        Ok(Self {
+            dropped_full: u64::from_be_bytes([
+                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+            ]),
+            stalled_slots: u16::from_be_bytes([buf[8], buf[9]]),
+            max_queue_depth: u16::from_be_bytes([buf[10], buf[11]]),
+            active_links: u16::from_be_bytes([buf[12], buf[13]]),
+        })
+    }
+
+    /// Wrap this telemetry snapshot into a `KIND_TELEMETRY` [`Frame`].
+    pub fn to_frame(&self) -> Frame {
+        Frame::telemetry(Bytes::copy_from_slice(&self.encode()))
     }
 }
 
@@ -423,6 +470,36 @@ mod tests {
         w2.write_all(&[0, 0, 0, 99]).await.unwrap();
         assert!(matches!(
             read_frame(&mut r2).await,
+            Err(OxError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mux_telemetry_encode_decode_roundtrip_and_bounds() {
+        let tel = MuxTelemetry {
+            dropped_full: 0x0102_0304_0506_0708,
+            stalled_slots: 3,
+            max_queue_depth: 29,
+            active_links: 20,
+        };
+        let encoded = tel.encode();
+        assert_eq!(encoded.len(), TELEMETRY_PAYLOAD_LEN);
+        assert_eq!(MuxTelemetry::decode(&encoded).unwrap(), tel);
+
+        // Full frame wire roundtrip.
+        let (mut w, mut r) = tokio::io::duplex(128);
+        write_frame(&mut w, &tel.to_frame()).await.unwrap();
+        let frame = read_frame(&mut r).await.unwrap();
+        assert_eq!(frame.kind_base(), KIND_TELEMETRY);
+        assert_eq!(MuxTelemetry::decode(&frame.payload).unwrap(), tel);
+
+        // Wrong lengths fail cleanly.
+        assert!(matches!(
+            MuxTelemetry::decode(&encoded[..13]),
+            Err(OxError::Protocol(_))
+        ));
+        assert!(matches!(
+            MuxTelemetry::decode(&[0u8; 15]),
             Err(OxError::Protocol(_))
         ));
     }

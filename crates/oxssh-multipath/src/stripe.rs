@@ -881,7 +881,7 @@ impl MultipathBond {
             }
             BondCmd::UpdateMetrics {
                 path_id,
-                metrics,
+                mut metrics,
                 reply,
             } => {
                 let res = if let Some(path) = self.paths.get_mut(&path_id) {
@@ -890,6 +890,12 @@ impl MultipathBond {
                         self.handle_path_failure(path_id, now_ms);
                     } else {
                         path.state = PathState::Active;
+                        // Count each outstanding stripe once per path, including
+                        // retransmits. A QUIC sample cannot see this actor's ACKs.
+                        metrics.inflight_bytes = self.inflight.values()
+                            .filter(|entry| entry.sent_paths.contains(&path_id))
+                            .map(|entry| entry.frame.payload.len() as u64)
+                            .sum();
                         self.scheduler.update_metrics(path_id, metrics);
                     }
                     Ok(())
@@ -1813,6 +1819,22 @@ mod tests {
         let snap = bond.snapshot().await.unwrap();
         assert_eq!(snap.duplicates_dropped_rx, 1);
         assert_eq!(snap.next_expected_recv_seq, 3);
+        bond.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn telemetry_tick_keeps_outstanding_stripe_bytes() {
+        let (bond, _rx) = MultipathBond::spawn(MultipathBondConfig::default());
+        let (tx, mut outgoing) = mpsc::channel(16);
+        let path = PathId(1);
+        let metrics = PathMetrics::new_healthy(350_000, 10_000_000);
+        bond.add_path(path, metrics, tx).await.unwrap();
+        bond.send(0, TrafficClass::Bulk, Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        outgoing.recv().await.unwrap();
+        bond.update_path_metrics(path, metrics).await.unwrap();
+        assert_eq!(bond.snapshot().await.unwrap().paths[0].metrics.inflight_bytes, 7);
         bond.shutdown().await.unwrap();
     }
 

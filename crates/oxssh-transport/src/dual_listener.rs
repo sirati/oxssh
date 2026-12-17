@@ -21,7 +21,8 @@ use std::time::Duration;
 use aws_lc_rs::hmac;
 use bytes::Bytes;
 use oxssh_core::{
-    ALPN_HTTP3, ALPN_OXSSH_V1, OxError, Result, TCP_MAGIC_QMUX, TCP_MAGIC_SSH2,
+    ALPN_HTTP3, ALPN_OXSSH_BULK_V1, ALPN_OXSSH_V1, OxError, Result, TCP_MAGIC_QMUX,
+    TCP_MAGIC_SSH2,
 };
 use oxssh_crypto::{
     HostKeyPair, ServerTlsOptions, build_server_tls_config_with_pq,
@@ -119,6 +120,7 @@ impl DualServerConfig {
         let mut alpns = Vec::new();
         if ox_quic.is_some() {
             alpns.push(ALPN_OXSSH_V1.to_vec());
+            alpns.push(ALPN_OXSSH_BULK_V1.to_vec());
         }
         if ssh3.is_some() {
             alpns.push(ALPN_HTTP3.to_vec());
@@ -257,16 +259,20 @@ impl DualServer {
                 },
                 config.require_post_quantum,
             )?;
-            let transport = Arc::new(flaky_transport_config(
+            let mut transport_cfg = flaky_transport_config(
                 config.enable_bbr,
                 config.quic_idle_timeout_secs,
                 config.quic_keepalive_secs,
-            ));
+            );
+            // Provide full bulk-sidecar datagram buffering (allocated lazily per connection).
+            transport_cfg.datagram_receive_buffer_size(Some(quinn_bulk::BULK_DATAGRAM_BUFFER_BYTES));
+            transport_cfg.datagram_send_buffer_size(quinn_bulk::BULK_DATAGRAM_BUFFER_BYTES);
+            let transport = Arc::new(transport_cfg);
             let quic_server_cfg = build_server_config(server_tls, transport)?;
 
             let endpoint = quinn::Endpoint::new_with_abstract_socket(
                 ep_cfg,
-                Some(quic_server_cfg),
+                Some(quic_server_cfg.clone()),
                 Arc::clone(udp_sock) as Arc<dyn quinn::AsyncUdpSocket>,
                 Arc::new(quinn::TokioRuntime),
             )?;
@@ -276,6 +282,7 @@ impl DualServer {
 
             let udp_task = spawn_udp_accept_loop(
                 endpoint.clone(),
+                quic_server_cfg,
                 Arc::clone(udp_sock),
                 ddos.clone(),
                 ox_server.clone(),
@@ -547,6 +554,7 @@ fn normalize_loopback_target(addr: SocketAddr) -> SocketAddr {
 #[allow(clippy::too_many_arguments)]
 fn spawn_udp_accept_loop(
     endpoint: quinn::Endpoint,
+    server_config: quinn::ServerConfig,
     adaptive_socket: Arc<AdaptiveRedundancySocket>,
     ddos: DdosHandle,
     ox_server: Option<OxQuicServer>,
@@ -605,9 +613,22 @@ fn spawn_udp_accept_loop(
                     let ox_tx = ox_event_tx.clone();
                     let ssh3_tx = ssh3_event_tx.clone();
                     let udp_sock_c = Arc::clone(&adaptive_socket);
+                    let mut cfg = server_config.clone();
+                    let registration = crate::bulk_dcid::Registration::new(Some(udp_sock_c.clone()));
+                    cfg.crypto = Arc::new(crate::bulk_dcid::Server(cfg.crypto, registration.clone()));
 
                     tokio::spawn(async move {
-                        let connecting = match incoming.accept() {
+                        // Choose the bulk CC before Quinn consumes the Initial.
+                        // Retry changes the wire CID but preserves orig_dst_cid.
+                        let mut cc_bridge = None;
+                        if let Some(srv) = &ox_srv
+                            && let Some(profile) = srv.bulk_registry().profile(incoming.orig_dst_cid()).await
+                        {
+                            let (transport, bridge) = profile.build();
+                            cfg.transport_config(Arc::new(transport));
+                            cc_bridge = Some(bridge);
+                        }
+                        let connecting = match incoming.accept_with(Arc::new(cfg)) {
                             Ok(c) => c,
                             Err(e) => {
                                 debug!(%peer_addr, error = %e, "QUIC incoming.accept failed");
@@ -649,6 +670,29 @@ fn spawn_udp_accept_loop(
                                     conn.close(
                                         quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
                                         b"oxssh/1 disabled",
+                                    );
+                                    drop(permit);
+                                }
+                            }
+                            Some(a) if a == ALPN_OXSSH_BULK_V1 => {
+                                if let Some(srv) = ox_srv {
+                                    if let Err(e) = srv
+                                        .handle_bulk_sidecar_connection(
+                                            registration,
+                                            cc_bridge,
+                                            conn,
+                                            ddos_c,
+                                            Some(permit),
+                                            ox_tx,
+                                        )
+                                        .await
+                                    {
+                                        debug!(%peer_addr, error = %e, "oxssh-bulk/1 sidecar ended");
+                                    }
+                                } else {
+                                    conn.close(
+                                        quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                                        b"oxssh-bulk/1 disabled",
                                     );
                                     drop(permit);
                                 }

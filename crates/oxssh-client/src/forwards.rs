@@ -61,6 +61,7 @@ const MAX_SOCKS4_FIELD_LEN: usize = 512;
 
 /// Cheaply cloneable, lock-free handle to an authenticated [`RacedConnection`].
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant, reason = "transport handles are passed by value")]
 pub enum ClientTransport {
     OxQuic(OxQuicClient),
     Ssh3(Arc<Ssh3Client>),
@@ -359,7 +360,7 @@ where
     let (mut ssh3_w, mut ssh3_r) = ssh3.split();
 
     let up = async move {
-        let mut buf = vec![0u8; 32 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut total = 0u64;
         loop {
             let n = local_r.read(&mut buf).await?;
@@ -413,7 +414,7 @@ where
         ForwardedStream::OxQuic(stream) => {
             let (mut send, mut recv) = stream.split();
             let up = async move {
-                let mut buf = vec![0u8; 32 * 1024];
+                let mut buf = vec![0u8; 256 * 1024];
                 loop {
                     let n = reader.read(&mut buf).await?;
                     if n == 0 {
@@ -427,7 +428,7 @@ where
                 Ok::<(), OxError>(())
             };
             let down = async move {
-                let mut buf = vec![0u8; 32 * 1024];
+                let mut buf = vec![0u8; 256 * 1024];
                 loop {
                     match recv.read(&mut buf).await {
                         Ok(Some(n)) if n > 0 => {
@@ -450,7 +451,7 @@ where
         ForwardedStream::Ssh3(stream) => {
             let (mut ssh3_w, mut ssh3_r) = stream.split();
             let up = async move {
-                let mut buf = vec![0u8; 32 * 1024];
+                let mut buf = vec![0u8; 256 * 1024];
                 loop {
                     let n = reader.read(&mut buf).await?;
                     if n == 0 {
@@ -1143,6 +1144,7 @@ impl ManagedForward {
     }
 }
 
+#[allow(clippy::large_enum_variant, reason = "transport handles are passed by value")]
 enum RegistryCmd {
     AddForward {
         spec: ForwardSpec,

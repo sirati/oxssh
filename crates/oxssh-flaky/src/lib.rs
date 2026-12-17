@@ -19,11 +19,11 @@ pub use monitor::{
     spawn_quinn_loss_feeder_with_interval,
 };
 pub use socket::{
-    AdaptiveRedundancySocket, AtomicDedupWindow, BULK_PKT_2X_LOSS_PPM, BULK_PKT_3X_LOSS_PPM,
-    DEFAULT_PEER_TABLE_CAPACITY, DEFAULT_RTT_SIZE_THRESHOLD, DEFAULT_TELEMETRY_CAPACITY,
-    LOSS_SCALE_MAX_BYTES, LOSS_SCALE_MIN_BYTES, RedundancyConfig, TINY_PKT_2X_LOSS_PPM,
-    TINY_PKT_3X_LOSS_PPM, is_rtt_sensitive_datagram, redundancy_copies_for_packet,
-    size_scaled_loss_thresholds_ppm,
+    AdaptiveRedundancySocket, AtomicBulkDcidTable, AtomicDedupWindow, BULK_DCID_TABLE_CAPACITY, BULK_PKT_2X_LOSS_PPM,
+    BULK_PKT_3X_LOSS_PPM, DEFAULT_DEDUP_WINDOW_SIZE, DEFAULT_PEER_TABLE_CAPACITY,
+    DEFAULT_RTT_SIZE_THRESHOLD, DEFAULT_TELEMETRY_CAPACITY, LOSS_SCALE_MAX_BYTES,
+    LOSS_SCALE_MIN_BYTES, RedundancyConfig, TINY_PKT_2X_LOSS_PPM, TINY_PKT_3X_LOSS_PPM,
+    is_rtt_sensitive_datagram, redundancy_copies_for_packet, size_scaled_loss_thresholds_ppm,
 };
 pub use transport_config::{
     FLAKY_CONN_RECEIVE_WINDOW, FLAKY_DATAGRAM_BUFFER_SIZE, FLAKY_MTU_UPPER_BOUND,

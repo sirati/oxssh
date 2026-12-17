@@ -3,8 +3,26 @@
 /// ALPN identifier for the native OxSSH QUIC protocol.
 pub const ALPN_OXSSH_V1: &[u8] = b"oxssh/1";
 
+/// ALPN identifier for the dedicated OxSSH bulk-transfer QUIC sidecar (`quinn-bulk`).
+pub const ALPN_OXSSH_BULK_V1: &[u8] = b"oxssh-bulk/1";
+
 /// ALPN identifier for HTTP/3 / SSH3 interoperability.
 pub const ALPN_HTTP3: &[u8] = b"h3";
+
+/// Post-auth extension name for dedicated `oxssh-bulk/1` sidecar transfers.
+pub const EXT_BULK_TRANSPORT_V1: &str = "bulk-transport/1";
+
+/// Post-auth extension name for generic `OxAppTransport v1` rich application transport.
+pub const EXT_APP_TRANSPORT_V1: &str = "app-transport/1";
+
+/// Post-auth extension name for opt-in hop-by-hop `TrustedProxyJump` custody relay.
+pub const EXT_TRUSTED_PROXY_V1: &str = "trusted-proxy/1";
+
+/// Default per-transfer bulk receive RAM budget in MiB.
+pub const DEFAULT_BULK_RAM_MB: u32 = 16;
+
+/// Default per-relay hop custody RAM budget in MiB when `PermitBulkRelay` is enabled.
+pub const DEFAULT_RELAY_CUSTODY_RAM_MB: u32 = 16;
 
 /// TCP stream magic prefix for in-process 20-link `oxssh-udpmux` tunnels.
 pub const TCP_MAGIC_QMUX: &[u8; 4] = b"QMUX";
@@ -56,3 +74,14 @@ pub const DEFAULT_MAX_STARTUPS_PER_IP: usize = 8;
 
 /// Maximum open channels per authenticated connection.
 pub const DEFAULT_MAX_CHANNELS_PER_CONN: usize = 512;
+
+/// Only advertised for the built-in SFTP subsystem.
+pub const EXT_SFTP_BULK_V1: &str = "sftp-bulk/1";
+/// Nonpersistent session names used to claim an already authenticated group of
+/// sidecars. The group identifier is scoped to the primary connection.
+pub const BULK_SESSION_PREFIX: &str = "oxssh-bulk-v1/";
+
+pub fn bulk_session_name(rich: bool, group: &[u8]) -> String {
+    let kind = if rich { "app" } else { "sftp" };
+    format!("{BULK_SESSION_PREFIX}{kind}/{}", hex::encode(group))
+}

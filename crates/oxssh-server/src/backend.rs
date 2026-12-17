@@ -586,12 +586,33 @@ impl RunningServer {
 // Single-Owner Lock-Free Backend Actor (`OxServerRuntime`)
 // ============================================================================
 
+struct PendingBulkGroup {
+    paths: Vec<oxssh_transport::BulkSidecarServerHandle>,
+    bytes: usize,
+}
+
 struct OxConnEntry {
+    bulk_groups: HashMap<[u8; 16], PendingBulkGroup>,
     conn: OxServerConnectionHandle,
     effective: EffectiveServerConfig,
     account: UserAccountSummary,
     forwards: ConnectionForwardState,
     attached_sessions: HashMap<SessionId, DirectSurvivalEndpoint>,
+}
+
+impl OxConnEntry {
+    fn permits_extension(&self, ext: &str) -> bool {
+        let forced = effective_force_command(&self.effective, &self.conn.permissions);
+        match ext {
+            oxssh_core::EXT_BULK_TRANSPORT_V1 => true,
+            oxssh_core::EXT_APP_TRANSPORT_V1 => self.effective.permit_rich_transport && forced.is_none(),
+            oxssh_core::EXT_SFTP_BULK_V1 => forced
+                .or_else(|| self.effective.subsystems.get("sftp").map(String::as_str))
+                .is_some_and(is_internal_sftp_command),
+            oxssh_core::EXT_TRUSTED_PROXY_V1 => self.effective.permit_bulk_relay,
+            _ => false,
+        }
+    }
 }
 
 enum Ssh2ChannelCtrl {
@@ -922,6 +943,7 @@ impl OxServerRuntime {
                 self.ox_conns.insert(
                     conn.conn_id,
                     OxConnEntry {
+                        bulk_groups: HashMap::new(),
                         conn,
                         effective,
                         account,
@@ -929,6 +951,72 @@ impl OxServerRuntime {
                         attached_sessions: HashMap::new(),
                     },
                 );
+            }
+            OxServerEvent::ExtensionNegotiate { conn, extensions, reply } => {
+                let mut answer = oxssh_transport::ExtensionNegotiateAnswer::empty();
+                if let Some(entry) = self.ox_conns.get(&conn.conn_id)
+                    && conn.scoped_session_id.is_none()
+                {
+                    answer.max_rx_ram_bytes = u64::from(oxssh_core::DEFAULT_BULK_RAM_MB) << 20;
+                    for ext in [
+                        oxssh_core::EXT_BULK_TRANSPORT_V1,
+                        oxssh_core::EXT_APP_TRANSPORT_V1,
+                        oxssh_core::EXT_SFTP_BULK_V1,
+                        oxssh_core::EXT_TRUSTED_PROXY_V1,
+                    ] {
+                        if extensions.iter().any(|e| e == ext) && entry.permits_extension(ext) {
+                            answer.supported.push(ext.to_owned());
+                        }
+                    }
+                }
+                let _ = reply.send(answer);
+            }
+            OxServerEvent::BulkSidecarAttached { conn_id, username, sidecar, max_rx_ram_bytes, group_id } => {
+                let Some(entry) = self.ox_conns.get_mut(&conn_id) else { return };
+                if entry.conn.username != username || entry.conn.scoped_session_id.is_some() {
+                    return;
+                }
+                entry.bulk_groups.retain(|_, group| group.paths.iter().any(|p| p.connection().close_reason().is_none()));
+                if entry.bulk_groups.len() >= 16 && !entry.bulk_groups.contains_key(&group_id) {
+                    sidecar.connection().close(0u32.into(), b"too many pending transfers");
+                    return;
+                }
+                let bytes = max_rx_ram_bytes.min(u64::from(oxssh_core::DEFAULT_BULK_RAM_MB) << 20) as usize;
+                if bytes < 1 << 20 { return; }
+                let group = entry.bulk_groups.entry(group_id).or_insert_with(|| PendingBulkGroup {
+                    paths: Vec::new(), bytes,
+                });
+                if group.paths.len() < 16 && bytes == group.bytes {
+                    group.paths.push(sidecar);
+                } else {
+                    sidecar.connection().close(0u32.into(), b"invalid bulk path");
+                }
+            }
+            OxServerEvent::RichTransportOpen { mut send, .. } => {
+                // A free-standing stream has no authenticated command binding.
+                tokio::spawn(async move {
+                    let _ = write_message(&mut send, &OxMessage::RichTransportAck {
+                        accepted: false, max_rx_ram: 0, message: "use a session-bound sidecar".into(),
+                    }).await;
+                    let _ = send.finish();
+                });
+            }
+            OxServerEvent::TrustedRelayOpen { ref conn, ref target_host, target_port, ref ticket, .. } => {
+                let mut limit = 0;
+                if let Some(entry) = self.ox_conns.get(&conn.conn_id)
+                    && conn.scoped_session_id.is_none() && entry.effective.permit_bulk_relay
+                {
+                    let policy = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+                    let allowed = if ticket.first().copied().unwrap_or_default() > 0 {
+                        policy.check_local_tcp(target_host, target_port)
+                    } else {
+                        policy.check_local_udp(target_host, target_port)
+                    };
+                    if allowed.is_ok() {
+                        limit = u64::from(entry.effective.relay_custody_ram_mb) << 20;
+                    }
+                }
+                tokio::spawn(oxssh_transport::serve_trusted_relay(event, limit));
             }
             OxServerEvent::SessionOpen {
                 conn,
@@ -958,7 +1046,7 @@ impl OxServerRuntime {
                     return;
                 }
 
-                let Some(entry) = self.ox_conns.get(&conn.conn_id) else {
+                let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) else {
                     let mut s = send;
                     let _ = write_message(
                         &mut s,
@@ -971,6 +1059,30 @@ impl OxServerRuntime {
                     let _ = s.finish();
                     return;
                 };
+
+                let mut rich_driver = None;
+                let mut sftp_driver = None;
+                if !persist && let Some(binding) = name.as_deref().and_then(|n| n.strip_prefix(oxssh_core::BULK_SESSION_PREFIX)) {
+                    let Some((kind, token)) = binding.split_once('/') else { return };
+                    let rich = kind == "app";
+                    let ext = match kind {
+                        "app" => oxssh_core::EXT_APP_TRANSPORT_V1,
+                        "sftp" => oxssh_core::EXT_SFTP_BULK_V1,
+                        _ => return,
+                    };
+                    let mut group_id = [0;16];
+                    if !entry.permits_extension(ext) || hex::decode_to_slice(token, &mut group_id).is_err() {
+                        return;
+                    }
+                    let Some(group) = entry.bulk_groups.remove(&group_id) else { return };
+                    let config = quinn_bulk::BulkConfig {
+                        budget: quinn_bulk::MemoryBudget::new(group.bytes, group.bytes),
+                        rtt_hint: conn.connection().rtt(),
+                        ..Default::default()
+                    };
+                    let driver = oxssh_transport::BulkSidecarServerHandle::multipath_driver(group.paths, config);
+                    if rich { rich_driver = Some(driver); } else { sftp_driver = Some(driver); }
+                }
 
                 let session_id = match generate_session_id() {
                     Ok(id) => id,
@@ -987,6 +1099,8 @@ impl OxServerRuntime {
 
                 let require_post_quantum = self.config_rx.borrow().require_post_quantum;
                 let ctx = OxSessionLaunchContext {
+                    rich_driver,
+                    sftp_driver,
                     conn,
                     effective: entry.effective.clone(),
                     account: entry.account.clone(),
@@ -2368,6 +2482,8 @@ impl OxServerRuntime {
 // ============================================================================
 
 struct OxSessionLaunchContext {
+    rich_driver: Option<quinn_bulk::BulkSidecarDriver>,
+    sftp_driver: Option<quinn_bulk::BulkSidecarDriver>,
     conn: OxServerConnectionHandle,
     effective: EffectiveServerConfig,
     account: UserAccountSummary,
@@ -2461,6 +2577,11 @@ async fn drive_ox_session_open(
         }
     };
 
+    if (ctx.rich_driver.is_some() && (!matches!(action, LaunchAction::Exec(_)) || pty_spec.is_some()))
+        || (ctx.sftp_driver.is_some() && !matches!(&action, LaunchAction::Subsystem(n) if n == "sftp"))
+    {
+        return;
+    }
     let forced = effective_force_command(&ctx.effective, &ctx.conn.permissions).map(ToOwned::to_owned);
     if ctx.conn.username == "root"
         && ctx.effective.permit_root_login == PermitRootLogin::ForcedCommandsOnly
@@ -2502,7 +2623,12 @@ async fn drive_ox_session_open(
                 let _ = send.set_priority(StreamPriority::Bulk.as_i32());
                 match build_internal_sftp_server(&sub_cmd, &ctx.effective, &ctx.account) {
                     Ok(sftp) => {
-                        if let Err(err) = sftp.serve_split(recv, send).await {
+                        let result = if let Some(driver) = ctx.sftp_driver {
+                            crate::sftp_bulk::serve(sftp, recv, send, driver).await
+                        } else {
+                            sftp.serve_split(recv, send).await
+                        };
+                        if let Err(err) = result {
                             debug!(error = %err, "oxssh/1 internal-sftp ended");
                         }
                     }
@@ -2596,6 +2722,7 @@ async fn drive_ox_session_open(
             send,
             recv,
             ctx.conn.capabilities.zstd_compression,
+            ctx.rich_driver,
         )
         .await;
         return;
@@ -3285,6 +3412,7 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
     session_ended
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ephemeral_ox_piped_exec(
     cmd: Option<&str>,
     env: &[(String, String)],
@@ -3293,7 +3421,28 @@ async fn run_ephemeral_ox_piped_exec(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     enable_zstd: bool,
+    rich_driver: Option<quinn_bulk::BulkSidecarDriver>,
 ) {
+    if let Some(driver) = rich_driver {
+        let mut rich_env = env.to_vec();
+        let endpoint = match crate::rich::Endpoint::new(&mut rich_env, user_drop) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                debug!(%error, "rich endpoint setup failed");
+                return;
+            }
+        };
+        match spawn_piped_command(cmd, &rich_env, cwd, user_drop) {
+            Ok(mut child) => {
+                if let Err(error) = crate::rich::serve(endpoint, &mut child, send, recv, driver).await {
+                    debug!(%error, "rich command session failed");
+                    let _ = child.kill().await;
+                }
+            }
+            Err(error) => debug!(%error, "rich command spawn failed"),
+        }
+        return;
+    }
     let mut child = match spawn_piped_command(cmd, env, cwd, user_drop) {
         Ok(c) => c,
         Err(err) => {
@@ -3318,7 +3467,7 @@ async fn run_ephemeral_ox_piped_exec(
     if let Some(mut c_out) = child_stdout {
         let tx = out_tx.clone();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; 64 * 1024];
             while let Ok(n) = c_out.read(&mut buf).await {
                 if n == 0 {
                     break;
@@ -3510,7 +3659,7 @@ async fn drive_ssh3_session(
         };
         if is_internal_sftp_command(&sub_cmd) {
             if let Ok(sftp) = build_internal_sftp_server(&sub_cmd, &effective, &account) {
-                let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                let (client_side, server_side) = tokio::io::duplex(256 * 1024);
                 let sftp_task = tokio::spawn(async move {
                     let _ = sftp.serve(server_side).await;
                 });
@@ -3756,7 +3905,7 @@ async fn bridge_ssh3_session_to_duplex(
         }
     });
 
-    let mut read_buf = vec![0u8; 16 * 1024];
+    let mut read_buf = vec![0u8; 256 * 1024];
     let mut in_eof = false;
     loop {
         tokio::select! {
@@ -4631,7 +4780,7 @@ fn connection_bandwidth_tier(conn: &OxServerConnectionHandle) -> BandwidthTier {
 
 fn build_nologin_check(
     nologin_paths: Vec<PathBuf>,
-) -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
+) -> oxssh_transport::oxssh_quic::OxNologinCheck {
     Arc::new(move |username: &str| {
         if username == "root" {
             return None;
@@ -5153,8 +5302,8 @@ where
         .take()
         .ok_or_else(|| OxError::Io(std::io::Error::other("subsystem stdout missing")))?;
 
-    let mut s_buf = vec![0u8; 16 * 1024];
-    let mut c_buf = vec![0u8; 16 * 1024];
+    let mut s_buf = vec![0u8; 256 * 1024];
+    let mut c_buf = vec![0u8; 256 * 1024];
     let mut s_eof = false;
     let mut c_eof = false;
 

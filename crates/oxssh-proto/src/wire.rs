@@ -411,7 +411,7 @@ impl<'de> BinaryDeserializer<'de> {
     }
 }
 
-impl<'de, 'a> de::Deserializer<'de> for &'a mut BinaryDeserializer<'de> {
+impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
     type Error = CodecErr;
 
     fn deserialize_any<V: de::Visitor<'de>>(self, _v: V) -> std::result::Result<V::Value, CodecErr> {
@@ -623,7 +623,7 @@ impl<'de, 'a> de::EnumAccess<'de> for EnumAccess<'a, 'de> {
         Ok((val, self.de))
     }
 }
-impl<'de, 'a> de::VariantAccess<'de> for &'a mut BinaryDeserializer<'de> {
+impl<'de> de::VariantAccess<'de> for &mut BinaryDeserializer<'de> {
     type Error = CodecErr;
     fn unit_variant(self) -> std::result::Result<(), CodecErr> {
         Ok(())

@@ -1056,6 +1056,8 @@ impl CliArgs {
             multipath: self.multipath,
             require_post_quantum: None,
             tcp_companion: self.tcp_companion,
+            rich_transport_fd: None,
+            bulk_ram_mb: None,
         }
     }
 

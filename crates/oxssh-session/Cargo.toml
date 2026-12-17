@@ -28,3 +28,9 @@ zstd.workspace = true
 tracing.workspace = true
 rand.workspace = true
 hex.workspace = true
+quinn-bulk.workspace = true
+
+[dev-dependencies]
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true

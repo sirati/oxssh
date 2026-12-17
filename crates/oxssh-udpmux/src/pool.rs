@@ -4,12 +4,13 @@
 //! Tokio dispatcher actor task communicating via typed `mpsc`, `oneshot`, and
 //! `watch` channels plus lock-free atomics for reader/queue counters.
 //!
-//! Spreading whole datagrams round-robin across `N` (default 20) independent
-//! TCP or SSH2 `direct-tcpip` streams prevents single-stream TCP head-of-line
-//! blocking. Congested or dead links are skipped immediately via non-blocking
-//! `try_send` onto small bounded per-link queues (default depth 256), dropping
-//! packets when all links are saturated so real UDP/QUIC congestion control
-//! semantics are preserved.
+//! Spreading whole datagrams across `N` (default 20) independent TCP or SSH2
+//! `direct-tcpip` streams with stall-aware `LeastQueued` slot selection and
+//! strict interactive priority (`port_idx = 0` over `port_idx != 0`) prevents
+//! single-stream TCP head-of-line blocking. Congested or dead links are skipped
+//! immediately via non-blocking `try_send` onto small bounded per-link queues
+//! (`LINK_QUEUE_CAP = 32`), dropping packets when all links are saturated so
+//! real UDP/QUIC congestion control semantics are preserved.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -27,8 +28,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 
 use crate::frame::{
-    Frame, HEADER_LEN, Hello, KIND_DATA, MAX_PAYLOAD, MAX_SLOTS, SESSION_TOKEN_LEN, kind_of,
-    read_frame_bounded, write_hello,
+    Frame, HEADER_LEN, Hello, KIND_DATA, KIND_TELEMETRY, MAX_PAYLOAD, MAX_SLOTS, MuxTelemetry,
+    SESSION_TOKEN_LEN, kind_of, read_frame_bounded, write_hello,
 };
 
 /// Type-erased async reader for a mux link half (TCP stream, SSH2 channel, duplex pipe, etc.).
@@ -40,9 +41,19 @@ pub type BoxWrite = Box<dyn AsyncWrite + Unpin + Send + 'static>;
 /// Outbound frame dispatched into `MuxPool`.
 pub type OutboundFrame = Frame;
 
-/// Bounded per-link queue depth. Kept small so stalled links trigger early
-/// skip/drop rather than unbounded bufferbloat.
-pub const DEFAULT_LINK_QUEUE_DEPTH: usize = 256;
+/// Bounded per-link userspace queue capacity (32 frames), keeping 20-link
+/// userspace buffering under ~900 KiB so stalled links trigger early skip/drop
+/// rather than multi-megabyte bufferbloat.
+pub const LINK_QUEUE_CAP: usize = 32;
+
+/// Bounded per-link queue depth (alias for [`LINK_QUEUE_CAP`] = 32).
+pub const DEFAULT_LINK_QUEUE_DEPTH: usize = LINK_QUEUE_CAP;
+
+/// Default periodic interval for emitting `KIND_TELEMETRY` (`MuxTelemetry`) frames.
+pub const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Minimum spacing between threshold-triggered `KIND_TELEMETRY` emissions.
+const TELEMETRY_THRESHOLD_COOLDOWN: Duration = Duration::from_millis(20);
 
 /// Bounded ingress channel depth into the dispatcher actor.
 pub const DEFAULT_DATA_CHANNEL_DEPTH: usize = 4096;
@@ -80,7 +91,7 @@ pub struct MuxPoolConfig {
     pub drop_oversize: bool,
     /// Hard maximum inbound payload accepted from peers (clamped to `MAX_PAYLOAD`).
     pub max_inbound_payload: usize,
-    /// Bounded outbound queue depth per individual link (default: 256).
+    /// Bounded outbound queue depth per individual link (default: 32).
     pub link_queue_depth: usize,
     /// Bounded ingress queue depth into the dispatcher actor (default: 4096).
     pub data_channel_depth: usize,
@@ -90,6 +101,8 @@ pub struct MuxPoolConfig {
     pub keepalive_interval: Duration,
     /// Enable automatic staggered per-link keepalives on idle links.
     pub enable_keepalives: bool,
+    /// Periodic interval for emitting `KIND_TELEMETRY` frames (`Duration::ZERO` disables periodic timer).
+    pub telemetry_interval: Duration,
 }
 
 impl Default for MuxPoolConfig {
@@ -104,6 +117,7 @@ impl Default for MuxPoolConfig {
             inbound_channel_depth: DEFAULT_INBOUND_CHANNEL_DEPTH,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             enable_keepalives: true,
+            telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
         }
     }
 }
@@ -152,6 +166,8 @@ pub enum PoolCmd {
     SetMaxFrame(usize),
     /// Request an exact synchronized stats snapshot from the dispatcher actor.
     FlushStats(oneshot::Sender<MuxStats>),
+    /// Immediately emit a `KIND_TELEMETRY` snapshot onto the least-queued live link.
+    EmitTelemetry(oneshot::Sender<bool>),
     /// Tear down all active links and terminate the dispatcher actor.
     Shutdown,
 }
@@ -191,7 +207,8 @@ enum LinkEvent {
 /// Per-slot mutable state owned exclusively by the dispatcher actor.
 struct SlotState {
     gen_id: u64,
-    tx: Option<mpsc::Sender<Bytes>>,
+    prio_tx: Option<mpsc::Sender<Bytes>>,
+    bulk_tx: Option<mpsc::Sender<Bytes>>,
     up: bool,
     queued: Arc<AtomicUsize>,
     sent: u64,
@@ -204,7 +221,8 @@ impl SlotState {
     fn new() -> Self {
         Self {
             gen_id: 0,
-            tx: None,
+            prio_tx: None,
+            bulk_tx: None,
             up: false,
             queued: Arc::new(AtomicUsize::new(0)),
             sent: 0,
@@ -218,9 +236,12 @@ impl SlotState {
 /// Cheaply cloneable lock-free handle to a running [`MuxPool`] actor.
 #[derive(Clone)]
 pub struct MuxPoolHandle {
-    tx_data: mpsc::Sender<OutboundFrame>,
+    tx_priority: mpsc::Sender<OutboundFrame>,
+    tx_bulk: mpsc::Sender<OutboundFrame>,
     tx_ctrl: mpsc::Sender<PoolCmd>,
     stats_rx: watch::Receiver<MuxStats>,
+    telemetry_rx: watch::Receiver<MuxTelemetry>,
+    local_telemetry_rx: watch::Receiver<MuxTelemetry>,
     shared: Arc<SharedCounters>,
     num_links: usize,
 }
@@ -251,12 +272,43 @@ impl MuxPoolHandle {
     /// True if the pool dispatcher actor has exited or shut down.
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.tx_ctrl.is_closed() || self.tx_data.is_closed()
+        self.tx_ctrl.is_closed() || (self.tx_priority.is_closed() && self.tx_bulk.is_closed())
     }
 
     /// Subscribe to live [`MuxStats`] snapshots published by the dispatcher actor.
     pub fn stats_rx(&self) -> watch::Receiver<MuxStats> {
         self.stats_rx.clone()
+    }
+
+    /// Subscribe to decoded inbound `KIND_TELEMETRY` ([`MuxTelemetry`]) frames received from the peer.
+    pub fn telemetry_rx(&self) -> watch::Receiver<MuxTelemetry> {
+        self.telemetry_rx.clone()
+    }
+
+    /// Read the most recent [`MuxTelemetry`] received from the remote peer.
+    pub fn telemetry(&self) -> MuxTelemetry {
+        *self.telemetry_rx.borrow()
+    }
+
+    /// Subscribe to local [`MuxTelemetry`] snapshots computed by this pool's dispatcher actor.
+    pub fn local_telemetry_rx(&self) -> watch::Receiver<MuxTelemetry> {
+        self.local_telemetry_rx.clone()
+    }
+
+    /// Read the most recent local [`MuxTelemetry`] snapshot for this pool.
+    pub fn local_telemetry(&self) -> MuxTelemetry {
+        *self.local_telemetry_rx.borrow()
+    }
+
+    /// Force an immediate outbound `KIND_TELEMETRY` frame carrying this pool's current health.
+    pub async fn emit_telemetry(&self) -> Result<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.tx_ctrl
+            .send(PoolCmd::EmitTelemetry(tx))
+            .await
+            .map_err(|_| OxError::ActorClosed("mux pool closed".into()))?;
+        rx.await
+            .map_err(|_| OxError::ActorClosed("mux pool dropped telemetry reply".into()))
     }
 
     /// Read the most recent [`MuxStats`] combined with live lock-free reader counters.
@@ -287,10 +339,18 @@ impl MuxPoolHandle {
 
     /// Non-blocking enqueue of a frame into the dispatcher actor.
     ///
+    /// Frames on `port_idx == 0` are routed to the high-priority interactive ingress queue,
+    /// strictly preempting `port_idx != 0` bulk frames.
+    ///
     /// Returns `Ok(true)` if accepted, `Ok(false)` if dropped because the ingress
     /// queue was full (UDP drop semantics), or `Err(OxError::ActorClosed)` if shut down.
     pub fn try_send_frame(&self, frame: Frame) -> Result<bool> {
-        match self.tx_data.try_send(frame) {
+        let tx = if frame.port_idx == 0 {
+            &self.tx_priority
+        } else {
+            &self.tx_bulk
+        };
+        match tx.try_send(frame) {
             Ok(()) => Ok(true),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.shared
@@ -315,9 +375,15 @@ impl MuxPoolHandle {
     }
 
     /// Async send into the dispatcher actor (waits for ingress queue space).
+    ///
+    /// Routes `port_idx == 0` to the priority ingress queue and `port_idx != 0` to the bulk queue.
     pub async fn send_frame(&self, frame: Frame) -> Result<()> {
-        self.tx_data
-            .send(frame)
+        let tx = if frame.port_idx == 0 {
+            &self.tx_priority
+        } else {
+            &self.tx_bulk
+        };
+        tx.send(frame)
             .await
             .map_err(|_| OxError::ActorClosed("mux pool closed".into()))
     }
@@ -444,7 +510,8 @@ impl MuxPool {
             ));
         }
 
-        let (tx_data, data_rx) = mpsc::channel(config.data_channel_depth);
+        let (tx_priority, priority_rx) = mpsc::channel(config.data_channel_depth);
+        let (tx_bulk, bulk_rx) = mpsc::channel(config.data_channel_depth);
         let (tx_ctrl, ctrl_rx) = mpsc::channel(256);
         let (inbound_tx, inbound_rx) = mpsc::channel(config.inbound_channel_depth);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -454,6 +521,8 @@ impl MuxPool {
             ..MuxStats::default()
         };
         let (stats_tx, stats_rx) = watch::channel(initial_stats);
+        let (telemetry_tx, telemetry_rx) = watch::channel(MuxTelemetry::default());
+        let (local_telemetry_tx, local_telemetry_rx) = watch::channel(MuxTelemetry::default());
         let shared = Arc::new(SharedCounters::default());
 
         let actor = MuxPoolActor {
@@ -466,9 +535,12 @@ impl MuxPool {
             link_queue_depth: config.link_queue_depth,
             keepalive_interval: config.keepalive_interval,
             enable_keepalives: config.enable_keepalives,
+            telemetry_interval: config.telemetry_interval,
             inbound_tx,
             event_tx,
             stats_tx,
+            telemetry_tx,
+            local_telemetry_tx,
             shared: shared.clone(),
             sent: 0,
             sent_bytes: 0,
@@ -476,14 +548,19 @@ impl MuxPool {
             dropped_full: 0,
             oversize: 0,
             peak_frame: 0,
+            last_sent_telemetry: MuxTelemetry::default(),
+            last_telemetry_sent_at: None,
         };
 
-        tokio::spawn(actor.run(data_rx, ctrl_rx, event_rx));
+        tokio::spawn(actor.run(priority_rx, bulk_rx, ctrl_rx, event_rx));
 
         let handle = MuxPoolHandle {
-            tx_data,
+            tx_priority,
+            tx_bulk,
             tx_ctrl,
             stats_rx,
+            telemetry_rx,
+            local_telemetry_rx,
             shared,
             num_links: config.num_links,
         };
@@ -502,9 +579,12 @@ struct MuxPoolActor {
     link_queue_depth: usize,
     keepalive_interval: Duration,
     enable_keepalives: bool,
+    telemetry_interval: Duration,
     inbound_tx: mpsc::Sender<Frame>,
     event_tx: mpsc::UnboundedSender<LinkEvent>,
     stats_tx: watch::Sender<MuxStats>,
+    telemetry_tx: watch::Sender<MuxTelemetry>,
+    local_telemetry_tx: watch::Sender<MuxTelemetry>,
     shared: Arc<SharedCounters>,
     sent: u64,
     sent_bytes: u64,
@@ -512,18 +592,30 @@ struct MuxPoolActor {
     dropped_full: u64,
     oversize: u64,
     peak_frame: u64,
+    last_sent_telemetry: MuxTelemetry,
+    last_telemetry_sent_at: Option<Instant>,
 }
 
 impl MuxPoolActor {
     async fn run(
         mut self,
-        mut data_rx: mpsc::Receiver<OutboundFrame>,
+        mut priority_rx: mpsc::Receiver<OutboundFrame>,
+        mut bulk_rx: mpsc::Receiver<OutboundFrame>,
         mut ctrl_rx: mpsc::Receiver<PoolCmd>,
         mut event_rx: mpsc::UnboundedReceiver<LinkEvent>,
     ) {
         let mut keepalive_timer = if self.enable_keepalives && !self.keepalive_interval.is_zero() {
             let step = (self.keepalive_interval / (self.slots.len() as u32).max(1))
                 .max(Duration::from_millis(5));
+            let mut iv = tokio::time::interval_at(Instant::now() + step, step);
+            iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            Some(iv)
+        } else {
+            None
+        };
+
+        let mut telemetry_timer = if !self.telemetry_interval.is_zero() {
+            let step = self.telemetry_interval.max(Duration::from_millis(10));
             let mut iv = tokio::time::interval_at(Instant::now() + step, step);
             iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
             Some(iv)
@@ -538,10 +630,11 @@ impl MuxPoolActor {
         stats_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         let mut ctrl_closed = false;
-        let mut data_closed = false;
+        let mut prio_closed = false;
+        let mut bulk_closed = false;
 
         loop {
-            if ctrl_closed && data_closed {
+            if ctrl_closed && prio_closed && bulk_closed {
                 break;
             }
 
@@ -556,8 +649,14 @@ impl MuxPoolActor {
                             break;
                         }
                         Some(PoolCmd::FlushStats(reply)) => {
-                            while let Ok(frame) = data_rx.try_recv() {
-                                self.dispatch_round_robin(frame);
+                            while let Ok(frame) = priority_rx.try_recv() {
+                                self.dispatch_least_queued(frame);
+                            }
+                            while let Ok(frame) = bulk_rx.try_recv() {
+                                while let Ok(prio) = priority_rx.try_recv() {
+                                    self.dispatch_least_queued(prio);
+                                }
+                                self.dispatch_least_queued(frame);
                             }
                             let snap = self.snapshot_stats();
                             self.stats_tx.send_replace(snap);
@@ -574,25 +673,51 @@ impl MuxPoolActor {
                     self.handle_event(ev);
                 }
 
-                maybe_frame = data_rx.recv(), if !data_closed => {
+                // Strict interactive priority: always drain port_idx == 0 ahead of port_idx != 0.
+                maybe_frame = priority_rx.recv(), if !prio_closed => {
                     match maybe_frame {
                         Some(frame) => {
-                            self.dispatch_round_robin(frame);
-                            // Drain up to DISPATCH_BURST_LIMIT - 1 additional frames without
-                            // starving control commands or link-down events.
+                            self.dispatch_least_queued(frame);
                             for _ in 1..DISPATCH_BURST_LIMIT {
-                                match data_rx.try_recv() {
-                                    Ok(next) => self.dispatch_round_robin(next),
+                                match priority_rx.try_recv() {
+                                    Ok(next) => self.dispatch_least_queued(next),
                                     Err(mpsc::error::TryRecvError::Empty) => break,
                                     Err(mpsc::error::TryRecvError::Disconnected) => {
-                                        data_closed = true;
+                                        prio_closed = true;
                                         break;
                                     }
                                 }
                             }
                         }
                         None => {
-                            data_closed = true;
+                            prio_closed = true;
+                        }
+                    }
+                }
+
+                maybe_bulk = bulk_rx.recv(), if !bulk_closed => {
+                    match maybe_bulk {
+                        Some(frame) => {
+                            self.dispatch_least_queued(frame);
+                            for _ in 1..DISPATCH_BURST_LIMIT {
+                                // Preempt bulk burst immediately if interactive traffic arrives.
+                                if !prio_closed {
+                                    while let Ok(prio) = priority_rx.try_recv() {
+                                        self.dispatch_least_queued(prio);
+                                    }
+                                }
+                                match bulk_rx.try_recv() {
+                                    Ok(next) => self.dispatch_least_queued(next),
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        bulk_closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            bulk_closed = true;
                         }
                     }
                 }
@@ -604,6 +729,15 @@ impl MuxPoolActor {
                     }
                 } => {
                     self.tick_keepalive();
+                }
+
+                _ = async {
+                    match telemetry_timer.as_mut() {
+                        Some(iv) => { iv.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    self.maybe_emit_telemetry(false);
                 }
 
                 _ = stats_timer.tick() => {
@@ -651,6 +785,10 @@ impl MuxPoolActor {
                 self.stats_tx.send_replace(snap);
                 let _ = reply.send(snap);
             }
+            PoolCmd::EmitTelemetry(reply) => {
+                let sent = self.emit_telemetry_now();
+                let _ = reply.send(sent);
+            }
             PoolCmd::Shutdown => {
                 self.teardown_all_slots();
                 self.publish_stats();
@@ -661,11 +799,12 @@ impl MuxPoolActor {
     fn handle_event(&mut self, ev: LinkEvent) {
         match ev {
             LinkEvent::Down { idx, gen_id } => {
-                if let Some(slot) = self.slots.get_mut(idx) {
-                    if slot.gen_id == gen_id {
-                        self.mark_slot_down(idx);
-                        self.publish_stats();
-                    }
+                if let Some(slot) = self.slots.get_mut(idx)
+                    && slot.gen_id == gen_id
+                {
+                    self.mark_slot_down(idx);
+                    self.publish_stats();
+                    self.maybe_emit_telemetry(true);
                 }
             }
         }
@@ -692,13 +831,15 @@ impl MuxPoolActor {
         let (down_tx, down_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx_writer) = watch::channel(false);
         let cancel_rx_reader = cancel_tx.subscribe();
-        let (tx, mut rx) = mpsc::channel::<Bytes>(self.link_queue_depth);
+        let (prio_tx, mut prio_rx) = mpsc::channel::<Bytes>(self.link_queue_depth);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel::<Bytes>(self.link_queue_depth);
         let queued = Arc::new(AtomicUsize::new(0));
 
         let slot = &mut self.slots[idx];
         slot.gen_id = slot.gen_id.wrapping_add(1);
         let gen_id = slot.gen_id;
-        slot.tx = Some(tx);
+        slot.prio_tx = Some(prio_tx);
+        slot.bulk_tx = Some(bulk_tx);
         slot.up = true;
         slot.queued = queued.clone();
         slot.last_keepalive_sent = slot.sent;
@@ -706,7 +847,7 @@ impl MuxPoolActor {
         slot.cancel_tx = Some(cancel_tx);
         self.recount_up();
 
-        // Spawn link writer task.
+        // Spawn link writer task (strict priority: `prio_rx` always drains ahead of `bulk_rx`).
         let w_event_tx = self.event_tx.clone();
         let w_queued = queued;
         let mut w_cancel = cancel_rx_writer;
@@ -720,7 +861,8 @@ impl MuxPoolActor {
                         }
                         continue;
                     }
-                    maybe = rx.recv() => maybe,
+                    maybe = prio_rx.recv() => maybe,
+                    maybe = bulk_rx.recv() => maybe,
                 };
                 let Some(buf) = next_buf else {
                     break;
@@ -740,7 +882,7 @@ impl MuxPoolActor {
                     debug!(link = idx, gen_id, error = %e, "mux link write failed");
                     break;
                 }
-                if rx.is_empty() {
+                if prio_rx.is_empty() && bulk_rx.is_empty() {
                     let flush_res = tokio::select! {
                         biased;
                         res = w_cancel.changed() => {
@@ -763,6 +905,7 @@ impl MuxPoolActor {
         // Spawn link reader task.
         let r_event_tx = self.event_tx.clone();
         let r_inbound = self.inbound_tx.clone();
+        let r_telemetry = self.telemetry_tx.clone();
         let r_shared = self.shared.clone();
         let max_inbound_payload = self.max_inbound_payload;
         let mut r_cancel = cancel_rx_reader;
@@ -781,6 +924,18 @@ impl MuxPoolActor {
                 match read_res {
                     Ok(frame) => {
                         r_shared.record_rx(&frame);
+                        if kind_of(frame.kind) == KIND_TELEMETRY {
+                            if let Ok(tel) = MuxTelemetry::decode(&frame.payload) {
+                                r_telemetry.send_replace(tel);
+                            } else {
+                                debug!(
+                                    link = idx,
+                                    len = frame.payload.len(),
+                                    "ignoring non-standard KIND_TELEMETRY payload"
+                                );
+                            }
+                            continue;
+                        }
                         let delivered = tokio::select! {
                             biased;
                             res = r_cancel.changed() => {
@@ -810,7 +965,8 @@ impl MuxPoolActor {
     fn mark_slot_down(&mut self, idx: usize) {
         let slot = &mut self.slots[idx];
         slot.up = false;
-        slot.tx = None;
+        slot.prio_tx = None;
+        slot.bulk_tx = None;
         if let Some(cancel) = slot.cancel_tx.take() {
             let _ = cancel.send(true);
         }
@@ -831,10 +987,62 @@ impl MuxPoolActor {
         self.shared.up_count.store(up, Ordering::Relaxed);
     }
 
-    fn dispatch_round_robin(&mut self, frame: Frame) {
+    /// Select the least-queued up link slot (preferring lowest active queue depth and
+    /// highest channel `tx.capacity()`, breaking ties round-robin starting at `self.next_slot`)
+    /// so stalled or congested TCP links are skipped immediately.
+    fn select_least_queued_slot(
+        &self,
+        is_prio: bool,
+        excluded: &[bool; MAX_SLOTS as usize],
+    ) -> Option<usize> {
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.next_slot % len;
+        let mut best: Option<(usize, usize, usize)> = None; // (idx, load, capacity)
+
+        for probe in 0..len {
+            let idx = (start + probe) % len;
+            if excluded[idx] || !self.slots[idx].up {
+                continue;
+            }
+            let tx = if is_prio {
+                self.slots[idx].prio_tx.as_ref()
+            } else {
+                self.slots[idx].bulk_tx.as_ref()
+            };
+            let Some(tx) = tx else {
+                continue;
+            };
+            let cap = tx.capacity();
+            if cap == 0 {
+                continue;
+            }
+            let load = self.slots[idx].queued.load(Ordering::Relaxed);
+            let better = match best {
+                None => true,
+                Some((_, best_load, best_cap)) => {
+                    load < best_load || (load == best_load && cap > best_cap)
+                }
+            };
+            if better {
+                best = Some((idx, load, cap));
+                // Fast-path exit: an idle link with full capacity is optimal!
+                if load == 0 && cap >= self.link_queue_depth {
+                    break;
+                }
+            }
+        }
+
+        best.map(|(idx, _, _)| idx)
+    }
+
+    fn dispatch_least_queued(&mut self, frame: Frame) {
         let Ok(encoded) = frame.encode() else {
             self.oversize += 1;
             self.dropped_full += 1;
+            self.maybe_emit_telemetry(true);
             return;
         };
 
@@ -853,44 +1061,55 @@ impl MuxPoolActor {
             }
             if self.drop_oversize {
                 self.dropped_full += 1;
+                self.maybe_emit_telemetry(true);
                 return;
             }
         }
 
         let len = self.slots.len();
-        let start = self.next_slot;
-        self.next_slot = (self.next_slot + 1) % len;
+        let is_prio = frame.port_idx == 0 || kind_of(frame.kind) != KIND_DATA;
+        let mut excluded = [false; MAX_SLOTS as usize];
 
-        for probe in 0..len {
-            let idx = (start + probe) % len;
-            if !self.slots[idx].up {
-                continue;
-            }
-            let try_res = match self.slots[idx].tx.as_ref() {
-                Some(tx) => tx.try_send(encoded.clone()),
-                None => continue,
+        while let Some(idx) = self.select_least_queued_slot(is_prio, &excluded) {
+            excluded[idx] = true;
+            let try_res = {
+                let tx = if is_prio {
+                    self.slots[idx].prio_tx.as_ref()
+                } else {
+                    self.slots[idx].bulk_tx.as_ref()
+                };
+                match tx {
+                    Some(tx) => tx.try_send(encoded.clone()),
+                    None => continue,
+                }
             };
             match try_res {
                 Ok(()) => {
+                    self.next_slot = (idx + 1) % len;
                     let slot = &mut self.slots[idx];
                     slot.queued.fetch_add(1, Ordering::Relaxed);
-                    slot.sent += 1;
-                    self.sent += 1;
-                    self.sent_bytes += frame.payload.len() as u64;
+                    if kind_of(frame.kind) == KIND_DATA {
+                        slot.sent += 1;
+                        self.sent += 1;
+                        self.sent_bytes += frame.payload.len() as u64;
+                    } else {
+                        self.ctrl_sent += 1;
+                    }
                     return;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Saturated link: skip to avoid head-of-line buffering.
                     continue;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.mark_slot_down(idx);
+                    self.maybe_emit_telemetry(true);
                     continue;
                 }
             }
         }
 
         self.dropped_full += 1;
+        self.maybe_emit_telemetry(true);
         if self.dropped_full % 4096 == 1 {
             if self.shared.up_count.load(Ordering::Relaxed) == 0 {
                 debug!(
@@ -916,7 +1135,12 @@ impl MuxPoolActor {
         let Ok(encoded) = frame.encode() else {
             return false;
         };
-        let try_res = match slot.tx.as_ref() {
+        let is_prio = frame.port_idx == 0 || kind_of(frame.kind) != KIND_DATA;
+        let try_res = match if is_prio {
+            slot.prio_tx.as_ref()
+        } else {
+            slot.bulk_tx.as_ref()
+        } {
             Some(tx) => tx.try_send(encoded),
             None => return false,
         };
@@ -937,6 +1161,86 @@ impl MuxPoolActor {
                 self.mark_slot_down(idx);
                 false
             }
+        }
+    }
+
+    fn compute_local_telemetry(&self) -> MuxTelemetry {
+        let stall_threshold = (self.link_queue_depth / 2).max(1);
+        let mut active_links = 0usize;
+        let mut stalled_slots = 0usize;
+        let mut max_queue_depth = 0usize;
+
+        for slot in &self.slots {
+            if !slot.up {
+                continue;
+            }
+            active_links += 1;
+            let q = slot.queued.load(Ordering::Relaxed);
+            max_queue_depth = max_queue_depth.max(q);
+            let prio_full = slot.prio_tx.as_ref().is_some_and(|tx| tx.capacity() == 0);
+            let bulk_full = slot.bulk_tx.as_ref().is_some_and(|tx| tx.capacity() == 0);
+            if q >= stall_threshold || prio_full || bulk_full {
+                stalled_slots += 1;
+            }
+        }
+
+        MuxTelemetry {
+            dropped_full: self
+                .dropped_full
+                .saturating_add(self.shared.dropped_ingress_full.load(Ordering::Relaxed)),
+            stalled_slots: stalled_slots.min(u16::MAX as usize) as u16,
+            max_queue_depth: max_queue_depth.min(u16::MAX as usize) as u16,
+            active_links: active_links.min(u16::MAX as usize) as u16,
+        }
+    }
+
+    fn emit_telemetry_now(&mut self) -> bool {
+        let tel = self.compute_local_telemetry();
+        self.local_telemetry_tx.send_replace(tel);
+        if tel.active_links == 0 {
+            return false;
+        }
+        let frame = tel.to_frame();
+        let excluded = [false; MAX_SLOTS as usize];
+        let Some(idx) = self.select_least_queued_slot(true, &excluded) else {
+            return false;
+        };
+        if self.send_on_slot(idx, &frame) {
+            self.last_sent_telemetry = tel;
+            self.last_telemetry_sent_at = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn maybe_emit_telemetry(&mut self, threshold_event: bool) {
+        let tel = self.compute_local_telemetry();
+        self.local_telemetry_tx.send_replace(tel);
+        if tel.active_links == 0 {
+            return;
+        }
+        if threshold_event {
+            let significant = tel.dropped_full > self.last_sent_telemetry.dropped_full
+                || tel.stalled_slots > self.last_sent_telemetry.stalled_slots
+                || tel.active_links < self.last_sent_telemetry.active_links;
+            if !significant {
+                return;
+            }
+            if self
+                .last_telemetry_sent_at
+                .is_some_and(|t| t.elapsed() < TELEMETRY_THRESHOLD_COOLDOWN)
+            {
+                return;
+            }
+        }
+        let frame = tel.to_frame();
+        let excluded = [false; MAX_SLOTS as usize];
+        if let Some(idx) = self.select_least_queued_slot(true, &excluded)
+            && self.send_on_slot(idx, &frame)
+        {
+            self.last_sent_telemetry = tel;
+            self.last_telemetry_sent_at = Some(Instant::now());
         }
     }
 
@@ -994,6 +1298,8 @@ impl MuxPoolActor {
 
     fn publish_stats(&self) {
         self.stats_tx.send_replace(self.snapshot_stats());
+        self.local_telemetry_tx
+            .send_replace(self.compute_local_telemetry());
     }
 }
 
@@ -1280,7 +1586,7 @@ mod tests {
                 let hello = read_hello(&mut stream).await.unwrap();
                 assert_eq!(hello.session_token, token);
                 assert_eq!(hello.total_slots as usize, LINKS);
-                let _ = srv_pool_accept
+                let _link = srv_pool_accept
                     .install_tcp_link(hello.slot_idx as usize, stream)
                     .await
                     .unwrap();
@@ -1732,5 +2038,225 @@ mod tests {
         );
 
         pool.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn least_queued_skips_stalled_or_full_slot() {
+        assert_eq!(DEFAULT_LINK_QUEUE_DEPTH, 32);
+        assert_eq!(LINK_QUEUE_CAP, 32);
+
+        let (pool, _rx) = MuxPool::spawn(MuxPoolConfig {
+            num_links: 2,
+            link_queue_depth: 4,
+            enable_keepalives: false,
+            telemetry_interval: Duration::ZERO,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Slot 0: peer never reads and duplex buffer is tiny (64B) -> stalls immediately!
+        let (c0, _stalled_s0) = tokio::io::duplex(64);
+        let (c0r, c0w) = tokio::io::split(c0);
+        let _d0 = pool
+            .install_link(0, Box::new(c0r), Box::new(c0w))
+            .await
+            .unwrap();
+
+        // Slot 1: healthy peer continuously reading frames.
+        let (c1, mut healthy_s1) = tokio::io::duplex(64 * 1024);
+        let (c1r, c1w) = tokio::io::split(c1);
+        let _d1 = pool
+            .install_link(1, Box::new(c1r), Box::new(c1w))
+            .await
+            .unwrap();
+
+        // Pre-stall slot 0 directly so it blocks inside writer.write_all with queued >= 1.
+        let big = Bytes::from(vec![0xAAu8; 256]);
+        assert!(pool.send_on(0, Frame::data(1, big.clone(), false)).await.unwrap());
+        assert!(pool.send_on(0, Frame::data(1, big.clone(), false)).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let slot1_received = Arc::new(AtomicUsize::new(0));
+        let slot1_rx_count = slot1_received.clone();
+        let reader_task = tokio::spawn(async move {
+            while let Ok(frame) = crate::frame::read_frame(&mut healthy_s1).await {
+                if frame.kind_base() == KIND_DATA {
+                    slot1_rx_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        // Dispatch 40 bulk frames: LeastQueued MUST skip stalled slot 0 and deliver all 40 on slot 1!
+        for i in 0..40u32 {
+            let mut payload = vec![0u8; 64];
+            payload[0..4].copy_from_slice(&i.to_be_bytes());
+            pool.send_frame(Frame::data(1, Bytes::from(payload), false))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while slot1_received.load(Ordering::Relaxed) < 40 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("healthy slot 1 must carry all 40 frames while stalled slot 0 is skipped");
+
+        let stats = pool.flush_stats().await.unwrap();
+        assert_eq!(stats.dropped_full, 0);
+        assert_eq!(slot1_received.load(Ordering::Relaxed), 40);
+
+        pool.shutdown().await.unwrap();
+        let _ = reader_task.await;
+    }
+
+    #[tokio::test]
+    async fn interactive_port_zero_preempts_bulk_port_one() {
+        let (pool, _rx) = MuxPool::spawn(MuxPoolConfig {
+            num_links: 1,
+            link_queue_depth: 32,
+            enable_keepalives: false,
+            telemetry_interval: Duration::ZERO,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Install a single link with a small 128B duplex pipe so the first write blocks
+        // while remaining frames queue inside the per-link `prio_rx` and `bulk_rx` channels.
+        let (c0, mut s0) = tokio::io::duplex(128);
+        let (c0r, c0w) = tokio::io::split(c0);
+        let _d0 = pool
+            .install_link(0, Box::new(c0r), Box::new(c0w))
+            .await
+            .unwrap();
+
+        // Enqueue a blocker bulk frame (256B > 128B duplex cap) + 12 queued bulk frames (port_idx = 1).
+        for seq in 0..13u8 {
+            let mut payload = vec![seq; 256];
+            payload[0] = b'B';
+            payload[1] = seq;
+            pool.send_frame(Frame::data(1, Bytes::from(payload), false))
+                .await
+                .unwrap();
+        }
+        // Ensure dispatcher actor has moved those bulk frames into slot 0's bulk queue.
+        let _ = pool.flush_stats().await.unwrap();
+
+        // Now enqueue 3 interactive frames on port_idx = 0!
+        for seq in 0..3u8 {
+            let payload = vec![b'I', seq, 0x42, 0x42];
+            pool.send_frame(Frame::data(0, Bytes::from(payload), false))
+                .await
+                .unwrap();
+        }
+        let _ = pool.flush_stats().await.unwrap();
+
+        // Now start reading from s0. After the single in-flight blocker frame (`B`, 0) finishes
+        // writing, ALL 3 interactive frames (`port_idx = 0`) MUST arrive BEFORE the remaining
+        // queued bulk frames (`port_idx = 1`)!
+        let mut received = Vec::new();
+        for _ in 0..16 {
+            let frame = tokio::time::timeout(Duration::from_secs(3), crate::frame::read_frame(&mut s0))
+                .await
+                .expect("read frame timed out")
+                .expect("read frame");
+            received.push((frame.port_idx, frame.payload[0], frame.payload[1]));
+        }
+
+        // Frame 0 was already in-flight in `write_all`; frames 1, 2, 3 must be the 3 interactive frames!
+        assert_eq!(received[0], (1, b'B', 0));
+        assert_eq!(received[1], (0, b'I', 0));
+        assert_eq!(received[2], (0, b'I', 1));
+        assert_eq!(received[3], (0, b'I', 2));
+        for (idx, item) in received[4..].iter().enumerate() {
+            assert_eq!(*item, (1, b'B', (idx + 1) as u8));
+        }
+
+        pool.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kind_telemetry_roundtrips_into_watch_channel() {
+        let (pool_a, _rx_a) = MuxPool::spawn(MuxPoolConfig {
+            num_links: 2,
+            link_queue_depth: 2,
+            enable_keepalives: false,
+            telemetry_interval: Duration::from_millis(40),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (pool_b, mut rx_b) = MuxPool::spawn(MuxPoolConfig {
+            num_links: 2,
+            link_queue_depth: 2,
+            enable_keepalives: false,
+            telemetry_interval: Duration::from_millis(40),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Cause 3 drops on pool_a while 0 links are installed so `dropped_full == 3`.
+        for _ in 0..3 {
+            pool_a
+                .send_frame(Frame::data(0, Bytes::from_static(b"drop"), false))
+                .await
+                .unwrap();
+        }
+        assert_eq!(pool_a.flush_stats().await.unwrap().dropped_full, 3);
+
+        // Connect 2 duplex links between pool_a and pool_b.
+        let mut tel_rx_b = pool_b.telemetry_rx();
+        let mut down_rxs = Vec::new();
+        for slot in 0..2 {
+            let (a, b) = tokio::io::duplex(8192);
+            let (ar, aw) = tokio::io::split(a);
+            let (br, bw) = tokio::io::split(b);
+            down_rxs.push(
+                pool_a
+                    .install_link(slot, Box::new(ar), Box::new(aw))
+                    .await
+                    .unwrap(),
+            );
+            down_rxs.push(
+                pool_b
+                    .install_link(slot, Box::new(br), Box::new(bw))
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        // Wait for pool_a's periodic KIND_TELEMETRY frame to arrive and decode into pool_b's watch!
+        let got = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = *tel_rx_b.borrow_and_update();
+                if snap.active_links == 2 && snap.dropped_full == 3 {
+                    return snap;
+                }
+                tel_rx_b.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("pool_b must receive decoded MuxTelemetry from pool_a");
+
+        assert_eq!(got.dropped_full, 3);
+        assert_eq!(got.active_links, 2);
+        assert_eq!(got.stalled_slots, 0);
+
+        // Confirm KIND_TELEMETRY frames did NOT pollute data consumer `rx_b`.
+        pool_a
+            .send_frame(Frame::data(0, Bytes::from_static(b"hello-data"), false))
+            .await
+            .unwrap();
+        let data_frame = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+            .await
+            .expect("data frame timeout")
+            .expect("data frame");
+        assert_eq!(data_frame.kind_base(), KIND_DATA);
+        assert_eq!(&data_frame.payload[..], b"hello-data");
+
+        pool_a.shutdown().await.unwrap();
+        pool_b.shutdown().await.unwrap();
     }
 }

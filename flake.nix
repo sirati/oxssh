@@ -24,6 +24,8 @@
         };
       };
 
+      overlays.nix-oxssh = import ./nix/nix-oxssh-overlay.nix;
+
       packages = forSystems (
         system:
         let
@@ -36,6 +38,7 @@
         in
         {
           inherit oxssh oxssh-dropin;
+          nix-oxssh = (pkgs.extend self.overlays.nix-oxssh).nix-oxssh;
           default = oxssh;
         }
       );

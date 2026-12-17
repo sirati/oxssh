@@ -2041,6 +2041,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "oxbulk-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "thiserror 2.0.21",
+ "zstd",
+]
+
+[[package]]
 name = "oxssh"
 version = "0.1.0"
 dependencies = [
@@ -2051,6 +2061,7 @@ dependencies = [
  "clap",
  "crossterm",
  "hex",
+ "oxbulk-core",
  "oxssh-config",
  "oxssh-core",
  "oxssh-crypto",
@@ -2059,6 +2070,7 @@ dependencies = [
  "oxssh-mux",
  "oxssh-platform",
  "oxssh-proto",
+ "oxssh-rich",
  "oxssh-session",
  "oxssh-shell",
  "oxssh-ssh2",
@@ -2067,6 +2079,7 @@ dependencies = [
  "oxssh-transport",
  "oxssh-udpmux",
  "quinn",
+ "quinn-bulk",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -2213,6 +2226,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxssh-rich"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "oxbulk-core",
+ "quinn-bulk",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "oxssh-session"
 version = "0.1.0"
 dependencies = [
@@ -2223,7 +2250,11 @@ dependencies = [
  "oxssh-platform",
  "oxssh-proto",
  "oxssh-term",
+ "quinn",
+ "quinn-bulk",
  "rand 0.9.5",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -2308,6 +2339,7 @@ dependencies = [
  "aws-lc-rs",
  "blake3",
  "bytes",
+ "oxbulk-core",
  "oxssh-config",
  "oxssh-core",
  "oxssh-crypto",
@@ -2318,6 +2350,7 @@ dependencies = [
  "oxssh-ssh3",
  "oxssh-udpmux",
  "quinn",
+ "quinn-bulk",
  "quinn-proto",
  "rand 0.9.5",
  "rustls",
@@ -2340,6 +2373,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "socket2",
  "tokio",
  "tracing",
 ]
@@ -2356,6 +2390,7 @@ dependencies = [
  "dirs",
  "hex",
  "hostname",
+ "oxbulk-core",
  "oxssh-config",
  "oxssh-core",
  "oxssh-crypto",
@@ -2363,6 +2398,7 @@ dependencies = [
  "oxssh-multipath",
  "oxssh-platform",
  "oxssh-proto",
+ "oxssh-rich",
  "oxssh-session",
  "oxssh-shell",
  "oxssh-ssh2",
@@ -2371,6 +2407,7 @@ dependencies = [
  "oxssh-transport",
  "oxssh-udpmux",
  "quinn",
+ "quinn-bulk",
  "rand 0.9.5",
  "rcgen",
  "russh-sftp",
@@ -2743,6 +2780,26 @@ dependencies = [
  "tokio",
  "tracing",
  "web-time",
+]
+
+[[package]]
+name = "quinn-bulk"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "chacha20poly1305",
+ "oxbulk-core",
+ "quinn",
+ "quinn-proto",
+ "rand 0.9.5",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3661,6 +3718,19 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

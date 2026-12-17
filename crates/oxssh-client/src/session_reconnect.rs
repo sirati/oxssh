@@ -385,6 +385,8 @@ mod tpm2_linux {
         }
     }
 
+    type SealedBlobs = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
     impl Tpm2MemorySealer {
         /// Returns `true` when `/dev/tpmrm0` is readable/writable, all required `tpm2-tools`
         /// binaries are on `PATH`, and `/dev/shm` is an accessible RAM-backed `tmpfs`.
@@ -449,7 +451,7 @@ mod tpm2_linux {
         fn init_hardware(
             device_path: &Path,
             shm_root: &Path,
-        ) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)> {
+        ) -> Result<SealedBlobs> {
             let mut key = Zeroizing::new([0u8; 32]);
             fill_random(&mut *key)?;
 

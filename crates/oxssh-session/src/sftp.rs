@@ -11,15 +11,21 @@
 //!
 //! Zero locks, zero `unsafe` code.
 
-use std::collections::HashMap;
-use std::io::{ErrorKind, SeekFrom};
+pub mod bulk;
+
+use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, BytesMut};
 use oxssh_core::{MAX_FRAME_BYTES, OxError, Result};
-use tokio::fs::{File, OpenOptions, ReadDir};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use rand::TryRngCore;
+use tokio::fs::{OpenOptions, ReadDir};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 // ---------------------------------------------------------------------------
 // SFTP v3 Wire Constants (`draft-ietf-secsh-filexfer-02`)
@@ -86,14 +92,257 @@ pub const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 /// Default maximum open file + directory handles per SFTP session.
 pub const DEFAULT_MAX_OPEN_HANDLES: usize = 256;
 
-/// Default maximum bytes returned in a single `SSH_FXP_READ` response (256 KiB).
-pub const DEFAULT_MAX_READ_LEN: usize = 256 * 1024;
+/// Maximum bytes returned in a single `SSH_FXP_READ` response (1 MiB).
+pub const MAX_SFTP_READ_LEN: usize = 1024 * 1024;
+
+/// Default maximum bytes returned in a single `SSH_FXP_READ` response (1 MiB).
+pub const DEFAULT_MAX_READ_LEN: usize = MAX_SFTP_READ_LEN;
+
+/// Maximum number of concurrent pipelined `SSH_FXP_READ` / `SSH_FXP_WRITE` operations per session.
+pub const MAX_PIPELINED_OPS: usize = 32;
+
+/// SFTP v3 extension name for OpenSSH atomic overwrite rename.
+pub const SFTP_EXT_POSIX_RENAME: &str = "posix-rename@openssh.com";
+
+/// SFTP v3 extension name for OpenSSH file sync.
+pub const SFTP_EXT_FSYNC: &str = "fsync@openssh.com";
+
+/// SFTP v3 extension name for OxSSH bulk sidecar handle leasing.
+pub const SFTP_EXT_OXSSH_BULK: &str = "oxssh-bulk@oxssh.dev";
+
+/// Sub-operation byte for `oxssh-bulk@oxssh.dev`: acquire an exclusive bulk lease.
+pub const SFTP_BULK_OP_ACQUIRE: u8 = 1;
+
+/// Sub-operation byte for `oxssh-bulk@oxssh.dev`: release an active bulk lease.
+pub const SFTP_BULK_OP_RELEASE: u8 = 2;
+
+/// Fixed byte length of a bulk transfer lease token.
+pub const SFTP_BULK_TOKEN_LEN: usize = 16;
 
 /// Maximum directory entries returned per `SSH_FXP_READDIR` response.
 const READDIR_BATCH_SIZE: usize = 64;
 
 /// Maximum incoming SFTP packet size (capped to `MAX_FRAME_BYTES` = 4 MiB).
 const MAX_SFTP_PACKET_BYTES: usize = MAX_FRAME_BYTES;
+
+/// Direction of an `oxssh-bulk@oxssh.dev` sidecar file transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SftpBulkDirection {
+    /// Client downloads file bytes from server (`SSH_FXF_READ` required).
+    Download = 0,
+    /// Client uploads file bytes to server (`SSH_FXF_WRITE` required, blocked in `read_only` mode).
+    Upload = 1,
+}
+
+impl SftpBulkDirection {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> std::result::Result<Self, SftpErr> {
+        match v {
+            0 => Ok(Self::Download),
+            1 => Ok(Self::Upload),
+            other => Err(SftpErr::bad_message(format!(
+                "invalid oxssh-bulk direction byte {other}"
+            ))),
+        }
+    }
+}
+
+/// Wire request body for `SSH_FXP_EXTENDED("oxssh-bulk@oxssh.dev")` (following `ext_name`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpBulkExtRequest {
+    /// Acquire an exclusive bulk lease for an open `handle` and/or `path`.
+    Acquire {
+        /// Existing open SFTP file handle, or empty string to open + lease `path` directly.
+        handle: String,
+        /// Optional target path (if non-empty, validated through `resolve_path` and matched to `handle`).
+        path: String,
+        direction: SftpBulkDirection,
+        expected_size: u64,
+    },
+    /// Release a previously acquired bulk lease so normal SFTP I/O can resume on `handle`.
+    Release {
+        handle: String,
+        transfer_token: [u8; SFTP_BULK_TOKEN_LEN],
+    },
+}
+
+impl SftpBulkExtRequest {
+    /// Encode the extension payload (after `id` and `"oxssh-bulk@oxssh.dev"`).
+    pub fn encode(&self, out: &mut BytesMut) {
+        match self {
+            Self::Acquire {
+                handle,
+                path,
+                direction,
+                expected_size,
+            } => {
+                out.put_u8(SFTP_BULK_OP_ACQUIRE);
+                put_bytes(out, handle.as_bytes());
+                put_bytes(out, path.as_bytes());
+                out.put_u8(direction.as_u8());
+                out.put_u64(*expected_size);
+            }
+            Self::Release {
+                handle,
+                transfer_token,
+            } => {
+                out.put_u8(SFTP_BULK_OP_RELEASE);
+                put_bytes(out, handle.as_bytes());
+                put_bytes(out, transfer_token);
+            }
+        }
+    }
+
+    /// Decode the extension payload (after `id` and `"oxssh-bulk@oxssh.dev"`).
+    pub fn decode(cur: &mut WireReader<'_>) -> std::result::Result<Self, SftpErr> {
+        let op = cur.read_u8()?;
+        match op {
+            SFTP_BULK_OP_ACQUIRE => {
+                let handle = cur.read_string()?;
+                let path = cur.read_string()?;
+                let direction = SftpBulkDirection::from_u8(cur.read_u8()?)?;
+                let expected_size = cur.read_u64()?;
+                Ok(Self::Acquire {
+                    handle,
+                    path,
+                    direction,
+                    expected_size,
+                })
+            }
+            SFTP_BULK_OP_RELEASE => {
+                let handle = cur.read_string()?;
+                let token_slice = cur.read_bytes()?;
+                if token_slice.len() != SFTP_BULK_TOKEN_LEN {
+                    return Err(SftpErr::bad_message(format!(
+                        "invalid bulk transfer token length {} (expected {SFTP_BULK_TOKEN_LEN})",
+                        token_slice.len()
+                    )));
+                }
+                let mut transfer_token = [0u8; SFTP_BULK_TOKEN_LEN];
+                transfer_token.copy_from_slice(token_slice);
+                Ok(Self::Release {
+                    handle,
+                    transfer_token,
+                })
+            }
+            other => Err(SftpErr::bad_message(format!(
+                "unknown oxssh-bulk operation {other}"
+            ))),
+        }
+    }
+}
+
+/// Serialized reply returned inside `SSH_FXP_EXTENDED_REPLY` for an `oxssh-bulk@oxssh.dev` acquire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpBulkLeaseReply {
+    pub transfer_token: [u8; SFTP_BULK_TOKEN_LEN],
+    pub handle: String,
+    /// Validated canonical path (virtual jailed path when `root_jail` is configured, never leaking host paths).
+    pub canonical_path: String,
+    pub file_size: u64,
+    pub direction: SftpBulkDirection,
+}
+
+impl SftpBulkLeaseReply {
+    pub fn encode(&self, out: &mut BytesMut) {
+        put_bytes(out, &self.transfer_token);
+        put_bytes(out, self.handle.as_bytes());
+        put_bytes(out, self.canonical_path.as_bytes());
+        out.put_u64(self.file_size);
+        out.put_u8(self.direction.as_u8());
+    }
+
+    pub fn decode(cur: &mut WireReader<'_>) -> std::result::Result<Self, SftpErr> {
+        let token_slice = cur.read_bytes()?;
+        if token_slice.len() != SFTP_BULK_TOKEN_LEN {
+            return Err(SftpErr::bad_message(format!(
+                "invalid bulk lease token length {} (expected {SFTP_BULK_TOKEN_LEN})",
+                token_slice.len()
+            )));
+        }
+        let mut transfer_token = [0u8; SFTP_BULK_TOKEN_LEN];
+        transfer_token.copy_from_slice(token_slice);
+        let handle = cur.read_string()?;
+        let canonical_path = cur.read_string()?;
+        let file_size = cur.read_u64()?;
+        let direction = SftpBulkDirection::from_u8(cur.read_u8()?)?;
+        Ok(Self {
+            transfer_token,
+            handle,
+            canonical_path,
+            file_size,
+            direction,
+        })
+    }
+}
+
+/// Reason an exclusive SFTP bulk handle lease was revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpBulkRevokeReason {
+    /// Client explicitly released the lease via `oxssh-bulk@oxssh.dev`.
+    Released,
+    /// Client closed the file handle via `SSH_FXP_CLOSE`.
+    HandleClosed,
+    /// The SFTP session disconnected while the lease was active.
+    SessionDisconnected,
+}
+
+/// Validated bulk lease request delivered to an external bulk sidecar coordinator via [`SftpBulkLeaseHook`].
+#[derive(Debug, Clone)]
+pub struct SftpBulkLeaseRequest {
+    pub handle: String,
+    /// Validated real host path (strictly confined inside `root_jail` when configured).
+    pub canonical_path: PathBuf,
+    /// Client-facing validated virtual path (safe to send back over the wire).
+    pub virtual_path: String,
+    pub file_size: u64,
+    pub expected_size: u64,
+    pub direction: SftpBulkDirection,
+    /// Lock-free cancellation watch that flips to `true` immediately when the lease is revoked.
+    pub revoked_rx: watch::Receiver<bool>,
+}
+
+/// Event sent to a registered [`SftpBulkLeaseHook`] actor.
+#[derive(Debug)]
+pub enum SftpBulkLeaseEvent {
+    /// Acquire a bulk transfer token for a validated, exclusively leased handle.
+    Acquire {
+        request: SftpBulkLeaseRequest,
+        reply: oneshot::Sender<std::result::Result<[u8; SFTP_BULK_TOKEN_LEN], SftpErr>>,
+    },
+    /// Notification that an active bulk lease was revoked on release, `SSH_FXP_CLOSE`, or disconnect.
+    Revoke {
+        transfer_token: [u8; SFTP_BULK_TOKEN_LEN],
+        handle: String,
+        canonical_path: PathBuf,
+        reason: SftpBulkRevokeReason,
+    },
+}
+
+/// Optional lock-free hook connecting [`InternalSftpServer`] to a session's bulk sidecar actor.
+#[derive(Debug, Clone)]
+pub struct SftpBulkLeaseHook {
+    tx: mpsc::Sender<SftpBulkLeaseEvent>,
+}
+
+impl SftpBulkLeaseHook {
+    pub fn new(tx: mpsc::Sender<SftpBulkLeaseEvent>) -> Self {
+        Self { tx }
+    }
+
+    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<SftpBulkLeaseEvent>) {
+        let (tx, rx) = mpsc::channel(capacity.max(8));
+        (Self { tx }, rx)
+    }
+
+    pub fn sender(&self) -> &mpsc::Sender<SftpBulkLeaseEvent> {
+        &self.tx
+    }
+}
 
 /// SFTP v3 `ATTRS` structure.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -258,6 +507,8 @@ pub struct SftpConfig {
     pub max_open_handles: usize,
     /// Maximum bytes returned per `SSH_FXP_READ` response.
     pub max_read_len: usize,
+    /// Optional lock-free hook invoked when a client requests an `oxssh-bulk@oxssh.dev` handle lease.
+    pub bulk_lease_hook: Option<SftpBulkLeaseHook>,
 }
 
 impl SftpConfig {
@@ -269,6 +520,7 @@ impl SftpConfig {
             umask: None,
             max_open_handles: DEFAULT_MAX_OPEN_HANDLES,
             max_read_len: DEFAULT_MAX_READ_LEN,
+            bulk_lease_hook: None,
         }
     }
 
@@ -284,6 +536,11 @@ impl SftpConfig {
 
     pub fn with_umask(mut self, umask: u32) -> Self {
         self.umask = Some(umask);
+        self
+    }
+
+    pub fn with_bulk_lease_hook(mut self, hook: SftpBulkLeaseHook) -> Self {
+        self.bulk_lease_hook = Some(hook);
         self
     }
 }
@@ -303,6 +560,7 @@ pub struct InternalSftpServer {
     umask: Option<u32>,
     max_open_handles: usize,
     max_read_len: usize,
+    bulk_lease_hook: Option<SftpBulkLeaseHook>,
 }
 
 impl InternalSftpServer {
@@ -362,56 +620,46 @@ impl InternalSftpServer {
             umask: config.umask,
             max_open_handles: config.max_open_handles.max(1),
             max_read_len: config.max_read_len.clamp(1024, MAX_SFTP_PACKET_BYTES - 64),
+            bulk_lease_hook: config.bulk_lease_hook,
         })
     }
 
     /// Serve a complete SFTP v3 session over any combined `AsyncRead + AsyncWrite` stream.
-    pub async fn serve<S>(&self, mut stream: S) -> Result<()>
+    pub async fn serve<S>(&self, stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let mut state = SftpSessionState::new(self);
-
-        // Expect `SSH_FXP_INIT` first.
-        let Some((pkt_type, payload)) = read_packet(&mut stream).await? else {
-            return Ok(());
-        };
-        if pkt_type != SSH_FXP_INIT {
-            return Err(OxError::Protocol(format!(
-                "expected SSH_FXP_INIT (1), got packet type {pkt_type}"
-            )));
-        }
-        let mut cur = WireReader::new(&payload);
-        let _client_version = cur
-            .read_u32()
-            .map_err(|e| OxError::Protocol(format!("malformed SSH_FXP_INIT: {}", e.message)))?;
-
-        // Reply with `SSH_FXP_VERSION` (3) + `posix-rename@openssh.com` extension.
-        let mut resp = BytesMut::with_capacity(64);
-        resp.put_u32(SFTP_PROTOCOL_VERSION);
-        put_bytes(&mut resp, b"posix-rename@openssh.com");
-        put_bytes(&mut resp, b"1");
-        write_packet(&mut stream, SSH_FXP_VERSION, &resp).await?;
-
-        // Request/response dispatch loop (single-owner, zero locks).
-        while let Some((pkt_type, payload)) = read_packet(&mut stream).await? {
-            let (resp_type, resp_body) = state.dispatch(pkt_type, &payload).await;
-            write_packet(&mut stream, resp_type, &resp_body).await?;
-        }
-
-        Ok(())
+        let (reader, writer) = tokio::io::split(stream);
+        self.serve_split(reader, writer).await
     }
 
     /// Serve an SFTP v3 session over a split `(AsyncRead, AsyncWrite)` pair
-    /// (e.g., QUIC `(RecvStream, SendStream)`).
-    pub async fn serve_split<R, W>(&self, mut reader: R, mut writer: W) -> Result<()>
+    /// (e.g., QUIC `(RecvStream, SendStream)`) with pipelined concurrent `READ`/`WRITE`
+    /// execution (up to [`MAX_PIPELINED_OPS`] = 32 in-flight operations) and zero locks.
+    pub async fn serve_split<R, W>(&self, reader: R, writer: W) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        self.serve_with_driver(reader, writer, None).await
+    }
+
+    async fn serve_with_driver<R, W>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+        driver: Option<&quinn_bulk::BulkSidecarDriver>,
+    ) -> Result<()>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
         let mut state = SftpSessionState::new(self);
+        state.driver = driver;
+        let mut pkt_reader = PacketReader::new();
+        let mut pkt_writer = PacketWriter::new();
 
-        let Some((pkt_type, payload)) = read_packet(&mut reader).await? else {
+        let Some((pkt_type, payload)) = pkt_reader.read_next(&mut reader).await? else {
             return Ok(());
         };
         if pkt_type != SSH_FXP_INIT {
@@ -424,15 +672,88 @@ impl InternalSftpServer {
             .read_u32()
             .map_err(|e| OxError::Protocol(format!("malformed SSH_FXP_INIT: {}", e.message)))?;
 
-        let mut resp = BytesMut::with_capacity(64);
-        resp.put_u32(SFTP_PROTOCOL_VERSION);
-        put_bytes(&mut resp, b"posix-rename@openssh.com");
-        put_bytes(&mut resp, b"1");
-        write_packet(&mut writer, SSH_FXP_VERSION, &resp).await?;
+        // Reply with `SSH_FXP_VERSION` (3) + advertised extensions.
+        let mut version_body = build_version_response();
+        if driver.is_some() {
+            put_bytes(&mut version_body, bulk::RANGES.as_bytes());
+            put_bytes(&mut version_body, bulk::RANGES_VERSION);
+        }
+        pkt_writer.enqueue(SSH_FXP_VERSION, &version_body)?;
+        pkt_writer.flush_all(&mut writer).await?;
 
-        while let Some((pkt_type, payload)) = read_packet(&mut reader).await? {
-            let (resp_type, resp_body) = state.dispatch(pkt_type, &payload).await;
-            write_packet(&mut writer, resp_type, &resp_body).await?;
+        let mut in_flight: JoinSet<InFlightResult> = JoinSet::new();
+        let mut pending_barrier: Option<(u8, Vec<u8>)> = None;
+        let mut reader_eof = false;
+
+        loop {
+            // The extension reply and the download must start together. Waiting
+            // for CommitAck before returning the reply adds a full RTT per burst.
+            if let Some((id, data)) = state.pending_download.take() {
+                pkt_writer.flush_all(&mut writer).await?;
+                let driver =
+                    driver.ok_or_else(|| OxError::Protocol("missing SFTP sidecar".into()))?;
+                bulk::send_download(driver, id, data).await?;
+            }
+            if in_flight.is_empty()
+                && let Some((pkt_type, payload)) = pending_barrier.take()
+            {
+                let (resp_type, resp_body) = state.dispatch_barrier(pkt_type, &payload).await;
+                pkt_writer.enqueue(resp_type, &resp_body)?;
+                continue;
+            }
+
+            if reader_eof
+                && pending_barrier.is_none()
+                && in_flight.is_empty()
+                && pkt_writer.is_empty()
+            {
+                break;
+            }
+
+            let can_read = !reader_eof
+                && pending_barrier.is_none()
+                && in_flight.len() < MAX_PIPELINED_OPS
+                && pkt_writer.pending_packets() < MAX_PIPELINED_OPS * 2;
+
+            tokio::select! {
+                biased;
+
+                Some(join_res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    let completed = join_res
+                        .map_err(|e| OxError::Protocol(format!("SFTP I/O task panicked: {e}")))?;
+                    state.finish_in_flight_op(completed.op_id);
+                    pkt_writer.enqueue(completed.resp_type, &completed.resp_body)?;
+                }
+
+                write_res = pkt_writer.drive_write(&mut writer), if !pkt_writer.is_empty() => {
+                    write_res?;
+                }
+
+                read_res = pkt_reader.read_next(&mut reader), if can_read => {
+                    match read_res? {
+                        Some((pkt_type, payload)) => {
+                            match state.try_start_pipelined(pkt_type, &payload, &mut in_flight) {
+                                DispatchOutcome::Spawned => {}
+                                DispatchOutcome::Immediate(resp_type, resp_body) => {
+                                    pkt_writer.enqueue(resp_type, &resp_body)?;
+                                }
+                                DispatchOutcome::NeedsBarrier => {
+                                    if in_flight.is_empty() {
+                                        let (resp_type, resp_body) =
+                                            state.dispatch_barrier(pkt_type, &payload).await;
+                                        pkt_writer.enqueue(resp_type, &resp_body)?;
+                                    } else {
+                                        pending_barrier = Some((pkt_type, payload));
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            reader_eof = true;
+                        }
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -574,7 +895,8 @@ fn resolve_components_in_jail(
                                 // Dangling symlink: follow symlink hops iteratively
                                 // (up to 40 hops to stop ELOOP) so even multi-hop
                                 // dangling symlink chains cannot escape the jail!
-                                cur = resolve_dangling_symlink_in_jail(canonical_jail, &cur, &next)?;
+                                cur =
+                                    resolve_dangling_symlink_in_jail(canonical_jail, &cur, &next)?;
                             }
                             Err(err) => return Err(SftpErr::from_io(err)),
                         }
@@ -640,10 +962,7 @@ fn resolve_dangling_symlink_in_jail(
             }
             Err(err) => return Err(SftpErr::from_io(err)),
             Ok(meta) if meta.file_type().is_symlink() => {
-                parent = candidate
-                    .parent()
-                    .unwrap_or(canonical_jail)
-                    .to_path_buf();
+                parent = candidate.parent().unwrap_or(canonical_jail).to_path_buf();
                 link = candidate;
             }
             Ok(_) => {
@@ -706,34 +1025,173 @@ fn path_to_sftp_string(path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Per-session mutable handle table (single-owner, zero locks)
+// Per-session mutable handle table & pipelined I/O (single-owner, zero locks)
 // ---------------------------------------------------------------------------
+
+fn build_version_response() -> BytesMut {
+    let mut resp = BytesMut::with_capacity(128);
+    resp.put_u32(SFTP_PROTOCOL_VERSION);
+    put_bytes(&mut resp, SFTP_EXT_POSIX_RENAME.as_bytes());
+    put_bytes(&mut resp, b"1");
+    put_bytes(&mut resp, SFTP_EXT_FSYNC.as_bytes());
+    put_bytes(&mut resp, b"1");
+    put_bytes(&mut resp, SFTP_EXT_OXSSH_BULK.as_bytes());
+    put_bytes(&mut resp, b"1");
+    resp
+}
+
+#[cfg(unix)]
+fn read_at_portable(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    loop {
+        match file.read_at(buf, offset) {
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_at_portable(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(unix)]
+fn write_all_at_portable(
+    file: &std::fs::File,
+    mut data: &[u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !data.is_empty() {
+        match file.write_at(data, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "write_at returned 0 bytes",
+                ));
+            }
+            Ok(n) => {
+                data = &data[n..];
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_all_at_portable(
+    file: &std::fs::File,
+    mut data: &[u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !data.is_empty() {
+        match file.seek_write(data, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "seek_write returned 0 bytes",
+                ));
+            }
+            Ok(n) => {
+                data = &data[n..];
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+struct ActiveBulkLease {
+    direction: SftpBulkDirection,
+    expected_size: u64,
+    transfer_token: [u8; SFTP_BULK_TOKEN_LEN],
+    revoke_tx: watch::Sender<bool>,
+}
 
 enum OpenHandle {
     File {
-        file: File,
+        file: Arc<std::fs::File>,
+        canonical_path: PathBuf,
+        virtual_path: String,
         readable: bool,
         writable: bool,
         append: bool,
+        bulk_lease: Option<ActiveBulkLease>,
     },
     Dir {
         reader: ReadDir,
     },
 }
 
+struct InFlightResult {
+    op_id: u64,
+    resp_type: u8,
+    resp_body: BytesMut,
+}
+
+struct InFlightWrite {
+    op_id: u64,
+    handle: String,
+    start: u64,
+    end: u64,
+}
+
+enum DispatchOutcome {
+    Spawned,
+    Immediate(u8, BytesMut),
+    NeedsBarrier,
+}
+
 struct SftpSessionState<'a> {
+    driver: Option<&'a quinn_bulk::BulkSidecarDriver>,
+    pending_download: Option<(u32, Vec<u8>)>,
     server: &'a InternalSftpServer,
     handles: HashMap<String, OpenHandle>,
     next_handle_id: u64,
+    next_op_id: u64,
+    in_flight_writes: Vec<InFlightWrite>,
 }
 
 impl<'a> SftpSessionState<'a> {
     fn new(server: &'a InternalSftpServer) -> Self {
         Self {
             server,
+            driver: None,
+            pending_download: None,
             handles: HashMap::new(),
             next_handle_id: 1,
+            next_op_id: 1,
+            in_flight_writes: Vec::new(),
         }
+    }
+
+    fn alloc_op_id(&mut self) -> u64 {
+        let id = self.next_op_id;
+        self.next_op_id = self.next_op_id.wrapping_add(1);
+        id
+    }
+
+    fn finish_in_flight_op(&mut self, op_id: u64) {
+        if let Some(pos) = self.in_flight_writes.iter().position(|w| w.op_id == op_id) {
+            self.in_flight_writes.swap_remove(pos);
+        }
+    }
+
+    fn has_in_flight_write_on(&self, handle: &str) -> bool {
+        self.in_flight_writes.iter().any(|w| w.handle == handle)
+    }
+
+    fn has_overlapping_in_flight_write(&self, handle: &str, start: u64, end: u64) -> bool {
+        self.in_flight_writes
+            .iter()
+            .any(|w| w.handle == handle && start < w.end && w.start < end)
     }
 
     fn alloc_handle(&mut self, handle: OpenHandle) -> std::result::Result<String, SftpErr> {
@@ -754,7 +1212,234 @@ impl<'a> SftpSessionState<'a> {
         Ok(())
     }
 
-    async fn dispatch(&mut self, pkt_type: u8, payload: &[u8]) -> (u8, BytesMut) {
+    fn notify_lease_revoked(
+        &self,
+        lease: ActiveBulkLease,
+        handle: String,
+        canonical_path: PathBuf,
+        reason: SftpBulkRevokeReason,
+    ) {
+        let _ = lease.revoke_tx.send(true);
+        if let Some(ref hook) = self.server.bulk_lease_hook {
+            let _ = hook.tx.try_send(SftpBulkLeaseEvent::Revoke {
+                transfer_token: lease.transfer_token,
+                handle,
+                canonical_path,
+                reason,
+            });
+        }
+    }
+
+    /// Attempt to launch a pipelined concurrent `SSH_FXP_READ` or `SSH_FXP_WRITE` operation
+    /// directly onto `in_flight`, preserving lock-free handle ownership and range safety.
+    fn try_start_pipelined(
+        &mut self,
+        pkt_type: u8,
+        payload: &[u8],
+        in_flight: &mut JoinSet<InFlightResult>,
+    ) -> DispatchOutcome {
+        match pkt_type {
+            SSH_FXP_READ => {
+                let mut cur = WireReader::new(payload);
+                let id = match cur.read_u32() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        return DispatchOutcome::Immediate(
+                            SSH_FXP_STATUS,
+                            status_reply(0, err.code, &err.message).1,
+                        );
+                    }
+                };
+                let (handle, offset, req_len) = match (|| {
+                    let handle = cur.read_string()?;
+                    let offset = cur.read_u64()?;
+                    let req_len = (cur.read_u32()? as usize).min(self.server.max_read_len);
+                    Ok::<_, SftpErr>((handle, offset, req_len))
+                })() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let (rt, rb) = status_reply(id, err.code, &err.message);
+                        return DispatchOutcome::Immediate(rt, rb);
+                    }
+                };
+
+                // Wait for any pending pipelined writes to the same handle before reading.
+                if self.has_in_flight_write_on(&handle) {
+                    return DispatchOutcome::NeedsBarrier;
+                }
+
+                let Some(entry) = self.handles.get(&handle) else {
+                    let (rt, rb) = status_reply(id, SSH_FX_FAILURE, "invalid SFTP handle");
+                    return DispatchOutcome::Immediate(rt, rb);
+                };
+                let OpenHandle::File {
+                    file,
+                    readable,
+                    bulk_lease,
+                    ..
+                } = entry
+                else {
+                    let (rt, rb) = status_reply(id, SSH_FX_FAILURE, "handle is not a file");
+                    return DispatchOutcome::Immediate(rt, rb);
+                };
+                if bulk_lease.is_some() {
+                    let (rt, rb) = status_reply(
+                        id,
+                        SSH_FX_PERMISSION_DENIED,
+                        "file handle is exclusively leased for bulk transfer",
+                    );
+                    return DispatchOutcome::Immediate(rt, rb);
+                }
+                if !*readable {
+                    let (rt, rb) = status_reply(
+                        id,
+                        SSH_FX_PERMISSION_DENIED,
+                        "file handle not opened for reading",
+                    );
+                    return DispatchOutcome::Immediate(rt, rb);
+                }
+
+                let file = Arc::clone(file);
+                let op_id = self.alloc_op_id();
+                in_flight.spawn_blocking(move || {
+                    let mut buf = vec![0u8; req_len];
+                    let n = match read_at_portable(&file, &mut buf, offset) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            let se = SftpErr::from_io(err);
+                            let (resp_type, resp_body) = status_reply(id, se.code, &se.message);
+                            return InFlightResult {
+                                op_id,
+                                resp_type,
+                                resp_body,
+                            };
+                        }
+                    };
+                    if n == 0 {
+                        let (resp_type, resp_body) = status_reply(id, SSH_FX_EOF, "EOF");
+                        return InFlightResult {
+                            op_id,
+                            resp_type,
+                            resp_body,
+                        };
+                    }
+                    let mut out = BytesMut::with_capacity(8 + n);
+                    out.put_u32(id);
+                    put_bytes(&mut out, &buf[..n]);
+                    InFlightResult {
+                        op_id,
+                        resp_type: SSH_FXP_DATA,
+                        resp_body: out,
+                    }
+                });
+                DispatchOutcome::Spawned
+            }
+            SSH_FXP_WRITE => {
+                let mut cur = WireReader::new(payload);
+                let id = match cur.read_u32() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let (rt, rb) = status_reply(0, err.code, &err.message);
+                        return DispatchOutcome::Immediate(rt, rb);
+                    }
+                };
+                if let Err(err) = self.check_writable() {
+                    let (rt, rb) = status_reply(id, err.code, &err.message);
+                    return DispatchOutcome::Immediate(rt, rb);
+                }
+                let (handle, offset, data) = match (|| {
+                    let handle = cur.read_string()?;
+                    let offset = cur.read_u64()?;
+                    let data = cur.read_bytes()?;
+                    Ok::<_, SftpErr>((handle, offset, data))
+                })() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let (rt, rb) = status_reply(id, err.code, &err.message);
+                        return DispatchOutcome::Immediate(rt, rb);
+                    }
+                };
+
+                let Some(entry) = self.handles.get(&handle) else {
+                    let (rt, rb) = status_reply(id, SSH_FX_FAILURE, "invalid SFTP handle");
+                    return DispatchOutcome::Immediate(rt, rb);
+                };
+                let OpenHandle::File {
+                    file,
+                    writable,
+                    append,
+                    bulk_lease,
+                    ..
+                } = entry
+                else {
+                    let (rt, rb) = status_reply(id, SSH_FX_FAILURE, "handle is not a file");
+                    return DispatchOutcome::Immediate(rt, rb);
+                };
+                if bulk_lease.is_some() {
+                    let (rt, rb) = status_reply(
+                        id,
+                        SSH_FX_PERMISSION_DENIED,
+                        "file handle is exclusively leased for bulk transfer",
+                    );
+                    return DispatchOutcome::Immediate(rt, rb);
+                }
+                if !*writable {
+                    let (rt, rb) = status_reply(
+                        id,
+                        SSH_FX_PERMISSION_DENIED,
+                        "file handle not opened for writing",
+                    );
+                    return DispatchOutcome::Immediate(rt, rb);
+                }
+                if *append {
+                    // Append writes run serially at a barrier for deterministic EOF ordering.
+                    return DispatchOutcome::NeedsBarrier;
+                }
+
+                let end = offset.saturating_add(data.len() as u64);
+                if self.has_overlapping_in_flight_write(&handle, offset, end) {
+                    return DispatchOutcome::NeedsBarrier;
+                }
+
+                let file = Arc::clone(file);
+                let owned_data = data.to_vec();
+                let op_id = self.alloc_op_id();
+                self.in_flight_writes.push(InFlightWrite {
+                    op_id,
+                    handle,
+                    start: offset,
+                    end,
+                });
+                // Note: no per-write flush() here — flushing happens only on SSH_FXP_CLOSE
+                // and fsync@openssh.com to sustain full high-BDP SFTP throughput.
+                in_flight.spawn_blocking(move || {
+                    match write_all_at_portable(&file, &owned_data, offset) {
+                        Ok(()) => {
+                            let (resp_type, resp_body) = status_reply(id, SSH_FX_OK, "ok");
+                            InFlightResult {
+                                op_id,
+                                resp_type,
+                                resp_body,
+                            }
+                        }
+                        Err(err) => {
+                            let se = SftpErr::from_io(err);
+                            let (resp_type, resp_body) = status_reply(id, se.code, &se.message);
+                            InFlightResult {
+                                op_id,
+                                resp_type,
+                                resp_body,
+                            }
+                        }
+                    }
+                });
+                DispatchOutcome::Spawned
+            }
+            _ => DispatchOutcome::NeedsBarrier,
+        }
+    }
+
+    async fn dispatch_barrier(&mut self, pkt_type: u8, payload: &[u8]) -> (u8, BytesMut) {
         let mut cur = WireReader::new(payload);
         let id = match cur.read_u32() {
             Ok(id) => id,
@@ -764,8 +1449,8 @@ impl<'a> SftpSessionState<'a> {
         let result = match pkt_type {
             SSH_FXP_OPEN => self.handle_open(id, &mut cur).await,
             SSH_FXP_CLOSE => self.handle_close(id, &mut cur).await,
-            SSH_FXP_READ => self.handle_read(id, &mut cur).await,
-            SSH_FXP_WRITE => self.handle_write(id, &mut cur).await,
+            SSH_FXP_READ => self.handle_read_sync(id, &mut cur).await,
+            SSH_FXP_WRITE => self.handle_write_sync(id, &mut cur).await,
             SSH_FXP_LSTAT => self.handle_stat(id, &mut cur, false).await,
             SSH_FXP_STAT => self.handle_stat(id, &mut cur, true).await,
             SSH_FXP_FSTAT => self.handle_fstat(id, &mut cur).await,
@@ -812,7 +1497,7 @@ impl<'a> SftpSessionState<'a> {
             self.check_writable()?;
         }
 
-        let (real_path, _) = self.server.resolve_path(&raw_path, true)?;
+        let (real_path, virtual_path) = self.server.resolve_path(&raw_path, true)?;
 
         // Reject opening an existing directory as a regular file.
         let existed_before = match tokio::fs::metadata(&real_path).await {
@@ -866,11 +1551,17 @@ impl<'a> SftpSessionState<'a> {
         #[cfg(not(unix))]
         let _ = (existed_before, &attrs);
 
+        let canonical_path = std::fs::canonicalize(&real_path).unwrap_or(real_path);
+        let std_file = Arc::new(file.into_std().await);
+
         let handle_id = self.alloc_handle(OpenHandle::File {
-            file,
+            file: std_file,
+            canonical_path,
+            virtual_path,
             readable: readable || !writable,
             writable,
             append,
+            bulk_lease: None,
         })?;
 
         let mut out = BytesMut::with_capacity(16 + handle_id.len());
@@ -889,16 +1580,35 @@ impl<'a> SftpSessionState<'a> {
             return Err(SftpErr::failure("invalid SFTP handle"));
         };
         if let OpenHandle::File {
-            mut file, writable, ..
+            file,
+            canonical_path,
+            writable,
+            bulk_lease,
+            ..
         } = entry
-            && writable
         {
-            file.flush().await.map_err(SftpErr::from_io)?;
+            if let Some(lease) = bulk_lease {
+                self.notify_lease_revoked(
+                    lease,
+                    handle,
+                    canonical_path,
+                    SftpBulkRevokeReason::HandleClosed,
+                );
+            }
+            if writable {
+                tokio::task::spawn_blocking(move || {
+                    use std::io::Write;
+                    (&*file).flush()
+                })
+                .await
+                .map_err(|e| SftpErr::failure(format!("flush task failed: {e}")))?
+                .map_err(SftpErr::from_io)?;
+            }
         }
         Ok(status_reply(id, SSH_FX_OK, "ok"))
     }
 
-    async fn handle_read(
+    async fn handle_read_sync(
         &mut self,
         id: u32,
         cur: &mut WireReader<'_>,
@@ -909,31 +1619,50 @@ impl<'a> SftpSessionState<'a> {
 
         let entry = self
             .handles
-            .get_mut(&handle)
+            .get(&handle)
             .ok_or_else(|| SftpErr::failure("invalid SFTP handle"))?;
-        let OpenHandle::File { file, readable, .. } = entry else {
+        let OpenHandle::File {
+            file,
+            readable,
+            bulk_lease,
+            ..
+        } = entry
+        else {
             return Err(SftpErr::failure("handle is not a file"));
         };
+        if bulk_lease.is_some() {
+            return Err(SftpErr::permission_denied(
+                "file handle is exclusively leased for bulk transfer",
+            ));
+        }
         if !*readable {
-            return Err(SftpErr::permission_denied("file handle not opened for reading"));
+            return Err(SftpErr::permission_denied(
+                "file handle not opened for reading",
+            ));
         }
 
-        file.seek(SeekFrom::Start(offset))
-            .await
-            .map_err(SftpErr::from_io)?;
-        let mut buf = vec![0u8; req_len];
-        let n = file.read(&mut buf).await.map_err(SftpErr::from_io)?;
-        if n == 0 {
+        let file = Arc::clone(file);
+        let buf = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; req_len];
+            let n = read_at_portable(&file, &mut buf, offset)?;
+            buf.truncate(n);
+            Ok::<_, std::io::Error>(buf)
+        })
+        .await
+        .map_err(|e| SftpErr::failure(format!("read task failed: {e}")))?
+        .map_err(SftpErr::from_io)?;
+
+        if buf.is_empty() {
             return Err(SftpErr::eof());
         }
 
-        let mut out = BytesMut::with_capacity(8 + n);
+        let mut out = BytesMut::with_capacity(8 + buf.len());
         out.put_u32(id);
-        put_bytes(&mut out, &buf[..n]);
+        put_bytes(&mut out, &buf);
         Ok((SSH_FXP_DATA, out))
     }
 
-    async fn handle_write(
+    async fn handle_write_sync(
         &mut self,
         id: u32,
         cur: &mut WireReader<'_>,
@@ -941,36 +1670,47 @@ impl<'a> SftpSessionState<'a> {
         self.check_writable()?;
         let handle = cur.read_string()?;
         let offset = cur.read_u64()?;
-        let data = cur.read_bytes()?;
+        let data = cur.read_bytes()?.to_vec();
 
         let entry = self
             .handles
-            .get_mut(&handle)
+            .get(&handle)
             .ok_or_else(|| SftpErr::failure("invalid SFTP handle"))?;
         let OpenHandle::File {
             file,
             writable,
             append,
+            bulk_lease,
             ..
         } = entry
         else {
             return Err(SftpErr::failure("handle is not a file"));
         };
+        if bulk_lease.is_some() {
+            return Err(SftpErr::permission_denied(
+                "file handle is exclusively leased for bulk transfer",
+            ));
+        }
         if !*writable {
-            return Err(SftpErr::permission_denied("file handle not opened for writing"));
+            return Err(SftpErr::permission_denied(
+                "file handle not opened for writing",
+            ));
         }
 
-        if *append {
-            file.seek(SeekFrom::End(0))
-                .await
-                .map_err(SftpErr::from_io)?;
-        } else {
-            file.seek(SeekFrom::Start(offset))
-                .await
-                .map_err(SftpErr::from_io)?;
-        }
-        file.write_all(data).await.map_err(SftpErr::from_io)?;
-        file.flush().await.map_err(SftpErr::from_io)?;
+        let file = Arc::clone(file);
+        let append = *append;
+        tokio::task::spawn_blocking(move || {
+            let write_offset = if append {
+                file.metadata()?.len()
+            } else {
+                offset
+            };
+            write_all_at_portable(&file, &data, write_offset)
+        })
+        .await
+        .map_err(|e| SftpErr::failure(format!("write task failed: {e}")))?
+        .map_err(SftpErr::from_io)?;
+
         Ok(status_reply(id, SSH_FX_OK, "ok"))
     }
 
@@ -1009,7 +1749,11 @@ impl<'a> SftpSessionState<'a> {
         let OpenHandle::File { file, .. } = entry else {
             return Err(SftpErr::failure("handle is not a file"));
         };
-        let meta = file.metadata().await.map_err(SftpErr::from_io)?;
+        let file = Arc::clone(file);
+        let meta = tokio::task::spawn_blocking(move || file.metadata())
+            .await
+            .map_err(|e| SftpErr::failure(format!("fstat task failed: {e}")))?
+            .map_err(SftpErr::from_io)?;
         let attrs = FileAttrs::from_metadata(&meta);
         let mut out = BytesMut::with_capacity(64);
         out.put_u32(id);
@@ -1041,13 +1785,21 @@ impl<'a> SftpSessionState<'a> {
         let attrs = FileAttrs::decode(cur)?;
         let entry = self
             .handles
-            .get_mut(&handle)
+            .get(&handle)
             .ok_or_else(|| SftpErr::failure("invalid SFTP handle"))?;
-        let OpenHandle::File { file, .. } = entry else {
+        let OpenHandle::File {
+            file, bulk_lease, ..
+        } = entry
+        else {
             return Err(SftpErr::failure("handle is not a file"));
         };
+        if bulk_lease.is_some() {
+            return Err(SftpErr::permission_denied(
+                "file handle is exclusively leased for bulk transfer",
+            ));
+        }
 
-        apply_attrs_to_file(file, &attrs).await?;
+        apply_attrs_to_std_file(Arc::clone(file), attrs).await?;
         Ok(status_reply(id, SSH_FX_OK, "ok"))
     }
 
@@ -1289,7 +2041,9 @@ impl<'a> SftpSessionState<'a> {
         let raw_link = cur.read_string()?;
 
         if raw_target.contains('\0') {
-            return Err(SftpErr::permission_denied("symlink target contains NUL byte"));
+            return Err(SftpErr::permission_denied(
+                "symlink target contains NUL byte",
+            ));
         }
 
         let (link_real, _) = self.server.resolve_path(&raw_link, false)?;
@@ -1310,7 +2064,9 @@ impl<'a> SftpSessionState<'a> {
                 .collect();
 
             // Validate target cannot traverse above jail root.
-            let target_comps = self.server.lexical_jailed_components(&raw_target, &parent_rel)?;
+            let target_comps = self
+                .server
+                .lexical_jailed_components(&raw_target, &parent_rel)?;
             if raw_target.starts_with('/') || raw_target.starts_with('\\') {
                 // Absolute virtual target inside jail maps onto canonical jail prefix.
                 let mut host_target = jail.clone();
@@ -1346,16 +2102,391 @@ impl<'a> SftpSessionState<'a> {
     }
 
     async fn handle_extended(
-        &self,
+        &mut self,
         id: u32,
         cur: &mut WireReader<'_>,
     ) -> std::result::Result<(u8, BytesMut), SftpErr> {
         let ext_name = cur.read_string()?;
         match ext_name.as_str() {
-            "posix-rename@openssh.com" => self.handle_rename(id, cur, true).await,
+            SFTP_EXT_POSIX_RENAME => self.handle_rename(id, cur, true).await,
+            SFTP_EXT_FSYNC => self.handle_fsync(id, cur).await,
+            SFTP_EXT_OXSSH_BULK => self.handle_bulk_ext(id, cur).await,
+            bulk::RANGES => self.handle_bulk_ranges(id, cur).await,
             _ => Err(SftpErr::unsupported(format!(
                 "unsupported SFTP extension '{ext_name}'"
             ))),
+        }
+    }
+
+    async fn handle_fsync(
+        &self,
+        id: u32,
+        cur: &mut WireReader<'_>,
+    ) -> std::result::Result<(u8, BytesMut), SftpErr> {
+        let handle = cur.read_string()?;
+        let entry = self
+            .handles
+            .get(&handle)
+            .ok_or_else(|| SftpErr::failure("invalid SFTP handle"))?;
+        let OpenHandle::File {
+            file, bulk_lease, ..
+        } = entry
+        else {
+            return Err(SftpErr::failure("handle is not a file"));
+        };
+        if bulk_lease.is_some() {
+            return Err(SftpErr::permission_denied(
+                "file handle is exclusively leased for bulk transfer",
+            ));
+        }
+        let file = Arc::clone(file);
+        tokio::task::spawn_blocking(move || file.sync_all())
+            .await
+            .map_err(|e| SftpErr::failure(format!("fsync task failed: {e}")))?
+            .map_err(SftpErr::from_io)?;
+        Ok(status_reply(id, SSH_FX_OK, "ok"))
+    }
+
+    async fn handle_bulk_ext(
+        &mut self,
+        id: u32,
+        cur: &mut WireReader<'_>,
+    ) -> std::result::Result<(u8, BytesMut), SftpErr> {
+        let req = SftpBulkExtRequest::decode(cur)?;
+        match req {
+            SftpBulkExtRequest::Acquire {
+                handle,
+                path,
+                direction,
+                expected_size,
+            } => {
+                self.handle_bulk_acquire(id, handle, path, direction, expected_size)
+                    .await
+            }
+            SftpBulkExtRequest::Release {
+                handle,
+                transfer_token,
+            } => self.handle_bulk_release(id, handle, transfer_token),
+        }
+    }
+
+    async fn handle_bulk_acquire(
+        &mut self,
+        id: u32,
+        handle: String,
+        path: String,
+        direction: SftpBulkDirection,
+        expected_size: u64,
+    ) -> std::result::Result<(u8, BytesMut), SftpErr> {
+        if direction == SftpBulkDirection::Upload {
+            self.check_writable()?;
+        }
+
+        let (target_handle, newly_opened, canonical_path, virtual_path, file_size) =
+            if handle.is_empty() {
+                if path.is_empty() {
+                    return Err(SftpErr::bad_message(
+                        "oxssh-bulk acquire requires a handle or path",
+                    ));
+                }
+                let (real_path, virtual_path) = self.server.resolve_path(&path, true)?;
+                let existed_before = match tokio::fs::metadata(&real_path).await {
+                    Ok(meta) => {
+                        if meta.is_dir() {
+                            return Err(SftpErr::failure("cannot bulk-lease a directory"));
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                };
+
+                let mut opts = OpenOptions::new();
+                match direction {
+                    SftpBulkDirection::Download => {
+                        opts.read(true);
+                    }
+                    SftpBulkDirection::Upload => {
+                        opts.read(true).write(true).create(true);
+                    }
+                }
+
+                #[cfg(unix)]
+                let desired_new_mode = if direction == SftpBulkDirection::Upload {
+                    let mode = match self.server.umask {
+                        Some(mask) => 0o666 & !(mask & 0o777),
+                        None => 0o666,
+                    };
+                    opts.mode(mode);
+                    Some(mode)
+                } else {
+                    None
+                };
+
+                let file = opts.open(&real_path).await.map_err(SftpErr::from_io)?;
+
+                #[cfg(unix)]
+                if let Some(mode) = desired_new_mode
+                    && !existed_before
+                    && self.server.umask.is_some()
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file
+                        .set_permissions(std::fs::Permissions::from_mode(mode))
+                        .await;
+                }
+                #[cfg(not(unix))]
+                let _ = existed_before;
+
+                let canonical_path = std::fs::canonicalize(&real_path).unwrap_or(real_path);
+                if let Some(ref jail) = self.server.canonical_jail
+                    && !canonical_path.starts_with(jail)
+                {
+                    return Err(SftpErr::permission_denied(
+                        "bulk lease target escapes root jail",
+                    ));
+                }
+                if self.is_path_leased(&canonical_path) {
+                    return Err(SftpErr::permission_denied(
+                        "target path is already leased for bulk transfer",
+                    ));
+                }
+
+                let meta = file.metadata().await.map_err(SftpErr::from_io)?;
+                if !meta.is_file() {
+                    return Err(SftpErr::unsupported(
+                        "bulk transfer requires a regular file",
+                    ));
+                }
+                let file_size = meta.len();
+                let std_file = Arc::new(file.into_std().await);
+
+                let new_handle = self.alloc_handle(OpenHandle::File {
+                    file: std_file,
+                    canonical_path: canonical_path.clone(),
+                    virtual_path: virtual_path.clone(),
+                    readable: true,
+                    writable: direction == SftpBulkDirection::Upload,
+                    append: false,
+                    bulk_lease: None,
+                })?;
+                (new_handle, true, canonical_path, virtual_path, file_size)
+            } else {
+                let resolved_override = if !path.is_empty() {
+                    let (real, _) = self.server.resolve_path(&path, true)?;
+                    Some(std::fs::canonicalize(&real).unwrap_or(real))
+                } else {
+                    None
+                };
+
+                let (file, canonical_path, virtual_path) = {
+                    let entry = self
+                        .handles
+                        .get(&handle)
+                        .ok_or_else(|| SftpErr::failure("invalid SFTP handle"))?;
+                    let OpenHandle::File {
+                        file,
+                        canonical_path,
+                        virtual_path,
+                        readable,
+                        writable,
+                        bulk_lease,
+                        ..
+                    } = entry
+                    else {
+                        return Err(SftpErr::failure("handle is not a file"));
+                    };
+                    if bulk_lease.is_some() {
+                        return Err(SftpErr::permission_denied(
+                            "file handle is already leased for bulk transfer",
+                        ));
+                    }
+                    match direction {
+                        SftpBulkDirection::Download if !*readable => {
+                            return Err(SftpErr::permission_denied(
+                                "file handle not opened for reading",
+                            ));
+                        }
+                        SftpBulkDirection::Upload if !*writable => {
+                            return Err(SftpErr::permission_denied(
+                                "file handle not opened for writing",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    if let Some(ref jail) = self.server.canonical_jail
+                        && !canonical_path.starts_with(jail)
+                    {
+                        return Err(SftpErr::permission_denied(
+                            "file handle path escapes root jail",
+                        ));
+                    }
+                    if let Some(ref expected) = resolved_override
+                        && expected != canonical_path
+                    {
+                        return Err(SftpErr::permission_denied(
+                            "bulk lease path does not match open handle",
+                        ));
+                    }
+                    (
+                        Arc::clone(file),
+                        canonical_path.clone(),
+                        virtual_path.clone(),
+                    )
+                };
+
+                if self.is_path_leased(&canonical_path) {
+                    return Err(SftpErr::permission_denied(
+                        "target path is already leased for bulk transfer",
+                    ));
+                }
+
+                let meta = tokio::task::spawn_blocking(move || file.metadata())
+                    .await
+                    .map_err(|e| SftpErr::failure(format!("metadata task failed: {e}")))?
+                    .map_err(SftpErr::from_io)?;
+                if !meta.is_file() {
+                    return Err(SftpErr::unsupported(
+                        "bulk transfer requires a regular file",
+                    ));
+                }
+                (handle, false, canonical_path, virtual_path, meta.len())
+            };
+
+        let (revoke_tx, revoked_rx) = watch::channel(false);
+        let token_res: std::result::Result<[u8; SFTP_BULK_TOKEN_LEN], SftpErr> =
+            if let Some(ref hook) = self.server.bulk_lease_hook {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let event = SftpBulkLeaseEvent::Acquire {
+                    request: SftpBulkLeaseRequest {
+                        handle: target_handle.clone(),
+                        canonical_path: canonical_path.clone(),
+                        virtual_path: virtual_path.clone(),
+                        file_size,
+                        expected_size,
+                        direction,
+                        revoked_rx,
+                    },
+                    reply: reply_tx,
+                };
+                if hook.tx.send(event).await.is_err() {
+                    Err(SftpErr::unsupported("bulk transfer lease hook unavailable"))
+                } else {
+                    match reply_rx.await {
+                        Ok(res) => res,
+                        Err(_) => Err(SftpErr::failure("bulk lease hook dropped reply")),
+                    }
+                }
+            } else {
+                let mut token = [0u8; SFTP_BULK_TOKEN_LEN];
+                rand::rngs::OsRng.try_fill_bytes(&mut token).map_err(|e| {
+                    SftpErr::failure(format!("random token generation failed: {e}"))
+                })?;
+                Ok(token)
+            };
+
+        let transfer_token = match token_res {
+            Ok(tok) => tok,
+            Err(err) => {
+                if newly_opened {
+                    self.handles.remove(&target_handle);
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(OpenHandle::File { bulk_lease, .. }) = self.handles.get_mut(&target_handle) {
+            *bulk_lease = Some(ActiveBulkLease {
+                direction,
+                expected_size,
+                transfer_token,
+                revoke_tx,
+            });
+        }
+
+        let reply = SftpBulkLeaseReply {
+            transfer_token,
+            handle: target_handle,
+            canonical_path: virtual_path,
+            file_size,
+            direction,
+        };
+        let mut out = BytesMut::with_capacity(64 + reply.canonical_path.len() + reply.handle.len());
+        out.put_u32(id);
+        reply.encode(&mut out);
+        Ok((SSH_FXP_EXTENDED_REPLY, out))
+    }
+
+    fn handle_bulk_release(
+        &mut self,
+        id: u32,
+        handle: String,
+        transfer_token: [u8; SFTP_BULK_TOKEN_LEN],
+    ) -> std::result::Result<(u8, BytesMut), SftpErr> {
+        let (lease, canonical_path) = {
+            let entry = self
+                .handles
+                .get_mut(&handle)
+                .ok_or_else(|| SftpErr::failure("invalid SFTP handle"))?;
+            let OpenHandle::File {
+                canonical_path,
+                bulk_lease,
+                ..
+            } = entry
+            else {
+                return Err(SftpErr::failure("handle is not a file"));
+            };
+            let matches = bulk_lease
+                .as_ref()
+                .is_some_and(|l| l.transfer_token == transfer_token);
+            if !matches {
+                return Err(SftpErr::permission_denied(
+                    "invalid or mismatched bulk lease token",
+                ));
+            }
+            (bulk_lease.take().unwrap(), canonical_path.clone())
+        };
+
+        self.notify_lease_revoked(
+            lease,
+            handle,
+            canonical_path,
+            SftpBulkRevokeReason::Released,
+        );
+        Ok(status_reply(id, SSH_FX_OK, "ok"))
+    }
+
+    fn is_path_leased(&self, canonical_path: &Path) -> bool {
+        self.handles.values().any(|entry| match entry {
+            OpenHandle::File {
+                canonical_path: p,
+                bulk_lease: Some(_),
+                ..
+            } => p == canonical_path,
+            _ => false,
+        })
+    }
+}
+
+impl Drop for SftpSessionState<'_> {
+    fn drop(&mut self) {
+        let drained: Vec<(String, OpenHandle)> = self.handles.drain().collect();
+        for (handle, entry) in drained {
+            if let OpenHandle::File {
+                canonical_path,
+                bulk_lease: Some(lease),
+                ..
+            } = entry
+            {
+                let _ = lease.revoke_tx.send(true);
+                if let Some(ref hook) = self.server.bulk_lease_hook {
+                    let _ = hook.tx.try_send(SftpBulkLeaseEvent::Revoke {
+                        transfer_token: lease.transfer_token,
+                        handle,
+                        canonical_path,
+                        reason: SftpBulkRevokeReason::SessionDisconnected,
+                    });
+                }
+            }
         }
     }
 }
@@ -1407,44 +2538,48 @@ async fn apply_attrs_to_path(path: &Path, attrs: &FileAttrs) -> std::result::Res
     Ok(())
 }
 
-async fn apply_attrs_to_file(file: &File, attrs: &FileAttrs) -> std::result::Result<(), SftpErr> {
-    if let Some(size) = attrs.size {
-        file.set_len(size).await.map_err(SftpErr::from_io)?;
-    }
-
-    #[cfg(unix)]
-    if let Some(perm) = attrs.permissions {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(perm & 0o7777))
-            .await
-            .map_err(SftpErr::from_io)?;
-    }
-
-    if let Some((atime, mtime)) = attrs.atime_mtime {
-        let cloned = file.try_clone().await.map_err(SftpErr::from_io)?;
-        let std_file = cloned.into_std().await;
-        let times = std::fs::FileTimes::new()
-            .set_accessed(UNIX_EPOCH + Duration::from_secs(u64::from(atime)))
-            .set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(mtime)));
-        std_file.set_times(times).map_err(SftpErr::from_io)?;
-    }
-
-    if let Some((req_uid, req_gid)) = attrs.uid_gid {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = file.metadata().await.map_err(SftpErr::from_io)?;
-            if meta.uid() != req_uid || meta.gid() != req_gid {
-                return Err(SftpErr::unsupported(
-                    "changing file uid/gid is not supported by internal SFTP",
-                ));
-            }
+async fn apply_attrs_to_std_file(
+    file: Arc<std::fs::File>,
+    attrs: FileAttrs,
+) -> std::result::Result<(), SftpErr> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(size) = attrs.size {
+            file.set_len(size).map_err(SftpErr::from_io)?;
         }
-        #[cfg(not(unix))]
-        let _ = (req_uid, req_gid);
-    }
 
-    Ok(())
+        #[cfg(unix)]
+        if let Some(perm) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(perm & 0o7777))
+                .map_err(SftpErr::from_io)?;
+        }
+
+        if let Some((atime, mtime)) = attrs.atime_mtime {
+            let times = std::fs::FileTimes::new()
+                .set_accessed(UNIX_EPOCH + Duration::from_secs(u64::from(atime)))
+                .set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(mtime)));
+            file.set_times(times).map_err(SftpErr::from_io)?;
+        }
+
+        if let Some((req_uid, req_gid)) = attrs.uid_gid {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = file.metadata().map_err(SftpErr::from_io)?;
+                if meta.uid() != req_uid || meta.gid() != req_gid {
+                    return Err(SftpErr::unsupported(
+                        "changing file uid/gid is not supported by internal SFTP",
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (req_uid, req_gid);
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| SftpErr::failure(format!("fsetstat task failed: {e}")))?
 }
 
 fn format_longname(name: &str, meta: &std::fs::Metadata) -> String {
@@ -1577,6 +2712,11 @@ impl<'a> WireReader<'a> {
         Ok(slice)
     }
 
+    pub fn read_u8(&mut self) -> std::result::Result<u8, SftpErr> {
+        let b = self.take(1)?;
+        Ok(b[0])
+    }
+
     pub fn read_u32(&mut self) -> std::result::Result<u32, SftpErr> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -1603,6 +2743,154 @@ impl<'a> WireReader<'a> {
             .map(ToOwned::to_owned)
             .map_err(|_| SftpErr::bad_message("invalid UTF-8 string in SFTP packet"))
     }
+
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+}
+
+/// Cancel-safe incremental SFTP packet reader for multiplexed `tokio::select!` loops.
+struct PacketReader {
+    hdr: [u8; 4],
+    hdr_filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+}
+
+impl PacketReader {
+    fn new() -> Self {
+        Self {
+            hdr: [0u8; 4],
+            hdr_filled: 0,
+            body: Vec::new(),
+            body_filled: 0,
+        }
+    }
+
+    async fn read_next<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<(u8, Vec<u8>)>> {
+        use tokio::io::AsyncReadExt;
+
+        while self.hdr_filled < 4 {
+            let n = reader.read(&mut self.hdr[self.hdr_filled..]).await?;
+            if n == 0 {
+                if self.hdr_filled == 0 {
+                    return Ok(None);
+                }
+                return Err(OxError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated SFTP packet length header",
+                )));
+            }
+            self.hdr_filled += n;
+        }
+
+        if self.body.is_empty() {
+            let len = u32::from_be_bytes(self.hdr) as usize;
+            if len == 0 || len > MAX_SFTP_PACKET_BYTES {
+                return Err(OxError::FrameTooLarge {
+                    actual: len,
+                    max: MAX_SFTP_PACKET_BYTES,
+                });
+            }
+            self.body = vec![0u8; len];
+            self.body_filled = 0;
+        }
+
+        while self.body_filled < self.body.len() {
+            let n = reader.read(&mut self.body[self.body_filled..]).await?;
+            if n == 0 {
+                return Err(OxError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated SFTP packet body",
+                )));
+            }
+            self.body_filled += n;
+        }
+
+        let body = std::mem::take(&mut self.body);
+        self.hdr_filled = 0;
+        self.body_filled = 0;
+        let pkt_type = body[0];
+        let payload = body[1..].to_vec();
+        Ok(Some((pkt_type, payload)))
+    }
+}
+
+/// Cancel-safe queued SFTP packet writer for multiplexed `tokio::select!` loops.
+struct PacketWriter {
+    queue: VecDeque<Vec<u8>>,
+    front_offset: usize,
+    needs_flush: bool,
+}
+
+impl PacketWriter {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            front_offset: 0,
+            needs_flush: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty() && !self.needs_flush
+    }
+
+    fn pending_packets(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn enqueue(&mut self, pkt_type: u8, payload: &[u8]) -> Result<()> {
+        let total_len = payload
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| OxError::Protocol("SFTP response length overflow".to_owned()))?;
+        if total_len > MAX_SFTP_PACKET_BYTES {
+            return Err(OxError::FrameTooLarge {
+                actual: total_len,
+                max: MAX_SFTP_PACKET_BYTES,
+            });
+        }
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.extend_from_slice(&(total_len as u32).to_be_bytes());
+        frame.push(pkt_type);
+        frame.extend_from_slice(payload);
+        self.queue.push_back(frame);
+        Ok(())
+    }
+
+    async fn drive_write<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
+        while let Some(front) = self.queue.front() {
+            let n = writer.write(&front[self.front_offset..]).await?;
+            if n == 0 {
+                return Err(OxError::Io(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "SFTP response write returned 0 bytes",
+                )));
+            }
+            self.front_offset += n;
+            self.needs_flush = true;
+            if self.front_offset >= front.len() {
+                self.queue.pop_front();
+                self.front_offset = 0;
+            }
+        }
+        if self.needs_flush {
+            writer.flush().await?;
+            self.needs_flush = false;
+        }
+        Ok(())
+    }
+
+    async fn flush_all<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
+        while !self.is_empty() {
+            self.drive_write(writer).await?;
+        }
+        Ok(())
+    }
 }
 
 fn put_bytes(out: &mut BytesMut, data: &[u8]) {
@@ -1619,7 +2907,9 @@ fn status_reply(id: u32, code: u32, message: &str) -> (u8, BytesMut) {
     (SSH_FXP_STATUS, out)
 }
 
+#[cfg(test)]
 async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<(u8, Vec<u8>)>> {
+    use tokio::io::AsyncReadExt;
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -1642,6 +2932,7 @@ async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<(u8,
     Ok(Some((pkt_type, payload)))
 }
 
+#[cfg(test)]
 async fn write_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
     pkt_type: u8,
@@ -1669,7 +2960,6 @@ async fn write_packet<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::TryRngCore;
 
     async fn send_pkt<W: AsyncWrite + Unpin>(w: &mut W, pkt_type: u8, body: &[u8]) {
         write_packet(w, pkt_type, body).await.expect("write_packet");
@@ -2115,8 +3405,8 @@ mod tests {
             .expect("hop2 symlink");
         std::os::unix::fs::symlink("hop2", root.join("hop1")).expect("hop1 symlink");
 
-        let server = InternalSftpServer::new(SftpConfig::new(&root).with_root_jail(&root))
-            .expect("server");
+        let server =
+            InternalSftpServer::new(SftpConfig::new(&root).with_root_jail(&root)).expect("server");
         let (mut client, server_stream) = tokio::io::duplex(32 * 1024);
         let server_task = tokio::spawn(async move { server.serve(server_stream).await });
 
@@ -2256,6 +3546,478 @@ mod tests {
 
         drop(client);
         server_task.await.expect("join").expect("clean exit");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn sftp_pipelined_concurrent_writes_and_1mib_reads_and_fsync() {
+        let root = make_temp_dir("oxssh-sftp-pipe");
+        let server =
+            InternalSftpServer::new(SftpConfig::new(&root).with_root_jail(&root)).expect("server");
+
+        let (client, server_stream) = tokio::io::duplex(2 * 1024 * 1024);
+        let server_task = tokio::spawn(async move { server.serve(server_stream).await });
+
+        exercise_pipelined_file(client, &root).await;
+        server_task.await.expect("join").expect("clean exit");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sftp_sidecar_pipelined_upload_fsync_download_and_close() {
+        use quinn::{ClientConfig, Endpoint, ServerConfig};
+        use quinn_bulk::{BulkConfig, BulkSidecarDriver};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let config =
+            ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key.into()).unwrap();
+        let ep = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut peer = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        peer.set_default_client_config(
+            ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
+        );
+        let connecting = peer.connect(ep.local_addr().unwrap(), "localhost").unwrap();
+        let (client_side, server_side) =
+            tokio::try_join!(connecting, async { ep.accept().await.unwrap().await }).unwrap();
+        let root = make_temp_dir("oxssh-sftp-sidecar");
+        let server = InternalSftpServer::new(SftpConfig::new(&root).with_root_jail(&root)).unwrap();
+        let (app, local) = tokio::io::duplex(2 * 1024 * 1024);
+        let (raw, remote) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(remote);
+        let (stdin, stdout) = tokio::io::split(local);
+        let server_task = tokio::spawn(bulk::serve(
+            server,
+            r,
+            w,
+            BulkSidecarDriver::from_single(server_side.clone(), BulkConfig::default()),
+        ));
+        let client_task = tokio::spawn(bulk::pump(
+            stdin,
+            stdout,
+            raw,
+            BulkSidecarDriver::from_single(client_side.clone(), BulkConfig::default()),
+        ));
+        tokio::time::timeout(Duration::from_secs(30), exercise_pipelined_file(app, &root))
+            .await
+            .expect("sidecar timeout");
+        client_task.await.unwrap().unwrap();
+        server_task.await.unwrap().unwrap();
+        // Both directions must use an object stream, not just inline fallback.
+        assert!(client_side.stats().frame_tx.stream > 0);
+        assert!(server_side.stats().frame_tx.stream > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn exercise_pipelined_file(mut client: tokio::io::DuplexStream, root: &Path) {
+        // Handshake and inspect advertised extensions in SSH_FXP_VERSION.
+        let mut init = BytesMut::new();
+        init.put_u32(3);
+        send_pkt(&mut client, SSH_FXP_INIT, &init).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_VERSION);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 3);
+        let mut exts = HashMap::new();
+        while cur.remaining() > 0 {
+            let k = cur.read_string().unwrap();
+            let v = cur.read_string().unwrap();
+            exts.insert(k, v);
+        }
+        assert_eq!(
+            exts.get(SFTP_EXT_POSIX_RENAME).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(exts.get(SFTP_EXT_FSYNC).map(String::as_str), Some("1"));
+        assert_eq!(exts.get(SFTP_EXT_OXSSH_BULK).map(String::as_str), Some("1"));
+
+        // Open file for read+write.
+        let mut open = BytesMut::new();
+        open.put_u32(1);
+        put_bytes(&mut open, b"/big.bin");
+        open.put_u32(SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC);
+        FileAttrs::default().encode(&mut open);
+        send_pkt(&mut client, SSH_FXP_OPEN, &open).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_HANDLE);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 1);
+        let handle = cur.read_string().unwrap();
+
+        // Pipeline 32 concurrent 32 KiB writes (= 1 MiB total) WITHOUT awaiting each reply first!
+        const CHUNKS: usize = 32;
+        const CHUNK_LEN: usize = 32 * 1024;
+        let mut expected = vec![0u8; CHUNKS * CHUNK_LEN];
+        for i in 0..CHUNKS {
+            let start = i * CHUNK_LEN;
+            let fill = ((i * 37 + 11) & 0xff) as u8;
+            expected[start..start + CHUNK_LEN].fill(fill);
+            let mut wr = BytesMut::with_capacity(64 + CHUNK_LEN);
+            wr.put_u32(100 + i as u32);
+            put_bytes(&mut wr, handle.as_bytes());
+            wr.put_u64(start as u64);
+            put_bytes(&mut wr, &expected[start..start + CHUNK_LEN]);
+            send_pkt(&mut client, SSH_FXP_WRITE, &wr).await;
+        }
+
+        // Collect all 32 responses (may complete out of order; verify exact ID set and SSH_FX_OK).
+        let mut seen_ids = std::collections::HashSet::new();
+        for _ in 0..CHUNKS {
+            let (rtype, rbody) = recv_pkt(&mut client).await;
+            assert_eq!(rtype, SSH_FXP_STATUS);
+            let mut cur = WireReader::new(&rbody);
+            let id = cur.read_u32().unwrap();
+            let code = cur.read_u32().unwrap();
+            assert_eq!(code, SSH_FX_OK);
+            assert!(seen_ids.insert(id));
+        }
+        assert_eq!(seen_ids.len(), CHUNKS);
+
+        // Invoke fsync@openssh.com on the handle.
+        let mut fs = BytesMut::new();
+        fs.put_u32(200);
+        put_bytes(&mut fs, SFTP_EXT_FSYNC.as_bytes());
+        put_bytes(&mut fs, handle.as_bytes());
+        send_pkt(&mut client, SSH_FXP_EXTENDED, &fs).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_STATUS);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 200);
+        assert_eq!(cur.read_u32().unwrap(), SSH_FX_OK);
+
+        // Single 1 MiB SSH_FXP_READ returns the full 1 MiB (proving raised MAX_SFTP_READ_LEN = 1 MiB)!
+        let mut rd = BytesMut::new();
+        rd.put_u32(201);
+        put_bytes(&mut rd, handle.as_bytes());
+        rd.put_u64(0);
+        rd.put_u32(MAX_SFTP_READ_LEN as u32);
+        send_pkt(&mut client, SSH_FXP_READ, &rd).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_DATA);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 201);
+        let read_data = cur.read_bytes().unwrap();
+        assert_eq!(read_data.len(), MAX_SFTP_READ_LEN);
+        assert_eq!(read_data, expected.as_slice());
+
+        // Last READ is answered inline even while the download lease is active.
+        let mut eof = BytesMut::new();
+        eof.put_u32(203);
+        put_bytes(&mut eof, handle.as_bytes());
+        eof.put_u64(expected.len() as u64);
+        eof.put_u32(CHUNK_LEN as u32);
+        send_pkt(&mut client, SSH_FXP_READ, &eof).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_STATUS);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 203);
+        assert_eq!(cur.read_u32().unwrap(), SSH_FX_EOF);
+
+        // Close handle and verify on-disk bytes.
+        let mut cl = BytesMut::new();
+        cl.put_u32(202);
+        put_bytes(&mut cl, handle.as_bytes());
+        send_pkt(&mut client, SSH_FXP_CLOSE, &cl).await;
+        let _ = recv_pkt(&mut client).await;
+
+        assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn sftp_bulk_extension_enforces_jail_read_only_exclusive_lease_and_revocation() {
+        let root = make_temp_dir("oxssh-sftp-bulk");
+        let outside = make_temp_dir("oxssh-sftp-bulk-out");
+        std::fs::write(root.join("payload.bin"), b"0123456789abcdef").unwrap();
+        std::fs::write(outside.join("secret.bin"), b"OUTSIDE").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.bin"), root.join("escape_bulk")).unwrap();
+
+        let (hook, mut hook_rx) = SftpBulkLeaseHook::channel(16);
+        let expected_token: [u8; SFTP_BULK_TOKEN_LEN] = *b"OXBULK-TOKEN-001";
+        let expected_token2: [u8; SFTP_BULK_TOKEN_LEN] = *b"OXBULK-TOKEN-002";
+
+        // Mock bulk coordinator actor recording acquired requests and revocation reasons.
+        let (revoke_log_tx, mut revoke_log_rx) = mpsc::channel(16);
+        let hook_task = tokio::spawn(async move {
+            let mut next = 0usize;
+            let mut watches = Vec::new();
+            while let Some(ev) = hook_rx.recv().await {
+                match ev {
+                    SftpBulkLeaseEvent::Acquire { request, reply } => {
+                        let tok = if next == 0 {
+                            expected_token
+                        } else {
+                            expected_token2
+                        };
+                        next += 1;
+                        watches.push((request.canonical_path.clone(), request.revoked_rx));
+                        let _ = reply.send(Ok(tok));
+                    }
+                    SftpBulkLeaseEvent::Revoke {
+                        transfer_token,
+                        handle,
+                        reason,
+                        ..
+                    } => {
+                        let _ = revoke_log_tx.send((transfer_token, handle, reason)).await;
+                    }
+                }
+            }
+            watches
+        });
+
+        let server = InternalSftpServer::new(
+            SftpConfig::new(&root)
+                .with_root_jail(&root)
+                .with_bulk_lease_hook(hook.clone()),
+        )
+        .expect("server");
+
+        let (mut client, server_stream) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move { server.serve(server_stream).await });
+
+        // Init
+        let mut init = BytesMut::new();
+        init.put_u32(3);
+        send_pkt(&mut client, SSH_FXP_INIT, &init).await;
+        let (rtype, _) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_VERSION);
+
+        // 1. Path traversal / symlink escape via oxssh-bulk@oxssh.dev MUST be rejected!
+        for (req_id, bad_path) in [(1u32, "../../etc/passwd"), (2, "/escape_bulk")] {
+            #[cfg(not(unix))]
+            if req_id == 2 {
+                continue;
+            }
+            let mut ext = BytesMut::new();
+            ext.put_u32(req_id);
+            put_bytes(&mut ext, SFTP_EXT_OXSSH_BULK.as_bytes());
+            SftpBulkExtRequest::Acquire {
+                handle: String::new(),
+                path: bad_path.to_owned(),
+                direction: SftpBulkDirection::Download,
+                expected_size: 0,
+            }
+            .encode(&mut ext);
+            send_pkt(&mut client, SSH_FXP_EXTENDED, &ext).await;
+            let (rtype, rbody) = recv_pkt(&mut client).await;
+            assert_eq!(rtype, SSH_FXP_STATUS);
+            let mut cur = WireReader::new(&rbody);
+            assert_eq!(cur.read_u32().unwrap(), req_id);
+            assert_eq!(cur.read_u32().unwrap(), SSH_FX_PERMISSION_DENIED);
+        }
+
+        // 2. Open "/payload.bin" for read+write and acquire an exclusive Download bulk lease.
+        let mut open = BytesMut::new();
+        open.put_u32(10);
+        put_bytes(&mut open, b"/payload.bin");
+        open.put_u32(SSH_FXF_READ | SSH_FXF_WRITE);
+        FileAttrs::default().encode(&mut open);
+        send_pkt(&mut client, SSH_FXP_OPEN, &open).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_HANDLE);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 10);
+        let handle = cur.read_string().unwrap();
+
+        let mut acq = BytesMut::new();
+        acq.put_u32(11);
+        put_bytes(&mut acq, SFTP_EXT_OXSSH_BULK.as_bytes());
+        SftpBulkExtRequest::Acquire {
+            handle: handle.clone(),
+            path: "/payload.bin".into(),
+            direction: SftpBulkDirection::Download,
+            expected_size: 0,
+        }
+        .encode(&mut acq);
+        send_pkt(&mut client, SSH_FXP_EXTENDED, &acq).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_EXTENDED_REPLY);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 11);
+        let reply = SftpBulkLeaseReply::decode(&mut cur).unwrap();
+        assert_eq!(reply.transfer_token, expected_token);
+        assert_eq!(reply.handle, handle);
+        assert_eq!(reply.canonical_path, "/payload.bin"); // jailed virtual path (never leaks host path!)
+        assert_eq!(reply.file_size, 16);
+        assert_eq!(reply.direction, SftpBulkDirection::Download);
+
+        // 3. While leased exclusively, normal READ, WRITE, and second Acquire MUST be rejected!
+        let mut rd = BytesMut::new();
+        rd.put_u32(12);
+        put_bytes(&mut rd, handle.as_bytes());
+        rd.put_u64(0);
+        rd.put_u32(16);
+        send_pkt(&mut client, SSH_FXP_READ, &rd).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_STATUS);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 12);
+        assert_eq!(cur.read_u32().unwrap(), SSH_FX_PERMISSION_DENIED);
+
+        let mut wr = BytesMut::new();
+        wr.put_u32(13);
+        put_bytes(&mut wr, handle.as_bytes());
+        wr.put_u64(0);
+        put_bytes(&mut wr, b"nope");
+        send_pkt(&mut client, SSH_FXP_WRITE, &wr).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_STATUS);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 13);
+        assert_eq!(cur.read_u32().unwrap(), SSH_FX_PERMISSION_DENIED);
+
+        // 4. Explicit Release unlocks normal READ and notifies hook with Released.
+        let mut rel = BytesMut::new();
+        rel.put_u32(14);
+        put_bytes(&mut rel, SFTP_EXT_OXSSH_BULK.as_bytes());
+        SftpBulkExtRequest::Release {
+            handle: handle.clone(),
+            transfer_token: expected_token,
+        }
+        .encode(&mut rel);
+        send_pkt(&mut client, SSH_FXP_EXTENDED, &rel).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_STATUS);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 14);
+        assert_eq!(cur.read_u32().unwrap(), SSH_FX_OK);
+
+        let (rev_tok, rev_h, rev_reason) = revoke_log_rx.recv().await.unwrap();
+        assert_eq!(rev_tok, expected_token);
+        assert_eq!(rev_h, handle);
+        assert_eq!(rev_reason, SftpBulkRevokeReason::Released);
+
+        // Normal READ now succeeds!
+        let mut rd2 = BytesMut::new();
+        rd2.put_u32(15);
+        put_bytes(&mut rd2, handle.as_bytes());
+        rd2.put_u64(0);
+        rd2.put_u32(16);
+        send_pkt(&mut client, SSH_FXP_READ, &rd2).await;
+        let (rtype, rbody) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_DATA);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 15);
+        assert_eq!(cur.read_bytes().unwrap(), b"0123456789abcdef");
+
+        // 5. Re-acquire lease and close handle via SSH_FXP_CLOSE -> revokes cleanly with HandleClosed!
+        let mut acq2 = BytesMut::new();
+        acq2.put_u32(16);
+        put_bytes(&mut acq2, SFTP_EXT_OXSSH_BULK.as_bytes());
+        SftpBulkExtRequest::Acquire {
+            handle: handle.clone(),
+            path: String::new(),
+            direction: SftpBulkDirection::Upload,
+            expected_size: 16,
+        }
+        .encode(&mut acq2);
+        send_pkt(&mut client, SSH_FXP_EXTENDED, &acq2).await;
+        let (rtype, _) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_EXTENDED_REPLY);
+
+        let mut cl = BytesMut::new();
+        cl.put_u32(17);
+        put_bytes(&mut cl, handle.as_bytes());
+        send_pkt(&mut client, SSH_FXP_CLOSE, &cl).await;
+        let (rtype, _) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_STATUS);
+
+        let (rev_tok2, rev_h2, rev_reason2) = revoke_log_rx.recv().await.unwrap();
+        assert_eq!(rev_tok2, expected_token2);
+        assert_eq!(rev_h2, handle);
+        assert_eq!(rev_reason2, SftpBulkRevokeReason::HandleClosed);
+
+        // 6. Acquire by path and disconnect without closing -> revokes on disconnect!
+        let mut acq3 = BytesMut::new();
+        acq3.put_u32(18);
+        put_bytes(&mut acq3, SFTP_EXT_OXSSH_BULK.as_bytes());
+        SftpBulkExtRequest::Acquire {
+            handle: String::new(),
+            path: "/payload.bin".into(),
+            direction: SftpBulkDirection::Download,
+            expected_size: 0,
+        }
+        .encode(&mut acq3);
+        send_pkt(&mut client, SSH_FXP_EXTENDED, &acq3).await;
+        let (rtype, _) = recv_pkt(&mut client).await;
+        assert_eq!(rtype, SSH_FXP_EXTENDED_REPLY);
+
+        drop(client);
+        server_task.await.expect("join").expect("clean exit");
+
+        let (_, _, rev_reason3) = revoke_log_rx.recv().await.unwrap();
+        assert_eq!(rev_reason3, SftpBulkRevokeReason::SessionDisconnected);
+
+        // 7. Read-only mode MUST reject Upload bulk leases while allowing Download bulk leases!
+        let ro_server = InternalSftpServer::new(
+            SftpConfig::new(&root)
+                .with_root_jail(&root)
+                .with_read_only(true),
+        )
+        .expect("ro server");
+        let (mut ro_client, ro_stream) = tokio::io::duplex(32 * 1024);
+        let ro_task = tokio::spawn(async move { ro_server.serve(ro_stream).await });
+
+        let mut init = BytesMut::new();
+        init.put_u32(3);
+        send_pkt(&mut ro_client, SSH_FXP_INIT, &init).await;
+        let _ = recv_pkt(&mut ro_client).await;
+
+        let mut up_ro = BytesMut::new();
+        up_ro.put_u32(1);
+        put_bytes(&mut up_ro, SFTP_EXT_OXSSH_BULK.as_bytes());
+        SftpBulkExtRequest::Acquire {
+            handle: String::new(),
+            path: "/new-upload.bin".into(),
+            direction: SftpBulkDirection::Upload,
+            expected_size: 100,
+        }
+        .encode(&mut up_ro);
+        send_pkt(&mut ro_client, SSH_FXP_EXTENDED, &up_ro).await;
+        let (rtype, rbody) = recv_pkt(&mut ro_client).await;
+        assert_eq!(rtype, SSH_FXP_STATUS);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 1);
+        assert_eq!(cur.read_u32().unwrap(), SSH_FX_PERMISSION_DENIED);
+        assert!(!root.join("new-upload.bin").exists());
+
+        let mut dl_ro = BytesMut::new();
+        dl_ro.put_u32(2);
+        put_bytes(&mut dl_ro, SFTP_EXT_OXSSH_BULK.as_bytes());
+        SftpBulkExtRequest::Acquire {
+            handle: String::new(),
+            path: "/payload.bin".into(),
+            direction: SftpBulkDirection::Download,
+            expected_size: 0,
+        }
+        .encode(&mut dl_ro);
+        send_pkt(&mut ro_client, SSH_FXP_EXTENDED, &dl_ro).await;
+        let (rtype, rbody) = recv_pkt(&mut ro_client).await;
+        assert_eq!(rtype, SSH_FXP_EXTENDED_REPLY);
+        let mut cur = WireReader::new(&rbody);
+        assert_eq!(cur.read_u32().unwrap(), 2);
+        let dl_reply = SftpBulkLeaseReply::decode(&mut cur).unwrap();
+        assert_eq!(dl_reply.file_size, 16);
+        assert_eq!(dl_reply.direction, SftpBulkDirection::Download);
+
+        drop(ro_client);
+        ro_task.await.expect("join").expect("clean exit");
+        drop(hook);
+        let watches = hook_task.await.unwrap();
+        assert_eq!(watches.len(), 3);
+        for (_, rx) in watches {
+            assert!(
+                *rx.borrow(),
+                "every lease watch must be flipped to revoked=true"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
     }

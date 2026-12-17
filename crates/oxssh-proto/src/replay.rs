@@ -66,10 +66,10 @@ impl ReplayDedupTable {
                 break;
             }
             self.expiry_queue.pop_front();
-            if let Some(rec) = self.records.get(&hid) {
-                if rec.recorded_at_ms == ts {
-                    self.records.remove(&hid);
-                }
+            if let Some(rec) = self.records.get(&hid)
+                && rec.recorded_at_ms == ts
+            {
+                self.records.remove(&hid);
             }
         }
     }

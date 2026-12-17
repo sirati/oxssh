@@ -72,7 +72,7 @@ pub enum MuxRequest {
     CancelForward(ForwardSpec),
     /// `~#`: list all active forwards managed by the master.
     ListForwards,
-    /// Open a multiplexed shell or exec session over this IPC stream.
+    /// Open a multiplexed shell, exec, or subsystem session over this IPC stream.
     OpenSession {
         /// `None` requests an interactive shell; `Some(cmd)` executes a command.
         command: Option<String>,
@@ -84,6 +84,14 @@ pub enum MuxRequest {
         /// Whether to enable SSH agent forwarding for this session.
         #[serde(default)]
         forward_agent: bool,
+        /// Optional SSH subsystem name (e.g. `"sftp"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subsystem: Option<String>,
+        /// Optional local Unix socket path for `OxAppTransport v1` rich sideband attachment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_transport_sock: Option<String>,
+        #[serde(default)]
+        sftp_bulk: bool,
     },
 }
 
@@ -95,6 +103,9 @@ pub enum MuxResponse {
         master_pid: u32,
         active_sessions: usize,
         forwards: usize,
+        /// Older masters ignore the subsystem field and would start a shell instead.
+        #[serde(default)]
+        supports_subsystems: bool,
     },
     /// Acknowledgement for `MuxRequest::Exit` or `MuxRequest::Stop`.
     Ack,
@@ -111,6 +122,9 @@ pub enum MuxResponse {
     /// bidirectional `MuxClientFrame` / `MuxServerFrame` streaming.
     SessionOpened {
         session_id: u64,
+        /// Whether the master accepted and attached the requested `app_transport_sock`.
+        #[serde(default)]
+        rich_accepted: bool,
     },
     /// Error reply for a rejected or failed control request.
     Error {
@@ -619,6 +633,9 @@ mod tests {
                 )),
                 env: vec![("LANG".into(), "C.UTF-8".into())],
                 forward_agent: true,
+                subsystem: Some("sftp".into()),
+                app_transport_sock: Some("/tmp/oxssh-app.sock".into()),
+                sftp_bulk: true,
             },
         ];
 
@@ -634,6 +651,7 @@ mod tests {
                 master_pid: 4242,
                 active_sessions: 3,
                 forwards: 2,
+                supports_subsystems: true,
             },
             MuxResponse::Ack,
             MuxResponse::ForwardAdded {
@@ -649,7 +667,10 @@ mod tests {
                 },
                 bound_addr: "127.0.0.1:1080".into(),
             }]),
-            MuxResponse::SessionOpened { session_id: 99 },
+            MuxResponse::SessionOpened {
+                session_id: 99,
+                rich_accepted: true,
+            },
             MuxResponse::Error {
                 message: "nope".into(),
             },
@@ -740,5 +761,57 @@ mod tests {
         let mut truncated: &[u8] = &[0x00, 0x01];
         let err = read_request_opt(&mut truncated).await.unwrap_err();
         assert!(matches!(err, OxError::Protocol(_)));
+    }
+
+    #[test]
+    fn backwards_compatible_json_deserialization_without_new_fields() {
+        // Pre-upgrade MuxRequest::OpenSession JSON without `subsystem` or `app_transport_sock`.
+        let old_req_json = br#"{"OpenSession":{"command":"uname -a","pty":null,"env":[["TERM","xterm"]],"forward_agent":false}}"#;
+        let decoded_req: MuxRequest = decode_json_frame(old_req_json).unwrap();
+        assert_eq!(
+            decoded_req,
+            MuxRequest::OpenSession {
+                command: Some("uname -a".into()),
+                pty: None,
+                env: vec![("TERM".into(), "xterm".into())],
+                forward_agent: false,
+                subsystem: None,
+                app_transport_sock: None,
+                sftp_bulk: false,
+            }
+        );
+
+        // Even older minimal OpenSession without `env` / `forward_agent`.
+        let minimal_req_json = br#"{"OpenSession":{"command":null,"pty":null}}"#;
+        let decoded_min: MuxRequest = decode_json_frame(minimal_req_json).unwrap();
+        assert_eq!(
+            decoded_min,
+            MuxRequest::OpenSession {
+                command: None,
+                pty: None,
+                env: Vec::new(),
+                forward_agent: false,
+                subsystem: None,
+                app_transport_sock: None,
+                sftp_bulk: false,
+            }
+        );
+
+        let old_alive = br#"{"Alive":{"master_pid":42,"active_sessions":1,"forwards":0}}"#;
+        assert!(matches!(
+            decode_json_frame::<MuxResponse>(old_alive).unwrap(),
+            MuxResponse::Alive { supports_subsystems: false, .. }
+        ));
+
+        // Pre-upgrade MuxResponse::SessionOpened JSON without `rich_accepted`.
+        let old_resp_json = br#"{"SessionOpened":{"session_id":42}}"#;
+        let decoded_resp: MuxResponse = decode_json_frame(old_resp_json).unwrap();
+        assert_eq!(
+            decoded_resp,
+            MuxResponse::SessionOpened {
+                session_id: 42,
+                rich_accepted: false,
+            }
+        );
     }
 }

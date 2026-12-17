@@ -548,4 +548,151 @@ pub enum OxMessage {
         server_x25519_pub: [u8; 32],
         challenges: Vec<IssuedChallengeWire>,
     },
+    /// Client advertises optional post-auth extension names on a dedicated bi-stream.
+    /// Older servers without this variant reset only that bi-stream cleanly without
+    /// breaking the primary session.
+    ExtensionNegotiate {
+        extensions: Vec<String>,
+    },
+    /// Server responds with the intersection of supported extensions and, when
+    /// `"bulk-transport/1"` is enabled, an authenticated sidecar grant.
+    ExtensionNegotiateReply {
+        supported: Vec<String>,
+        bulk_grant: Option<BulkSidecarGrantWire>,
+    },
+    /// First control frame sent on an `oxssh-bulk/1` sidecar QUIC stream binding
+    /// the sidecar to an already-authenticated primary `oxssh/1` session via
+    /// `HMAC(exporter_main, exporter_sidecar)`.
+    BulkSidecarAuth {
+        /// Reliable TCP multiplexing already repairs loss on this path.
+        is_qmux: bool,
+        /// Shared by the sidecars carrying a single transfer on bonded paths.
+        group_id: [u8; 16],
+        max_rx_ram_bytes: u64,
+        /// Offered over the pinned A-C connection only when a relay was requested.
+        relay_secret: Option<[u8; 32]>,
+        handshake_id: [u8; 16],
+        grant_token: [u8; 32],
+        binding_mac: [u8; 32],
+    },
+    /// Opt-in `TrustedProxyJump` custody relay open request sent to an explicitly
+    /// trusted jump host (`PermitBulkRelay yes` required on relay).
+    TrustedRelayOpen {
+        transfer_id: u32,
+        target_host: String,
+        target_port: u16,
+        ticket: Vec<u8>,
+        custody_ram_bytes: u64,
+    },
+    /// Relay server acknowledgement for a `TrustedRelayOpen` request.
+    TrustedRelayAck {
+        accepted: bool,
+        custody_ram_bytes: u64,
+        message: String,
+    },
+    /// Client opens an `OxAppTransport v1` rich application transport session
+    /// (`mode = 1` server-side `SPLICE` into unmodified command stdin, `mode = 2`
+    /// direct `Deliver` sideband socket/fd to remote rich-aware process).
+    RichTransportOpen {
+        mode: u8,
+        max_rx_ram: u64,
+    },
+    /// Server acknowledgement for `RichTransportOpen`.
+    RichTransportAck {
+        accepted: bool,
+        max_rx_ram: u64,
+        message: String,
+    },
+}
+
+/// Authenticated bulk sidecar grant returned inside [`OxMessage::ExtensionNegotiateReply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkSidecarGrantWire {
+    /// Primary session handshake identifier.
+    pub handshake_id: [u8; 16],
+    /// Single-use 256-bit sidecar grant token.
+    pub grant_token: [u8; 32],
+    /// Server's advertised bulk receive RAM budget in bytes.
+    pub max_rx_ram_bytes: u64,
+    /// Maximum bulk datagram payload size in bytes (`0` = negotiate from QUIC path MTU).
+    pub max_datagram_bytes: u16,
+}
+
+#[cfg(test)]
+mod extension_wire_tests {
+    use super::*;
+    use crate::wire::{OXSSH_PROTO_VERSION, decode_payload, encode_payload};
+
+    #[test]
+    fn append_only_extension_variants_roundtrip_and_preserve_existing_tags() {
+        let hello = OxMessage::ClientHello {
+            version: OXSSH_PROTO_VERSION,
+            handshake_id: HandshakeId([0xAB; 16]),
+            attempt_idx: 0,
+            username: "alice".into(),
+            capabilities: Capabilities::client_default(),
+            zero_rtt: None,
+        };
+        let hello_bytes = encode_payload(&hello).expect("encode client hello");
+        // Tag 0 must remain ClientHello for strict wire backwards compatibility.
+        assert_eq!(hello_bytes[0], 0);
+        assert_eq!(
+            decode_payload::<OxMessage>(&hello_bytes).expect("decode client hello"),
+            hello
+        );
+
+        let msgs = vec![
+            OxMessage::ExtensionNegotiate {
+                extensions: vec![
+                    oxssh_core::EXT_BULK_TRANSPORT_V1.to_string(),
+                    oxssh_core::EXT_APP_TRANSPORT_V1.to_string(),
+                ],
+            },
+            OxMessage::ExtensionNegotiateReply {
+                supported: vec![oxssh_core::EXT_BULK_TRANSPORT_V1.to_string()],
+                bulk_grant: Some(BulkSidecarGrantWire {
+                    handshake_id: [0x11; 16],
+                    grant_token: [0x22; 32],
+                    max_rx_ram_bytes: 16 * 1024 * 1024,
+                    max_datagram_bytes: 1200,
+                }),
+            },
+            OxMessage::BulkSidecarAuth {
+                is_qmux: true,
+                group_id: [0x22; 16],
+                max_rx_ram_bytes: 16 * 1024 * 1024,
+                relay_secret: None,
+                handshake_id: [0x11; 16],
+                grant_token: [0x22; 32],
+                binding_mac: [0x33; 32],
+            },
+            OxMessage::TrustedRelayOpen {
+                transfer_id: 42,
+                target_host: "target.internal".into(),
+                target_port: 2222,
+                ticket: vec![1, 2, 3, 4],
+                custody_ram_bytes: 16 * 1024 * 1024,
+            },
+            OxMessage::TrustedRelayAck {
+                accepted: true,
+                custody_ram_bytes: 8 * 1024 * 1024,
+                message: "ok".into(),
+            },
+            OxMessage::RichTransportOpen {
+                mode: 1,
+                max_rx_ram: 16 * 1024 * 1024,
+            },
+            OxMessage::RichTransportAck {
+                accepted: true,
+                max_rx_ram: 16 * 1024 * 1024,
+                message: String::new(),
+            },
+        ];
+
+        for msg in msgs {
+            let encoded = encode_payload(&msg).expect("encode extension msg");
+            let decoded: OxMessage = decode_payload(&encoded).expect("decode extension msg");
+            assert_eq!(decoded, msg);
+        }
+    }
 }
