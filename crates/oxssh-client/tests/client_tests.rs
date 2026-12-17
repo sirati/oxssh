@@ -264,7 +264,7 @@ fn cli_parses_v_g_oxssh_extensions_and_config_resolution() {
     let ver = CliArgs::parse_from(["-V"]).expect("parse -V");
     assert!(ver.print_version);
     assert!(ver.host.is_none());
-    assert!(VERSION_STRING.contains("OxSSH_0.1.0"));
+    assert!(VERSION_STRING.contains(concat!("OxSSH_", env!("CARGO_PKG_VERSION"))));
     assert!(VERSION_STRING.contains("QUIC_oxssh/1"));
     assert!(VERSION_STRING.contains("SSH3_h3"));
     assert!(VERSION_STRING.contains("PQ_MLKEM768"));

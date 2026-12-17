@@ -26,8 +26,10 @@ use oxssh_config::{
 use oxssh_core::{ForwardEndpoint, ForwardSpec, OxError, Result, TransportMode};
 
 /// Version banner printed by `-V`.
-pub const VERSION_STRING: &str =
-    "OxSSH_0.1.0, OpenSSH_compat, QUIC_oxssh/1, SSH3_h3, PQ_MLKEM768";
+pub const VERSION_STRING: &str = concat!(
+    "OxSSH_", env!("CARGO_PKG_VERSION"),
+    ", OpenSSH_compat, QUIC_oxssh/1, SSH3_h3, PQ_MLKEM768"
+);
 
 /// Shell target for `oxssh shell-init <bash|zsh>` / `--shell-init <bash|zsh>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

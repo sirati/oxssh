@@ -63,7 +63,7 @@ use crate::kex::{
 use crate::stream::{map_russh_error, split_channel_boxed};
 
 /// Default SSH client identification string sent during protocol version exchange.
-pub const DEFAULT_CLIENT_ID: &str = "SSH-2.0-OxSSH_0.1.0";
+pub const DEFAULT_CLIENT_ID: &str = concat!("SSH-2.0-OxSSH_", env!("CARGO_PKG_VERSION"));
 
 /// Default Windows OpenSSH agent named pipe path.
 #[cfg(windows)]

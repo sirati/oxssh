@@ -50,7 +50,7 @@ use crate::kex::{preferred_algorithms, validate_ssh2_sig_algorithm};
 use crate::stream::{PrefixedStream, map_russh_error};
 
 /// Default SSH server identification string sent during protocol version exchange.
-pub const DEFAULT_SERVER_ID: &str = "SSH-2.0-OxSSH_0.1.0";
+pub const DEFAULT_SERVER_ID: &str = concat!("SSH-2.0-OxSSH_", env!("CARGO_PKG_VERSION"));
 
 /// Additional rejection headroom granted to `russh`'s internal `max_auth_attempts` counter so
 /// unsigned `PublicKeyOffer` probes (e.g. multi-key agents like 1Password with 15+ keys) and the
