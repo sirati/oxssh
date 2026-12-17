@@ -91,8 +91,8 @@ use crate::completions::generate_client_completions;
 use crate::diag;
 use crate::{diag_debug1, diag_debug2, diag_debug3};
 use crate::escape::{
-    EscapeCommand, EscapeEvent, EscapeProcessor, format_command_line_help, format_escape_help,
-    parse_escape_command,
+    EscapeCommand, EscapeEvent, EscapeFeature, EscapeProcessor, format_command_line_help,
+    format_escape_help, parse_escape_command,
 };
 use crate::forwards::{
     ClientTransport, ForwardOptions, ForwardRegistryActor, ForwardRegistryHandle,
@@ -1696,10 +1696,18 @@ const SCREEN_DIFF_AUTO_LOSS_RATE: f64 = 0.02;
 struct InteractiveEnhanceState {
     screen_decoder: Option<ClientScreenDecoder>,
     screen_diff_active: bool,
+    screen_diff_mode: ScreenDiffMode,
     predictor: Option<LocalEchoPredictor>,
+    predict_mode: PredictiveEchoConfigMode,
+    saved_predict_mode: PredictiveEchoConfigMode,
+    predict_underline: bool,
+    predict_threshold_ms: u32,
     local_readline: Option<LocalReadline>,
     shell_mirror: Option<TerminalMirror>,
     shell_mirror_has_output: bool,
+    shell_assist_enabled: bool,
+    shell_assist_max_history: usize,
+    nested_passthrough_enabled: bool,
     apc_stdin_parser: Option<AnsiExtStreamParser>,
     nested_session_nonce: u64,
     next_probe_id: u32,
@@ -1709,6 +1717,11 @@ struct InteractiveEnhanceState {
 
 impl InteractiveEnhanceState {
     fn new(opts: &PrimarySessionOptions, size: WindowSize) -> Self {
+        let saved_predict_mode = if opts.predictive_echo == PredictiveEchoConfigMode::No {
+            PredictiveEchoConfigMode::Auto
+        } else {
+            opts.predictive_echo
+        };
         let is_default_off = !opts.allocate_pty
             || (opts.screen_diff == ScreenDiffMode::No
                 && opts.predictive_echo == PredictiveEchoConfigMode::No
@@ -1719,10 +1732,18 @@ impl InteractiveEnhanceState {
             return Self {
                 screen_decoder: None,
                 screen_diff_active: false,
+                screen_diff_mode: ScreenDiffMode::No,
                 predictor: None,
+                predict_mode: PredictiveEchoConfigMode::No,
+                saved_predict_mode,
+                predict_underline: opts.predict_underline,
+                predict_threshold_ms: opts.predict_threshold_ms,
                 local_readline: None,
                 shell_mirror: None,
                 shell_mirror_has_output: false,
+                shell_assist_enabled: false,
+                shell_assist_max_history: opts.shell_assist_max_history,
+                nested_passthrough_enabled: false,
                 apc_stdin_parser: None,
                 nested_session_nonce: 0,
                 next_probe_id: 1,
@@ -1774,15 +1795,254 @@ impl InteractiveEnhanceState {
         Self {
             screen_decoder,
             screen_diff_active: false,
+            screen_diff_mode: opts.screen_diff,
             predictor,
+            predict_mode: opts.predictive_echo,
+            saved_predict_mode,
+            predict_underline: opts.predict_underline,
+            predict_threshold_ms: opts.predict_threshold_ms,
             local_readline,
             shell_mirror,
             shell_mirror_has_output: false,
+            shell_assist_enabled: opts.shell_assist,
+            shell_assist_max_history: opts.shell_assist_max_history,
+            nested_passthrough_enabled: opts.nested_terminal_passthrough,
             apc_stdin_parser,
             nested_session_nonce,
             next_probe_id: 1,
             is_tmux: std::env::var_os("TMUX").is_some(),
             beacon_sent: false,
+        }
+    }
+
+    fn status_summary(&self) -> String {
+        let sd = if self.screen_diff_active {
+            "on"
+        } else if self.screen_diff_mode == ScreenDiffMode::Auto {
+            "auto(standby)"
+        } else {
+            "off"
+        };
+        let pr = match self.predict_mode {
+            PredictiveEchoConfigMode::No => "off",
+            PredictiveEchoConfigMode::Auto => "auto",
+            PredictiveEchoConfigMode::Yes => "on",
+        };
+        let sa = if self.shell_assist_enabled {
+            "on"
+        } else {
+            "off"
+        };
+        format!(
+            "Active terminal features: screen-diff={sd}, predict={pr}, shell-assist={sa}\r\n"
+        )
+    }
+
+    fn build_predictor(&self, mode: PredictiveEchoConfigMode, size: WindowSize) -> Option<LocalEchoPredictor> {
+        build_local_echo_predictor_from_parts(
+            true,
+            mode,
+            self.predict_underline,
+            self.predict_threshold_ms,
+            size,
+        )
+    }
+
+    fn apply_live_feature_toggle(
+        &mut self,
+        feature: EscapeFeature,
+        enabled: Option<bool>,
+        server_caps: oxssh_proto::Capabilities,
+        writer_tx: &mpsc::Sender<SessionWriteCmd>,
+        pending_writes: &mut VecDeque<SessionWriteCmd>,
+        pending_tab_gen: &mut u64,
+        stdin_eof_sent: bool,
+    ) -> String {
+        let queue_ctrl = |cmd: SessionWriteCmd, pending_writes: &mut VecDeque<SessionWriteCmd>| {
+            if stdin_eof_sent {
+                return;
+            }
+            if pending_writes.is_empty() {
+                if let Err(mpsc::error::TrySendError::Full(cmd)) = writer_tx.try_send(cmd) {
+                    pending_writes.push_back(cmd);
+                }
+            } else {
+                pending_writes.push_back(cmd);
+            }
+        };
+
+        match feature {
+            EscapeFeature::ScreenDiff => {
+                let target = enabled.unwrap_or(!self.screen_diff_active);
+                if target {
+                    if !server_caps.screen_diff {
+                        return "\r\n[oxssh: screen-diff not supported by remote server]\r\n"
+                            .to_owned();
+                    }
+                    self.screen_diff_mode = ScreenDiffMode::Yes;
+                    if self.screen_decoder.is_none() {
+                        self.screen_decoder = Some(ClientScreenDecoder::new(
+                            local_window_size().unwrap_or_default(),
+                        ));
+                    }
+                    self.screen_diff_active = true;
+                    if let Some(ref mut rl) = self.local_readline {
+                        rl.set_screen_diff_active(true);
+                    }
+                    queue_ctrl(
+                        SessionWriteCmd::ScreenDiffControl {
+                            enabled: true,
+                            request_full_resync: true,
+                        },
+                        pending_writes,
+                    );
+                    "\r\n[oxssh: screen-diff buffering ON]\r\n".to_owned()
+                } else {
+                    self.screen_diff_mode = ScreenDiffMode::No;
+                    self.screen_diff_active = false;
+                    if let Some(ref mut rl) = self.local_readline {
+                        rl.set_screen_diff_active(false);
+                    }
+                    if self.shell_assist_enabled && self.shell_mirror.is_none() {
+                        self.shell_mirror =
+                            Some(TerminalMirror::new(local_window_size().unwrap_or_default()));
+                    }
+                    if server_caps.screen_diff {
+                        queue_ctrl(
+                            SessionWriteCmd::ScreenDiffControl {
+                                enabled: false,
+                                request_full_resync: false,
+                            },
+                            pending_writes,
+                        );
+                    }
+                    "\r\n[oxssh: screen-diff buffering OFF]\r\n".to_owned()
+                }
+            }
+            EscapeFeature::PredictiveEcho => {
+                let target = enabled.unwrap_or(self.predictor.is_none());
+                if target {
+                    let size = local_window_size().unwrap_or_default();
+                    let mode = if self.saved_predict_mode == PredictiveEchoConfigMode::No {
+                        PredictiveEchoConfigMode::Auto
+                    } else {
+                        self.saved_predict_mode
+                    };
+                    self.predict_mode = mode;
+                    self.predictor = self.build_predictor(mode, size);
+                    format!("\r\n[oxssh: predictive local echo ON ({mode})]\r\n")
+                } else {
+                    if let Some(ref mut pred) = self.predictor {
+                        let clear = pred.clear_predictions();
+                        if !clear.is_empty() {
+                            let _ = write_local_stdout(&clear);
+                        }
+                    }
+                    self.predictor = None;
+                    self.predict_mode = PredictiveEchoConfigMode::No;
+                    "\r\n[oxssh: predictive local echo OFF]\r\n".to_owned()
+                }
+            }
+            EscapeFeature::ShellAssist => {
+                let target = enabled.unwrap_or(!self.shell_assist_enabled);
+                if target {
+                    if !server_caps.shell_assist {
+                        return "\r\n[oxssh: shell-assist not supported by remote server]\r\n"
+                            .to_owned();
+                    }
+                    let size = local_window_size().unwrap_or_default();
+                    let term_cols = size.cols.clamp(1, u32::from(u16::MAX)) as u16;
+                    let mut rl = LocalReadline::new(LocalReadlineConfig {
+                        enabled: true,
+                        max_history: self.shell_assist_max_history,
+                        term_cols,
+                        ..LocalReadlineConfig::default()
+                    });
+                    rl.set_server_confirmed(true);
+                    rl.set_screen_diff_active(self.screen_diff_active);
+                    if let Some(ref dec) = self.screen_decoder
+                        && dec.is_initialized()
+                    {
+                        rl.sync_from_snapshot(dec.snapshot());
+                    }
+                    self.local_readline = Some(rl);
+                    if !self.screen_diff_active && self.shell_mirror.is_none() {
+                        self.shell_mirror = Some(TerminalMirror::new(size));
+                    }
+                    self.shell_assist_enabled = true;
+                    let max_history = self.shell_assist_max_history.min(u32::MAX as usize) as u32;
+                    queue_ctrl(
+                        SessionWriteCmd::ShellAssistConfig {
+                            enabled: true,
+                            nested_passthrough: self.nested_passthrough_enabled,
+                            max_history,
+                        },
+                        pending_writes,
+                    );
+                    "\r\n[oxssh: shell-assist history & completion ON]\r\n".to_owned()
+                } else {
+                    self.shell_assist_enabled = false;
+                    self.nested_passthrough_enabled = false;
+                    *pending_tab_gen = pending_tab_gen.saturating_add(1);
+                    self.local_readline = None;
+                    self.shell_mirror = None;
+                    self.shell_mirror_has_output = false;
+                    self.apc_stdin_parser = None;
+                    if server_caps.shell_assist {
+                        queue_ctrl(
+                            SessionWriteCmd::ShellAssistConfig {
+                                enabled: false,
+                                nested_passthrough: false,
+                                max_history: 0,
+                            },
+                            pending_writes,
+                        );
+                    }
+                    "\r\n[oxssh: shell-assist history & completion OFF]\r\n".to_owned()
+                }
+            }
+            EscapeFeature::All => {
+                if let Some(ref mut pred) = self.predictor {
+                    let clear = pred.clear_predictions();
+                    if !clear.is_empty() {
+                        let _ = write_local_stdout(&clear);
+                    }
+                }
+                self.predictor = None;
+                self.predict_mode = PredictiveEchoConfigMode::No;
+                let was_screen_diff = self.screen_diff_active || self.screen_diff_mode != ScreenDiffMode::No;
+                self.screen_diff_mode = ScreenDiffMode::No;
+                self.screen_diff_active = false;
+                let was_shell_assist = self.shell_assist_enabled || self.nested_passthrough_enabled;
+                self.shell_assist_enabled = false;
+                self.nested_passthrough_enabled = false;
+                *pending_tab_gen = pending_tab_gen.saturating_add(1);
+                self.local_readline = None;
+                self.shell_mirror = None;
+                self.shell_mirror_has_output = false;
+                self.apc_stdin_parser = None;
+                if was_screen_diff && server_caps.screen_diff {
+                    queue_ctrl(
+                        SessionWriteCmd::ScreenDiffControl {
+                            enabled: false,
+                            request_full_resync: false,
+                        },
+                        pending_writes,
+                    );
+                }
+                if was_shell_assist && server_caps.shell_assist {
+                    queue_ctrl(
+                        SessionWriteCmd::ShellAssistConfig {
+                            enabled: false,
+                            nested_passthrough: false,
+                            max_history: 0,
+                        },
+                        pending_writes,
+                    );
+                }
+                "\r\n[oxssh: raw passthrough (screen-diff=off, predict=off, shell-assist=off)]\r\n"
+                    .to_owned()
+            }
         }
     }
 
@@ -1798,9 +2058,9 @@ impl InteractiveEnhanceState {
         }
         let caps = client.capabilities();
 
-        // 1. Opt-in double-sided terminal ScreenDiff negotiation.
-        if opts.screen_diff != ScreenDiffMode::No && caps.screen_diff {
-            let should_enable = match opts.screen_diff {
+        // 1. Opt-in double-sided terminal ScreenDiff negotiation (honoring live user toggles!).
+        if self.screen_diff_mode != ScreenDiffMode::No && caps.screen_diff {
+            let should_enable = match self.screen_diff_mode {
                 ScreenDiffMode::No => false,
                 ScreenDiffMode::Yes => true,
                 ScreenDiffMode::Auto => {
@@ -1829,15 +2089,18 @@ impl InteractiveEnhanceState {
                     }
                 }
             }
+        } else {
+            self.screen_diff_active = false;
         }
 
-        // 2. Opt-in Bash/Zsh ShellAssist & NestedTerminalPassthrough configuration.
-        if opts.shell_assist || opts.nested_terminal_passthrough {
-            let max_history = opts.shell_assist_max_history.min(u32::MAX as usize) as u32;
+        // 2. Opt-in Bash/Zsh ShellAssist & NestedTerminalPassthrough configuration
+        //    (honoring live user toggles across reconnects!).
+        if self.shell_assist_enabled || self.nested_passthrough_enabled {
+            let max_history = self.shell_assist_max_history.min(u32::MAX as usize) as u32;
             let _ = stream
                 .send_shell_assist_config(
-                    opts.shell_assist,
-                    opts.nested_terminal_passthrough,
+                    self.shell_assist_enabled,
+                    self.nested_passthrough_enabled,
                     max_history,
                 )
                 .await;
@@ -1851,14 +2114,14 @@ impl InteractiveEnhanceState {
 
         // 3. Emit nested `ClientBeacon` once when explicitly opted into NestedTerminalPassthrough
         //    on an interactive stdout TTY.
-        if opts.nested_terminal_passthrough && !self.beacon_sent && io::stdout().is_terminal() {
+        if self.nested_passthrough_enabled && !self.beacon_sent && io::stdout().is_terminal() {
             let sz = local_window_size().unwrap_or_default();
             let beacon = AnsiExtMessage::ClientBeacon {
                 protocol_version: ANSI_EXT_PROTOCOL_VERSION,
                 session_nonce: self.nested_session_nonce,
                 advertised_cols: sz.cols.clamp(1, u32::from(u16::MAX)) as u16,
                 advertised_rows: sz.rows.clamp(1, u32::from(u16::MAX)) as u16,
-                shell_assist_opt_in: opts.shell_assist,
+                shell_assist_opt_in: self.shell_assist_enabled,
                 nested_passthrough_opt_in: true,
                 hop_depth: 1,
             };
@@ -1869,19 +2132,19 @@ impl InteractiveEnhanceState {
         }
 
         let yn = |b: bool| if b { "yes" } else { "no" };
-        if opts.screen_diff != ScreenDiffMode::No
-            || opts.predictive_echo != PredictiveEchoConfigMode::No
-            || opts.shell_assist
-            || opts.nested_terminal_passthrough
+        if self.screen_diff_mode != ScreenDiffMode::No
+            || self.predict_mode != PredictiveEchoConfigMode::No
+            || self.shell_assist_enabled
+            || self.nested_passthrough_enabled
         {
             diag_debug1!(
                 "Interactive enhancements: ScreenDiff={} (active={}), PredictiveEcho={}, ShellAssist={} (server={}), NestedPassthrough={}.",
-                opts.screen_diff,
+                self.screen_diff_mode,
                 yn(self.screen_diff_active),
-                opts.predictive_echo,
-                yn(opts.shell_assist),
+                self.predict_mode,
+                yn(self.shell_assist_enabled),
                 yn(caps.shell_assist),
-                yn(opts.nested_terminal_passthrough)
+                yn(self.nested_passthrough_enabled)
             );
         } else {
             diag_debug2!(
@@ -2110,10 +2373,26 @@ fn build_local_echo_predictor(
     opts: &PrimarySessionOptions,
     size: WindowSize,
 ) -> Option<LocalEchoPredictor> {
-    if !opts.allocate_pty || opts.predictive_echo == PredictiveEchoConfigMode::No {
+    build_local_echo_predictor_from_parts(
+        opts.allocate_pty,
+        opts.predictive_echo,
+        opts.predict_underline,
+        opts.predict_threshold_ms,
+        size,
+    )
+}
+
+fn build_local_echo_predictor_from_parts(
+    allocate_pty: bool,
+    predictive_echo: PredictiveEchoConfigMode,
+    predict_underline: bool,
+    predict_threshold_ms: u32,
+    size: WindowSize,
+) -> Option<LocalEchoPredictor> {
+    if !allocate_pty || predictive_echo == PredictiveEchoConfigMode::No {
         return None;
     }
-    let mode = match opts.predictive_echo {
+    let mode = match predictive_echo {
         PredictiveEchoConfigMode::No => PredictiveEchoMode::Off,
         PredictiveEchoConfigMode::Auto => PredictiveEchoMode::Auto,
         PredictiveEchoConfigMode::Yes => PredictiveEchoMode::Always,
@@ -2121,9 +2400,64 @@ fn build_local_echo_predictor(
     Some(
         LocalEchoPredictor::new(size)
             .with_mode(mode)
-            .with_underline_predictions(opts.predict_underline)
-            .with_auto_rtt_threshold_ms(f64::from(opts.predict_threshold_ms)),
+            .with_underline_predictions(predict_underline)
+            .with_auto_rtt_threshold_ms(f64::from(predict_threshold_ms)),
     )
+}
+
+/// Live predictive echo toggle helper for SSHv2 / SSH3 interactive sessions.
+fn toggle_predictor_only(
+    predictor: &mut Option<LocalEchoPredictor>,
+    opts: &PrimarySessionOptions,
+    feature: EscapeFeature,
+    enabled: Option<bool>,
+) -> String {
+    match feature {
+        EscapeFeature::ScreenDiff => {
+            "\r\n[oxssh: screen-diff buffering is only available on oxssh/1 QUIC sessions]\r\n"
+                .to_owned()
+        }
+        EscapeFeature::ShellAssist => {
+            "\r\n[oxssh: shell-assist is only available on oxssh/1 QUIC sessions]\r\n".to_owned()
+        }
+        EscapeFeature::PredictiveEcho => {
+            let target = enabled.unwrap_or(predictor.is_none());
+            if target {
+                let mode = if opts.predictive_echo == PredictiveEchoConfigMode::No {
+                    PredictiveEchoConfigMode::Auto
+                } else {
+                    opts.predictive_echo
+                };
+                *predictor = build_local_echo_predictor_from_parts(
+                    true,
+                    mode,
+                    opts.predict_underline,
+                    opts.predict_threshold_ms,
+                    local_window_size().unwrap_or_default(),
+                );
+                format!("\r\n[oxssh: predictive local echo ON ({mode})]\r\n")
+            } else {
+                if let Some(pred) = predictor.as_mut() {
+                    let clear = pred.clear_predictions();
+                    if !clear.is_empty() {
+                        let _ = write_local_stdout(&clear);
+                    }
+                }
+                *predictor = None;
+                "\r\n[oxssh: predictive local echo OFF]\r\n".to_owned()
+            }
+        }
+        EscapeFeature::All => {
+            if let Some(pred) = predictor.as_mut() {
+                let clear = pred.clear_predictions();
+                if !clear.is_empty() {
+                    let _ = write_local_stdout(&clear);
+                }
+            }
+            *predictor = None;
+            "\r\n[oxssh: raw passthrough (predict=off)]\r\n".to_owned()
+        }
+    }
 }
 
 fn encode_nested_frame(msg: &AnsiExtMessage, is_tmux: bool) -> Result<Vec<u8>> {
@@ -2258,6 +2592,11 @@ enum SessionWriteCmd {
         enabled: bool,
         request_full_resync: bool,
     },
+    ShellAssistConfig {
+        enabled: bool,
+        nested_passthrough: bool,
+        max_history: u32,
+    },
     ShellAssistPrefetch {
         prefix: String,
         is_filepath: bool,
@@ -2288,7 +2627,14 @@ fn spawn_session_writer(
 ) -> mpsc::Sender<SessionWriteCmd> {
     let (write_tx, mut write_rx) = mpsc::channel::<SessionWriteCmd>(256);
     tokio::spawn(async move {
+        let mut finished = false;
         while let Some(cmd) = write_rx.recv().await {
+            if finished {
+                // Once local stdin EOF finished the QUIC send stream, ignore trailing
+                // periodic `SessionAck` / control frames instead of triggering a bogus
+                // `ClosedStream` reconnect on a healthy half-closed session!
+                continue;
+            }
             let res: Result<()> = match cmd {
                 SessionWriteCmd::Input { seq, payload } => {
                     match tokio::time::timeout(
@@ -2338,6 +2684,23 @@ fn spawn_session_writer(
                         )),
                     }
                 }
+                SessionWriteCmd::ShellAssistConfig {
+                    enabled,
+                    nested_passthrough,
+                    max_history,
+                } => {
+                    match tokio::time::timeout(
+                        SESSION_WRITE_TIMEOUT,
+                        writer.send_shell_assist_config(enabled, nested_passthrough, max_history),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(OxError::Timeout(
+                            "timed out writing shell-assist config to QUIC stream".into(),
+                        )),
+                    }
+                }
                 SessionWriteCmd::ShellAssistPrefetch {
                     prefix,
                     is_filepath,
@@ -2362,6 +2725,7 @@ fn spawn_session_writer(
                     }
                 }
                 SessionWriteCmd::Finish => {
+                    finished = true;
                     let _ = writer.finish();
                     Ok(())
                 }
@@ -3999,7 +4363,7 @@ async fn drive_ox_session_once(
     let mut last_logged_redundancy = flaky_rx.borrow().redundancy_factor;
     let mut last_logged_high_loss = flaky_rx.borrow().raw_loss_rate >= 0.01;
     let watch_auto_screen_diff = opts.allocate_pty
-        && opts.screen_diff == ScreenDiffMode::Auto
+        && enhance.screen_diff_mode == ScreenDiffMode::Auto
         && client.capabilities().screen_diff;
     if watch_auto_screen_diff || diag::current_level().shows_debug2() {
         let tx = event_tx.clone();
@@ -4298,8 +4662,57 @@ async fn drive_ox_session_once(
                                         return Ok(OxIoOutcome::UserDisconnect);
                                     }
                                     EscapeEvent::PrintHelp => {
-                                        let help = format_escape_help(opts.escape_char);
-                                        let _ = write_local_stderr(help.as_bytes());
+                                        let mut help = format_escape_help(opts.escape_char);
+                                        help.push_str(&enhance.status_summary());
+                                        let _ = enhance.write_system_notice_stderr(help.as_bytes());
+                                    }
+                                    EscapeEvent::ToggleScreenDiff => {
+                                        let msg = enhance.apply_live_feature_toggle(
+                                            EscapeFeature::ScreenDiff,
+                                            None,
+                                            client.capabilities(),
+                                            &writer_tx,
+                                            &mut pending_writes,
+                                            &mut pending_tab_gen,
+                                            *stdin_eof_sent,
+                                        );
+                                        let _ = enhance.write_system_notice_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::TogglePredictiveEcho => {
+                                        let msg = enhance.apply_live_feature_toggle(
+                                            EscapeFeature::PredictiveEcho,
+                                            None,
+                                            client.capabilities(),
+                                            &writer_tx,
+                                            &mut pending_writes,
+                                            &mut pending_tab_gen,
+                                            *stdin_eof_sent,
+                                        );
+                                        let _ = enhance.write_system_notice_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::ToggleShellAssist => {
+                                        let msg = enhance.apply_live_feature_toggle(
+                                            EscapeFeature::ShellAssist,
+                                            None,
+                                            client.capabilities(),
+                                            &writer_tx,
+                                            &mut pending_writes,
+                                            &mut pending_tab_gen,
+                                            *stdin_eof_sent,
+                                        );
+                                        let _ = enhance.write_system_notice_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::DisableAllEnhancements => {
+                                        let msg = enhance.apply_live_feature_toggle(
+                                            EscapeFeature::All,
+                                            Some(false),
+                                            client.capabilities(),
+                                            &writer_tx,
+                                            &mut pending_writes,
+                                            &mut pending_tab_gen,
+                                            *stdin_eof_sent,
+                                        );
+                                        let _ = enhance.write_system_notice_stderr(msg.as_bytes());
                                     }
                                     EscapeEvent::ListForwards => {
                                         let list = tokio::time::timeout(
@@ -4311,7 +4724,7 @@ async fn drive_ox_session_once(
                                         .and_then(|r| r.ok())
                                         .unwrap_or_default();
                                         let text = format_active_forwards(&list);
-                                        let _ = write_local_stderr(text.as_bytes());
+                                        let _ = enhance.write_system_notice_stderr(text.as_bytes());
                                     }
                                     EscapeEvent::Suspend => {
                                         suspend_client_tty();
@@ -4322,11 +4735,23 @@ async fn drive_ox_session_once(
                                         }
                                     }
                                     EscapeEvent::OpenCommandLine => {
-                                        handle_escape_command_line(
+                                        if let Some((feature, enabled)) = handle_escape_command_line(
                                             stdin_rx,
                                             CommandTarget::Registry(forward_registry),
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            let msg = enhance.apply_live_feature_toggle(
+                                                feature,
+                                                enabled,
+                                                client.capabilities(),
+                                                &writer_tx,
+                                                &mut pending_writes,
+                                                &mut pending_tab_gen,
+                                                *stdin_eof_sent,
+                                            );
+                                            let _ = enhance.write_system_notice_stderr(msg.as_bytes());
+                                        }
                                         escape_proc.reset_line_start();
                                     }
                                 }
@@ -4491,7 +4916,9 @@ async fn drive_ox_session_once(
                             );
                         }
                         if watch_auto_screen_diff
+                            && enhance.screen_diff_mode == ScreenDiffMode::Auto
                             && !enhance.screen_diff_active
+                            && !*stdin_eof_sent
                             && (m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
                                 || m.raw_loss_rate >= SCREEN_DIFF_AUTO_LOSS_RATE)
                         {
@@ -4544,7 +4971,8 @@ async fn drive_ox_session_once(
                         }
                     }
                     OxSessionEvent::AckTick => {
-                        if *last_acked_offset > last_sent_ack
+                        if !*stdin_eof_sent
+                            && *last_acked_offset > last_sent_ack
                             && writer_tx
                                 .try_send(SessionWriteCmd::Ack(*last_acked_offset))
                                 .is_ok()
@@ -4602,7 +5030,8 @@ async fn drive_ox_session_once(
                                     }
                                 }
                                 *last_acked_offset = end;
-                                if last_acked_offset.saturating_sub(last_sent_ack) >= 4096
+                                if !*stdin_eof_sent
+                                    && last_acked_offset.saturating_sub(last_sent_ack) >= 4096
                                     && writer_tx
                                         .try_send(SessionWriteCmd::Ack(*last_acked_offset))
                                         .is_ok()
@@ -4622,7 +5051,10 @@ async fn drive_ox_session_once(
                             } else {
                                 ansi_diff
                             };
-                            if !enhance.on_screen_diff_bytes(&raw)? {
+                            if !enhance.on_screen_diff_bytes(&raw)?
+                                && enhance.screen_diff_active
+                                && !*stdin_eof_sent
+                            {
                                 let _ = writer_tx.try_send(SessionWriteCmd::ScreenDiffControl {
                                     enabled: true,
                                     request_full_resync: true,
@@ -4630,7 +5062,8 @@ async fn drive_ox_session_once(
                             }
                             if offset > *last_acked_offset {
                                 *last_acked_offset = offset;
-                                if last_acked_offset.saturating_sub(last_sent_ack) >= 4096
+                                if !*stdin_eof_sent
+                                    && last_acked_offset.saturating_sub(last_sent_ack) >= 4096
                                     && writer_tx
                                         .try_send(SessionWriteCmd::Ack(*last_acked_offset))
                                         .is_ok()
@@ -4643,7 +5076,7 @@ async fn drive_ox_session_once(
                             compressed_zstd,
                             payload,
                         })) => {
-                            if opts.shell_assist {
+                            if enhance.shell_assist_enabled {
                                 let raw = if compressed_zstd {
                                     decompress_output(&payload, MAX_FRAME_BYTES)?
                                 } else {
@@ -4927,6 +5360,42 @@ async fn run_ssh2_session(
                                         let help = format_escape_help(opts.escape_char);
                                         let _ = write_local_stderr(help.as_bytes());
                                     }
+                                    EscapeEvent::ToggleScreenDiff => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::ScreenDiff,
+                                            None,
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::TogglePredictiveEcho => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::PredictiveEcho,
+                                            None,
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::ToggleShellAssist => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::ShellAssist,
+                                            None,
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::DisableAllEnhancements => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::All,
+                                            Some(false),
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
                                     EscapeEvent::ListForwards => {
                                         let list = forward_registry.list_forwards().await.unwrap_or_default();
                                         let text = format_active_forwards(&list);
@@ -4943,11 +5412,20 @@ async fn run_ssh2_session(
                                         }
                                     }
                                     EscapeEvent::OpenCommandLine => {
-                                        handle_escape_command_line(
+                                        if let Some((feature, enabled)) = handle_escape_command_line(
                                             &mut stdin_rx,
                                             CommandTarget::Registry(&forward_registry),
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                feature,
+                                                enabled,
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
                                         escape_proc.reset_line_start();
                                     }
                                 }
@@ -5163,6 +5641,42 @@ async fn run_ssh3_session(
                                         let help = format_escape_help(opts.escape_char);
                                         let _ = write_local_stderr(help.as_bytes());
                                     }
+                                    EscapeEvent::ToggleScreenDiff => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::ScreenDiff,
+                                            None,
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::TogglePredictiveEcho => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::PredictiveEcho,
+                                            None,
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::ToggleShellAssist => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::ShellAssist,
+                                            None,
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
+                                    EscapeEvent::DisableAllEnhancements => {
+                                        let msg = toggle_predictor_only(
+                                            &mut predictor,
+                                            &opts,
+                                            EscapeFeature::All,
+                                            Some(false),
+                                        );
+                                        let _ = write_local_stderr(msg.as_bytes());
+                                    }
                                     EscapeEvent::ListForwards => {
                                         let list = forward_registry.list_forwards().await.unwrap_or_default();
                                         let text = format_active_forwards(&list);
@@ -5176,11 +5690,20 @@ async fn run_ssh3_session(
                                         }
                                     }
                                     EscapeEvent::OpenCommandLine => {
-                                        handle_escape_command_line(
+                                        if let Some((feature, enabled)) = handle_escape_command_line(
                                             &mut stdin_rx,
                                             CommandTarget::Registry(&forward_registry),
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            let msg = toggle_predictor_only(
+                                                &mut predictor,
+                                                &opts,
+                                                feature,
+                                                enabled,
+                                            );
+                                            let _ = write_local_stderr(msg.as_bytes());
+                                        }
                                         escape_proc.reset_line_start();
                                     }
                                 }
@@ -5345,6 +5868,14 @@ async fn run_mux_slave_session(
                                         let help = format_escape_help(escape_char);
                                         let _ = write_local_stderr(help.as_bytes());
                                     }
+                                    EscapeEvent::ToggleScreenDiff
+                                    | EscapeEvent::TogglePredictiveEcho
+                                    | EscapeEvent::ToggleShellAssist
+                                    | EscapeEvent::DisableAllEnhancements => {
+                                        let _ = write_local_stderr(
+                                            b"\r\n[oxssh: multiplexed ControlMaster channel already uses raw passthrough]\r\n",
+                                        );
+                                    }
                                     EscapeEvent::ListForwards => {
                                         let list = ctl_client.list_forwards().await.unwrap_or_default();
                                         let mut out = String::from("Master active forwards:\r\n");
@@ -5370,11 +5901,17 @@ async fn run_mux_slave_session(
                                         }
                                     }
                                     EscapeEvent::OpenCommandLine => {
-                                        handle_escape_command_line(
+                                        if handle_escape_command_line(
                                             &mut stdin_rx,
                                             CommandTarget::ControlClient(&ctl_client),
                                         )
-                                        .await;
+                                        .await
+                                        .is_some()
+                                        {
+                                            let _ = write_local_stderr(
+                                                b"\r\n[oxssh: multiplexed ControlMaster channel already uses raw passthrough]\r\n",
+                                            );
+                                        }
                                         escape_proc.reset_line_start();
                                     }
                                 }
@@ -6008,7 +6545,7 @@ enum CommandTarget<'a> {
 async fn handle_escape_command_line(
     stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
     target: CommandTarget<'_>,
-) {
+) -> Option<(EscapeFeature, Option<bool>)> {
     let _ = crossterm::terminal::disable_raw_mode();
     diag::set_raw_mode_active(false);
     let _ = write_local_stderr(b"\r\noxssh> ");
@@ -6037,11 +6574,15 @@ async fn handle_escape_command_line(
         }
     }
 
+    let mut feature_action: Option<(EscapeFeature, Option<bool>)> = None;
     let line_str = String::from_utf8_lossy(&line);
     match parse_escape_command(&line_str) {
         Ok(EscapeCommand::Noop) => {}
         Ok(EscapeCommand::Help) => {
             let _ = write_local_stderr(format_command_line_help().as_bytes());
+        }
+        Ok(EscapeCommand::SetFeature { feature, enabled }) => {
+            feature_action = Some((feature, enabled));
         }
         Ok(EscapeCommand::AddForward(spec)) => {
             let res = match target {
@@ -6110,6 +6651,7 @@ async fn handle_escape_command_line(
 
     let _ = crossterm::terminal::enable_raw_mode();
     diag::set_raw_mode_active(true);
+    feature_action
 }
 
 fn match_cancel_for_mux(spec: &ForwardSpec, target: &crate::escape::CancelTarget) -> bool {
@@ -6233,6 +6775,10 @@ async fn wait_reconnect_backoff(
                 };
             }
             maybe_in = recv_opt(stdin_rx), if stdin_rx.is_some() => {
+                if matches!(maybe_in, None | Some(StdinChunk::Eof)) {
+                    *stdin_rx = None;
+                    continue;
+                }
                 if let Some(cancel) = check_local_cancel_chunk(maybe_in, escape_proc, allocate_pty, persist_session) {
                     return cancel;
                 }
@@ -6288,6 +6834,10 @@ async fn wait_reconnect_attempt_or_cancel<T>(
                 };
             }
             maybe_in = recv_opt(stdin_rx), if stdin_rx.is_some() => {
+                if matches!(maybe_in, None | Some(StdinChunk::Eof)) {
+                    *stdin_rx = None;
+                    continue;
+                }
                 match check_local_cancel_chunk(maybe_in, escape_proc, allocate_pty, persist_session) {
                     Some(BackoffWaitOutcome::UserDisconnect) => {
                         return AttemptWaitOutcome::UserDisconnect;
@@ -7319,5 +7869,200 @@ mod tests {
         dial_task.abort();
 
         assert!(matches!(outcome, AttemptWaitOutcome::LocalDetached));
+    }
+
+    #[tokio::test]
+    async fn reconnect_wait_does_not_livelock_when_stdin_is_closed() {
+        let (res_tx, res_rx) = oneshot::channel::<Result<u32>>();
+        let dial_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = res_tx.send(Ok(42));
+        });
+        let (stdin_tx, stdin_rx_inner) = mpsc::channel::<StdinChunk>(4);
+        drop(stdin_tx); // Closed immediately (e.g. `</dev/null`).
+        let mut stdin_rx = Some(stdin_rx_inner);
+        let mut escape_proc = EscapeProcessor::new(EscapeChar::default());
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_reconnect_attempt_or_cancel(
+                res_rx,
+                &dial_task,
+                &mut stdin_rx,
+                &mut escape_proc,
+                false,
+                true,
+            ),
+        )
+        .await
+        .expect("closed stdin must not starve res_rx");
+        assert!(matches!(outcome, AttemptWaitOutcome::Finished(Ok(42))));
+        assert!(stdin_rx.is_none());
+
+        // Same check for `wait_reconnect_backoff` when stdin is already closed!
+        let (stdin_tx2, stdin_rx_inner2) = mpsc::channel::<StdinChunk>(4);
+        drop(stdin_tx2);
+        let mut stdin_rx2 = Some(stdin_rx_inner2);
+        let backoff_out = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_reconnect_backoff(
+                Duration::from_millis(25),
+                &mut stdin_rx2,
+                &mut escape_proc,
+                false,
+                true,
+            ),
+        )
+        .await
+        .expect("closed stdin must not starve backoff sleep");
+        assert!(matches!(backoff_out, BackoffWaitOutcome::Elapsed));
+        assert!(stdin_rx2.is_none());
+    }
+
+    #[test]
+    fn live_escape_toggles_disable_and_reenable_features_and_emit_control_frames() {
+        let opts = PrimarySessionOptions {
+            command: None,
+            is_subsystem: false,
+            allocate_pty: true,
+            stdin_null: false,
+            escape_char: EscapeChar::default(),
+            obscure_keystroke_timing: ObscureKeystrokeTiming::No,
+            env_vars: Vec::new(),
+            forward_agent: false,
+            agent_override: None,
+            x11: None,
+            persist_session: true,
+            attach_name: None,
+            saved_attach: None,
+            zero_rtt: false,
+            host: "test".into(),
+            quic_port: 22,
+            screen_diff: ScreenDiffMode::Yes,
+            predictive_echo: PredictiveEchoConfigMode::Yes,
+            predict_underline: false,
+            predict_threshold_ms: 40,
+            shell_assist: true,
+            shell_assist_max_history: 1000,
+            nested_terminal_passthrough: true,
+            tcp_companion: TcpCompanionMode::No,
+        };
+        let mut enhance = InteractiveEnhanceState::new(&opts, WindowSize::default());
+        enhance.screen_diff_active = true;
+        let caps = oxssh_proto::Capabilities {
+            screen_diff: true,
+            shell_assist: true,
+            ..oxssh_proto::Capabilities::default()
+        };
+        let (writer_tx, mut writer_rx) = mpsc::channel::<SessionWriteCmd>(16);
+        let mut pending_writes = VecDeque::new();
+        let mut pending_tab_gen = 0u64;
+
+        // `~D`: disable screen-diff buffering live.
+        let msg = enhance.apply_live_feature_toggle(
+            EscapeFeature::ScreenDiff,
+            None,
+            caps,
+            &writer_tx,
+            &mut pending_writes,
+            &mut pending_tab_gen,
+            false,
+        );
+        assert!(msg.contains("OFF"));
+        assert!(!enhance.screen_diff_active);
+        assert_eq!(enhance.screen_diff_mode, ScreenDiffMode::No);
+        assert!(matches!(
+            writer_rx.try_recv(),
+            Ok(SessionWriteCmd::ScreenDiffControl { enabled: false, .. })
+        ));
+
+        // `~P`: disable predictive echo live.
+        let msg = enhance.apply_live_feature_toggle(
+            EscapeFeature::PredictiveEcho,
+            None,
+            caps,
+            &writer_tx,
+            &mut pending_writes,
+            &mut pending_tab_gen,
+            false,
+        );
+        assert!(msg.contains("OFF"));
+        assert!(enhance.predictor.is_none());
+        assert_eq!(enhance.predict_mode, PredictiveEchoConfigMode::No);
+
+        // `~H`: disable shell-assist history/completion live.
+        let msg = enhance.apply_live_feature_toggle(
+            EscapeFeature::ShellAssist,
+            None,
+            caps,
+            &writer_tx,
+            &mut pending_writes,
+            &mut pending_tab_gen,
+            false,
+        );
+        assert!(msg.contains("OFF"));
+        assert!(!enhance.shell_assist_enabled);
+        assert!(enhance.local_readline.is_none());
+        assert!(matches!(
+            writer_rx.try_recv(),
+            Ok(SessionWriteCmd::ShellAssistConfig { enabled: false, .. })
+        ));
+
+        // Re-enable all three via `~D`, `~P`, `~H`, then kill all at once with `~0`!
+        let _ = enhance.apply_live_feature_toggle(
+            EscapeFeature::ScreenDiff,
+            Some(true),
+            caps,
+            &writer_tx,
+            &mut pending_writes,
+            &mut pending_tab_gen,
+            false,
+        );
+        let _ = enhance.apply_live_feature_toggle(
+            EscapeFeature::PredictiveEcho,
+            Some(true),
+            caps,
+            &writer_tx,
+            &mut pending_writes,
+            &mut pending_tab_gen,
+            false,
+        );
+        let _ = enhance.apply_live_feature_toggle(
+            EscapeFeature::ShellAssist,
+            Some(true),
+            caps,
+            &writer_tx,
+            &mut pending_writes,
+            &mut pending_tab_gen,
+            false,
+        );
+        assert!(enhance.screen_diff_active);
+        assert!(enhance.predictor.is_some());
+        assert!(enhance.shell_assist_enabled);
+        while writer_rx.try_recv().is_ok() {}
+
+        let msg = enhance.apply_live_feature_toggle(
+            EscapeFeature::All,
+            Some(false),
+            caps,
+            &writer_tx,
+            &mut pending_writes,
+            &mut pending_tab_gen,
+            false,
+        );
+        assert!(msg.contains("raw passthrough"));
+        assert!(!enhance.screen_diff_active);
+        assert_eq!(enhance.screen_diff_mode, ScreenDiffMode::No);
+        assert!(enhance.predictor.is_none());
+        assert!(!enhance.shell_assist_enabled);
+        assert!(enhance.local_readline.is_none());
+        assert!(matches!(
+            writer_rx.try_recv(),
+            Ok(SessionWriteCmd::ScreenDiffControl { enabled: false, .. })
+        ));
+        assert!(matches!(
+            writer_rx.try_recv(),
+            Ok(SessionWriteCmd::ShellAssistConfig { enabled: false, .. })
+        ));
     }
 }

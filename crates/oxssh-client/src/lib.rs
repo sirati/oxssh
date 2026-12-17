@@ -35,8 +35,8 @@ pub use completions::{
     ShortOptionSpec, generate_client_completions,
 };
 pub use escape::{
-    CancelTarget, EscapeCommand, EscapeEvent, EscapeProcessor, format_command_line_help,
-    format_escape_help, parse_escape_command,
+    CancelTarget, EscapeCommand, EscapeEvent, EscapeFeature, EscapeProcessor,
+    format_command_line_help, format_escape_help, parse_escape_command,
 };
 pub use forwards::{
     ActiveForwardEntry, ClientTransport, DEFAULT_UDP_NAT_GC_INTERVAL, DEFAULT_UDP_NAT_IDLE_TIMEOUT,

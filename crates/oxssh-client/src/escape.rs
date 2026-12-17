@@ -1,5 +1,6 @@
 //! Pure lock-free OpenSSH start-of-line interactive escape processor (`~.`, `~C`,
-//! `~#`, `~^Z`, `~?`, `~~`) and `~C` interactive command-line parser.
+//! `~#`, `~^Z`, `~D`, `~P`, `~H`, `~0`, `~?`, `~~`) and `~C` interactive
+//! command-line parser.
 //!
 //! Zero locks, zero `unsafe` code.
 
@@ -8,6 +9,19 @@ use oxssh_config::{
 };
 use oxssh_core::{ForwardEndpoint, ForwardSpec, OxError, Result};
 
+/// Live interactive terminal enhancement that can be toggled via escape sequences or `~C`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeFeature {
+    /// Double-sided screen-diff terminal buffering (`--screen-diff`).
+    ScreenDiff,
+    /// Predictive local echo (`--predict`).
+    PredictiveEcho,
+    /// Local Bash/Zsh history & completion assist (`--shell-assist`).
+    ShellAssist,
+    /// All extra interactive terminal features at once (raw passthrough).
+    All,
+}
+
 /// Event emitted by [`EscapeProcessor::feed`] when scanning raw interactive user input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EscapeEvent {
@@ -15,12 +29,20 @@ pub enum EscapeEvent {
     ForwardBytes(Vec<u8>),
     /// `~.` — disconnect immediately.
     Disconnect,
-    /// `~C` — open interactive command prompt (`-L`, `-R`, `-D`, `-KL`, `-KR`, `-KD`).
+    /// `~C` — open interactive command prompt (`-L`, `-R`, `-D`, `-KL`, `-KR`, `-KD`, feature toggles).
     OpenCommandLine,
     /// `~#` — list open forwarded listeners/connections.
     ListForwards,
     /// `~^Z` — suspend client process (`SIGTSTP` on Unix).
     Suspend,
+    /// `~D` — toggle double-sided screen-diff terminal buffering on/off.
+    ToggleScreenDiff,
+    /// `~P` — toggle predictive local echo on/off.
+    TogglePredictiveEcho,
+    /// `~H` — toggle shell-assist local history and tab completion on/off.
+    ToggleShellAssist,
+    /// `~0` — disable all extra terminal features and switch live session to raw passthrough.
+    DisableAllEnhancements,
     /// `~?` — print supported escape sequences.
     PrintHelp,
 }
@@ -49,6 +71,12 @@ pub enum EscapeCommand {
     AddForward(ForwardSpec),
     /// `-KL`, `-KR`, or `-KD` — cancel an active forwarding listener.
     CancelForward(CancelTarget),
+    /// Toggle or explicitly set a live terminal enhancement (`raw`, `screen-diff`, `predict`, `shell-assist`).
+    SetFeature {
+        feature: EscapeFeature,
+        /// `Some(true)` = enable, `Some(false)` = disable, `None` = toggle.
+        enabled: Option<bool>,
+    },
 }
 
 /// Pure, lock-free state machine implementing OpenSSH start-of-line escape sequences.
@@ -126,6 +154,26 @@ impl EscapeProcessor {
                         events.push(EscapeEvent::Suspend);
                         self.at_line_start = true;
                     }
+                    b'D' => {
+                        flush_buf(&mut buf, &mut events);
+                        events.push(EscapeEvent::ToggleScreenDiff);
+                        self.at_line_start = true;
+                    }
+                    b'P' => {
+                        flush_buf(&mut buf, &mut events);
+                        events.push(EscapeEvent::TogglePredictiveEcho);
+                        self.at_line_start = true;
+                    }
+                    b'H' => {
+                        flush_buf(&mut buf, &mut events);
+                        events.push(EscapeEvent::ToggleShellAssist);
+                        self.at_line_start = true;
+                    }
+                    b'0' => {
+                        flush_buf(&mut buf, &mut events);
+                        events.push(EscapeEvent::DisableAllEnhancements);
+                        self.at_line_start = true;
+                    }
                     b'?' => {
                         flush_buf(&mut buf, &mut events);
                         events.push(EscapeEvent::PrintHelp);
@@ -169,9 +217,13 @@ pub fn format_escape_help(escape: EscapeChar) -> String {
     format!(
         "Supported escape sequences:\r\n\
          {sym}.   - terminate connection (and any multiplexed sessions)\r\n\
-         {sym}C   - open a command line (-L, -R, -D, -KL, -KR, -KD)\r\n\
+         {sym}C   - open a command line (-L, -R, -D, -KL, -KR, -KD, raw, screen-diff, predict, shell-assist)\r\n\
          {sym}#   - list forwarded connections\r\n\
          {sym}^Z  - suspend oxssh\r\n\
+         {sym}D   - toggle screen-diff terminal buffering\r\n\
+         {sym}P   - toggle predictive local echo\r\n\
+         {sym}H   - toggle shell-assist local history and completion\r\n\
+         {sym}0   - disable all extra terminal features (raw passthrough)\r\n\
          {sym}?   - this message\r\n\
          {sym}{sym}   - send the escape character by typing it twice\r\n\
          (Note that escapes are only recognized immediately after newline.)\r\n"
@@ -186,7 +238,11 @@ pub fn format_command_line_help() -> &'static str {
       -D[bind_address:]port                  Request dynamic forward\r\n\
       -KL[bind_address:]port                 Cancel local forward\r\n\
       -KR[bind_address:]port                 Cancel remote forward\r\n\
-      -KD[bind_address:]port                 Cancel dynamic forward\r\n"
+      -KD[bind_address:]port                 Cancel dynamic forward\r\n\
+      screen-diff [on|off|toggle]            Toggle screen-diff buffering\r\n\
+      predict [on|off|toggle]                Toggle predictive local echo\r\n\
+      shell-assist [on|off|toggle]           Toggle local history and completion\r\n\
+      raw                                    Disable all extra terminal features\r\n"
 }
 
 /// Parse a line typed at the `~C` (`oxssh>`) interactive command prompt.
@@ -252,6 +308,39 @@ pub fn parse_escape_command(line: &str) -> Result<EscapeCommand> {
     if first.starts_with("-D") {
         let arg = extract_arg("-D")?;
         return Ok(EscapeCommand::AddForward(parse_dynamic_forward(&arg)?));
+    }
+
+    let lower = first.to_ascii_lowercase();
+    if lower == "raw" {
+        if !rest_str.is_empty() {
+            return Err(OxError::Config(format!(
+                "unexpected arguments for 'raw': '{rest_str}'"
+            )));
+        }
+        return Ok(EscapeCommand::SetFeature {
+            feature: EscapeFeature::All,
+            enabled: Some(false),
+        });
+    }
+    let feature = match lower.as_str() {
+        "screen-diff" | "screendiff" | "diff" | "buffer" => Some(EscapeFeature::ScreenDiff),
+        "predict" | "predictive" | "predictive-echo" => Some(EscapeFeature::PredictiveEcho),
+        "shell-assist" | "shellassist" | "history" | "assist" => Some(EscapeFeature::ShellAssist),
+        _ => None,
+    };
+    if let Some(feature) = feature {
+        let arg = rest_str.trim().to_ascii_lowercase();
+        let enabled = match arg.as_str() {
+            "" | "toggle" => None,
+            "on" | "yes" | "true" | "1" | "enable" => Some(true),
+            "off" | "no" | "false" | "0" | "disable" => Some(false),
+            _ => {
+                return Err(OxError::Config(format!(
+                    "invalid state '{rest_str}' for '{first}' (expected on, off, or toggle)"
+                )));
+            }
+        };
+        return Ok(EscapeCommand::SetFeature { feature, enabled });
     }
 
     Err(OxError::Config(format!(

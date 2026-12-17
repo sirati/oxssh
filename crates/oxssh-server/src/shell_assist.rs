@@ -390,6 +390,8 @@ impl ShellAssistController {
             self.initial_probe_started = false;
         }
         if !self.shell_assist_enabled {
+            self.last_host_shell_active = None;
+            self.prefetched_keys.clear();
             out.cancel_settle_timer = true;
             out.cancel_fg_check_timer = true;
         }

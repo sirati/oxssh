@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use oxssh_client::{
     CancelTarget, CliArgs, ControlCommand, ControlCommandOutput, EscapeCommand, EscapeEvent,
-    EscapeProcessor, ForwardConnector, ForwardOptions, ForwardRegistryActor, ShellInitKind,
+    EscapeFeature, EscapeProcessor, ForwardConnector, ForwardOptions, ForwardRegistryActor,
+    ShellInitKind,
     VERSION_STRING, execute_control_command, format_active_forwards, format_escape_help,
     load_known_hosts_store_with_oxssh_path, parse_escape_char, parse_escape_command, run_doctor,
 };
@@ -353,10 +354,14 @@ fn escape_processor_recognizes_all_start_of_line_sequences() {
     // At session start (line start), `~.` disconnects immediately.
     assert_eq!(proc.feed(b"~."), vec![EscapeEvent::Disconnect]);
 
-    // After disconnect/action, line-start stays true: test `~C`, `~#`, `~^Z`, `~?`.
+    // After disconnect/action, line-start stays true: test `~C`, `~#`, `~^Z`, `~D`, `~P`, `~H`, `~0`, `~?`.
     assert_eq!(proc.feed(b"~C"), vec![EscapeEvent::OpenCommandLine]);
     assert_eq!(proc.feed(b"~#"), vec![EscapeEvent::ListForwards]);
     assert_eq!(proc.feed(&[b'~', 0x1a]), vec![EscapeEvent::Suspend]);
+    assert_eq!(proc.feed(b"~D"), vec![EscapeEvent::ToggleScreenDiff]);
+    assert_eq!(proc.feed(b"~P"), vec![EscapeEvent::TogglePredictiveEcho]);
+    assert_eq!(proc.feed(b"~H"), vec![EscapeEvent::ToggleShellAssist]);
+    assert_eq!(proc.feed(b"~0"), vec![EscapeEvent::DisableAllEnhancements]);
     assert_eq!(proc.feed(b"~?"), vec![EscapeEvent::PrintHelp]);
 
     // `~~` sends one literal `~` and exits line-start state!
@@ -419,6 +424,59 @@ fn escape_processor_respects_none_and_custom_escape_char() {
     assert!(help.contains("~C"));
     assert!(help.contains("~#"));
     assert!(help.contains("~^Z"));
+    assert!(help.contains("~D"));
+    assert!(help.contains("~P"));
+    assert!(help.contains("~H"));
+    assert!(help.contains("~0"));
+    assert!(help.contains("~?"));
+}
+
+#[test]
+fn escape_command_line_parses_feature_toggle_commands() {
+    assert_eq!(
+        parse_escape_command("raw").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::All,
+            enabled: Some(false),
+        }
+    );
+    assert_eq!(
+        parse_escape_command("screen-diff off").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::ScreenDiff,
+            enabled: Some(false),
+        }
+    );
+    assert_eq!(
+        parse_escape_command("screen-diff on").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::ScreenDiff,
+            enabled: Some(true),
+        }
+    );
+    assert_eq!(
+        parse_escape_command("predict").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::PredictiveEcho,
+            enabled: None,
+        }
+    );
+    assert_eq!(
+        parse_escape_command("shell-assist off").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::ShellAssist,
+            enabled: Some(false),
+        }
+    );
+    assert_eq!(
+        parse_escape_command("history off").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::ShellAssist,
+            enabled: Some(false),
+        }
+    );
+    assert!(parse_escape_command("predict bogus").is_err());
+    assert!(parse_escape_command("raw extra").is_err());
 }
 
 #[test]

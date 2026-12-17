@@ -665,6 +665,22 @@ impl LocalEchoPredictor {
         out
     }
 
+    /// Erase any currently rendered unconfirmed predictive overlay from the terminal
+    /// and reset pending predictions cleanly (e.g. when disabling predictive echo live).
+    pub fn clear_predictions(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.rendered_cells.is_empty() || self.predicted_cursor.is_some() {
+            let pre_snap = self.confirmed.snapshot();
+            let pre_active_style = self.confirmed.active_style();
+            self.emit_restore_to_confirmed(&mut out, &pre_snap, pre_active_style);
+        }
+        self.pending.clear();
+        self.unconfirmed_probes.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch_confirmed = false;
+        out
+    }
+
     /// Resize the confirmed terminal mirror and clear all speculative overlays cleanly.
     pub fn on_resize(&mut self, size: WindowSize) {
         self.confirmed.resize(size);
