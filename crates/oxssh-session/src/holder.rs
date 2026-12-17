@@ -124,12 +124,14 @@ pub enum SessionCommand {
         args: Vec<String>,
         env: Vec<(String, String)>,
         cwd: Option<PathBuf>,
+        user_drop: Option<UserIdentity>,
     },
     /// Non-PTY command executed through `/bin/sh -c` (Unix) or `cmd.exe /C` (Windows).
     PipedShell {
         command: String,
         env: Vec<(String, String)>,
         cwd: Option<PathBuf>,
+        user_drop: Option<UserIdentity>,
     },
 }
 
@@ -381,7 +383,7 @@ impl ScreenDiffChunk {
     }
 }
 
-/// Asynchronous events streamed from a [`SessionHolder`] to its attached client.
+/// Asynchronous events streamed from a [`SessionHolder`] to each attached client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionEvent {
     /// Live or replayed output bytes at an exact monotonic byte offset.
@@ -393,8 +395,6 @@ pub enum SessionEvent {
     ProbePtyBytes(Vec<u8>),
     /// Child process exited cleanly with `code` (delivered strictly after output drains).
     ExitStatus(i32),
-    /// Another client took over this session (e.g. `--attach NAME` from another machine).
-    TakenOver,
     /// Client fell behind the live event buffer and was detached so it can resync via ring replay.
     BackpressureDetached,
     /// Session was explicitly terminated or expired.
@@ -716,9 +716,16 @@ fn spawn_session_process(cmd: SessionCommand) -> Result<SessionProcess> {
             args,
             mut env,
             cwd,
+            user_drop,
         } => {
             #[cfg(target_os = "linux")]
-            apply_linux_user_runtime_env(&mut env, oxssh_platform::current_euid());
+            {
+                let target_uid = user_drop
+                    .as_ref()
+                    .map(|u| u.uid)
+                    .unwrap_or_else(oxssh_platform::current_euid);
+                apply_linux_user_runtime_env(&mut env, target_uid);
+            }
             let mut c = Command::new(program);
             c.args(args)
                 .stdin(std::process::Stdio::piped())
@@ -730,15 +737,25 @@ fn spawn_session_process(cmd: SessionCommand) -> Result<SessionProcess> {
             for (k, v) in env {
                 c.env(k, v);
             }
+            if let Some(ref id) = user_drop {
+                oxssh_platform::configure_command_user_drop(c.as_std_mut(), id);
+            }
             Ok(SessionProcess::Piped(c.spawn()?))
         }
         SessionCommand::PipedShell {
             command,
             mut env,
             cwd,
+            user_drop,
         } => {
             #[cfg(target_os = "linux")]
-            apply_linux_user_runtime_env(&mut env, oxssh_platform::current_euid());
+            {
+                let target_uid = user_drop
+                    .as_ref()
+                    .map(|u| u.uid)
+                    .unwrap_or_else(oxssh_platform::current_euid);
+                apply_linux_user_runtime_env(&mut env, target_uid);
+            }
             #[cfg(unix)]
             let mut c = {
                 let mut cmd = Command::new("/bin/sh");
@@ -762,6 +779,9 @@ fn spawn_session_process(cmd: SessionCommand) -> Result<SessionProcess> {
             }
             for (k, v) in env {
                 c.env(k, v);
+            }
+            if let Some(ref id) = user_drop {
+                oxssh_platform::configure_command_user_drop(c.as_std_mut(), id);
             }
             Ok(SessionProcess::Piped(c.spawn()?))
         }
@@ -862,9 +882,15 @@ struct AttachedClient {
     /// When `true`, suppress forwarding `Data`/`ScreenDiff` while an opt-in server-side
     /// `PtyShellProber` step is in flight, delivering raw PTY bytes via `ProbePtyBytes`.
     probe_suppressed: bool,
+    /// `true` for `AttachAuth::ResumeSecret` (shares session-wide reconnect dedup watermark);
+    /// `false` for independent named attachments (`AttachAuth::AuthenticatedTakeover`),
+    /// which dedup per client so concurrent multi-client typing never drops keystrokes.
+    uses_session_input_seq: bool,
+    /// Per-client monotonic input sequence floor (used when `!uses_session_input_seq`).
+    last_input_seq: Option<u64>,
 }
 
-/// Single-owner persistent detached session actor.
+/// Single-owner persistent detached session actor supporting concurrent multi-client attachments.
 ///
 /// Use [`SessionHolder::spawn`] or [`SessionHolder::spawn_with_process`] to
 /// start the actor and obtain a cloneable, lock-free [`SessionHolderHandle`].
@@ -886,7 +912,7 @@ pub struct SessionHolder {
     pending_frame_deadline: Option<tokio::time::Instant>,
     last_input_seq: Option<u64>,
     next_client_id: u64,
-    attached: Option<AttachedClient>,
+    attached: HashMap<u64, AttachedClient>,
     detached_since: Option<Instant>,
     child_exit_code: Option<i32>,
     output_eof: bool,
@@ -996,7 +1022,7 @@ impl SessionHolder {
             pending_frame_deadline: None,
             last_input_seq: None,
             next_client_id: 1,
-            attached: None,
+            attached: HashMap::new(),
             detached_since: Some(Instant::now()),
             child_exit_code: None,
             output_eof: false,
@@ -1113,31 +1139,44 @@ impl SessionHolder {
             }
         }
 
-        // Notify any still-attached client, shut down the process and IPC listener.
-        if let Some(client) = self.attached.take() {
+        // Notify any still-attached clients, shut down the process and IPC listener.
+        for (_, client) in self.attached.drain() {
             let _ = client.events_tx.try_send(SessionEvent::Terminated);
         }
         let _ = control.shutdown().await;
         let _ = ipc_shutdown_tx.send(true);
     }
 
+    fn has_screen_diff_client(&self) -> bool {
+        self.attached.values().any(|c| c.screen_diff)
+    }
+
+    fn has_raw_client(&self) -> bool {
+        self.attached.values().any(|c| !c.screen_diff)
+    }
+
+    fn has_probe_suppressed_client(&self) -> bool {
+        self.attached.values().any(|c| c.probe_suppressed)
+    }
+
     fn idle_deadline(&self) -> Option<Instant> {
-        if self.attached.is_some() || self.config.idle_timeout.is_zero() {
+        if !self.attached.is_empty() || self.config.idle_timeout.is_zero() {
             return None;
         }
         self.detached_since.map(|since| since + self.config.idle_timeout)
     }
 
     fn info(&self) -> SessionInfo {
-        let idle_secs = match (&self.attached, self.detached_since) {
-            (Some(_), _) => 0,
-            (None, Some(since)) => since.elapsed().as_secs(),
-            (None, None) => 0,
+        let idle_secs = if !self.attached.is_empty() {
+            0
+        } else {
+            self.detached_since
+                .map_or(0, |since| since.elapsed().as_secs())
         };
         SessionInfo {
             session_id: self.config.session_id,
             name: self.config.name.clone(),
-            attached: self.attached.is_some(),
+            attached: !self.attached.is_empty(),
             idle_secs,
             command: self.config.command_label.clone(),
             current_offset: self.ring.next_offset(),
@@ -1161,11 +1200,29 @@ impl SessionHolder {
             full_resync: frame.full_resync,
             payload: frame.encode(),
         };
-        self.push_event_to_attached(SessionEvent::ScreenDiff(chunk));
+        self.push_event_matching(SessionEvent::ScreenDiff(chunk), |c| c.screen_diff);
+    }
+
+    fn emit_motion_frame_to_client(
+        &mut self,
+        client_id: u64,
+        offset: u64,
+        frame: MotionDiffFrame,
+    ) {
+        self.screen_diff_generation = self.screen_diff_generation.saturating_add(1);
+        let chunk = ScreenDiffChunk {
+            offset,
+            generation: self.screen_diff_generation,
+            full_resync: frame.full_resync,
+            payload: frame.encode(),
+        };
+        self.push_event_matching(SessionEvent::ScreenDiff(chunk), |c| {
+            c.client_id == client_id && c.screen_diff
+        });
     }
 
     fn emit_full_resync_screen_diff(&mut self) {
-        if !self.attached.as_ref().is_some_and(|c| c.screen_diff) {
+        if !self.has_screen_diff_client() {
             return;
         }
         let Some(ref mut engine) = self.screen_engine else {
@@ -1179,8 +1236,27 @@ impl SessionHolder {
         self.emit_motion_frame(offset, frame);
     }
 
+    fn emit_full_resync_screen_diff_to_client(&mut self, client_id: u64) {
+        if !self
+            .attached
+            .get(&client_id)
+            .is_some_and(|c| c.screen_diff)
+        {
+            return;
+        }
+        let Some(ref mut engine) = self.screen_engine else {
+            return;
+        };
+        let frame = engine.render_full_resync_motion_frame();
+        if let Some(ref mut coalescer) = self.frame_coalescer {
+            coalescer.on_flush_at(Instant::now());
+        }
+        let offset = self.ring.next_offset();
+        self.emit_motion_frame_to_client(client_id, offset, frame);
+    }
+
     fn flush_pending_screen_diff(&mut self, now: Instant) {
-        if !self.attached.as_ref().is_some_and(|c| c.screen_diff) {
+        if !self.has_screen_diff_client() {
             return;
         }
         let frame = self
@@ -1205,17 +1281,16 @@ impl SessionHolder {
         if data.is_empty() {
             return;
         }
-        let probe_suppressed =
-            !is_stderr && self.attached.as_ref().is_some_and(|c| c.probe_suppressed);
+        let probe_suppressed = !is_stderr && self.has_probe_suppressed_client();
         if probe_suppressed {
             // Keep the server virtual terminal mirror up to date while hiding transient probe
-            // bytes from `OutputRingBuffer` / `stderr_spans` and from the client stream,
-            // delivering raw bytes solely to `ShellAssistController`.
+            // bytes from `OutputRingBuffer` / `stderr_spans` and from client terminals,
+            // delivering raw bytes solely to probing `ShellAssistController` attachments.
             if let Some(ref mut engine) = self.screen_engine {
                 engine.feed_pty_output(&data);
             }
             self.pending_frame_deadline = None;
-            self.push_event_to_attached(SessionEvent::ProbePtyBytes(data));
+            self.push_event_matching(SessionEvent::ProbePtyBytes(data), |c| c.probe_suppressed);
             return;
         }
 
@@ -1246,10 +1321,10 @@ impl SessionHolder {
             }
         }
 
-        let screen_diff_active =
-            !is_stderr && self.attached.as_ref().is_some_and(|c| c.screen_diff);
+        let any_screen_diff = !is_stderr && self.has_screen_diff_client();
+        let any_raw = is_stderr || self.has_raw_client();
         let auto_reply_decrqm =
-            !is_stderr && self.attached.as_ref().is_none_or(|c| c.screen_diff);
+            !is_stderr && (self.attached.is_empty() || !self.has_raw_client());
 
         if !is_stderr && self.screen_engine.is_some() {
             let now = Instant::now();
@@ -1269,7 +1344,7 @@ impl SessionHolder {
             match decision {
                 FrameDecision::FlushPrevThenHold(wait) => {
                     // Flush the completed PREVIOUS frame before feeding the new frame's chunk!
-                    if screen_diff_active {
+                    if any_screen_diff {
                         let prev_frame = self
                             .screen_engine
                             .as_mut()
@@ -1281,7 +1356,7 @@ impl SessionHolder {
                     if let Some(ref mut engine) = self.screen_engine {
                         engine.feed_pty_output(&data);
                     }
-                    self.pending_frame_deadline = if screen_diff_active {
+                    self.pending_frame_deadline = if self.has_screen_diff_client() {
                         Some(tokio::time::Instant::from_std(now) + wait)
                     } else {
                         None
@@ -1292,7 +1367,7 @@ impl SessionHolder {
                         engine.feed_pty_output(&data);
                     }
                     self.pending_frame_deadline = None;
-                    if screen_diff_active {
+                    if any_screen_diff {
                         self.flush_pending_screen_diff(now);
                     }
                 }
@@ -1300,66 +1375,101 @@ impl SessionHolder {
                     if let Some(ref mut engine) = self.screen_engine {
                         engine.feed_pty_output(&data);
                     }
-                    self.pending_frame_deadline = if screen_diff_active {
+                    self.pending_frame_deadline = if self.has_screen_diff_client() {
                         Some(tokio::time::Instant::from_std(now) + wait)
                     } else {
                         None
                     };
                 }
             }
-
-            if screen_diff_active {
-                // Opt-in screen_diff mode: do NOT flood raw bytes alongside diffs.
-                return;
-            }
         }
 
-        // Default-OFF raw byte-exact passthrough (100% unchanged).
-        let chunk = SessionDataChunk {
-            offset: start,
-            is_stderr,
-            payload: data,
-        };
-        self.push_event_to_attached(SessionEvent::Data(chunk));
+        if any_raw {
+            // Default-OFF raw byte-exact passthrough delivered to non-screen_diff clients
+            // (and stderr delivered to all attached clients).
+            let chunk = SessionDataChunk {
+                offset: start,
+                is_stderr,
+                payload: data,
+            };
+            self.push_event_matching(SessionEvent::Data(chunk), |c| is_stderr || !c.screen_diff);
+        }
     }
 
     fn announce_exit(&mut self) {
         self.exit_announced = true;
         if let Some(code) = self.child_exit_code {
-            let delivered = self.push_event_to_attached(SessionEvent::ExitStatus(code));
-            if delivered && let Some(ref mut client) = self.attached {
-                client.exit_delivered = true;
+            let delivered_ids =
+                self.push_event_matching(SessionEvent::ExitStatus(code), |_| true);
+            for cid in delivered_ids {
+                if let Some(client) = self.attached.get_mut(&cid) {
+                    client.exit_delivered = true;
+                }
             }
         }
     }
 
-    /// Non-blocking event delivery so a stalled/blackholed client can NEVER
-    /// deadlock the PTY actor or block a reconnecting takeover client.
-    fn push_event_to_attached(&mut self, event: SessionEvent) -> bool {
-        let Some(client) = self.attached.as_ref() else {
-            return false;
-        };
-        match client.events_tx.try_send(event) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.attached = None;
-                self.detached_since = Some(Instant::now());
-                false
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Client is stalled; detach it cleanly so it can reconnect and
-                // resync exact missed bytes from `OutputRingBuffer`.
-                tracing::warn!(
-                    session_id = %self.config.session_id,
-                    "detaching backpressured client; output retained in ring buffer"
-                );
-                if let Some(old) = self.attached.take() {
-                    drop(old.events_tx);
+    /// Non-blocking per-client event delivery so a stalled/blackholed client can NEVER
+    /// deadlock the PTY actor or disturb any other healthy attached client.
+    fn push_event_matching<F>(&mut self, event: SessionEvent, mut pred: F) -> Vec<u64>
+    where
+        F: FnMut(&AttachedClient) -> bool,
+    {
+        let targets: Vec<u64> = self
+            .attached
+            .values()
+            .filter(|c| pred(c))
+            .map(|c| c.client_id)
+            .collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let mut delivered = Vec::with_capacity(targets.len());
+        let mut drop_ids: Vec<(u64, bool)> = Vec::new();
+        let last_idx = targets.len() - 1;
+        let mut event_opt = Some(event);
+
+        for (idx, cid) in targets.into_iter().enumerate() {
+            let ev = if idx == last_idx {
+                event_opt.take().expect("event present for final target")
+            } else {
+                event_opt.as_ref().expect("event present").clone()
+            };
+            if let Some(client) = self.attached.get(&cid) {
+                match client.events_tx.try_send(ev) {
+                    Ok(()) => delivered.push(cid),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        drop_ids.push((cid, false));
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        drop_ids.push((cid, true));
+                    }
                 }
-                self.detached_since = Some(Instant::now());
-                false
             }
         }
+
+        for (cid, backpressured) in drop_ids {
+            if backpressured {
+                tracing::warn!(
+                    session_id = %self.config.session_id,
+                    client_id = cid,
+                    "detaching backpressured client; output retained in ring buffer"
+                );
+            }
+            self.attached.remove(&cid);
+        }
+
+        if self.attached.is_empty() {
+            self.pending_frame_deadline = None;
+            if self.detached_since.is_none() {
+                self.detached_since = Some(Instant::now());
+            }
+        } else if !self.has_screen_diff_client() {
+            self.pending_frame_deadline = None;
+        }
+
+        delivered
     }
 
     fn build_replay_chunks(&self, from_offset: u64) -> (u64, bool, Vec<SessionDataChunk>) {
@@ -1449,7 +1559,7 @@ impl SessionHolder {
                 last_acked_offset,
                 reply,
             } => {
-                match auth {
+                let uses_session_input_seq = match auth {
                     AttachAuth::ResumeSecret(secret) => {
                         if !secrets_equal_ct(&secret, &self.config.resume_secret) {
                             let _ = reply.send(Err(OxError::AuthFailed(
@@ -1457,15 +1567,14 @@ impl SessionHolder {
                             )));
                             return true;
                         }
+                        true
                     }
-                    AttachAuth::AuthenticatedTakeover => {}
-                }
+                    AttachAuth::AuthenticatedTakeover => false,
+                };
 
-                // Gracefully displace any previously attached client (takeover).
-                if let Some(old) = self.attached.take() {
-                    let _ = old.events_tx.try_send(SessionEvent::TakenOver);
-                }
-
+                // Concurrent multi-client attachment: never displace or terminate existing
+                // attached clients. Reconnects, transport upgrades, and multi-terminal attaches
+                // coexist seamlessly until each client closes its own stream cleanly.
                 let client_id = self.next_client_id;
                 self.next_client_id = self.next_client_id.saturating_add(1);
 
@@ -1478,15 +1587,19 @@ impl SessionHolder {
                     None
                 };
 
-                self.attached = Some(AttachedClient {
+                self.attached.insert(
                     client_id,
-                    events_tx,
-                    acked_offset: last_acked_offset,
-                    exit_delivered: already_exited.is_some(),
-                    screen_diff: false,
-                    probe_suppressed: false,
-                });
-                self.pending_frame_deadline = None;
+                    AttachedClient {
+                        client_id,
+                        events_tx,
+                        acked_offset: last_acked_offset,
+                        exit_delivered: already_exited.is_some(),
+                        screen_diff: false,
+                        probe_suppressed: false,
+                        uses_session_input_seq,
+                        last_input_seq: None,
+                    },
+                );
                 self.detached_since = None;
 
                 let _ = reply.send(Ok(LocalAttachSuccess {
@@ -1503,15 +1616,16 @@ impl SessionHolder {
             }
             HolderCmd::Detach { client_id, reply } => {
                 let mut finish_now = false;
-                if let Some(ref client) = self.attached
-                    && client.client_id == client_id
-                {
-                    finish_now = self.exit_announced
-                        && client.exit_delivered
-                        && client.acked_offset >= self.ring.next_offset();
-                    self.attached = None;
-                    self.pending_frame_deadline = None;
-                    self.detached_since = Some(Instant::now());
+                if let Some(client) = self.attached.remove(&client_id) {
+                    if self.attached.is_empty() {
+                        finish_now = self.exit_announced
+                            && client.exit_delivered
+                            && client.acked_offset >= self.ring.next_offset();
+                        self.pending_frame_deadline = None;
+                        self.detached_since = Some(Instant::now());
+                    } else if !self.has_screen_diff_client() {
+                        self.pending_frame_deadline = None;
+                    }
                 }
                 if let Some(r) = reply {
                     let _ = r.send(());
@@ -1524,20 +1638,33 @@ impl SessionHolder {
                 payload,
                 reply,
             } => {
-                if self.attached.as_ref().is_none_or(|c| c.client_id != client_id) {
+                let Some(client) = self.attached.get_mut(&client_id) else {
                     let _ = reply.send(Err(OxError::SessionNotFound(
                         "client is no longer attached to session".to_owned(),
                     )));
                     return true;
+                };
+                if client.uses_session_input_seq {
+                    if let Some(last) = self.last_input_seq
+                        && seq <= last
+                    {
+                        // Duplicate or stale retried keystroke across reconnect/upgrade: ignore!
+                        let _ = reply.send(Ok(false));
+                        return true;
+                    }
+                    client.last_input_seq = Some(seq);
+                    self.last_input_seq = Some(seq);
+                } else {
+                    if let Some(last) = client.last_input_seq
+                        && seq <= last
+                    {
+                        let _ = reply.send(Ok(false));
+                        return true;
+                    }
+                    client.last_input_seq = Some(seq);
+                    self.last_input_seq =
+                        Some(self.last_input_seq.map_or(seq, |prev| prev.max(seq)));
                 }
-                if let Some(last) = self.last_input_seq
-                    && seq <= last
-                {
-                    // Duplicate or stale retried keystroke across reconnect: ignore!
-                    let _ = reply.send(Ok(false));
-                    return true;
-                }
-                self.last_input_seq = Some(seq);
                 if payload.is_empty() {
                     let _ = reply.send(Ok(true));
                     return true;
@@ -1545,7 +1672,7 @@ impl SessionHolder {
                 // Interactive input (especially Ctrl+C) immediately breaks flood throttling.
                 if let Some(ref mut coalescer) = self.frame_coalescer {
                     let should_flush = coalescer.on_user_input(&payload);
-                    if should_flush && self.attached.as_ref().is_some_and(|c| c.screen_diff) {
+                    if should_flush && self.has_screen_diff_client() {
                         self.pending_frame_deadline = None;
                         self.flush_pending_screen_diff(Instant::now());
                     }
@@ -1566,7 +1693,7 @@ impl SessionHolder {
                 payload,
                 reply,
             } => {
-                if self.attached.as_ref().is_none_or(|c| c.client_id != client_id) {
+                if !self.attached.contains_key(&client_id) {
                     let _ = reply.send(Err(OxError::SessionNotFound(
                         "client is no longer attached to session".to_owned(),
                     )));
@@ -1592,7 +1719,7 @@ impl SessionHolder {
                 request_full_resync,
                 reply,
             } => {
-                if self.attached.as_ref().is_none_or(|c| c.client_id != client_id) {
+                if !self.attached.contains_key(&client_id) {
                     let _ = reply.send(Err(OxError::SessionNotFound(
                         "client is no longer attached to session".to_owned(),
                     )));
@@ -1604,15 +1731,32 @@ impl SessionHolder {
                     )));
                     return true;
                 }
-                if let Some(ref mut client) = self.attached {
-                    client.screen_diff = enabled;
-                }
-                self.pending_frame_deadline = None;
                 if enabled {
-                    if request_full_resync {
-                        self.emit_full_resync_screen_diff();
-                    } else {
+                    let other_screen_diff = self
+                        .attached
+                        .values()
+                        .any(|c| c.client_id != client_id && c.screen_diff);
+                    if other_screen_diff {
+                        // Sync already-attached screen_diff clients to the current mirror snapshot
+                        // BEFORE advancing the baseline with `client_id`'s full resync!
+                        self.pending_frame_deadline = None;
                         self.flush_pending_screen_diff(Instant::now());
+                    }
+                    if let Some(client) = self.attached.get_mut(&client_id) {
+                        client.screen_diff = true;
+                    }
+                    self.pending_frame_deadline = None;
+                    if request_full_resync {
+                        self.emit_full_resync_screen_diff_to_client(client_id);
+                    } else if !other_screen_diff {
+                        self.flush_pending_screen_diff(Instant::now());
+                    }
+                } else {
+                    if let Some(client) = self.attached.get_mut(&client_id) {
+                        client.screen_diff = false;
+                    }
+                    if !self.has_screen_diff_client() {
+                        self.pending_frame_deadline = None;
                     }
                 }
                 let _ = reply.send(Ok(()));
@@ -1623,30 +1767,25 @@ impl SessionHolder {
                 active,
                 reply,
             } => {
-                if self.attached.as_ref().is_none_or(|c| c.client_id != client_id) {
+                if !self.attached.contains_key(&client_id) {
                     let _ = reply.send(Err(OxError::SessionNotFound(
                         "client is no longer attached to session".to_owned(),
                     )));
                     return true;
                 }
-                let was_suppressed = self
-                    .attached
-                    .as_ref()
-                    .is_some_and(|c| c.probe_suppressed);
-                if !was_suppressed
+                let was_any_suppressed = self.has_probe_suppressed_client();
+                if !was_any_suppressed
                     && active
-                    && self.attached.as_ref().is_some_and(|c| c.screen_diff)
+                    && self.has_screen_diff_client()
                     && self.pending_frame_deadline.take().is_some()
                 {
                     self.flush_pending_screen_diff(Instant::now());
                 }
-                if let Some(ref mut client) = self.attached {
+                if let Some(client) = self.attached.get_mut(&client_id) {
                     client.probe_suppressed = active;
                 }
-                if was_suppressed
-                    && !active
-                    && self.attached.as_ref().is_some_and(|c| c.screen_diff)
-                {
+                let now_any_suppressed = self.has_probe_suppressed_client();
+                if was_any_suppressed && !now_any_suppressed && self.has_screen_diff_client() {
                     self.pending_frame_deadline = None;
                     self.flush_pending_screen_diff(Instant::now());
                 }
@@ -1671,9 +1810,7 @@ impl SessionHolder {
                 acked_offset,
                 reply,
             } => {
-                if let Some(ref mut client) = self.attached
-                    && client.client_id == client_id
-                {
+                if let Some(client) = self.attached.get_mut(&client_id) {
                     if acked_offset > client.acked_offset {
                         client.acked_offset = acked_offset.min(self.ring.next_offset());
                     }
@@ -1690,7 +1827,7 @@ impl SessionHolder {
                 size,
                 reply,
             } => {
-                if self.attached.as_ref().is_none_or(|c| c.client_id != client_id) {
+                if !self.attached.contains_key(&client_id) {
                     let _ = reply.send(Err(OxError::SessionNotFound(
                         "client is no longer attached to session".to_owned(),
                     )));
@@ -1706,7 +1843,7 @@ impl SessionHolder {
                         coalescer.on_resize(rows);
                     }
                     self.pending_frame_deadline = None;
-                    if self.attached.as_ref().is_some_and(|c| c.screen_diff) {
+                    if self.has_screen_diff_client() {
                         self.emit_full_resync_screen_diff();
                     }
                 }
@@ -1718,7 +1855,7 @@ impl SessionHolder {
                 signal,
                 reply,
             } => {
-                if self.attached.as_ref().is_none_or(|c| c.client_id != client_id) {
+                if !self.attached.contains_key(&client_id) {
                     let _ = reply.send(Err(OxError::SessionNotFound(
                         "client is no longer attached to session".to_owned(),
                     )));
@@ -3658,6 +3795,7 @@ mod tests {
                 args: Vec::new(),
                 env: Vec::new(),
                 cwd: None,
+                user_drop: None,
             },
         )
         .expect("spawn sh");
@@ -3818,45 +3956,96 @@ mod tests {
         .await
         .expect("resize pty");
 
-        // Second machine takes over `--attach work-pty`: first client gets TakenOver!
+        // Second machine attaches `--attach work-pty`: BOTH clients stay concurrently attached
+        // and receive live output without displacing or disconnecting the first client!
         let mut att2 = registry
             .attach_by_name("work-pty", 0)
             .await
-            .expect("takeover attach by name");
+            .expect("concurrent attach by name");
 
-        let saw_taken_over = timeout(Duration::from_secs(2), async {
-            while let Some(ev) = att1.next_event().await {
-                if ev == SessionEvent::TakenOver {
+        assert!(
+            att2.send_input(1, b"echo MULTI_CLIENT_FROM_2\n".to_vec())
+                .await
+                .expect("input from client 2")
+        );
+
+        async fn wait_marker(att: &mut SessionAttachment, marker: &str) -> bool {
+            let mut acc = Vec::new();
+            while let Some(ev) = att.next_event().await {
+                if let SessionEvent::Data(chunk) = ev {
+                    acc.extend_from_slice(&chunk.payload);
+                    if String::from_utf8_lossy(&acc).contains(marker) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        let (got1, got2) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                wait_marker(&mut att1, "MULTI_CLIENT_FROM_2"),
+                wait_marker(&mut att2, "MULTI_CLIENT_FROM_2"),
+            )
+        })
+        .await
+        .expect("both concurrent clients must receive output from client 2");
+        assert!(got1, "first client must stay attached and receive live output");
+        assert!(got2, "second client must receive live output");
+
+        // First client can STILL type concurrently (even with seq=1!) and both observe the output.
+        assert!(
+            att1.send_input(1, b"echo MULTI_CLIENT_FROM_1\n".to_vec())
+                .await
+                .expect("input from client 1")
+        );
+
+        let (got1b, got2b) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                wait_marker(&mut att1, "MULTI_CLIENT_FROM_1"),
+                wait_marker(&mut att2, "MULTI_CLIENT_FROM_1"),
+            )
+        })
+        .await
+        .expect("both concurrent clients must receive output from client 1");
+        assert!(got1b, "first client must receive its own live output");
+        assert!(got2b, "second client must receive client 1's live output");
+
+        // Mixed mode: enable screen_diff on att2 while att1 remains raw; both keep working cleanly!
+        att2.set_screen_diff(true, true)
+            .await
+            .expect("enable screen_diff on att2");
+        assert!(
+            att1.send_input(2, b"echo MIXED_MODE_OK\n".to_vec())
+                .await
+                .expect("input in mixed mode")
+        );
+        let saw_raw_on_att1 = timeout(Duration::from_secs(3), wait_marker(&mut att1, "MIXED_MODE_OK"))
+            .await
+            .expect("att1 raw timeout");
+        assert!(saw_raw_on_att1, "raw client must still receive raw Data bytes");
+        let saw_diff_on_att2 = timeout(Duration::from_secs(3), async {
+            while let Some(ev) = att2.next_event().await {
+                if matches!(ev, SessionEvent::ScreenDiff(_)) {
                     return true;
                 }
             }
             false
         })
         .await
-        .expect("wait takeover event");
-        assert!(saw_taken_over, "displaced client must observe TakenOver");
+        .expect("att2 diff timeout");
+        assert!(saw_diff_on_att2, "screen_diff client must receive ScreenDiff frames");
 
-        assert!(
-            att2.send_input(1, b"echo TAKEOVER_WORKS\n".to_vec())
-                .await
-                .expect("input from takeover client")
-        );
-
-        let got_output = timeout(Duration::from_secs(3), async {
-            let mut acc = Vec::new();
-            while let Some(ev) = att2.next_event().await {
-                if let SessionEvent::Data(chunk) = ev {
-                    acc.extend_from_slice(&chunk.payload);
-                    if String::from_utf8_lossy(&acc).contains("TAKEOVER_WORKS") {
-                        return true;
-                    }
-                }
-            }
-            false
-        })
-        .await
-        .expect("wait takeover output");
-        assert!(got_output);
+        // Detaching att1 must NOT disturb att2 or mark the session detached.
+        att1.detach().await.expect("detach att1");
+        let info_mid = registry
+            .list_sessions()
+            .await
+            .expect("list sessions")
+            .into_iter()
+            .find(|s| s.session_id == info.session_id)
+            .expect("session still listed");
+        assert!(info_mid.attached, "session must remain attached while att2 is connected");
 
         registry
             .terminate(info.session_id)
@@ -3893,6 +4082,7 @@ mod tests {
                         args: Vec::new(),
                         env: Vec::new(),
                         cwd: None,
+                        user_drop: None,
                     },
                 )
                 .await
@@ -4034,6 +4224,7 @@ mod tests {
                 command: "sleep 0.1; echo STDOUT_LINE; echo STDERR_LINE >&2; exit 7".to_owned(),
                 env: Vec::new(),
                 cwd: None,
+                user_drop: None,
             },
         )
         .expect("spawn job");
@@ -4126,6 +4317,7 @@ mod tests {
                 command: "printf '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'; sleep 10".to_owned(),
                 env: Vec::new(),
                 cwd: None,
+                user_drop: None,
             },
         )
         .expect("spawn trunc");
@@ -4191,6 +4383,7 @@ mod tests {
                 command: "sleep 30".to_owned(),
                 env: Vec::new(),
                 cwd: None,
+                user_drop: None,
             },
         )
         .expect("create infinite session");
@@ -4311,6 +4504,7 @@ mod tests {
                 command: "sleep 10".to_owned(),
                 env: Vec::new(),
                 cwd: None,
+                user_drop: None,
             },
         )
         .expect("spawn piped");

@@ -92,9 +92,9 @@ const AUTO_SSH2_HEADSTART: Duration = Duration::from_millis(15);
 const QMUX_PREFERENCE_GRACE_OVER_SSH2: Duration = Duration::from_millis(300);
 
 /// Upper bound for RTT-scaled grace waiting on in-flight UDP QUIC auth after TCP `QMUX` TLS
-/// finishes first on high-RTT links (prevents premature `DuplicateHandshake` churn and keeps
-/// UDP-blocked failover prompt).
-const MAX_QMUX_UDP_GRACE: Duration = Duration::from_secs(2);
+/// finishes first on high-RTT links (prevents premature TCP `QMUX` promotion / duplicate auth
+/// prompts on 300-500 ms RTT links while keeping UDP-blocked failover prompt on LANs).
+const MAX_QMUX_UDP_GRACE: Duration = Duration::from_secs(4);
 
 /// Maximum distinct resolved IPv4/IPv6/alternate-target endpoints dialed concurrently per attempt.
 pub const MAX_CONCURRENT_DIAL_ENDPOINTS: usize = 8;
@@ -1358,13 +1358,15 @@ impl HandshakeRacer {
                                     }
                                 }
                             } else {
-                                // `qmux_task` only runs TLS while `udp0`/`udp1` also run SSH auth
-                                // (1-2 extra RTTs). Scale grace with observed handshake RTT so
+                                // `qmux_task` only runs TLS (~2 RTTs) while `udp0`/`udp1` also run
+                                // `oxssh/1` Hello + pubkey probe + signed auth (~4-5 RTTs + local
+                                // agent signing). Wait up to `2 * elapsed` (capped at 4s) so
                                 // healthy high-RTT UDP wins cleanly and reuses `raw_mux` as its
-                                // warm companion without triggering a duplicate primary auth race.
+                                // warm companion without promoting TCP QMUX or prompting the agent
+                                // twice.
                                 let qmux_grace = params
                                     .udp_preference_grace
-                                    .max(race_started.elapsed().min(MAX_QMUX_UDP_GRACE));
+                                    .max((race_started.elapsed() * 2).min(MAX_QMUX_UDP_GRACE));
                                 debug!(
                                     target: "oxssh_diag::d2",
                                     "Race attempt TCP QMUX ({}) TLS ready in {:.1}ms; holding {}ms grace for UDP/QUIC.",

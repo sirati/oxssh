@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aws_lc_rs::hmac;
 use bytes::Bytes;
@@ -58,7 +58,6 @@ use oxssh_transport::{
     StartupPermit, auth_failure_deadline, export_oxssh_auth_secret, negotiated_alpn, now_unix_ms,
 };
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -92,8 +91,6 @@ use crate::shell_assist::{
 
 /// Minimum chunk size before zstd compression is attempted on `oxssh/1` session output.
 const ZSTD_MIN_COMPRESS_BYTES: usize = 512;
-/// TTL for stashed 0-RTT verified session resume attachments before expiry.
-const PENDING_RESUME_TTL: Duration = Duration::from_secs(30);
 
 /// Options for starting an in-process or standalone [`RunningServer`].
 #[derive(Clone)]
@@ -633,14 +630,6 @@ struct Ssh3ConnEntry {
     forwards: ConnectionForwardState,
 }
 
-struct PendingResumeEntry {
-    username: String,
-    secret_digest: [u8; 32],
-    last_acked_offset: u64,
-    attachment: SessionAttachment,
-    created_at: Instant,
-}
-
 /// Unified single-owner lock-free runtime orchestrating QUIC (`oxssh/1`), SSHv2, and SSH3 events.
 pub struct OxServerRuntime {
     config_rx: watch::Receiver<Arc<ServerConfig>>,
@@ -657,7 +646,6 @@ pub struct OxServerRuntime {
     ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
     ssh3_conns: HashMap<u64, Ssh3ConnEntry>,
     session_owners: HashMap<SessionId, String>,
-    pending_resumes: HashMap<SessionId, PendingResumeEntry>,
 }
 
 impl OxServerRuntime {
@@ -693,7 +681,6 @@ impl OxServerRuntime {
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
             session_owners: HashMap::new(),
-            pending_resumes: HashMap::new(),
         }
     }
 
@@ -705,9 +692,6 @@ impl OxServerRuntime {
         mut ctrl_rx: mpsc::Receiver<RuntimeControlCmd>,
         mut sys_notice_rx: mpsc::Receiver<SystemNoticeEvent>,
     ) {
-        let mut sweep = tokio::time::interval(Duration::from_secs(10));
-        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         let mut ox_closed = false;
         let mut ssh3_closed = false;
         let mut ssh2_closed = false;
@@ -758,7 +742,6 @@ impl OxServerRuntime {
                         }
                         Some(RuntimeControlCmd::SessionEnded { session_id }) => {
                             self.session_owners.remove(&session_id);
-                            self.pending_resumes.remove(&session_id);
                             if let Some(pool) = self.challenge_pool.clone() {
                                 tokio::spawn(async move {
                                     let _ = pool.revoke_session(session_id).await;
@@ -807,12 +790,6 @@ impl OxServerRuntime {
                         None => ssh3_closed = true,
                     }
                 }
-
-                _ = sweep.tick() => {
-                    let now = Instant::now();
-                    self.pending_resumes
-                        .retain(|_, entry| now.duration_since(entry.created_at) < PENDING_RESUME_TTL);
-                }
             }
         }
 
@@ -820,7 +797,6 @@ impl OxServerRuntime {
         self.ox_conns.clear();
         self.ssh2_conns.clear();
         self.ssh3_conns.clear();
-        self.pending_resumes.clear();
     }
 
     async fn broadcast_notice(&self, notice: &SystemNoticeEvent) -> usize {
@@ -897,16 +873,15 @@ impl OxServerRuntime {
                 peer_addr,
                 session_id,
                 resume_secret,
-                last_acked_offset,
+                last_acked_offset: _,
                 reply,
             } => {
                 let outcome = self
-                    .verify_and_stash_resume(
+                    .verify_session_resume(
                         &username,
                         peer_addr.ip(),
                         session_id,
                         resume_secret,
-                        last_acked_offset,
                     )
                     .await;
                 let _ = reply.send(outcome);
@@ -1085,24 +1060,6 @@ impl OxServerRuntime {
                     return;
                 }
 
-                let secret_digest = hash_resume_secret(&resume_secret);
-                let stashed = match self.pending_resumes.get(&session_id) {
-                    Some(p)
-                        if p.username == conn.username
-                            && ct_eq_32(&p.secret_digest, &secret_digest) =>
-                    {
-                        let removed = self.pending_resumes.remove(&session_id);
-                        removed.and_then(|p| {
-                            if p.last_acked_offset == last_acked_offset {
-                                Some(p.attachment)
-                            } else {
-                                None
-                            }
-                        })
-                    }
-                    _ => None,
-                };
-
                 let sessions = self.sessions.clone();
                 let sessions_dir = self.sessions_dir.clone();
                 let runtime_ctrl_tx = self.runtime_ctrl_tx.clone();
@@ -1112,21 +1069,18 @@ impl OxServerRuntime {
                 let caps = conn.capabilities;
 
                 tokio::spawn(async move {
-                    let attachment = match stashed {
-                        Some(att) => Ok(att),
-                        None => match sessions
-                            .resume(session_id, resume_secret.clone(), last_acked_offset)
-                            .await
-                        {
-                            Ok(att) => Ok(att),
-                            Err(OxError::SessionNotFound(_)) => {
-                                let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
-                                sessions
-                                    .resume(session_id, resume_secret, last_acked_offset)
-                                    .await
-                            }
-                            Err(e) => Err(e),
-                        },
+                    let attachment = match sessions
+                        .resume(session_id, resume_secret.clone(), last_acked_offset)
+                        .await
+                    {
+                        Ok(att) => Ok(att),
+                        Err(OxError::SessionNotFound(_)) => {
+                            let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
+                            sessions
+                                .resume(session_id, resume_secret, last_acked_offset)
+                                .await
+                        }
+                        Err(e) => Err(e),
                     };
 
                     let mut att = match attachment {
@@ -1274,7 +1228,6 @@ impl OxServerRuntime {
                     return;
                 }
                 self.session_owners.remove(&session_id);
-                self.pending_resumes.remove(&session_id);
                 let sessions = self.sessions.clone();
                 let challenge_pool = self.challenge_pool.clone();
                 tokio::spawn(async move {
@@ -1509,13 +1462,17 @@ impl OxServerRuntime {
         }
     }
 
-    async fn verify_and_stash_resume(
+    /// Read-only verification of `(session_id, resume_secret)` during 0-RTT/1-RTT pre-auth.
+    ///
+    /// Never attaches or modifies live session attachments during pre-auth: the actual attachment
+    /// is created exclusively when the authenticated client opens its `OxMessage::SessionResume`
+    /// stream.
+    async fn verify_session_resume(
         &mut self,
         username: &str,
         peer_ip: IpAddr,
         session_id: SessionId,
         resume_secret: ResumeSecret,
-        last_acked_offset: Option<u64>,
     ) -> Option<AuthorizedPermissions> {
         let policy = self.privsep.get_effective_policy(username, peer_ip).await.ok()?;
         if !policy.effective.login_allowed {
@@ -1528,81 +1485,41 @@ impl OxServerRuntime {
             return None;
         }
 
-        let Some(preattach_offset) = last_acked_offset else {
-            // 1-RTT `AuthMethodPayload::SessionResume`: verify 256-bit secret without displacing
-            // any live attached stream (crucial for background UDP upgrade probes & failover!).
-            let valid = match self
-                .sessions
-                .verify_resume_secret(session_id, resume_secret.clone())
-                .await
-            {
-                Ok(v) => v,
-                Err(OxError::SessionNotFound(_)) => {
-                    let _ = self
-                        .sessions
-                        .discover_surviving_sessions(&self.sessions_dir)
-                        .await;
-                    match self
-                        .sessions
-                        .verify_resume_secret(session_id, resume_secret)
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(OxError::SessionNotFound(_)) => {
-                            // Session is gone: proactively burn any remaining in-memory session challenges.
-                            if let Some(ref pool) = self.challenge_pool {
-                                let _ = pool.revoke_session(session_id).await;
-                            }
-                            return None;
-                        }
-                        Err(_) => return None,
-                    }
-                }
-                Err(_) => return None,
-            };
-            if !valid {
-                return None;
-            }
-            self.session_owners
-                .entry(session_id)
-                .or_insert_with(|| username.to_owned());
-            return Some(default_authorized_permissions());
-        };
-
-        let att = match self
+        let valid = match self
             .sessions
-            .resume(session_id, resume_secret.clone(), preattach_offset)
+            .verify_resume_secret(session_id, resume_secret.clone())
             .await
         {
-            Ok(a) => a,
+            Ok(v) => v,
             Err(OxError::SessionNotFound(_)) => {
                 let _ = self
                     .sessions
                     .discover_surviving_sessions(&self.sessions_dir)
                     .await;
-                self.sessions
-                    .resume(session_id, resume_secret.clone(), preattach_offset)
+                match self
+                    .sessions
+                    .verify_resume_secret(session_id, resume_secret)
                     .await
-                    .ok()?
+                {
+                    Ok(v) => v,
+                    Err(OxError::SessionNotFound(_)) => {
+                        // Session is gone: proactively burn any remaining in-memory session challenges.
+                        if let Some(ref pool) = self.challenge_pool {
+                            let _ = pool.revoke_session(session_id).await;
+                        }
+                        return None;
+                    }
+                    Err(_) => return None,
+                }
             }
             Err(_) => return None,
         };
-
-        let digest = hash_resume_secret(&resume_secret);
-        self.pending_resumes.insert(
-            session_id,
-            PendingResumeEntry {
-                username: username.to_owned(),
-                secret_digest: digest,
-                last_acked_offset: preattach_offset,
-                attachment: att,
-                created_at: Instant::now(),
-            },
-        );
+        if !valid {
+            return None;
+        }
         self.session_owners
             .entry(session_id)
             .or_insert_with(|| username.to_owned());
-
         Some(default_authorized_permissions())
     }
 
@@ -3120,18 +3037,6 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                         {
                             session_ended = true;
                         }
-                        let _ = send.finish();
-                        break;
-                    }
-                    Some(SessionEvent::TakenOver) => {
-                        let _ = write_message(
-                            &mut send,
-                            &OxMessage::ErrorNotice {
-                                code: 409,
-                                message: "session taken over by another client".into(),
-                            },
-                        )
-                        .await;
                         let _ = send.finish();
                         break;
                     }
@@ -5222,15 +5127,9 @@ fn spawn_piped_command(
     for (k, v) in env {
         c.env(k, v);
     }
-    #[cfg(unix)]
-    if oxssh_platform::current_euid() == 0
-        && let Some(id) = user_drop
-        && id.uid != 0
-    {
-        c.gid(id.gid).uid(id.uid);
+    if let Some(id) = user_drop {
+        oxssh_platform::configure_command_user_drop(c.as_std_mut(), id);
     }
-    #[cfg(not(unix))]
-    let _ = user_drop;
     Ok(c.spawn()?)
 }
 
@@ -5291,14 +5190,6 @@ where
     let _ = stream.shutdown().await;
     let _ = child.wait().await;
     Ok(())
-}
-
-fn hash_resume_secret(secret: &ResumeSecret) -> [u8; 32] {
-    Sha256::digest(secret.0).into()
-}
-
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 #[cfg(test)]

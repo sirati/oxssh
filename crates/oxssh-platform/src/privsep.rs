@@ -225,6 +225,23 @@ pub fn lookup_group_gid(group_name: &str) -> Option<u32> {
     }
 }
 
+/// Configure a `std::process::Command` to permanently drop privileges to
+/// `identity` (`setgroups` -> `setgid` -> `setuid`) in the child process before
+/// `exec` when the current process is running as root (`euid == 0`) on Unix.
+///
+/// No-op on non-Unix platforms, when not running as root, or when
+/// `identity.uid == 0`.
+pub fn configure_command_user_drop(cmd: &mut std::process::Command, identity: &UserIdentity) {
+    #[cfg(unix)]
+    {
+        unix_impl::configure_command_user_drop(cmd, identity);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cmd, identity);
+    }
+}
+
 #[cfg(unix)]
 pub(crate) use unix_impl::{
     chown_path, close_extra_fds_pre_exec, drop_privileges_pre_exec, set_mode, set_mode_0600,
@@ -243,6 +260,36 @@ mod unix_impl {
     use oxssh_core::{OxError, Result};
 
     use super::UserIdentity;
+
+    #[allow(unsafe_code)]
+    pub(super) fn configure_command_user_drop(
+        cmd: &mut std::process::Command,
+        identity: &UserIdentity,
+    ) {
+        use std::os::unix::process::CommandExt;
+
+        if current_euid() != 0 || identity.uid == 0 {
+            return;
+        }
+        let target_uid = identity.uid;
+        let target_gid = identity.gid;
+        let groups: Vec<libc::gid_t> = if identity.supplementary_gids.is_empty() {
+            vec![target_gid as libc::gid_t]
+        } else {
+            identity
+                .supplementary_gids
+                .iter()
+                .map(|&g| g as libc::gid_t)
+                .collect()
+        };
+
+        // SAFETY: Runs in the freshly forked child immediately before `exec()`.
+        // Performs zero heap allocations and only invokes async-signal-safe POSIX
+        // syscalls via `drop_privileges_pre_exec`.
+        unsafe {
+            cmd.pre_exec(move || drop_privileges_pre_exec(target_uid, target_gid, &groups));
+        }
+    }
 
     #[allow(unsafe_code)]
     pub(super) fn current_uid() -> u32 {

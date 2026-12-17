@@ -1367,18 +1367,21 @@ fn build_session_command(
                     args: Vec::new(),
                     env,
                     cwd,
+                    user_drop,
                 }
             }
             SpawnCommandSpec::Command(cmd) => SessionCommand::PipedShell {
                 command: cmd.clone(),
                 env,
                 cwd,
+                user_drop,
             },
             SpawnCommandSpec::Exec { program, args } => SessionCommand::Piped {
                 program: program.clone(),
                 args: args.clone(),
                 env,
                 cwd,
+                user_drop,
             },
         }
     }
@@ -1584,27 +1587,11 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     let user_drop = if spec.drop_to_user && current_euid() == 0 {
         match UserIdentity::lookup(&spec.username) {
             Ok(identity) => {
-                // Ensure sessions_dir exists before dropping privileges.
+                // Keep `--session-holder` able to bind `<sessions_dir>/<sid>.sock` inside the
+                // root-owned `0700` sessions directory; both PTY and piped commands drop
+                // privileges to `identity` (`setgroups`/`setgid`/`setuid`) in child `pre_exec`.
                 let _ = oxssh_platform::create_private_dir(sessions_dir);
-                if spec.pty.is_none() {
-                    if let Err(err) = drop_privileges(&identity) {
-                        let _ = write_framed(
-                            &mut stdout,
-                            &SessionHolderReady {
-                                ok: false,
-                                session_id: spec.session_id,
-                                ipc_path: None,
-                                direct_endpoint: None,
-                                error: Some(err.to_string()),
-                            },
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    None
-                } else {
-                    Some(identity)
-                }
+                Some(identity)
             }
             Err(err) => {
                 let _ = write_framed(

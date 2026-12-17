@@ -44,8 +44,8 @@ pub use netmon::{
 };
 pub use privsep::{
     UserIdentity, check_private_key_modes, check_strict_modes, close_extra_fds,
-    create_private_dir, current_euid, current_uid, detach_daemon_session, drop_privileges,
-    lookup_group_gid,
+    configure_command_user_drop, create_private_dir, current_euid, current_uid,
+    detach_daemon_session, drop_privileges, lookup_group_gid,
 };
 #[cfg(unix)]
 pub use privsep::{verify_peer_uid, verify_peer_uid_or_root};

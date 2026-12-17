@@ -5541,10 +5541,9 @@ pub enum OxServerEvent {
     /// Pre-auth verification hook for `ZeroRttIntent::ResumeSession` / `AuthMethodPayload::SessionResume`
     /// when no synchronous/callback `OxResumeVerifier` is configured on [`OxServerAuth`].
     ///
-    /// When `last_acked_offset` is `Some(offset)` (0-RTT resume), the backend may pre-attach and
-    /// stash the attachment at `offset`. When `None` (1-RTT `AuthMethodPayload::SessionResume`),
-    /// the backend verifies the 256-bit `resume_secret` non-destructively without displacing any
-    /// currently attached client stream.
+    /// Always verifies the 256-bit `resume_secret` non-destructively (read-only) without attaching
+    /// or disturbing any live client stream; the actual attachment is created exclusively when the
+    /// authenticated client opens its `OxMessage::SessionResume` stream.
     ZeroRttResumeCheck {
         username: String,
         peer_addr: SocketAddr,

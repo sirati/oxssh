@@ -2839,13 +2839,12 @@ async fn run_ox_quic_session_with_reconnect(
                         .await;
                     }
                     Ok(Err(e)) => {
-                        debug!(error = %e, "UDP upgrade resume failed; keeping session");
+                        debug!(error = %e, "UDP upgrade resume failed; re-attaching session cleanly");
                         new_udp_client.close();
                         drain_session_reconnect_replenish(
                             &mut reconnect_pool,
                             &mut session_replenish_rx,
                         );
-                        // Re-enter reconnect to re-obtain a live stream cleanly.
                         let (new_client, resumed_info, mut new_stream) =
                             match reconnect_ox_session_loop(
                                 &base_params,
@@ -2896,6 +2895,10 @@ async fn run_ox_quic_session_with_reconnect(
                         }
                         client.close();
                         client = new_client;
+                        if let Some(h) = client.session_handoff(session_id) {
+                            current_handoff = Some(h);
+                            handoff_watch_tx.send_replace(current_handoff);
+                        }
                         session_stream = new_stream;
                         let new_transport = ClientTransport::OxQuic(client.clone());
                         let _ = transport_watch_tx.send(new_transport.clone());
@@ -2904,9 +2907,23 @@ async fn run_ox_quic_session_with_reconnect(
                             forward_registry.replace_transport(new_transport),
                         )
                         .await;
+                        if opts.allocate_pty {
+                            let size = local_window_size().unwrap_or_default();
+                            let _ = tokio::time::timeout(
+                                POST_RECONNECT_SETUP_TIMEOUT,
+                                session_stream.window_change(size),
+                            )
+                            .await;
+                            enhance.on_resize(size);
+                        }
+                        let _ = tokio::time::timeout(
+                            POST_RECONNECT_SETUP_TIMEOUT,
+                            enhance.on_ox_stream_ready(&client, &mut session_stream, &opts, true),
+                        )
+                        .await;
                     }
                     Err(_) => {
-                        debug!("UDP upgrade resume timed out; keeping current TCP QMUX session");
+                        debug!("UDP upgrade resume timed out; re-attaching session cleanly");
                         new_udp_client.close();
                         drain_session_reconnect_replenish(
                             &mut reconnect_pool,
@@ -2961,12 +2978,30 @@ async fn run_ox_quic_session_with_reconnect(
                         }
                         client.close();
                         client = new_client;
+                        if let Some(h) = client.session_handoff(session_id) {
+                            current_handoff = Some(h);
+                            handoff_watch_tx.send_replace(current_handoff);
+                        }
                         session_stream = new_stream;
                         let new_transport = ClientTransport::OxQuic(client.clone());
                         let _ = transport_watch_tx.send(new_transport.clone());
                         let _ = tokio::time::timeout(
                             POST_RECONNECT_SETUP_TIMEOUT,
                             forward_registry.replace_transport(new_transport),
+                        )
+                        .await;
+                        if opts.allocate_pty {
+                            let size = local_window_size().unwrap_or_default();
+                            let _ = tokio::time::timeout(
+                                POST_RECONNECT_SETUP_TIMEOUT,
+                                session_stream.window_change(size),
+                            )
+                            .await;
+                            enhance.on_resize(size);
+                        }
+                        let _ = tokio::time::timeout(
+                            POST_RECONNECT_SETUP_TIMEOUT,
+                            enhance.on_ox_stream_ready(&client, &mut session_stream, &opts, true),
                         )
                         .await;
                     }
@@ -3262,10 +3297,10 @@ async fn reconnect_ox_session_loop(
         let dial_jumps = jump_specs.to_vec();
         let dial_secret = resume_secret.clone();
         let dial_task = tokio::spawn(async move {
-            let dial_and_resume_oxsshd = {
+            // Read-only transport connect + auth (NEVER sends `SessionResume` while racing!).
+            let dial_oxsshd = {
                 let p = reconnect_params;
                 let jumps = dial_jumps.clone();
-                let secret = dial_secret.clone();
                 async move {
                     if !oxsshd_delay.is_zero() {
                         tokio::time::sleep(oxsshd_delay).await;
@@ -3276,24 +3311,37 @@ async fn reconnect_ox_session_loop(
                         HandshakeRacer::connect_with_proxy_jump(&jumps, p).await?
                     };
                     match raced {
-                        RacedConnection::OxQuic(reconnected) => {
-                            match reconnected
-                                .resume_session(session_id, secret, last_acked_offset)
-                                .await
-                            {
-                                Ok((info, stream)) => Ok((reconnected, info, stream)),
-                                Err(e) => {
-                                    reconnected.close();
-                                    Err(e)
-                                }
-                            }
-                        }
+                        RacedConnection::OxQuic(reconnected) => Ok(reconnected),
                         other => {
                             ClientTransport::from(other).close();
                             Err(OxError::Transport(
                                 "reconnected over non-QUIC transport; need oxssh/1 resume".into(),
                             ))
                         }
+                    }
+                }
+            };
+
+            let resume_single = |source: &'static str,
+                                 reconnected: OxQuicClient,
+                                 secret: ResumeSecret| async move {
+                match reconnected
+                    .resume_session(session_id, secret, last_acked_offset)
+                    .await
+                {
+                    Ok((info, stream)) => {
+                        if source == "holder" {
+                            info!(
+                                session_id = %session_id,
+                                tcp_qmux = reconnected.is_tcp_qmux(),
+                                "zero-drop handoff succeeded directly to detached --session-holder"
+                            );
+                        }
+                        Ok((reconnected, info, stream))
+                    }
+                    Err(e) => {
+                        reconnected.close();
+                        Err(e)
                     }
                 }
             };
@@ -3306,67 +3354,89 @@ async fn reconnect_ox_session_loop(
                     handoff,
                     dial_secret.clone(),
                 );
-                let secret_h = dial_secret.clone();
                 let (win_tx, mut win_rx) =
-                    mpsc::channel::<(&'static str, Result<(OxQuicClient, SessionResumedInfo, OxSessionStream)>)>(2);
+                    mpsc::channel::<(&'static str, Result<OxQuicClient>)>(2);
                 let h_tx = win_tx.clone();
                 let h_task = tokio::spawn(async move {
-                    let res = async {
-                        let reconnected = if prefer_tcp_qmux {
-                            HandshakeRacer::connect_direct_holder_tcp_only(holder_params).await?
-                        } else {
-                            HandshakeRacer::connect_direct_holder(holder_params).await?
-                        };
-                        match reconnected
-                            .resume_session(session_id, secret_h, last_acked_offset)
-                            .await
-                        {
-                            Ok((info, stream)) => Ok((reconnected, info, stream)),
-                            Err(e) => {
-                                reconnected.close();
-                                Err(e)
-                            }
-                        }
-                    }
-                    .await;
+                    let res = if prefer_tcp_qmux {
+                        HandshakeRacer::connect_direct_holder_tcp_only(holder_params).await
+                    } else {
+                        HandshakeRacer::connect_direct_holder(holder_params).await
+                    };
                     let _ = h_tx.send(("holder", res)).await;
                 });
                 let o_task = tokio::spawn(async move {
-                    let res = dial_and_resume_oxsshd.await;
+                    let res = dial_oxsshd.await;
                     let _ = win_tx.send(("oxsshd", res)).await;
                 });
 
                 let mut last_err: Option<OxError> = None;
-                let mut winner: Option<(OxQuicClient, SessionResumedInfo, OxSessionStream)> = None;
+                let mut winner: Option<(&'static str, OxQuicClient)> = None;
                 while let Some((source, res)) = win_rx.recv().await {
                     match res {
-                        Ok(triple) => {
-                            if source == "holder" {
-                                info!(
-                                    session_id = %session_id,
-                                    tcp_qmux = triple.0.is_tcp_qmux(),
-                                    "zero-drop handoff succeeded directly to detached --session-holder"
-                                );
-                            }
-                            winner = Some(triple);
+                        Ok(client) => {
+                            winner = Some((source, client));
                             break;
                         }
                         Err(e) => {
-                            debug!(source, error = %e, "reconnect candidate failed");
+                            debug!(source, error = %e, "reconnect transport candidate failed");
                             last_err = Some(e);
                         }
                     }
                 }
                 h_task.abort();
                 o_task.abort();
+
+                // Drain any losing transport that finished right before abort so we never leak
+                // an idle connection (and can fall back to it cleanly if the winner fails resume).
+                let mut backup: Option<(&'static str, OxQuicClient)> = None;
+                while let Ok((src, res)) = win_rx.try_recv() {
+                    if let Ok(c) = res {
+                        if let Some((_, prev)) = backup.replace((src, c)) {
+                            prev.close();
+                        }
+                    }
+                }
+
+                // Send `SessionResume` strictly ONCE on the chosen winning transport.
                 match winner {
-                    Some(triple) => Ok(triple),
-                    None => Err(last_err.unwrap_or_else(|| {
-                        OxError::Transport("direct holder and oxsshd reconnect both failed".into())
-                    })),
+                    Some((source, client)) => {
+                        match resume_single(source, client, dial_secret.clone()).await {
+                            Ok(triple) => {
+                                if let Some((_, b)) = backup {
+                                    b.close();
+                                }
+                                Ok(triple)
+                            }
+                            Err(first_err) => {
+                                if let Some((b_src, b_client)) = backup {
+                                    debug!(
+                                        source,
+                                        error = %first_err,
+                                        backup = b_src,
+                                        "primary reconnect resume failed; trying ready backup transport"
+                                    );
+                                    resume_single(b_src, b_client, dial_secret).await
+                                } else {
+                                    Err(first_err)
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some((_, b)) = backup {
+                            b.close();
+                        }
+                        Err(last_err.unwrap_or_else(|| {
+                            OxError::Transport("direct holder and oxsshd reconnect both failed".into())
+                        }))
+                    }
                 }
             } else {
-                dial_and_resume_oxsshd.await
+                match dial_oxsshd.await {
+                    Ok(client) => resume_single("oxsshd", client, dial_secret).await,
+                    Err(e) => Err(e),
+                }
             };
 
             let _ = res_tx.send(outcome);
@@ -5823,6 +5893,14 @@ fn open_unbuffered_stdin() -> io::Result<std::fs::File> {
 
 fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
     let (tx, rx) = mpsc::channel(64);
+    let stdin_is_tty = io::stdin().is_terminal();
+    let disconnect_chunk = move || {
+        if stdin_is_tty {
+            StdinChunk::TtyRevoked
+        } else {
+            StdinChunk::Eof
+        }
+    };
     std::thread::Builder::new()
         .name("oxssh-stdin".into())
         .spawn(move || {
@@ -5830,7 +5908,7 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
             let mut stdin = match open_unbuffered_stdin() {
                 Ok(file) => file,
                 Err(_) => {
-                    let _ = tx.blocking_send(StdinChunk::TtyRevoked);
+                    let _ = tx.blocking_send(disconnect_chunk());
                     return;
                 }
             };
@@ -5845,12 +5923,12 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
                 match poll_stdin_readable(Duration::from_millis(100)) {
                     Ok(None) => continue,
                     Ok(Some(StdinPollOutcome::Hangup)) => {
-                        let _ = tx.blocking_send(StdinChunk::TtyRevoked);
+                        let _ = tx.blocking_send(disconnect_chunk());
                         break;
                     }
                     Ok(Some(StdinPollOutcome::Readable)) => {}
                     Err(_) => {
-                        let _ = tx.blocking_send(StdinChunk::TtyRevoked);
+                        let _ = tx.blocking_send(disconnect_chunk());
                         break;
                     }
                 }
@@ -5866,7 +5944,7 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinChunk> {
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        let _ = tx.blocking_send(StdinChunk::TtyRevoked);
+                        let _ = tx.blocking_send(disconnect_chunk());
                         break;
                     }
                 }
