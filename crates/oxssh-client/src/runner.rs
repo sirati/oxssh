@@ -74,7 +74,8 @@ use oxssh_ssh2::{
 };
 use oxssh_ssh3::{Ssh3Client, Ssh3SessionEvent};
 use oxssh_term::{
-    ClientScreenDecoder, LocalEchoPredictor, PredictiveEchoMode, TerminalMirror,
+    ClientScreenDecoder, FloatingOverlay, LocalEchoPredictor, OverlayKind, PredictiveEchoMode,
+    TerminalMirror,
 };
 use oxssh_transport::{
     BondedPathInfo, ConnectParams, DirectHolderConnectParams, HandshakeRacer, JumpConnectSpec,
@@ -102,6 +103,10 @@ use crate::forwards::{
     ClientTransport, ForwardOptions, ForwardRegistryActor, ForwardRegistryHandle,
     X11ForwardConfig, format_active_forwards, run_stdio_forward, start_agent_forwarding,
     start_tunnel_forwarding, start_x11_forwarding,
+};
+use crate::overlay_input::{
+    HudMouseAction, InputToken, OverlayCleanupFlags, OverlayDragState, OverlayInputSplitter,
+    should_dismiss_help_modal,
 };
 use crate::macos_restore::{
     TerminalSessionRestoreRecord, current_terminal_session_id, install_macos_reconnect,
@@ -1731,6 +1736,13 @@ struct InteractiveEnhanceState {
     next_probe_id: u32,
     is_tmux: bool,
     beacon_sent: bool,
+    overlay_cleanup: Arc<OverlayCleanupFlags>,
+    overlay_input: OverlayInputSplitter,
+    overlay_drag: OverlayDragState,
+    stats_hud_anchor: Option<(u16, u16)>,
+    pending_cpr_overlay: Option<FloatingOverlay>,
+    overlay_cpr_gen: u64,
+    overlay_refresh_ticks: u8,
 }
 
 impl InteractiveEnhanceState {
@@ -1767,6 +1779,13 @@ impl InteractiveEnhanceState {
                 next_probe_id: 1,
                 is_tmux: false,
                 beacon_sent: false,
+                overlay_cleanup: Arc::new(OverlayCleanupFlags::new()),
+                overlay_input: OverlayInputSplitter::new(),
+                overlay_drag: OverlayDragState::new(),
+                stats_hud_anchor: None,
+                pending_cpr_overlay: None,
+                overlay_cpr_gen: 0,
+                overlay_refresh_ticks: 0,
             };
         }
 
@@ -1830,7 +1849,148 @@ impl InteractiveEnhanceState {
             next_probe_id: 1,
             is_tmux: std::env::var_os("TMUX").is_some(),
             beacon_sent: false,
+            overlay_cleanup: Arc::new(OverlayCleanupFlags::new()),
+            overlay_input: OverlayInputSplitter::new(),
+            overlay_drag: OverlayDragState::new(),
+            stats_hud_anchor: None,
+            pending_cpr_overlay: None,
+            overlay_cpr_gen: 0,
+            overlay_refresh_ticks: 0,
         }
+    }
+
+    fn with_overlay_cleanup(mut self, cleanup: Arc<OverlayCleanupFlags>) -> Self {
+        self.overlay_cleanup = cleanup;
+        self
+    }
+
+    fn sync_overlay_cleanup_flags(&self) {
+        let Some(ref dec) = self.screen_decoder else {
+            self.overlay_cleanup.clear();
+            return;
+        };
+        if !dec.has_active_overlay() {
+            self.overlay_cleanup.clear();
+            return;
+        }
+        let remote_modes = dec.snapshot().modes;
+        let leave_alt = dec.overlay_uses_alt_screen_modal();
+        let disable_drag = leave_alt || (!remote_modes.mouse_drag && !remote_modes.mouse_motion);
+        let disable_sgr = leave_alt || !remote_modes.any_mouse();
+        let show_cursor = dec.active_overlay_kind() == Some(OverlayKind::HelpModal);
+        self.overlay_cleanup
+            .update(disable_drag, disable_sgr, leave_alt, show_cursor);
+    }
+
+    fn can_render_floating_overlay(&self) -> bool {
+        self.screen_diff_active
+            && self
+                .screen_decoder
+                .as_ref()
+                .is_some_and(ClientScreenDecoder::is_initialized)
+    }
+
+    fn has_active_overlay(&self) -> bool {
+        self.screen_decoder
+            .as_ref()
+            .is_some_and(ClientScreenDecoder::has_active_overlay)
+    }
+
+    fn active_overlay_kind(&self) -> Option<OverlayKind> {
+        self.screen_decoder
+            .as_ref()
+            .and_then(ClientScreenDecoder::active_overlay_kind)
+    }
+
+    fn needs_cpr_for_overlay(&self) -> bool {
+        self.screen_diff_active
+            && self
+                .screen_decoder
+                .as_ref()
+                .is_some_and(ClientScreenDecoder::needs_cpr_for_overlay)
+    }
+
+    fn open_floating_overlay(
+        &mut self,
+        mut overlay: FloatingOverlay,
+        cpr_cursor_row_0based: Option<u16>,
+    ) -> Result<bool> {
+        if !self.can_render_floating_overlay() {
+            return Ok(false);
+        }
+        if overlay.kind == OverlayKind::HelpModal
+            && let Some(ref mut pred) = self.predictor
+        {
+            let clear = pred.clear_predictions();
+            if !clear.is_empty() {
+                if let Some(ref mut dec) = self.screen_decoder {
+                    dec.note_local_output(&clear);
+                }
+                write_local_stdout(&clear)?;
+            }
+        }
+        if overlay.kind == OverlayKind::StatsHud && overlay.anchor.is_none() {
+            overlay.anchor = self.stats_hud_anchor;
+        }
+        self.overlay_drag.reset();
+        self.overlay_refresh_ticks = 0;
+        if let Some(ref mut dec) = self.screen_decoder {
+            let ansi = dec.show_overlay(overlay, cpr_cursor_row_0based);
+            if !ansi.is_empty() {
+                write_local_stdout(&ansi)?;
+            }
+        }
+        self.sync_overlay_cleanup_flags();
+        Ok(true)
+    }
+
+    fn update_floating_overlay(&mut self, overlay: FloatingOverlay) -> Result<()> {
+        if !self.has_active_overlay() {
+            return Ok(());
+        }
+        if let Some(ref mut dec) = self.screen_decoder {
+            let ansi = dec.update_overlay(overlay);
+            if !ansi.is_empty() {
+                write_local_stdout(&ansi)?;
+            }
+        }
+        self.sync_overlay_cleanup_flags();
+        Ok(())
+    }
+
+    fn move_floating_overlay(&mut self, screen_col: u16, screen_row: u16) -> Result<()> {
+        if !self.has_active_overlay() {
+            return Ok(());
+        }
+        if let Some(ref mut dec) = self.screen_decoder {
+            let ansi = dec.move_overlay_to(screen_col, screen_row);
+            if !ansi.is_empty() {
+                write_local_stdout(&ansi)?;
+            }
+            if dec.active_overlay_kind() == Some(OverlayKind::StatsHud)
+                && let Some(rect) = dec.active_overlay_rect_screen()
+            {
+                self.stats_hud_anchor = Some((rect.col, rect.row));
+            }
+        }
+        Ok(())
+    }
+
+    fn dismiss_floating_overlay(&mut self) -> Result<()> {
+        self.pending_cpr_overlay = None;
+        self.overlay_drag.reset();
+        self.overlay_input.clear();
+        self.overlay_refresh_ticks = 0;
+        if let Some(ref mut dec) = self.screen_decoder
+            && dec.has_active_overlay()
+        {
+            let ansi = dec.dismiss_overlay();
+            if !ansi.is_empty() {
+                write_local_stdout(&ansi)?;
+            }
+        }
+        self.sync_overlay_cleanup_flags();
+        Ok(())
     }
 
     fn status_summary(&self) -> String {
@@ -1916,6 +2076,7 @@ impl InteractiveEnhanceState {
                     );
                     "\r\n[oxssh: screen-diff buffering ON]\r\n".to_owned()
                 } else {
+                    let _ = self.dismiss_floating_overlay();
                     self.screen_diff_mode = ScreenDiffMode::No;
                     self.screen_diff_active = false;
                     if let Some(ref mut rl) = self.local_readline {
@@ -2019,7 +2180,12 @@ impl InteractiveEnhanceState {
                     "\r\n[oxssh: shell-assist history & completion OFF]\r\n".to_owned()
                 }
             }
+            EscapeFeature::StatsOverlay => {
+                // Handled directly in `drive_ox_session_once` where live transport stats exist.
+                String::new()
+            }
             EscapeFeature::All => {
+                let _ = self.dismiss_floating_overlay();
                 if let Some(ref mut pred) = self.predictor {
                     let clear = pred.clear_predictions();
                     if !clear.is_empty() {
@@ -2268,6 +2434,9 @@ impl InteractiveEnhanceState {
         if notice_bytes.is_empty() {
             return Ok(());
         }
+        if self.active_overlay_kind() == Some(OverlayKind::HelpModal) {
+            let _ = self.dismiss_floating_overlay();
+        }
         if io::stderr().is_terminal() {
             let to_write = if let Some(ref mut pred) = self.predictor {
                 pred.on_local_passthrough(notice_bytes)
@@ -2437,6 +2606,10 @@ fn toggle_predictor_only(
         }
         EscapeFeature::ShellAssist => {
             "\r\n[oxssh: shell-assist is only available on oxssh/1 QUIC sessions]\r\n".to_owned()
+        }
+        EscapeFeature::StatsOverlay => {
+            "\r\n[oxssh: draggable live stats HUD requires oxssh/1 with --screen-diff yes; use ~? or ~S for connection status]\r\n"
+                .to_owned()
         }
         EscapeFeature::PredictiveEcho => {
             let target = enabled.unwrap_or(predictor.is_none());
@@ -2637,11 +2810,13 @@ enum OxSessionEvent {
     ChaffFrame(ChaffFrame),
     AckTick,
     PendingTabTimeout(u64),
+    OverlayCprTimeout(u64),
 }
 
 fn spawn_session_writer(
     mut writer: OxSessionWriter,
     event_tx: mpsc::Sender<OxSessionEvent>,
+    write_timeout: Duration,
 ) -> mpsc::Sender<SessionWriteCmd> {
     let (write_tx, mut write_rx) = mpsc::channel::<SessionWriteCmd>(256);
     tokio::spawn(async move {
@@ -2655,11 +2830,7 @@ fn spawn_session_writer(
             }
             let res: Result<()> = match cmd {
                 SessionWriteCmd::Input { seq, payload } => {
-                    match tokio::time::timeout(
-                        SESSION_WRITE_TIMEOUT,
-                        writer.send_input(seq, payload),
-                    )
-                    .await
+                    match tokio::time::timeout(write_timeout, writer.send_input(seq, payload)).await
                     {
                         Ok(r) => r,
                         Err(_) => Err(OxError::Timeout(
@@ -2668,8 +2839,7 @@ fn spawn_session_writer(
                     }
                 }
                 SessionWriteCmd::Ack(offset) => {
-                    match tokio::time::timeout(SESSION_WRITE_TIMEOUT, writer.send_ack(offset)).await
-                    {
+                    match tokio::time::timeout(write_timeout, writer.send_ack(offset)).await {
                         Ok(r) => r,
                         Err(_) => Err(OxError::Timeout(
                             "timed out writing session ack to QUIC stream".into(),
@@ -2677,9 +2847,7 @@ fn spawn_session_writer(
                     }
                 }
                 SessionWriteCmd::WindowChange(size) => {
-                    match tokio::time::timeout(SESSION_WRITE_TIMEOUT, writer.window_change(size))
-                        .await
-                    {
+                    match tokio::time::timeout(write_timeout, writer.window_change(size)).await {
                         Ok(r) => r,
                         Err(_) => Err(OxError::Timeout(
                             "timed out writing window resize to QUIC stream".into(),
@@ -2691,7 +2859,7 @@ fn spawn_session_writer(
                     request_full_resync,
                 } => {
                     match tokio::time::timeout(
-                        SESSION_WRITE_TIMEOUT,
+                        write_timeout,
                         writer.send_screen_diff_control(enabled, request_full_resync),
                     )
                     .await
@@ -2708,7 +2876,7 @@ fn spawn_session_writer(
                     max_history,
                 } => {
                     match tokio::time::timeout(
-                        SESSION_WRITE_TIMEOUT,
+                        write_timeout,
                         writer.send_shell_assist_config(enabled, nested_passthrough, max_history),
                     )
                     .await
@@ -2726,7 +2894,7 @@ fn spawn_session_writer(
                     max_depth,
                 } => {
                     match tokio::time::timeout(
-                        SESSION_WRITE_TIMEOUT,
+                        write_timeout,
                         writer.send_shell_assist_prefetch(
                             prefix,
                             is_filepath,
@@ -3030,9 +3198,11 @@ async fn run_ox_quic_session_with_reconnect(
         None
     };
 
+    let overlay_cleanup = Arc::new(OverlayCleanupFlags::new());
     let race_outcome = race_with_user_disconnect(user_disconnect_rx, async {
         // Opt-in interactive enhancements (strictly OFF / no-op unless explicitly enabled).
-        let mut enhance = InteractiveEnhanceState::new(&opts, initial_size);
+        let mut enhance = InteractiveEnhanceState::new(&opts, initial_size)
+            .with_overlay_cleanup(Arc::clone(&overlay_cleanup));
         enhance
             .on_ox_stream_ready(&client, &mut session_stream, &opts, is_resumed)
             .await;
@@ -3548,6 +3718,11 @@ async fn run_ox_quic_session_with_reconnect(
     }
     })
     .await;
+
+    let teardown_ansi = overlay_cleanup.take_teardown_ansi();
+    if !teardown_ansi.is_empty() {
+        let _ = write_local_stdout(&teardown_ansi);
+    }
 
     match race_outcome {
         DisconnectRace::UserDisconnect => {
@@ -4207,7 +4382,12 @@ async fn drive_ox_session_once(
     // Single unified event channel for all session-scoped async sources, plus a dedicated
     // single-owner `SessionWriter` task so the session loop NEVER blocks on QUIC network writes!
     let (event_tx, mut event_rx) = mpsc::channel::<OxSessionEvent>(256);
-    let writer_tx = spawn_session_writer(writer, event_tx.clone());
+    let write_timeout = if opts.persist_session {
+        SESSION_WRITE_TIMEOUT
+    } else {
+        Duration::from_secs(90)
+    };
+    let writer_tx = spawn_session_writer(writer, event_tx.clone(), write_timeout);
 
     // Dropping `_session_stop_tx` when `drive_ox_session_once` returns immediately halts every
     // session-scoped forwarder task, UDP stall watcher, and UDP upgrade prober.
@@ -4558,6 +4738,28 @@ async fn drive_ox_session_once(
         });
     };
 
+    let request_open_overlay = |enhance: &mut InteractiveEnhanceState,
+                                overlay: FloatingOverlay,
+                                event_tx: &mpsc::Sender<OxSessionEvent>|
+     -> Result<bool> {
+        if !enhance.can_render_floating_overlay() {
+            return Ok(false);
+        }
+        if enhance.needs_cpr_for_overlay() && io::stdout().is_terminal() {
+            enhance.overlay_cpr_gen = enhance.overlay_cpr_gen.saturating_add(1);
+            let gen_id = enhance.overlay_cpr_gen;
+            enhance.pending_cpr_overlay = Some(overlay);
+            let _ = write_local_stdout(b"\x1b[6n");
+            let tx = event_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                let _ = tx.try_send(OxSessionEvent::OverlayCprTimeout(gen_id));
+            });
+            return Ok(true);
+        }
+        enhance.open_floating_overlay(overlay, None)
+    };
+
     // Main session loop: cancel-safe `mpsc` channels + smooth writer backpressure and ZERO inline
     // blocking network writes, so bulk uploads flow at full speed AND `Enter ~.` never hangs!
     loop {
@@ -4624,6 +4826,112 @@ async fn drive_ox_session_once(
                             } else {
                                 bytes
                             };
+
+                            // Route mouse / CPR / dismissal input through active floating overlays
+                            // (`~?` modal popup and `~S` draggable live stats HUD).
+                            let clean_bytes = if enhance.pending_cpr_overlay.is_some()
+                                || enhance.has_active_overlay()
+                            {
+                                let expect_cpr = enhance.pending_cpr_overlay.is_some();
+                                let tokens = enhance.overlay_input.feed(&clean_bytes, expect_cpr);
+                                let mut remaining = Vec::new();
+                                let mut non_cpr_tokens = Vec::new();
+                                for tok in tokens {
+                                    match tok {
+                                        InputToken::CprReply { row, .. }
+                                            if enhance.pending_cpr_overlay.is_some() =>
+                                        {
+                                            if let Some(ov) = enhance.pending_cpr_overlay.take() {
+                                                let _ = enhance.open_floating_overlay(ov, Some(row));
+                                            }
+                                        }
+                                        other => non_cpr_tokens.push(other),
+                                    }
+                                }
+
+                                match enhance.active_overlay_kind() {
+                                    Some(OverlayKind::HelpModal) => {
+                                        if should_dismiss_help_modal(&non_cpr_tokens) {
+                                            let _ = enhance.dismiss_floating_overlay();
+                                            escape_proc.reset_line_start();
+                                            if let Some(ctrl) = escape_ctrl {
+                                                ctrl.reset_line_start
+                                                    .store(true, Ordering::Release);
+                                            }
+                                        }
+                                    }
+                                    Some(OverlayKind::StatsHud) => {
+                                        for tok in non_cpr_tokens {
+                                            match tok {
+                                                InputToken::Keys(k) => {
+                                                    remaining.extend_from_slice(&k);
+                                                }
+                                                InputToken::FocusEvent(f) => {
+                                                    if enhance
+                                                        .screen_decoder
+                                                        .as_ref()
+                                                        .is_some_and(|d| d.snapshot().modes.focus_in_out)
+                                                    {
+                                                        remaining.extend_from_slice(&f);
+                                                    }
+                                                }
+                                                InputToken::CprReply { raw, .. } => {
+                                                    remaining.extend_from_slice(&raw);
+                                                }
+                                                InputToken::Mouse(ev) => {
+                                                    let rect_and_modes = enhance
+                                                        .screen_decoder
+                                                        .as_ref()
+                                                        .and_then(|d| {
+                                                            d.active_overlay_rect_screen()
+                                                                .map(|r| (r, d.snapshot().modes))
+                                                        });
+                                                    if let Some((rect, remote_modes)) =
+                                                        rect_and_modes
+                                                    {
+                                                        match enhance.overlay_drag.route_mouse(
+                                                            ev,
+                                                            rect,
+                                                            remote_modes,
+                                                        ) {
+                                                            HudMouseAction::Close => {
+                                                                let _ = enhance
+                                                                    .dismiss_floating_overlay();
+                                                            }
+                                                            HudMouseAction::MoveTo { col, row } => {
+                                                                let _ = enhance
+                                                                    .move_floating_overlay(col, row);
+                                                            }
+                                                            HudMouseAction::Consume => {}
+                                                            HudMouseAction::ForwardToRemote(raw) => {
+                                                                remaining.extend_from_slice(&raw);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        for tok in non_cpr_tokens {
+                                            match tok {
+                                                InputToken::Keys(k)
+                                                | InputToken::FocusEvent(k)
+                                                | InputToken::CprReply { raw: k, .. } => {
+                                                    remaining.extend_from_slice(&k);
+                                                }
+                                                InputToken::Mouse(ev) => {
+                                                    remaining.extend_from_slice(&ev.raw);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                remaining
+                            } else {
+                                clean_bytes
+                            };
+
                             let mut pending_events = VecDeque::from(escape_proc.feed(&clean_bytes));
                             while let Some(ev) = pending_events.pop_front() {
                                 match ev {
@@ -4721,16 +5029,64 @@ async fn drive_ox_session_once(
                                         return Ok(OxIoOutcome::UserDisconnect);
                                     }
                                     EscapeEvent::PrintHelp => {
-                                        let mut help = format_escape_help(opts.escape_char);
-                                        help.push_str(&format_ox_quic_connection_status(
-                                            client,
-                                            session_id,
-                                            opts,
-                                            jump_specs,
-                                            *current_handoff,
-                                            enhance,
-                                        ));
-                                        let _ = enhance.write_system_notice_stderr(help.as_bytes());
+                                        if enhance.can_render_floating_overlay() {
+                                            let overlay = build_help_modal_overlay(
+                                                client,
+                                                session_id,
+                                                opts,
+                                                jump_specs,
+                                                *current_handoff,
+                                                enhance,
+                                            );
+                                            let _ = request_open_overlay(
+                                                enhance,
+                                                overlay,
+                                                &event_tx,
+                                            );
+                                        } else {
+                                            let mut help = format_escape_help(opts.escape_char);
+                                            help.push_str(&format_ox_quic_connection_status(
+                                                client,
+                                                session_id,
+                                                opts,
+                                                jump_specs,
+                                                *current_handoff,
+                                                enhance,
+                                            ));
+                                            let _ = enhance.write_system_notice_stderr(help.as_bytes());
+                                        }
+                                    }
+                                    EscapeEvent::ToggleStatsOverlay => {
+                                        if enhance.active_overlay_kind() == Some(OverlayKind::StatsHud) {
+                                            let _ = enhance.dismiss_floating_overlay();
+                                        } else if enhance.can_render_floating_overlay() {
+                                            let overlay = build_stats_hud_overlay(
+                                                client,
+                                                session_id,
+                                                opts,
+                                                jump_specs,
+                                                *current_handoff,
+                                                enhance,
+                                            );
+                                            let _ = request_open_overlay(
+                                                enhance,
+                                                overlay,
+                                                &event_tx,
+                                            );
+                                        } else {
+                                            let mut status = format_ox_quic_connection_status(
+                                                client,
+                                                session_id,
+                                                opts,
+                                                jump_specs,
+                                                *current_handoff,
+                                                enhance,
+                                            );
+                                            status.push_str(
+                                                "[oxssh: enable --screen-diff yes or press ~D for draggable floating stats HUD]\r\n",
+                                            );
+                                            let _ = enhance.write_system_notice_stderr(status.as_bytes());
+                                        }
                                     }
                                     EscapeEvent::ToggleScreenDiff => {
                                         let msg = enhance.apply_live_feature_toggle(
@@ -4793,6 +5149,7 @@ async fn drive_ox_session_once(
                                         let _ = enhance.write_system_notice_stderr(text.as_bytes());
                                     }
                                     EscapeEvent::Suspend => {
+                                        let _ = enhance.dismiss_floating_overlay();
                                         {
                                             let _pause =
                                                 escape_ctrl.map(|c| EscapePauseGuard::enter(c));
@@ -4805,6 +5162,7 @@ async fn drive_ox_session_once(
                                         }
                                     }
                                     EscapeEvent::OpenCommandLine => {
+                                        let _ = enhance.dismiss_floating_overlay();
                                         if let Some((feature, enabled)) = handle_escape_command_line(
                                             stdin_rx,
                                             CommandTarget::Registry(forward_registry),
@@ -4812,16 +5170,59 @@ async fn drive_ox_session_once(
                                         )
                                         .await
                                         {
-                                            let msg = enhance.apply_live_feature_toggle(
-                                                feature,
-                                                enabled,
-                                                client.capabilities(),
-                                                &writer_tx,
-                                                &mut pending_writes,
-                                                &mut pending_tab_gen,
-                                                *stdin_eof_sent,
-                                            );
-                                            let _ = enhance.write_system_notice_stderr(msg.as_bytes());
+                                            if feature == EscapeFeature::StatsOverlay {
+                                                let want_on = enabled.unwrap_or(
+                                                    enhance.active_overlay_kind()
+                                                        != Some(OverlayKind::StatsHud),
+                                                );
+                                                if want_on {
+                                                    if enhance.can_render_floating_overlay() {
+                                                        let overlay = build_stats_hud_overlay(
+                                                            client,
+                                                            session_id,
+                                                            opts,
+                                                            jump_specs,
+                                                            *current_handoff,
+                                                            enhance,
+                                                        );
+                                                        let _ = request_open_overlay(
+                                                            enhance,
+                                                            overlay,
+                                                            &event_tx,
+                                                        );
+                                                    } else {
+                                                        let mut status =
+                                                            format_ox_quic_connection_status(
+                                                                client,
+                                                                session_id,
+                                                                opts,
+                                                                jump_specs,
+                                                                *current_handoff,
+                                                                enhance,
+                                                            );
+                                                        status.push_str(
+                                                            "[oxssh: enable --screen-diff yes or press ~D for draggable floating stats HUD]\r\n",
+                                                        );
+                                                        let _ = enhance.write_system_notice_stderr(
+                                                            status.as_bytes(),
+                                                        );
+                                                    }
+                                                } else {
+                                                    let _ = enhance.dismiss_floating_overlay();
+                                                }
+                                            } else {
+                                                let msg = enhance.apply_live_feature_toggle(
+                                                    feature,
+                                                    enabled,
+                                                    client.capabilities(),
+                                                    &writer_tx,
+                                                    &mut pending_writes,
+                                                    &mut pending_tab_gen,
+                                                    *stdin_eof_sent,
+                                                );
+                                                let _ = enhance
+                                                    .write_system_notice_stderr(msg.as_bytes());
+                                            }
                                         }
                                         escape_proc.reset_line_start();
                                     }
@@ -5041,6 +5442,13 @@ async fn drive_ox_session_once(
                             }
                         }
                     }
+                    OxSessionEvent::OverlayCprTimeout(gen_id) => {
+                        if gen_id == enhance.overlay_cpr_gen
+                            && let Some(ov) = enhance.pending_cpr_overlay.take()
+                        {
+                            let _ = enhance.open_floating_overlay(ov, None);
+                        }
+                    }
                     OxSessionEvent::AckTick => {
                         if !*stdin_eof_sent
                             && *last_acked_offset > last_sent_ack
@@ -5049,6 +5457,33 @@ async fn drive_ox_session_once(
                                 .is_ok()
                         {
                             last_sent_ack = *last_acked_offset;
+                        }
+                        // Live-refresh RTT / packet-drop / path stats inside any open floating
+                        // overlay every ~600 ms with zero flicker (only changed digits repaint).
+                        if let Some(kind) = enhance.active_overlay_kind() {
+                            enhance.overlay_refresh_ticks =
+                                enhance.overlay_refresh_ticks.wrapping_add(1);
+                            if enhance.overlay_refresh_ticks % 3 == 0 {
+                                let updated = match kind {
+                                    OverlayKind::HelpModal => build_help_modal_overlay(
+                                        client,
+                                        session_id,
+                                        opts,
+                                        jump_specs,
+                                        *current_handoff,
+                                        enhance,
+                                    ),
+                                    OverlayKind::StatsHud => build_stats_hud_overlay(
+                                        client,
+                                        session_id,
+                                        opts,
+                                        jump_specs,
+                                        *current_handoff,
+                                        enhance,
+                                    ),
+                                };
+                                let _ = enhance.update_floating_overlay(updated);
+                            }
                         }
                     }
                     OxSessionEvent::ChaffFrame(frame) => match frame {
@@ -5388,6 +5823,15 @@ async fn run_ssh2_session(
                                                 predictor.is_some(),
                                             ));
                                             let _ = write_local_stderr(help.as_bytes());
+                                        }
+                                        EscapeEvent::ToggleStatsOverlay => {
+                                            let status = format_ssh2_connection_status(
+                                                &client,
+                                                &opts,
+                                                jump_specs,
+                                                predictor.is_some(),
+                                            );
+                                            let _ = write_local_stderr(status.as_bytes());
                                         }
                                         EscapeEvent::ToggleScreenDiff => {
                                             let msg = toggle_predictor_only(
@@ -5761,6 +6205,15 @@ async fn run_ssh3_session(
                                             ));
                                             let _ = write_local_stderr(help.as_bytes());
                                         }
+                                        EscapeEvent::ToggleStatsOverlay => {
+                                            let status = format_ssh3_connection_status(
+                                                &client,
+                                                &opts,
+                                                jump_specs,
+                                                predictor.is_some(),
+                                            );
+                                            let _ = write_local_stderr(status.as_bytes());
+                                        }
                                         EscapeEvent::ToggleScreenDiff => {
                                             let msg = toggle_predictor_only(
                                                 &mut predictor,
@@ -6099,6 +6552,21 @@ async fn run_mux_slave_session(
                                                 check.as_ref(),
                                             ));
                                             let _ = write_local_stderr(help.as_bytes());
+                                        }
+                                        EscapeEvent::ToggleStatsOverlay => {
+                                            let check = tokio::time::timeout(
+                                                Duration::from_millis(300),
+                                                ctl_client.check(),
+                                            )
+                                            .await
+                                            .ok()
+                                            .and_then(|r| r.ok());
+                                            let status = format_mux_slave_connection_status(
+                                                host,
+                                                control_path,
+                                                check.as_ref(),
+                                            );
+                                            let _ = write_local_stderr(status.as_bytes());
                                         }
                                         EscapeEvent::ToggleScreenDiff
                                         | EscapeEvent::TogglePredictiveEcho
@@ -6833,7 +7301,7 @@ impl EmergencyDisconnectScanner {
                     self.at_line_start = true;
                     return true;
                 }
-                if matches!(b, b'C' | b'#' | 0x1a | b'D' | b'P' | b'H' | b'0' | b'?') {
+                if matches!(b, b'C' | b'#' | 0x1a | b'D' | b'P' | b'H' | b'S' | b'0' | b'?') {
                     self.at_line_start = true;
                 } else if b == self.esc {
                     // `~~` forwards one literal escape char and leaves line-start state (`~~.`
@@ -7238,6 +7706,134 @@ fn format_ox_quic_status_snapshot(snap: &OxConnectionStatusSnapshot) -> String {
     }
     let _ = snap.port;
     out
+}
+
+fn build_help_modal_overlay(
+    client: &OxQuicClient,
+    session_id: SessionId,
+    opts: &PrimarySessionOptions,
+    jump_specs: &[JumpConnectSpec],
+    current_handoff: Option<SessionHandoffInfo>,
+    enhance: &InteractiveEnhanceState,
+) -> FloatingOverlay {
+    let status = format_ox_quic_connection_status(
+        client,
+        session_id,
+        opts,
+        jump_specs,
+        current_handoff,
+        enhance,
+    );
+    let help = format_escape_help(opts.escape_char);
+    let mut lines: Vec<String> = status
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.push(String::new());
+    for line in help.split('\n') {
+        let trimmed = line.trim_end_matches('\r');
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_owned());
+        }
+    }
+    FloatingOverlay {
+        kind: OverlayKind::HelpModal,
+        title: "OxSSH Help & Connection".to_owned(),
+        lines,
+        footer: Some("Press any key or click [x] to close".to_owned()),
+        compact_line: None,
+        anchor: None,
+    }
+}
+
+fn build_stats_hud_overlay(
+    client: &OxQuicClient,
+    session_id: SessionId,
+    opts: &PrimarySessionOptions,
+    jump_specs: &[JumpConnectSpec],
+    current_handoff: Option<SessionHandoffInfo>,
+    enhance: &InteractiveEnhanceState,
+) -> FloatingOverlay {
+    let conn = client.connection();
+    let stats = conn.stats();
+    let remote_addr = conn.remote_address();
+    let alpn = negotiated_alpn(conn)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_else(|| "oxssh/1".to_owned());
+    let flaky = *client.flaky_metrics().borrow();
+    let siblings = client.bonded_sibling_paths();
+    let handoff = current_handoff.or_else(|| client.session_handoff(session_id));
+
+    let primary_label = format_transport_kind_label(client.transport_kind(), client.qmux_links());
+    let primary_metrics = format_quic_path_metrics(
+        stats.path.rtt.as_millis() as u64,
+        stats.udp_tx.datagrams,
+        stats.udp_rx.datagrams,
+        stats.path.lost_packets,
+        (client.transport_kind() == OxTransportKind::DirectUdp).then_some(flaky.raw_loss_rate),
+        (client.transport_kind() == OxTransportKind::DirectUdp).then_some(flaky.redundancy_factor),
+    );
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Proto: QuicOxSSH ({alpn}, 0-RTT={}, persist={})",
+        if client.used_zero_rtt() { "yes" } else { "no" },
+        if opts.persist_session { "yes" } else { "no" },
+    ));
+    lines.push(format!("Peer:  {} ({remote_addr})", opts.host));
+    if let Some(route) = format_jump_chain(jump_specs, &opts.host, opts.quic_port) {
+        lines.push(format!("Jump:  {route}"));
+    }
+    let total_paths = 1 + siblings.len();
+    if total_paths > 1 {
+        lines.push(format!(
+            "Paths ({total_paths}, policy={}):",
+            format_split_policy(&client.multipath_policy())
+        ));
+    }
+    lines.push(format!("P1: {primary_label} | {primary_metrics}"));
+    for (idx, sib) in siblings.iter().enumerate() {
+        let role = if sib.is_tcp_companion { "TCP-bk" } else { "MP" };
+        let label = format_transport_kind_label(sib.transport_kind, sib.qmux_links);
+        let m = format_quic_path_metrics(
+            sib.rtt_ms,
+            sib.tx_datagrams,
+            sib.rx_datagrams,
+            sib.lost_packets,
+            None,
+            None,
+        );
+        lines.push(format!("P{}({role}): {label} | {m}", idx + 2));
+    }
+    if let Some(h) = handoff
+        && (h.direct_udp_port != 0 || h.direct_tcp_port != 0)
+    {
+        lines.push(format!(
+            "Survival: UDP :{} / TCP :{}",
+            h.direct_udp_port, h.direct_tcp_port
+        ));
+    }
+    lines.push(enhance.status_summary().trim_end().to_owned());
+
+    let primary_short = match client.transport_kind() {
+        OxTransportKind::DirectUdp => "UDP",
+        OxTransportKind::TcpQmux => "QMUX",
+    };
+    let compact_line = format!(
+        "QuicOxSSH {primary_short} {}ms drop:{} paths:{total_paths}",
+        stats.path.rtt.as_millis(),
+        stats.path.lost_packets,
+    );
+
+    FloatingOverlay {
+        kind: OverlayKind::StatsHud,
+        title: "OxSSH Stats".to_owned(),
+        lines,
+        footer: Some("Drag to move | [x] or ~S to close".to_owned()),
+        compact_line: Some(compact_line),
+        anchor: None,
+    }
 }
 
 fn format_ox_quic_connection_status(

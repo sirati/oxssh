@@ -1,5 +1,5 @@
 //! Pure lock-free OpenSSH start-of-line interactive escape processor (`~.`, `~C`,
-//! `~#`, `~^Z`, `~D`, `~P`, `~H`, `~0`, `~?`, `~~`) and `~C` interactive
+//! `~#`, `~^Z`, `~D`, `~P`, `~H`, `~S`, `~0`, `~?`, `~~`) and `~C` interactive
 //! command-line parser.
 //!
 //! Zero locks, zero `unsafe` code.
@@ -18,6 +18,8 @@ pub enum EscapeFeature {
     PredictiveEcho,
     /// Local Bash/Zsh history & completion assist (`--shell-assist`).
     ShellAssist,
+    /// Draggable live connection-statistics floating HUD overlay (`~S`).
+    StatsOverlay,
     /// All extra interactive terminal features at once (raw passthrough).
     All,
 }
@@ -41,6 +43,8 @@ pub enum EscapeEvent {
     TogglePredictiveEcho,
     /// `~H` — toggle shell-assist local history and tab completion on/off.
     ToggleShellAssist,
+    /// `~S` — toggle draggable floating connection statistics HUD overlay.
+    ToggleStatsOverlay,
     /// `~0` — disable all extra terminal features and switch live session to raw passthrough.
     DisableAllEnhancements,
     /// `~?` — print supported escape sequences.
@@ -169,6 +173,11 @@ impl EscapeProcessor {
                         events.push(EscapeEvent::ToggleShellAssist);
                         self.at_line_start = true;
                     }
+                    b'S' => {
+                        flush_buf(&mut buf, &mut events);
+                        events.push(EscapeEvent::ToggleStatsOverlay);
+                        self.at_line_start = true;
+                    }
                     b'0' => {
                         flush_buf(&mut buf, &mut events);
                         events.push(EscapeEvent::DisableAllEnhancements);
@@ -217,12 +226,13 @@ pub fn format_escape_help(escape: EscapeChar) -> String {
     format!(
         "Supported escape sequences:\r\n\
          {sym}.   - terminate connection (and any multiplexed sessions)\r\n\
-         {sym}C   - open a command line (-L, -R, -D, -KL, -KR, -KD, raw, screen-diff, predict, shell-assist)\r\n\
+         {sym}C   - open a command line (-L, -R, -D, -KL, -KR, -KD, raw, screen-diff, predict, shell-assist, stats)\r\n\
          {sym}#   - list forwarded connections\r\n\
          {sym}^Z  - suspend oxssh\r\n\
          {sym}D   - toggle screen-diff terminal buffering\r\n\
          {sym}P   - toggle predictive local echo\r\n\
          {sym}H   - toggle shell-assist local history and completion\r\n\
+         {sym}S   - toggle draggable live connection statistics HUD\r\n\
          {sym}0   - disable all extra terminal features (raw passthrough)\r\n\
          {sym}?   - this message and live connection status\r\n\
          {sym}{sym}   - send the escape character by typing it twice\r\n\
@@ -242,6 +252,7 @@ pub fn format_command_line_help() -> &'static str {
       screen-diff [on|off|toggle]            Toggle screen-diff buffering\r\n\
       predict [on|off|toggle]                Toggle predictive local echo\r\n\
       shell-assist [on|off|toggle]           Toggle local history and completion\r\n\
+      stats [on|off|toggle]                  Toggle floating connection stats HUD\r\n\
       raw                                    Disable all extra terminal features\r\n"
 }
 
@@ -326,6 +337,7 @@ pub fn parse_escape_command(line: &str) -> Result<EscapeCommand> {
         "screen-diff" | "screendiff" | "diff" | "buffer" => Some(EscapeFeature::ScreenDiff),
         "predict" | "predictive" | "predictive-echo" => Some(EscapeFeature::PredictiveEcho),
         "shell-assist" | "shellassist" | "history" | "assist" => Some(EscapeFeature::ShellAssist),
+        "stats" | "hud" | "overlay" => Some(EscapeFeature::StatsOverlay),
         _ => None,
     };
     if let Some(feature) = feature {

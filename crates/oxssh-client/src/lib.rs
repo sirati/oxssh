@@ -14,6 +14,7 @@ pub mod diag;
 pub mod escape;
 pub mod forwards;
 pub mod macos_restore;
+pub mod overlay_input;
 pub mod runner;
 pub mod session_reconnect;
 

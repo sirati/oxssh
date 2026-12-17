@@ -28,9 +28,12 @@ use oxssh_core::{MAX_FRAME_BYTES, WindowSize};
 use serde::{Deserialize, Serialize};
 
 use crate::diff::{
-    PrimaryDiffOpts, PrimaryMeta, active_max_row, render_ansi_diff_between_opts,
-    render_full_clear_and_paint, render_primary_mode_only_sync,
+    PrimaryDiffOpts, PrimaryMeta, SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END, active_max_row,
+    render_ansi_diff_between_opts, render_full_clear_and_paint, render_primary_mode_only_sync,
     render_primary_scroll_preserving_diff, render_primary_viewport_repaint,
+};
+use crate::overlay::{
+    FloatingOverlay, OverlayHit, OverlayKind, OverlayRect, compose_snapshot_with_overlay,
 };
 use crate::snapshot::{
     CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor, unicode_char_width,
@@ -1547,6 +1550,33 @@ fn mark_rect_if_unclaimed(claimed: &mut [bool], cols: usize, op: BlockCopyOp) ->
 
 /// Client-side double-sided terminal decoder for [`MotionDiffFrame`] streams.
 ///
+#[derive(Debug, Clone)]
+enum OverlayRenderMode {
+    /// True in-place compositing over the live screen: background cells outside the
+    /// overlay rectangle continue rendering remote updates unchanged!
+    InPlace {
+        min_row: u16,
+        max_row_excl: u16,
+        screen_row_offset: u16,
+        rect: OverlayRect,
+        prev_displayed: ScreenSnapshot,
+    },
+    /// Lossless `\x1b[?1049h` / `\x1b[?1049l` modal fallback used ONLY for `HelpModal` (`~?`)
+    /// on fresh primary screens before enough SSH-owned rows exist to overlay without touching
+    /// unseen pre-SSH local terminal lines.
+    AltScreenModal {
+        rect: OverlayRect,
+        displayed: ScreenSnapshot,
+        saved_primary_before: ScreenSnapshot,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveOverlayState {
+    overlay: FloatingOverlay,
+    mode: OverlayRenderMode,
+}
+
 /// Maintains the client's shadow [`ScreenSnapshot`], executes incoming 2D
 /// [`BlockCopyOp`]s locally with zero network bytes for the copied region,
 /// patches `residual_ansi` onto the shadow snapshot, and emits clean universal
@@ -1588,6 +1618,7 @@ pub struct ClientScreenDecoder {
     pending_primary_resize_resync: bool,
     synchronized_output: bool,
     initialized: bool,
+    active_overlay: Option<ActiveOverlayState>,
 }
 
 impl ClientScreenDecoder {
@@ -1617,6 +1648,7 @@ impl ClientScreenDecoder {
             pending_primary_resize_resync: false,
             synchronized_output: true,
             initialized: false,
+            active_overlay: None,
         }
     }
 
@@ -1644,6 +1676,482 @@ impl ClientScreenDecoder {
         &self.shadow
     }
 
+    /// Returns `true` when any floating client overlay (`~?` popup or `~S` stats HUD) is open.
+    #[must_use]
+    pub const fn has_active_overlay(&self) -> bool {
+        self.active_overlay.is_some()
+    }
+
+    /// Return the kind of currently active floating overlay, if any.
+    #[must_use]
+    pub fn active_overlay_kind(&self) -> Option<OverlayKind> {
+        self.active_overlay.as_ref().map(|st| st.overlay.kind)
+    }
+
+    /// Return the active overlay's 0-based rectangle in **real terminal viewport coordinates**.
+    #[must_use]
+    pub fn active_overlay_rect_screen(&self) -> Option<OverlayRect> {
+        self.active_overlay.as_ref().map(|st| match &st.mode {
+            OverlayRenderMode::InPlace {
+                rect,
+                screen_row_offset,
+                ..
+            } => rect.offset_rows(*screen_row_offset),
+            OverlayRenderMode::AltScreenModal { rect, .. } => *rect,
+        })
+    }
+
+    /// Returns `true` when the active overlay is displayed on a temporary `\x1b[?1049h` modal.
+    #[must_use]
+    pub fn overlay_uses_alt_screen_modal(&self) -> bool {
+        matches!(
+            self.active_overlay,
+            Some(ActiveOverlayState {
+                mode: OverlayRenderMode::AltScreenModal { .. },
+                ..
+            })
+        )
+    }
+
+    /// Returns `true` when a one-shot local CPR (`\x1b[6n`) cursor-row probe is helpful to
+    /// calibrate mouse coordinates on a partially filled relative primary screen.
+    #[must_use]
+    pub fn needs_cpr_for_overlay(&self) -> bool {
+        self.initialized
+            && !self.shadow.alt_screen
+            && self.primary_relative_mode
+            && (self.primary_local_max_line + 1 < usize::from(self.shadow.rows))
+    }
+
+    /// Hit-test a 0-based `(screen_col, screen_row)` mouse coordinate against the active overlay.
+    #[must_use]
+    pub fn hit_test_overlay(&self, screen_col: u16, screen_row: u16) -> OverlayHit {
+        let Some(rect) = self.active_overlay_rect_screen() else {
+            return OverlayHit::Outside;
+        };
+        rect.hit_test(screen_col, screen_row)
+    }
+
+    /// Compute safe vertical band `(min_row, max_row_excl, screen_row_offset)` for in-place
+    /// overlay compositing on the current screen.
+    fn compute_inplace_band(&self, cpr_cursor_row_0based: Option<u16>) -> (u16, u16, u16) {
+        let rows = self.shadow.rows;
+        let full_viewport = self.shadow.alt_screen
+            || !self.primary_relative_mode
+            || (self.primary_local_max_line + 1 >= usize::from(rows));
+        if full_viewport {
+            return (0, rows, 0);
+        }
+        let owned_rows = (self.primary_local_max_line + 1).min(usize::from(rows)) as u16;
+        if let Some(real_cur_row) = cpr_cursor_row_0based {
+            let screen_row_offset = real_cur_row.saturating_sub(self.shadow.cursor.row);
+            // Everything from `shadow` row 0 down to the bottom of the terminal is either
+            // SSH-owned (`0..owned_rows`) or blank space below the prompt (`owned_rows..safe_rows`).
+            let safe_rows = rows.saturating_sub(screen_row_offset).max(owned_rows);
+            (0, safe_rows.min(rows), screen_row_offset)
+        } else {
+            (0, owned_rows.max(1), 0)
+        }
+    }
+
+    /// Render a pure diff between two same-dimension snapshots on the current screen mode
+    /// (zero scroll-off, zero `\x1b[2J`, zero scroll hints across overlay cells).
+    fn render_inplace_snapshot_diff(
+        &mut self,
+        from_snap: &ScreenSnapshot,
+        to_snap: &ScreenSnapshot,
+        synchronized_output: bool,
+        force_unknown_style: bool,
+    ) -> Vec<u8> {
+        if self.shadow.alt_screen || !self.primary_relative_mode {
+            render_ansi_diff_between_opts(
+                from_snap,
+                to_snap,
+                None,
+                synchronized_output,
+                false,
+                true,
+                force_unknown_style,
+            )
+        } else {
+            let rows = usize::from(self.shadow.rows);
+            let prev_rows: Vec<&[SnapshotCell]> = (0..rows)
+                .map(|r| from_snap.row_cells(r as u16).expect("valid row"))
+                .collect();
+            let after_rows: Vec<&[SnapshotCell]> = (0..rows)
+                .map(|r| to_snap.row_cells(r as u16).expect("valid row"))
+                .collect();
+            let prev_cursor_line = usize::from(from_snap.cursor.row);
+            let prev_max = self.primary_local_max_line.max(prev_cursor_line);
+            let prev_meta = PrimaryMeta::from_snapshot(from_snap);
+            let curr_meta = PrimaryMeta::from_snapshot(to_snap);
+            let (bytes, new_max) = render_primary_scroll_preserving_diff(
+                &prev_rows,
+                prev_cursor_line,
+                from_snap.cursor.col,
+                prev_max,
+                &prev_meta,
+                &after_rows,
+                usize::from(to_snap.cursor.row),
+                to_snap.cursor.col,
+                &curr_meta,
+                PrimaryDiffOpts {
+                    viewport_rows: rows,
+                    synchronized_output,
+                    enable_horizontal_shift: false,
+                    wrap_cursor_hide: true,
+                    force_unknown_style,
+                    force_reanchor_col: force_unknown_style,
+                    emit_all_modes: false,
+                    prefix: b"",
+                    prefix_resets_cursor: false,
+                    prefix_invalidates_style: false,
+                },
+            );
+            self.primary_local_max_line = new_max;
+            bytes
+        }
+    }
+
+    /// Open (or replace) a floating client overlay on top of the live terminal buffer.
+    ///
+    /// Returns the minimal ANSI bytes to paint the overlay cleanly onto the local terminal.
+    pub fn show_overlay(
+        &mut self,
+        overlay: FloatingOverlay,
+        cpr_cursor_row_0based: Option<u16>,
+    ) -> Vec<u8> {
+        if !self.initialized {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.active_overlay.is_some() {
+            out.extend_from_slice(&self.dismiss_overlay());
+        }
+
+        let base_displayed = self
+            .local_display
+            .clone()
+            .unwrap_or_else(|| self.shadow.clone());
+        let force_unknown_style = self.local_display.is_some() || self.local_style_dirty;
+
+        let rows = self.shadow.rows;
+        let full_viewport = self.shadow.alt_screen
+            || !self.primary_relative_mode
+            || (self.primary_local_max_line + 1 >= usize::from(rows));
+        let (min_row, max_row_excl, screen_row_offset) =
+            self.compute_inplace_band(cpr_cursor_row_0based);
+        let safe_h = max_row_excl.saturating_sub(min_row);
+        let desired_h = overlay.desired_height(rows);
+
+        // For `HelpModal` (`~?`) on a partially filled primary screen where fewer safe rows exist
+        // than the modal height (cursor near bottom of a terminal filled with pre-SSH output),
+        // use a lossless temporary `\x1b[?1049h` modal so pre-SSH lines above the prompt are
+        // never overwritten. Whenever `safe_h >= desired_h`, use full live-background `InPlace`!
+        if overlay.kind == OverlayKind::HelpModal && !full_viewport && safe_h < desired_h {
+            let mut modal_base = ScreenSnapshot::blank(self.shadow.cols, self.shadow.rows);
+            modal_base.alt_screen = true;
+            let Some((composed, rect)) =
+                compose_snapshot_with_overlay(&modal_base, &overlay, 0, rows)
+            else {
+                return out;
+            };
+            out.extend_from_slice(&render_full_clear_and_paint(
+                &composed,
+                self.synchronized_output,
+            ));
+            self.active_overlay = Some(ActiveOverlayState {
+                overlay,
+                mode: OverlayRenderMode::AltScreenModal {
+                    rect,
+                    displayed: composed,
+                    saved_primary_before: self.shadow.clone(),
+                },
+            });
+            return out;
+        }
+
+        let Some((composed, rect)) =
+            compose_snapshot_with_overlay(&self.shadow, &overlay, min_row, max_row_excl)
+        else {
+            return out;
+        };
+
+        out.extend_from_slice(&self.render_inplace_snapshot_diff(
+            &base_displayed,
+            &composed,
+            self.synchronized_output,
+            force_unknown_style,
+        ));
+        self.clear_local_tracking();
+        self.active_overlay = Some(ActiveOverlayState {
+            overlay,
+            mode: OverlayRenderMode::InPlace {
+                min_row,
+                max_row_excl,
+                screen_row_offset,
+                rect,
+                prev_displayed: composed,
+            },
+        });
+        out
+    }
+
+    /// Update the active overlay's content (e.g. live 500 ms RTT/packet-drop refresh), preserving
+    /// its dragged anchor and emitting only changed cells with zero flicker.
+    pub fn update_overlay(&mut self, mut next_overlay: FloatingOverlay) -> Vec<u8> {
+        let Some(mut state) = self.active_overlay.take() else {
+            return Vec::new();
+        };
+        if next_overlay.anchor.is_none() {
+            next_overlay.anchor = state.overlay.anchor;
+        }
+        match state.mode {
+            OverlayRenderMode::InPlace {
+                min_row,
+                mut max_row_excl,
+                screen_row_offset,
+                prev_displayed,
+                ..
+            } => {
+                // Allow a compact badge on a fresh primary shell to auto-expand smoothly once
+                // enough SSH-owned rows have accumulated!
+                let owned_rows =
+                    (self.primary_local_max_line + 1).min(usize::from(self.shadow.rows)) as u16;
+                if self.shadow.alt_screen || !self.primary_relative_mode {
+                    max_row_excl = self.shadow.rows;
+                } else {
+                    max_row_excl = max_row_excl.max(owned_rows).min(self.shadow.rows);
+                }
+                let Some((composed, rect)) = compose_snapshot_with_overlay(
+                    &self.shadow,
+                    &next_overlay,
+                    min_row,
+                    max_row_excl,
+                ) else {
+                    let target = self.shadow.clone();
+                    let restore = self.render_inplace_snapshot_diff(
+                        &prev_displayed,
+                        &target,
+                        self.synchronized_output,
+                        false,
+                    );
+                    return restore;
+                };
+                let bytes = self.render_inplace_snapshot_diff(
+                    &prev_displayed,
+                    &composed,
+                    self.synchronized_output,
+                    false,
+                );
+                state.overlay = next_overlay;
+                state.mode = OverlayRenderMode::InPlace {
+                    min_row,
+                    max_row_excl,
+                    screen_row_offset,
+                    rect,
+                    prev_displayed: composed,
+                };
+                self.active_overlay = Some(state);
+                bytes
+            }
+            OverlayRenderMode::AltScreenModal {
+                displayed,
+                saved_primary_before,
+                ..
+            } => {
+                let mut modal_base = ScreenSnapshot::blank(self.shadow.cols, self.shadow.rows);
+                modal_base.alt_screen = true;
+                let Some((composed, rect)) = compose_snapshot_with_overlay(
+                    &modal_base,
+                    &next_overlay,
+                    0,
+                    self.shadow.rows,
+                ) else {
+                    self.active_overlay = Some(ActiveOverlayState {
+                        overlay: state.overlay,
+                        mode: OverlayRenderMode::AltScreenModal {
+                            rect: OverlayRect {
+                                col: 0,
+                                row: 0,
+                                width: 0,
+                                height: 0,
+                                close_col_start: 0,
+                                close_col_end: 0,
+                                compact_single_line: false,
+                            },
+                            displayed,
+                            saved_primary_before,
+                        },
+                    });
+                    return Vec::new();
+                };
+                let bytes = render_ansi_diff_between_opts(
+                    &displayed,
+                    &composed,
+                    None,
+                    self.synchronized_output,
+                    false,
+                    true,
+                    false,
+                );
+                self.active_overlay = Some(ActiveOverlayState {
+                    overlay: next_overlay,
+                    mode: OverlayRenderMode::AltScreenModal {
+                        rect,
+                        displayed: composed,
+                        saved_primary_before,
+                    },
+                });
+                bytes
+            }
+        }
+    }
+
+    /// Move the active floating overlay to `(screen_col, screen_row)` (0-based viewport top-left)
+    /// during mouse dragging, restoring uncovered background cells in one atomic frame.
+    pub fn move_overlay_to(&mut self, screen_col: u16, screen_row: u16) -> Vec<u8> {
+        let Some(ref mut state) = self.active_overlay else {
+            return Vec::new();
+        };
+        let local_row = match &state.mode {
+            OverlayRenderMode::InPlace {
+                screen_row_offset, ..
+            } => screen_row.saturating_sub(*screen_row_offset),
+            OverlayRenderMode::AltScreenModal { .. } => screen_row,
+        };
+        let mut next = state.overlay.clone();
+        next.anchor = Some((screen_col, local_row));
+        self.update_overlay(next)
+    }
+
+    /// Dismiss the active floating overlay and restore every covered cell, cursor state, and
+    /// remote mouse-tracking mode losslessly from `self.shadow`.
+    pub fn dismiss_overlay(&mut self) -> Vec<u8> {
+        let Some(state) = self.active_overlay.take() else {
+            return Vec::new();
+        };
+        match state.mode {
+            OverlayRenderMode::InPlace { prev_displayed, .. } => {
+                let target = self.shadow.clone();
+                self.render_inplace_snapshot_diff(
+                    &prev_displayed,
+                    &target,
+                    self.synchronized_output,
+                    false,
+                )
+            }
+            OverlayRenderMode::AltScreenModal {
+                displayed,
+                saved_primary_before,
+                ..
+            } => {
+                let mut out = Vec::new();
+                if self.synchronized_output {
+                    out.extend_from_slice(SYNC_OUTPUT_BEGIN);
+                }
+                // Restore original mouse modes before leaving temporary alt-screen.
+                if displayed.modes.mouse_drag && !self.shadow.modes.mouse_drag {
+                    out.extend_from_slice(b"\x1b[?1002l");
+                }
+                if displayed.modes.sgr_mouse && !self.shadow.modes.sgr_mouse {
+                    out.extend_from_slice(b"\x1b[?1006l");
+                }
+                out.extend_from_slice(b"\x1b[?1049l");
+
+                if self.shadow.alt_screen {
+                    // Remote entered alt-screen while modal was open: paint remote alt-screen now.
+                    out.extend_from_slice(&render_full_clear_and_paint(&self.shadow, false));
+                } else if self.shadow != saved_primary_before {
+                    if self.primary_relative_mode
+                        && saved_primary_before.cols == self.shadow.cols
+                        && saved_primary_before.rows == self.shadow.rows
+                    {
+                        let rows = usize::from(self.shadow.rows);
+                        let prev_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| saved_primary_before.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let after_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| self.shadow.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let prev_cursor_line = usize::from(saved_primary_before.cursor.row);
+                        let prev_max = self.primary_local_max_line.max(prev_cursor_line);
+                        let prev_meta = PrimaryMeta::from_snapshot(&saved_primary_before);
+                        let curr_meta = PrimaryMeta::from_snapshot(&self.shadow);
+                        let (diff, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            prev_cursor_line,
+                            saved_primary_before.cursor.col,
+                            prev_max,
+                            &prev_meta,
+                            &after_rows,
+                            usize::from(self.shadow.cursor.row),
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: false,
+                                enable_horizontal_shift: false,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: true,
+                                force_reanchor_col: true,
+                                emit_all_modes: true,
+                                prefix: b"",
+                                prefix_resets_cursor: false,
+                                prefix_invalidates_style: false,
+                            },
+                        );
+                        self.primary_local_max_line = new_max;
+                        out.extend_from_slice(&diff);
+                    } else {
+                        out.extend_from_slice(&render_primary_viewport_repaint(
+                            &self.shadow,
+                            false,
+                            false,
+                        ));
+                    }
+                } else if self.shadow.cursor.visible {
+                    out.extend_from_slice(b"\x1b[?25h");
+                }
+                if self.synchronized_output {
+                    out.extend_from_slice(SYNC_OUTPUT_END);
+                }
+                out
+            }
+        }
+    }
+
+    /// Return minimal teardown ANSI to disable overlay-activated mouse tracking / temporary
+    /// alt-screen if the session terminates abruptly (e.g. `Enter ~.`).
+    #[must_use]
+    pub fn emergency_teardown_overlay_ansi(&self) -> Vec<u8> {
+        let Some(ref state) = self.active_overlay else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match &state.mode {
+            OverlayRenderMode::InPlace { prev_displayed, .. } => {
+                if prev_displayed.modes.mouse_drag && !self.shadow.modes.mouse_drag {
+                    out.extend_from_slice(b"\x1b[?1002l");
+                }
+                if prev_displayed.modes.sgr_mouse && !self.shadow.modes.sgr_mouse {
+                    out.extend_from_slice(b"\x1b[?1006l");
+                }
+                out.extend_from_slice(b"\x1b[?25h");
+            }
+            OverlayRenderMode::AltScreenModal { displayed, .. } => {
+                if displayed.modes.mouse_drag {
+                    out.extend_from_slice(b"\x1b[?1002l");
+                }
+                if displayed.modes.sgr_mouse {
+                    out.extend_from_slice(b"\x1b[?1006l");
+                }
+                out.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
+            }
+        }
+        out
+    }
+
     /// Record ANSI bytes written directly to the user's local terminal (e.g. by
     /// `LocalReadline`) without mutating the server-authoritative `self.shadow`.
     ///
@@ -1652,6 +2160,22 @@ impl ClientScreenDecoder {
     /// and lost prompt colors.
     pub fn note_local_output(&mut self, ansi_bytes: &[u8]) {
         if ansi_bytes.is_empty() || !self.initialized {
+            return;
+        }
+        if let Some(ActiveOverlayState {
+            mode: OverlayRenderMode::InPlace {
+                ref mut prev_displayed,
+                ..
+            },
+            ..
+        }) = self.active_overlay
+        {
+            let mut tmp_saved = self.saved_primary.clone();
+            let mut applier = SnapshotAnsiApplier::new(prev_displayed, &mut tmp_saved);
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut applier, ansi_bytes);
+            applier.finish();
+            self.local_style_dirty = true;
             return;
         }
         if self.local_display.is_none() {
@@ -1730,6 +2254,449 @@ impl ClientScreenDecoder {
     /// Apply a [`MotionDiffFrame`] to the local shadow buffer and emit clean universal ANSI
     /// transforming the user's real local terminal into the exact decoded screen.
     pub fn decode(&mut self, frame: &MotionDiffFrame) -> Vec<u8> {
+        if let Some(overlay_state) = self.active_overlay.take() {
+            return self.decode_with_active_overlay(frame, overlay_state);
+        }
+        self.decode_without_overlay(frame)
+    }
+
+    fn decode_with_active_overlay(
+        &mut self,
+        frame: &MotionDiffFrame,
+        overlay_state: ActiveOverlayState,
+    ) -> Vec<u8> {
+        match overlay_state.mode {
+            OverlayRenderMode::AltScreenModal {
+                rect,
+                displayed,
+                saved_primary_before,
+            } => {
+                // Update authoritative `self.shadow` silently in memory while temporary modal is
+                // displayed; changes flush seamlessly the instant the modal is dismissed.
+                let dims_changed = self.shadow.cols != frame.cols || self.shadow.rows != frame.rows;
+                if frame.full_resync || dims_changed {
+                    self.shadow = ScreenSnapshot::blank(frame.cols, frame.rows);
+                    self.saved_primary = None;
+                }
+                if !frame.block_copies.is_empty() && !dims_changed && !frame.full_resync {
+                    self.shadow = apply_block_copies(&self.shadow, &frame.block_copies);
+                }
+                if !frame.residual_ansi.is_empty() {
+                    let mut applier =
+                        SnapshotAnsiApplier::new(&mut self.shadow, &mut self.saved_primary);
+                    self.parser.advance(&mut applier, &frame.residual_ansi);
+                    applier.finish();
+                }
+                self.shadow.alt_screen = frame.is_alt_screen;
+                self.initialized = true;
+                if dims_changed {
+                    let mut modal_base = ScreenSnapshot::blank(frame.cols, frame.rows);
+                    modal_base.alt_screen = true;
+                    if let Some((composed, next_rect)) = compose_snapshot_with_overlay(
+                        &modal_base,
+                        &overlay_state.overlay,
+                        0,
+                        frame.rows,
+                    ) {
+                        let out = render_full_clear_and_paint(&composed, self.synchronized_output);
+                        self.active_overlay = Some(ActiveOverlayState {
+                            overlay: overlay_state.overlay,
+                            mode: OverlayRenderMode::AltScreenModal {
+                                rect: next_rect,
+                                displayed: composed,
+                                saved_primary_before,
+                            },
+                        });
+                        return out;
+                    }
+                }
+                self.active_overlay = Some(ActiveOverlayState {
+                    overlay: overlay_state.overlay,
+                    mode: OverlayRenderMode::AltScreenModal {
+                        rect,
+                        displayed,
+                        saved_primary_before,
+                    },
+                });
+                Vec::new()
+            }
+            OverlayRenderMode::InPlace {
+                min_row,
+                mut max_row_excl,
+                mut screen_row_offset,
+                rect: prev_rect,
+                prev_displayed,
+            } => {
+                let dims_changed = self.shadow.cols != frame.cols || self.shadow.rows != frame.rows;
+                let before = self.shadow.clone();
+                let before_alt = before.alt_screen;
+                let mut overlay = overlay_state.overlay;
+
+                // Fast path: same dimensions, same screen (alt or primary), no full resync.
+                if !dims_changed && !frame.full_resync && before_alt == frame.is_alt_screen {
+                    if !frame.block_copies.is_empty() {
+                        self.shadow = apply_block_copies(&self.shadow, &frame.block_copies);
+                    }
+                    let mut scrolled_out: Vec<Vec<SnapshotCell>> = Vec::new();
+                    let mut saw_abs_cup = false;
+                    let mut saw_explicit_clear = false;
+                    let mut saw_clear_saved = false;
+                    if !frame.residual_ansi.is_empty() {
+                        let mut applier =
+                            SnapshotAnsiApplier::new(&mut self.shadow, &mut self.saved_primary);
+                        self.parser.advance(&mut applier, &frame.residual_ansi);
+                        applier.finish();
+                        scrolled_out = applier.scrolled_out;
+                        saw_abs_cup = applier.saw_abs_cup;
+                        saw_explicit_clear = applier.saw_explicit_clear;
+                        saw_clear_saved = applier.saw_clear_saved;
+                    }
+                    self.shadow.alt_screen = frame.is_alt_screen;
+                    self.initialized = true;
+
+                    let force_unknown_style = std::mem::take(&mut self.local_style_dirty);
+
+                    if self.shadow.alt_screen || !self.primary_relative_mode {
+                        let Some((next_displayed, next_rect)) = compose_snapshot_with_overlay(
+                            &self.shadow,
+                            &overlay,
+                            0,
+                            self.shadow.rows,
+                        ) else {
+                            let mut out = render_ansi_diff_between_opts(
+                                &prev_displayed,
+                                &self.shadow,
+                                None,
+                                self.synchronized_output,
+                                false,
+                                true,
+                                force_unknown_style,
+                            );
+                            if !frame.passthrough_ansi.is_empty() {
+                                out.extend_from_slice(&frame.passthrough_ansi);
+                            }
+                            return out;
+                        };
+                        let mut out = render_ansi_diff_between_opts(
+                            &prev_displayed,
+                            &next_displayed,
+                            None,
+                            self.synchronized_output,
+                            false,
+                            true,
+                            force_unknown_style,
+                        );
+                        if !frame.passthrough_ansi.is_empty() {
+                            out.extend_from_slice(&frame.passthrough_ansi);
+                        }
+                        self.active_overlay = Some(ActiveOverlayState {
+                            overlay,
+                            mode: OverlayRenderMode::InPlace {
+                                min_row: 0,
+                                max_row_excl: self.shadow.rows,
+                                screen_row_offset: 0,
+                                rect: next_rect,
+                                prev_displayed: next_displayed,
+                            },
+                        });
+                        return out;
+                    }
+
+                    // Primary relative mode!
+                    if !frame.block_copies.is_empty() || saw_abs_cup {
+                        self.primary_relative_mode = false;
+                        let Some((next_displayed, next_rect)) = compose_snapshot_with_overlay(
+                            &self.shadow,
+                            &overlay,
+                            0,
+                            self.shadow.rows,
+                        ) else {
+                            let mut out = render_ansi_diff_between_opts(
+                                &prev_displayed,
+                                &self.shadow,
+                                None,
+                                self.synchronized_output,
+                                false,
+                                true,
+                                force_unknown_style,
+                            );
+                            if !frame.passthrough_ansi.is_empty() {
+                                out.extend_from_slice(&frame.passthrough_ansi);
+                            }
+                            return out;
+                        };
+                        let mut out = render_ansi_diff_between_opts(
+                            &prev_displayed,
+                            &next_displayed,
+                            None,
+                            self.synchronized_output,
+                            false,
+                            true,
+                            force_unknown_style,
+                        );
+                        if !frame.passthrough_ansi.is_empty() {
+                            out.extend_from_slice(&frame.passthrough_ansi);
+                        }
+                        self.active_overlay = Some(ActiveOverlayState {
+                            overlay,
+                            mode: OverlayRenderMode::InPlace {
+                                min_row: 0,
+                                max_row_excl: self.shadow.rows,
+                                screen_row_offset: 0,
+                                rect: next_rect,
+                                prev_displayed: next_displayed,
+                            },
+                        });
+                        return out;
+                    }
+
+                    if scrolled_out.is_empty() && !saw_explicit_clear && !saw_clear_saved {
+                        // Primary update without shadow overflow: track whether newly appended
+                        // lines scrolled a partially filled terminal upward (`overflow > 0`), so
+                        // we keep the overlay visually pinned at the exact same screen coordinate
+                        // while fixing the lines that moved upward into native scrollback!
+                        let owned = (self.primary_local_max_line + 1)
+                            .max(active_max_row(&self.shadow) + 1)
+                            .max(usize::from(self.shadow.cursor.row) + 1)
+                            .min(usize::from(self.shadow.rows)) as u16;
+                        let overflow = screen_row_offset
+                            .saturating_add(owned)
+                            .saturating_sub(self.shadow.rows);
+                        if overflow > 0 {
+                            screen_row_offset = screen_row_offset.saturating_sub(overflow);
+                            // Keep overlay pinned visually in place as background rows scroll up!
+                            let pinned_col = overlay
+                                .anchor
+                                .map(|(c, _)| c)
+                                .unwrap_or(prev_rect.col);
+                            let pinned_row = overlay
+                                .anchor
+                                .map(|(_, r)| r)
+                                .unwrap_or(prev_rect.row)
+                                .saturating_add(overflow);
+                            overlay.anchor = Some((pinned_col, pinned_row));
+                        }
+                        max_row_excl = max_row_excl.max(owned).min(self.shadow.rows);
+                        if owned >= self.shadow.rows {
+                            screen_row_offset = 0;
+                            max_row_excl = self.shadow.rows;
+                        }
+                        let Some((next_displayed, next_rect)) = compose_snapshot_with_overlay(
+                            &self.shadow,
+                            &overlay,
+                            min_row,
+                            max_row_excl,
+                        ) else {
+                            let target = self.shadow.clone();
+                            let mut out = self.render_inplace_snapshot_diff(
+                                &prev_displayed,
+                                &target,
+                                self.synchronized_output,
+                                force_unknown_style,
+                            );
+                            if !frame.passthrough_ansi.is_empty() {
+                                out.extend_from_slice(&frame.passthrough_ansi);
+                            }
+                            return out;
+                        };
+                        let mut out = self.render_inplace_snapshot_diff(
+                            &prev_displayed,
+                            &next_displayed,
+                            self.synchronized_output,
+                            force_unknown_style,
+                        );
+                        if !frame.passthrough_ansi.is_empty() {
+                            out.extend_from_slice(&frame.passthrough_ansi);
+                        }
+                        self.active_overlay = Some(ActiveOverlayState {
+                            overlay,
+                            mode: OverlayRenderMode::InPlace {
+                                min_row,
+                                max_row_excl,
+                                screen_row_offset,
+                                rect: next_rect,
+                                prev_displayed: next_displayed,
+                            },
+                        });
+                        return out;
+                    }
+
+                    // Primary scroll-off or explicit clear occurred while overlay is open!
+                    // Execute atomically inside ONE `?2026h ... ?2026l` frame so ZERO overlay
+                    // border characters can ever scroll into local scrollback history:
+                    //   1. Restore overlay area (`prev_displayed -> before`)
+                    //   2. Scroll/update primary screen (`before -> self.shadow` with `scrolled_out`)
+                    //   3. Re-composite overlay on top (`self.shadow -> next_displayed`)
+                    let mut out = Vec::new();
+                    if self.synchronized_output {
+                        out.extend_from_slice(SYNC_OUTPUT_BEGIN);
+                    }
+                    out.extend_from_slice(&self.render_inplace_snapshot_diff(
+                        &prev_displayed,
+                        &before,
+                        false,
+                        force_unknown_style,
+                    ));
+
+                    let rows = usize::from(self.shadow.rows);
+                    let cols = usize::from(self.shadow.cols);
+                    let blank_row = vec![SnapshotCell::default(); cols];
+                    let prev_meta = PrimaryMeta::from_snapshot(&before);
+                    let curr_meta = PrimaryMeta::from_snapshot(&self.shadow);
+                    if saw_explicit_clear {
+                        let mut prefix = Vec::with_capacity(16);
+                        if saw_clear_saved {
+                            prefix.extend_from_slice(b"\x1b[3J");
+                        }
+                        prefix.extend_from_slice(b"\x1b[m\x1b[2J\x1b[H");
+                        let prev_rows: Vec<&[SnapshotCell]> = vec![blank_row.as_slice(); rows];
+                        let after_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| self.shadow.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let (diff, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            0,
+                            0,
+                            0,
+                            &prev_meta,
+                            &after_rows,
+                            usize::from(self.shadow.cursor.row),
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: false,
+                                enable_horizontal_shift: false,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: false,
+                                force_reanchor_col: false,
+                                emit_all_modes: false,
+                                prefix: &prefix,
+                                prefix_resets_cursor: true,
+                                prefix_invalidates_style: false,
+                            },
+                        );
+                        self.primary_local_max_line = new_max;
+                        screen_row_offset = 0;
+                        out.extend_from_slice(&diff);
+                    } else {
+                        let prev_rows: Vec<&[SnapshotCell]> = (0..rows)
+                            .map(|r| before.row_cells(r as u16).expect("valid row"))
+                            .collect();
+                        let mut after_rows: Vec<&[SnapshotCell]> =
+                            Vec::with_capacity(scrolled_out.len() + rows);
+                        for row in &scrolled_out {
+                            after_rows.push(row.as_slice());
+                        }
+                        for r in 0..rows {
+                            after_rows.push(self.shadow.row_cells(r as u16).expect("valid row"));
+                        }
+                        let prev_cursor_line = usize::from(before.cursor.row);
+                        let prev_max = self.primary_local_max_line.max(prev_cursor_line);
+                        let curr_cursor_line =
+                            scrolled_out.len() + usize::from(self.shadow.cursor.row);
+                        let prefix: &[u8] = if saw_clear_saved { b"\x1b[3J" } else { b"" };
+                        let (diff, new_max) = render_primary_scroll_preserving_diff(
+                            &prev_rows,
+                            prev_cursor_line,
+                            before.cursor.col,
+                            prev_max,
+                            &prev_meta,
+                            &after_rows,
+                            curr_cursor_line,
+                            self.shadow.cursor.col,
+                            &curr_meta,
+                            PrimaryDiffOpts {
+                                viewport_rows: rows,
+                                synchronized_output: false,
+                                enable_horizontal_shift: true,
+                                wrap_cursor_hide: true,
+                                force_unknown_style: false,
+                                force_reanchor_col: false,
+                                emit_all_modes: false,
+                                prefix,
+                                prefix_resets_cursor: false,
+                                prefix_invalidates_style: false,
+                            },
+                        );
+                        self.primary_local_max_line = new_max.saturating_sub(scrolled_out.len());
+                        if !scrolled_out.is_empty() {
+                            screen_row_offset = 0;
+                        }
+                        out.extend_from_slice(&diff);
+                    }
+
+                    let next_max_excl = if screen_row_offset == 0 {
+                        self.shadow.rows
+                    } else {
+                        max_row_excl
+                            .max(
+                                (self.primary_local_max_line + 1)
+                                    .min(usize::from(self.shadow.rows))
+                                    as u16,
+                            )
+                            .min(self.shadow.rows)
+                    };
+                    if let Some((next_displayed, next_rect)) = compose_snapshot_with_overlay(
+                        &self.shadow,
+                        &overlay,
+                        min_row,
+                        next_max_excl,
+                    ) {
+                        out.extend_from_slice(&self.render_inplace_snapshot_diff(
+                            &self.shadow.clone(),
+                            &next_displayed,
+                            false,
+                            false,
+                        ));
+                        self.active_overlay = Some(ActiveOverlayState {
+                            overlay,
+                            mode: OverlayRenderMode::InPlace {
+                                min_row,
+                                max_row_excl: next_max_excl,
+                                screen_row_offset,
+                                rect: next_rect,
+                                prev_displayed: next_displayed,
+                            },
+                        });
+                    }
+                    if self.synchronized_output {
+                        out.extend_from_slice(SYNC_OUTPUT_END);
+                    }
+                    if !frame.passthrough_ansi.is_empty() {
+                        out.extend_from_slice(&frame.passthrough_ansi);
+                    }
+                    return out;
+                }
+
+                // Transition path (`alt_screen` switch, `dims_changed`, or `full_resync`):
+                // cleanly restore the old screen before switching, run normal decode, then
+                // re-composite the overlay cleanly onto the new screen!
+                let mut out = Vec::new();
+                if !dims_changed {
+                    out.extend_from_slice(&self.render_inplace_snapshot_diff(
+                        &prev_displayed,
+                        &before,
+                        self.synchronized_output,
+                        false,
+                    ));
+                }
+                out.extend_from_slice(&self.decode_without_overlay(frame));
+                let cpr_hint = if !self.shadow.alt_screen
+                    && self.primary_relative_mode
+                    && screen_row_offset > 0
+                {
+                    Some(screen_row_offset.saturating_add(self.shadow.cursor.row))
+                } else {
+                    None
+                };
+                out.extend_from_slice(&self.show_overlay(overlay, cpr_hint));
+                out
+            }
+        }
+    }
+
+    fn decode_without_overlay(&mut self, frame: &MotionDiffFrame) -> Vec<u8> {
         let dims_changed = self.shadow.cols != frame.cols || self.shadow.rows != frame.rows;
         let was_initialized = self.initialized;
         let before = self.shadow.clone();
@@ -3453,5 +4420,277 @@ mod tests {
         assert!(text3.contains("\x1b[?2031h"));
         assert!(text3.contains("\x1b[?2048h"));
         assert!(text3.contains("\x1b[>4;2m"));
+    }
+
+    #[test]
+    fn overlay_over_fast_scrolling_primary_tree_leaves_zero_scrollback_corruption_and_lossless_restore()
+    {
+        use crate::diff::ScreenDiffEngine;
+        use crate::snapshot::TerminalMirror;
+
+        let dims = WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut engine = ScreenDiffEngine::new(dims);
+        let mut decoder = ClientScreenDecoder::new(dims);
+        let mut client_term = TerminalMirror::new(dims);
+        let mut control_term = TerminalMirror::new(dims);
+
+        // Initial 30 lines of tree-like output filling viewport + initial scrollback.
+        let mut init_pty = String::new();
+        for i in 0..30 {
+            init_pty.push_str(&format!("├── dir_{i:03}/file_{i:03}.rs\r\n"));
+        }
+        engine.feed_pty_output(init_pty.as_bytes());
+        control_term.feed(init_pty.as_bytes());
+        let f0 = engine.render_motion_frame().expect("initial frame");
+        let a0 = decoder.decode(&f0);
+        client_term.feed(&a0);
+        assert_eq!(client_term.snapshot(), control_term.snapshot());
+
+        // Open draggable StatsHud floating overlay on top of live primary terminal!
+        let hud = FloatingOverlay {
+            kind: OverlayKind::StatsHud,
+            title: "OxSSH Stats".into(),
+            lines: vec![
+                "Proto: QuicOxSSH (oxssh/1)".into(),
+                "Path1: UDP 18ms | drop=0".into(),
+                "Feat:  diff=on pred=auto".into(),
+            ],
+            footer: Some("Drag | [x] or ~S".into()),
+            compact_line: Some("QuicOxSSH UDP 18ms".into()),
+            anchor: None,
+        };
+        let open_ansi = decoder.show_overlay(hud.clone(), None);
+        assert!(
+            !String::from_utf8_lossy(&open_ansi).contains("\x1b[2J"),
+            "opening overlay must NEVER emit screen clear CSI 2J"
+        );
+        client_term.feed(&open_ansi);
+        let initial_rect = decoder.active_overlay_rect_screen().expect("active rect");
+        assert!(client_term.snapshot().row_text(initial_rect.row).contains("OxSSH Stats"));
+
+        // Stream 60 fast-scrolling tree lines across 12 frames while dragging HUD mid-stream!
+        for batch in 0..12 {
+            let mut chunk = String::new();
+            for j in 0..5 {
+                let idx = 30 + batch * 5 + j;
+                chunk.push_str(&format!("│   ├── fast_tree_line_{idx:03}_payload\r\n"));
+            }
+            engine.feed_pty_output(chunk.as_bytes());
+            control_term.feed(chunk.as_bytes());
+            let frame = engine.render_motion_frame().expect("scroll frame");
+            let ansi = decoder.decode(&frame);
+            assert!(
+                !String::from_utf8_lossy(&ansi).contains("\x1b[2J"),
+                "scrolling behind overlay must NEVER emit CSI 2J"
+            );
+            client_term.feed(&ansi);
+
+            // Overlay stays visually pinned at the exact same location while background scrolls!
+            let cur_rect = decoder.active_overlay_rect_screen().expect("rect after scroll");
+            assert_eq!(cur_rect.row, initial_rect.row);
+            assert!(client_term.snapshot().row_text(cur_rect.row).contains("OxSSH Stats"));
+
+            // Background outside the overlay updates live!
+            let bottom_bg = client_term.snapshot().row_text(22);
+            assert!(
+                bottom_bg.contains("fast_tree_line_"),
+                "background below overlay must keep rendering live: {bottom_bg:?}"
+            );
+
+            // Drag the HUD mid-scroll on batch 5!
+            if batch == 5 {
+                let drag_ansi = decoder.move_overlay_to(10, 4);
+                assert!(!String::from_utf8_lossy(&drag_ansi).contains("\x1b[2J"));
+                client_term.feed(&drag_ansi);
+                let moved = decoder.active_overlay_rect_screen().expect("moved rect");
+                assert_eq!((moved.col, moved.row), (10, 4));
+                assert!(client_term.snapshot().row_text(4).contains("OxSSH Stats"));
+                // Move back to original row for remaining loop assertion simplicity.
+                let drag_back = decoder.move_overlay_to(initial_rect.col, initial_rect.row);
+                client_term.feed(&drag_back);
+            }
+        }
+
+        // Dismiss overlay and verify client terminal is 100% BIT-FOR-BIT IDENTICAL to control
+        // (both visible grid + cursor + modes AND every single native scrollback history line)!
+        let close_ansi = decoder.dismiss_overlay();
+        assert!(!String::from_utf8_lossy(&close_ansi).contains("\x1b[2J"));
+        client_term.feed(&close_ansi);
+
+        assert_eq!(
+            client_term.snapshot(),
+            control_term.snapshot(),
+            "visible grid, colors, cursor, and modes must be 100% identical after dismiss"
+        );
+        assert_eq!(
+            client_term.history_size(),
+            control_term.history_size(),
+            "native scrollback line count must match control exactly"
+        );
+        for above in 1..=control_term.history_size() {
+            let got = client_term.scrollback_row_cells(above).expect("client scrollback");
+            let exp = control_term.scrollback_row_cells(above).expect("control scrollback");
+            let got_text: String = got.iter().map(|c| c.ch).collect();
+            let exp_text: String = exp.iter().map(|c| c.ch).collect();
+            assert_eq!(
+                got_text, exp_text,
+                "native scrollback line -{above} corrupted by overlay!"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_over_live_alt_screen_renders_background_through_and_restores_losslessly() {
+        use crate::diff::ScreenDiffEngine;
+        use crate::snapshot::TerminalMirror;
+
+        let dims = WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut engine = ScreenDiffEngine::new(dims);
+        let mut decoder = ClientScreenDecoder::new(dims);
+        let mut client_term = TerminalMirror::new(dims);
+        let mut control_term = TerminalMirror::new(dims);
+
+        // Enter alt-screen (like btop) with SGR mouse tracking enabled.
+        let pty1 = b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[1;1HCPU: 10%   \x1b[24;1HFOOTER_V1";
+        engine.feed_pty_output(pty1);
+        control_term.feed(pty1);
+        client_term.feed(&decoder.decode(&engine.render_motion_frame().unwrap()));
+
+        // Open centered HelpModal (`~?`).
+        let modal = FloatingOverlay {
+            kind: OverlayKind::HelpModal,
+            title: "OxSSH Help".into(),
+            lines: vec![
+                "Protocol: QuicOxSSH".into(),
+                "~. - disconnect".into(),
+                "~S - stats HUD".into(),
+            ],
+            footer: Some("Press any key".into()),
+            compact_line: None,
+            anchor: None,
+        };
+        client_term.feed(&decoder.show_overlay(modal, None));
+        let rect = decoder.active_overlay_rect_screen().expect("modal rect");
+        assert!(rect.row > 2 && rect.row + rect.height < 22);
+
+        // Update both visible background (row 1 & row 24) AND cells hidden under the popup!
+        let hidden_row = rect.row + 1;
+        let pty2 = format!(
+            "\x1b[1;1HCPU: 87%   \x1b[{};{}HHIDDEN_UPDATED\x1b[24;1HFOOTER_V2",
+            hidden_row + 1,
+            rect.col + 3
+        );
+        engine.feed_pty_output(pty2.as_bytes());
+        control_term.feed(pty2.as_bytes());
+        client_term.feed(&decoder.decode(&engine.render_motion_frame().unwrap()));
+
+        // Background outside modal rendered live while modal stayed intact!
+        assert!(client_term.snapshot().row_text(0).contains("CPU: 87%"));
+        assert!(client_term.snapshot().row_text(23).contains("FOOTER_V2"));
+        assert!(client_term.snapshot().row_text(rect.row).contains("OxSSH Help"));
+
+        // Dismiss modal -> hidden update underneath appears cleanly and modes match 100%!
+        client_term.feed(&decoder.dismiss_overlay());
+        assert_eq!(client_term.snapshot(), control_term.snapshot());
+        assert!(client_term.snapshot().row_text(hidden_row).contains("HIDDEN_UPDATED"));
+        assert!(client_term.snapshot().modes.mouse_drag);
+        assert!(client_term.snapshot().modes.sgr_mouse);
+    }
+
+    #[test]
+    fn overlay_on_partially_filled_primary_screen_scrolls_up_preserving_pre_ssh_and_visual_anchor()
+    {
+        use crate::diff::ScreenDiffEngine;
+        use crate::snapshot::TerminalMirror;
+
+        let dims = WindowSize {
+            cols: 80,
+            rows: 24,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut engine = ScreenDiffEngine::new(dims);
+        let mut decoder = ClientScreenDecoder::new(dims);
+        let mut client_term = TerminalMirror::new(dims);
+        let mut control_term = TerminalMirror::new(dims);
+
+        // Pre-SSH local terminal content on rows 0..10.
+        let mut pre_ssh = String::new();
+        for i in 0..10 {
+            pre_ssh.push_str(&format!("LOCAL_PRE_SSH_{i:02}\r\n"));
+        }
+        client_term.feed(pre_ssh.as_bytes());
+        control_term.feed(pre_ssh.as_bytes());
+
+        // SSH connects and prints 10 lines (now cursor is at real row 20, pre-SSH still on 0..10).
+        let mut ssh1 = String::new();
+        for i in 0..10 {
+            ssh1.push_str(&format!("SSH_INIT_{i:02}\r\n"));
+        }
+        engine.feed_pty_output(ssh1.as_bytes());
+        control_term.feed(ssh1.as_bytes());
+        client_term.feed(&decoder.decode(&engine.render_motion_frame().unwrap()));
+
+        // Open StatsHud calibrated with real CPR cursor row = 20 (`screen_row_offset = 10`).
+        let hud = FloatingOverlay {
+            kind: OverlayKind::StatsHud,
+            title: "OxSSH Stats".into(),
+            lines: vec![
+                "Proto: QuicOxSSH".into(),
+                "Path1: UDP 12ms".into(),
+            ],
+            footer: Some("[x]".into()),
+            compact_line: Some("UDP 12ms".into()),
+            anchor: None,
+        };
+        client_term.feed(&decoder.show_overlay(hud, Some(20)));
+        // Pre-SSH lines above row 10 MUST be completely untouched!
+        for i in 0..10 {
+            assert!(
+                client_term.snapshot().row_text(i).contains(&format!("LOCAL_PRE_SSH_{i:02}")),
+                "pre-SSH row {i} must not be overwritten by overlay"
+            );
+        }
+
+        // Now print 20 scrolling lines pushing pre-SSH lines + initial SSH lines into scrollback!
+        for k in 0..20 {
+            let line = format!("SSH_SCROLL_{k:02}\r\n");
+            engine.feed_pty_output(line.as_bytes());
+            control_term.feed(line.as_bytes());
+            let ansi = decoder.decode(&engine.render_motion_frame().unwrap());
+            assert!(!String::from_utf8_lossy(&ansi).contains("\x1b[2J"));
+            client_term.feed(&ansi);
+        }
+
+        // Dismiss -> 100% identical to control (both visible screen and ALL scrollback lines
+        // including LOCAL_PRE_SSH_00..09 and SSH_INIT_00..09)!
+        client_term.feed(&decoder.dismiss_overlay());
+        assert_eq!(client_term.snapshot(), control_term.snapshot());
+        assert_eq!(client_term.history_size(), control_term.history_size());
+        for above in 1..=control_term.history_size() {
+            let got: String = client_term
+                .scrollback_row_cells(above)
+                .unwrap()
+                .iter()
+                .map(|c| c.ch)
+                .collect();
+            let exp: String = control_term
+                .scrollback_row_cells(above)
+                .unwrap()
+                .iter()
+                .map(|c| c.ch)
+                .collect();
+            assert_eq!(got, exp, "scrollback -{above} mismatch after partial-primary scroll");
+        }
     }
 }

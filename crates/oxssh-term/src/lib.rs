@@ -8,6 +8,7 @@
 pub mod diff;
 pub mod frame;
 pub mod motion;
+pub mod overlay;
 pub mod passthrough;
 pub mod predict;
 pub mod snapshot;
@@ -26,6 +27,9 @@ pub use motion::{
     BlockCopyOp, ClientScreenDecoder, MotionCodecError, MotionDiffFrame, MotionWorkspace,
     apply_block_copies, decode_motion_frame, detect_block_copies,
     detect_block_copies_with_workspace, encode_motion_frame,
+};
+pub use overlay::{
+    FloatingOverlay, OverlayHit, OverlayKind, OverlayRect, compose_snapshot_with_overlay,
 };
 pub use predict::{
     DEFAULT_AUTO_LOSS_THRESHOLD, DEFAULT_AUTO_RTT_THRESHOLD_MS, LocalEchoPredictor, PredictedOp,

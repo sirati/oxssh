@@ -361,6 +361,7 @@ fn escape_processor_recognizes_all_start_of_line_sequences() {
     assert_eq!(proc.feed(b"~D"), vec![EscapeEvent::ToggleScreenDiff]);
     assert_eq!(proc.feed(b"~P"), vec![EscapeEvent::TogglePredictiveEcho]);
     assert_eq!(proc.feed(b"~H"), vec![EscapeEvent::ToggleShellAssist]);
+    assert_eq!(proc.feed(b"~S"), vec![EscapeEvent::ToggleStatsOverlay]);
     assert_eq!(proc.feed(b"~0"), vec![EscapeEvent::DisableAllEnhancements]);
     assert_eq!(proc.feed(b"~?"), vec![EscapeEvent::PrintHelp]);
 
@@ -427,6 +428,7 @@ fn escape_processor_respects_none_and_custom_escape_char() {
     assert!(help.contains("~D"));
     assert!(help.contains("~P"));
     assert!(help.contains("~H"));
+    assert!(help.contains("~S"));
     assert!(help.contains("~0"));
     assert!(help.contains("~?"));
 }
@@ -472,6 +474,20 @@ fn escape_command_line_parses_feature_toggle_commands() {
         parse_escape_command("history off").unwrap(),
         EscapeCommand::SetFeature {
             feature: EscapeFeature::ShellAssist,
+            enabled: Some(false),
+        }
+    );
+    assert_eq!(
+        parse_escape_command("stats").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::StatsOverlay,
+            enabled: None,
+        }
+    );
+    assert_eq!(
+        parse_escape_command("stats off").unwrap(),
+        EscapeCommand::SetFeature {
+            feature: EscapeFeature::StatsOverlay,
             enabled: Some(false),
         }
     );
