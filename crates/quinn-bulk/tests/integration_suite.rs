@@ -13,7 +13,7 @@ use quinn::congestion::{Controller, ControllerFactory};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, ServerConfig};
 use quinn_bulk::{
-    BULK_DATAGRAM_BUFFER_BYTES, BatchBulkSender, BulkConfig, BulkSidecarDriver,
+    BULK_DATAGRAM_BUFFER_BYTES, BatchBulkSender, BulkConfig, BulkSidecarDriver, BulkSink,
     BulkTransportConfig, CcTelemetryBridge, DelayTargetMode, E2eChunkCipher, FileBulkReceiver,
     FileBulkSender, LossTolerantBbrFactory, MemoryBudget, MemoryBulkSink, MemoryBulkSource,
     PathKind, QuinnBulkError, StreamBulkSender,
@@ -643,6 +643,15 @@ async fn quinn_e2e_encrypt_then_code_and_tamper_detection() {
     let (_, sink) = rx_task.await.unwrap();
     assert_eq!(blake3::hash(sink.get(0).unwrap()), expected);
 
+    let retry = sender_drv
+        .clone()
+        .send_object(
+            400,
+            MemoryBulkSource::new(0, Bytes::from_static(b"changed")),
+        )
+        .await;
+    assert!(matches!(retry, Err(QuinnBulkError::Crypto(_))));
+
     // Part 2: Compromised relay flips 1 bit in an encrypted chunk on real QUIC -> receiver catches AEAD tamper!
     let (_cep2, _sep2, c_conn2, s_conn2, _, _udp2) = establish_pair(
         BulkTransportConfig::new(Duration::from_millis(10), budget),
@@ -662,12 +671,15 @@ async fn quinn_e2e_encrypt_then_code_and_tamper_detection() {
 
     // Direct unit check on AAD/nonce/tag tamper & CommitAck MAC forgery.
     let ct = cipher_tx
-        .encrypt_chunk(0, 0, 16, 0x10, b"0123456789abcdef")
+        .encrypt_chunk(1, 0, 16, 0x10, b"0123456789abcdef")
         .unwrap();
+    assert!(cipher_rx.decrypt_chunk(1, 0, 15, 0x10, &ct).is_err());
+    assert!(cipher_rx.decrypt_chunk(1, 0, 16, 0x11, &ct).is_err());
+    assert!(cipher_rx.decrypt_chunk(1, 1, 16, 0x10, &ct).is_err());
     let mut tampered = ct.to_vec();
     tampered[0] ^= 0x01;
     assert!(matches!(
-        cipher_rx.decrypt_chunk(0, 0, 16, 0x10, &tampered),
+        cipher_rx.decrypt_chunk(1, 0, 16, 0x10, &tampered),
         Err(QuinnBulkError::Crypto(_))
     ));
     let mut bad_mac = cipher_rx.compute_commit_mac(0, expected.as_bytes(), 320 * 1024);
@@ -1225,4 +1237,32 @@ async fn run_pipeline(lanes: u32, chunk: usize) {
         udp.total_dropped(),
         bridge.snapshot(),
     );
+}
+
+#[test]
+fn memory_sink_limits_sparse_growth_across_objects() {
+    let mut sink = MemoryBulkSink::with_byte_limit(5);
+    assert!(sink.write_at(1, 1 << 40, b"x").is_err());
+    assert!(sink.get(1).is_none());
+    sink.write_at(1, 3, b"d").unwrap();
+    sink.write_at(1, 0, b"abc").unwrap();
+    sink.write_at(2, 0, b"x").unwrap();
+    assert!(sink.write_at(2, 1, b"y").is_err());
+    let hash = sink.verify_blake3(1).unwrap().unwrap();
+    sink.finish_object(1, hash, 4).unwrap();
+    assert!(sink.write_at(1, 0, b"z").is_err());
+    assert_eq!(sink.get(1).unwrap(), b"abcd");
+}
+
+#[test]
+fn file_sink_rejects_mixed_objects_and_post_commit_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = FileBulkReceiver::create(dir.path().join("received")).unwrap();
+    sink.write_at(1, 0, b"abc").unwrap();
+    assert!(sink.write_at(2, 0, b"xyz").is_err());
+    let hash = sink.verify_blake3(1).unwrap().unwrap();
+    assert!(sink.finish_object(1, hash, 2).is_err());
+    sink.finish_object(1, hash, 3).unwrap();
+    assert!(sink.write_at(1, 0, b"xyz").is_err());
+    assert_eq!(std::fs::read(sink.path()).unwrap(), b"abc");
 }

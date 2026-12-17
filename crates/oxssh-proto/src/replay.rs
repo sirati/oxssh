@@ -23,7 +23,7 @@ pub enum DedupOutcome {
     AcceptFirst,
     /// Sibling redundant packet (`attempt_idx` differs, same `handshake_id`) — drop cleanly.
     BenignDuplicate { winning_attempt: u8 },
-    /// Exact `(handshake_id, attempt_idx)` replay OR third unknown attempt index — reject!
+    /// Replay, invalid attempt index, or no capacity to safely track a new handshake.
     ReplayAttack,
     /// Timestamp outside `±window_ms` — reject!
     ExpiredTimestamp,
@@ -58,11 +58,11 @@ impl ReplayDedupTable {
         Self::new(ZERO_RTT_REPLAY_WINDOW_MS, MAX_REPLAY_CACHE_ENTRIES)
     }
 
-    /// Evict expired entries and enforce hard memory cap.
+    /// Retain through the inclusive validity boundary, even for future-dated packets.
     fn gc(&mut self, now_ms: u64) {
-        let cutoff = now_ms.saturating_sub(self.window_ms.saturating_mul(2));
+        let retention = self.window_ms.saturating_mul(2);
         while let Some(&(ts, hid)) = self.expiry_queue.front() {
-            if ts > cutoff && self.records.len() < self.max_entries {
+            if now_ms.saturating_sub(ts) <= retention {
                 break;
             }
             self.expiry_queue.pop_front();
@@ -102,6 +102,11 @@ impl ReplayDedupTable {
             return DedupOutcome::BenignDuplicate {
                 winning_attempt: rec.winning_attempt,
             };
+        }
+
+        // Evicting a live record would make its original packet acceptable again.
+        if self.records.len() >= self.max_entries {
+            return DedupOutcome::ReplayAttack;
         }
 
         self.records.insert(

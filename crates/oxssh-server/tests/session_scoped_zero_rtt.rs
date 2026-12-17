@@ -323,6 +323,15 @@ async fn pubkey_free_zero_rtt_and_1rtt_session_reconnect_with_strict_scoping_and
     let listed = client_0rtt.list_sessions().await.expect("list_sessions");
     assert!(listed.iter().all(|s| s.session_id == sid_a));
 
+    // A resume credential does not grant access to new forwarding services.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forward_port = listener.local_addr().unwrap().port();
+    assert!(
+        client_0rtt.open_direct_tcp("127.0.0.1", forward_port, "127.0.0.1", 5555).await.is_err(),
+        "session-scoped connection must not open TCP forwards"
+    );
+    drop(listener);
+
     //    (f) Resuming Session A itself succeeds seamlessly and continues live I/O!
     let (resumed_a, mut sess_a2) = client_0rtt
         .resume_session(sid_a, secret_a.clone(), offset_a)

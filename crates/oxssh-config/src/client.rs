@@ -1983,15 +1983,15 @@ impl PartialClientConfig {
         let dynamic_forwards = expand_forwards(self.dynamic_forwards)?;
 
         let proxy_command = match self.proxy_command.flatten() {
-            Some(cmd) => Some(expand_tokens(&cmd, &token_ctx)?),
+            Some(cmd) => Some(crate::tokens::expand_command(&cmd, &token_ctx)?),
             None => None,
         };
         let remote_command = match self.remote_command.flatten() {
-            Some(cmd) => Some(expand_tokens(&cmd, &token_ctx)?),
+            Some(cmd) => Some(crate::tokens::expand_command(&cmd, &token_ctx)?),
             None => None,
         };
         let local_command = match self.local_command.flatten() {
-            Some(cmd) => Some(expand_tokens(&cmd, &token_ctx)?),
+            Some(cmd) => Some(crate::tokens::expand_command(&cmd, &token_ctx)?),
             None => None,
         };
         let control_path = match self.control_path.flatten() {
@@ -2452,7 +2452,7 @@ fn evaluate_match_clause(
                     false ^ negated
                 } else {
                     let token_ctx = state.current_token_ctx(ctx);
-                    let expanded = expand_tokens(&command, &token_ctx)?;
+                    let expanded = crate::tokens::expand_command(&command, &token_ctx)?;
                     run_match_exec(&expanded)? ^ negated
                 }
             }

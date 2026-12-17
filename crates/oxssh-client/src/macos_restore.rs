@@ -18,7 +18,8 @@
 //!
 //! Pure Rust, `#![forbid(unsafe_code)]`, zero locks.
 
-use std::io::Write as _;
+use crate::private_state;
+use zeroize::Zeroizing;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,8 @@ const HOOK_END_MARKER: &str = "# <<< oxssh macos-terminal-reconnect <<<";
 /// Persistent per-terminal-tab session restore record (`0600` JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSessionRestoreRecord {
+    #[serde(default)]
+    pub remote_user: Option<String>,
     pub term_session_id: String,
     pub host: String,
     pub quic_port: u16,
@@ -177,10 +180,10 @@ pub fn save_terminal_session_record_in(dir: &Path, record: &TerminalSessionResto
     let Some(clean_id) = sanitize_terminal_session_id(&record.term_session_id) else {
         return;
     };
-    let _ = oxssh_platform::privsep::create_private_dir(dir);
+    if oxssh_platform::privsep::create_private_dir(dir).is_err() { return; }
     let path = terminal_session_file_in(dir, &clean_id);
     if let Ok(bytes) = serde_json::to_vec_pretty(record) {
-        let _ = write_private_file_atomic(&path, &bytes);
+        let _ = private_state::write(&path, &Zeroizing::new(bytes));
     }
 }
 
@@ -198,8 +201,9 @@ pub fn load_terminal_session_record_in(
 ) -> Option<TerminalSessionRestoreRecord> {
     let clean_id = sanitize_terminal_session_id(term_session_id)?;
     let path = terminal_session_file_in(dir, &clean_id);
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = private_state::read(&path).ok()?;
+    let record: TerminalSessionRestoreRecord = serde_json::from_slice(&bytes).ok()?;
+    (record.term_session_id == term_session_id).then_some(record)
 }
 
 /// Delete the saved terminal-tab restore record for `term_session_id`.
@@ -212,23 +216,6 @@ pub fn remove_terminal_session_record_in(dir: &Path, term_session_id: &str) {
     if let Some(clean_id) = sanitize_terminal_session_id(term_session_id) {
         let _ = std::fs::remove_file(terminal_session_file_in(dir, &clean_id));
     }
-}
-
-fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
 }
 
 fn shell_single_quote(s: &str) -> String {
@@ -317,7 +304,7 @@ pub fn install_macos_reconnect_in(
 
     let hook_script_path = config_dir.join("macos-terminal-reconnect.sh");
     let script = generate_macos_reconnect_hook(oxssh_bin, &sessions_dir);
-    write_private_file_atomic(&hook_script_path, script.as_bytes())?;
+    private_state::write(&hook_script_path, script.as_bytes())?;
 
     let hook_q = shell_single_quote(&hook_script_path.display().to_string());
     let source_block = format!(
@@ -539,6 +526,7 @@ mod tests {
         let sid = SessionId([0x42; 16]);
         let secret = ResumeSecret([0x99; 32]);
         let rec = TerminalSessionRestoreRecord {
+            remote_user: Some("alice".into()),
             term_session_id: "BB9AC8A3-200E-42CA-82BB-FF735827B4AC".into(),
             host: "papa-nixos-desktop2026.tailb624ab.ts.net".into(),
             quic_port: 2323,

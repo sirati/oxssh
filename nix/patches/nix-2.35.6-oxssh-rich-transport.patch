@@ -11,7 +11,7 @@ index db36771..53733fd 100644
  }
  
 diff --git a/src/libstore/daemon.cc b/src/libstore/daemon.cc
-index ae75f4a..a911588 100644
+index ae75f4a..8ccfce3 100644
 --- a/src/libstore/daemon.cc
 +++ b/src/libstore/daemon.cc
 @@ -17,10 +17,16 @@
@@ -41,7 +41,7 @@ index ae75f4a..a911588 100644
  {
      WorkerProto::ReadConn rconn(conn);
      WorkerProto::WriteConn wconn(conn);
-@@ -1026,12 +1033,266 @@ static void performOp(
+@@ -1026,12 +1033,264 @@ static void performOp(
          break;
      }
  
@@ -58,11 +58,12 @@ index ae75f4a..a911588 100644
 +            dontCheckSigs = false;
 +
 +        auto count = readNum<uint64_t>(conn.from);
++        if (count > kOxMaxBatchObjects)
++            throw Error("too many bulk NAR objects");
 +        struct ExpectedObj
 +        {
 +            uint64_t objId;
 +            ValidPathInfo info;
-+            std::filesystem::path stagePath;
 +            AutoCloseFD fd;
 +            uint64_t bytesWritten = 0;
 +            bool complete = false;
@@ -93,7 +94,7 @@ index ae75f4a..a911588 100644
 +#ifdef _WIN32
 +        throw UnimplementedError("AddMultipleNarObjects is not implemented on Windows");
 +#else
-+        AutoDelete stageDir(createTempDir("", "nix-ox-stage", 0700));
++        size_t stagedObjects = 0;
 +        size_t nextRegisterIdx = 0;
 +        uint64_t pendingCredit = 0;
 +        static constexpr uint64_t kCreditFlushThreshold = 256 * 1024;
@@ -101,16 +102,6 @@ index ae75f4a..a911588 100644
 +
 +        if (!objects.empty())
 +            richServer->sendCredit(kInitialStageCredit);
-+
-+        auto ensureStageFd = [&](ExpectedObj & obj) {
-+            if (obj.fd.get() != INVALID_DESCRIPTOR)
-+                return;
-+            obj.stagePath = stageDir.path() / fmt("obj-%d.nar", obj.objId);
-+            int fd = ::open(obj.stagePath.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-+            if (fd < 0)
-+                throw SysError("creating bulk NAR staging file '%s'", obj.stagePath.string());
-+            obj.fd = AutoCloseFD{fd};
-+        };
 +
 +        auto flushPendingCredit = [&]() {
 +            if (pendingCredit > 0) {
@@ -123,20 +114,15 @@ index ae75f4a..a911588 100644
 +            while (nextRegisterIdx < objects.size() && objects[nextRegisterIdx].complete) {
 +                auto & obj = objects[nextRegisterIdx];
 +                if (!obj.registered) {
-+                    if (obj.info.narSize == 0)
-+                        ensureStageFd(obj);
 +                    if (::lseek(obj.fd.get(), 0, SEEK_SET) == -1)
-+                        throw SysError("seeking staged bulk NAR '%s'", obj.stagePath.string());
++                        throw SysError("seeking staged bulk NAR object %d", obj.objId);
 +                    FdSource fdSource(obj.fd.get());
 +                    EnsureRead wrapper{fdSource, obj.info.narSize};
 +                    store->addToStore(
 +                        obj.info, wrapper, RepairFlag{repair}, dontCheckSigs ? NoCheckSigs : CheckSigs);
 +                    wrapper.finish();
 +                    obj.fd.close();
-+                    if (!obj.stagePath.empty()) {
-+                        std::error_code ec;
-+                        std::filesystem::remove(obj.stagePath, ec);
-+                    }
++                    --stagedObjects;
 +                    obj.registered = true;
 +                    richServer->sendCommit(obj.objId, true, "");
 +                }
@@ -151,7 +137,14 @@ index ae75f4a..a911588 100644
 +                auto it = idToIndex.find(inc->objId);
 +                if (it == idToIndex.end())
 +                    throw Error("received unexpected OxAppTransport ObjIncoming for unknown object %d", inc->objId);
-+                ensureStageFd(objects[it->second]);
++                auto & obj = objects[it->second];
++                if (obj.complete || obj.fd || inc->mode != OxDeliveryMode::DeliverSeq
++                    || (inc->totalLen && *inc->totalLen != obj.info.narSize))
++                    throw Error("invalid bulk NAR announcement for object %d", inc->objId);
++                if (stagedObjects >= 1024)
++                    throw Error("too many staged bulk NAR objects");
++                obj.fd = createAnonymousTempFile();
++                ++stagedObjects;
 +            } else if (auto * data = std::get_if<OxObjDataMsg>(&frame.payload)) {
 +                auto it = idToIndex.find(data->objId);
 +                if (it == idToIndex.end())
@@ -166,7 +159,8 @@ index ae75f4a..a911588 100644
 +                        data->bytes.size(),
 +                        obj.info.narSize,
 +                        data->objId);
-+                ensureStageFd(obj);
++                if (!obj.fd)
++                    throw Error("missing announcement for bulk NAR object %d", obj.objId);
 +                const char * ptr = data->bytes.data();
 +                size_t rem = data->bytes.size();
 +                off_t off = static_cast<off_t>(data->offset);
@@ -175,8 +169,10 @@ index ae75f4a..a911588 100644
 +                    if (n < 0) {
 +                        if (errno == EINTR)
 +                            continue;
-+                        throw SysError("pwrite staged bulk NAR '%s'", obj.stagePath.string());
++                        throw SysError("pwrite staged bulk NAR object %d", obj.objId);
 +                    }
++                    if (!n)
++                        throw Error("short write staging bulk NAR object %d", obj.objId);
 +                    ptr += static_cast<size_t>(n);
 +                    rem -= static_cast<size_t>(n);
 +                    off += static_cast<off_t>(n);
@@ -190,7 +186,7 @@ index ae75f4a..a911588 100644
 +                if (it == idToIndex.end())
 +                    throw Error("received OxAppTransport ObjComplete for unknown object %d", complete->objId);
 +                auto & obj = objects[it->second];
-+                if (obj.complete || complete->totalLen != obj.info.narSize || obj.bytesWritten != obj.info.narSize) {
++                if (!obj.fd || obj.complete || complete->totalLen != obj.info.narSize || obj.bytesWritten != obj.info.narSize) {
 +                    richServer->sendCommit(obj.objId, false, "NAR length mismatch");
 +                    throw Error(
 +                        "bulk NAR object %d length mismatch: declared %d, received %d",
@@ -219,6 +215,8 @@ index ae75f4a..a911588 100644
 +            throw Error("bulk-sideband-v1 feature is not active on this daemon connection");
 +
 +        auto count = readNum<uint64_t>(conn.from);
++        if (count > kOxMaxBatchObjects)
++            throw Error("too many bulk NAR requests");
 +        std::vector<std::pair<uint64_t, StorePath>> reqs;
 +        reqs.reserve(count);
 +        for (uint64_t i = 0; i < count; ++i) {
@@ -309,7 +307,7 @@ index ae75f4a..a911588 100644
  {
  #ifndef _WIN32 // TODO need graceful async exit support on Windows?
      auto monitor = !recursive ? std::make_unique<MonitorFdHup>(from.fd) : nullptr;
-@@ -1049,10 +1310,16 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
+@@ -1049,10 +1308,16 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
      });
  #endif
  
@@ -326,7 +324,7 @@ index ae75f4a..a911588 100644
  
      WorkerProto::BasicServerConnection conn;
      conn.protoVersion = WorkerProto::BasicServerConnection::handshake(to, from, localVersion);
-@@ -1113,7 +1380,7 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
+@@ -1113,7 +1378,7 @@ void processConnection(ref<Store> store, FdSource && from, FdSink && to, Trusted
              debug("performing daemon worker op: %d", op);
  
              try {
@@ -384,10 +382,10 @@ index 3ccf0ad..cd7b362 100644
    'path-references.hh',
 diff --git a/src/libstore/include/nix/store/oxssh-rich-transport.hh b/src/libstore/include/nix/store/oxssh-rich-transport.hh
 new file mode 100644
-index 0000000..3e87b47
+index 0000000..fc6bb0e
 --- /dev/null
 +++ b/src/libstore/include/nix/store/oxssh-rich-transport.hh
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,565 @@
 +#pragma once
 +///@file
 +/// Generic OxAppTransport v1 client/server binary wire codec, cached
@@ -433,6 +431,9 @@ index 0000000..3e87b47
 +
 +/// Maximum raw byte slice inside one `ObjData` record (`u64 obj_id + u64 offset + u32 len` + bytes).
 +inline constexpr size_t kOxMaxObjDataBytes = kOxMaxPayloadBytes - 20;
++
++/// Bound metadata allocated from a peer-provided WorkerProto count.
++inline constexpr size_t kOxMaxBatchObjects = 65536;
 +
 +/// Maximum DAG dependencies permitted in a single `ObjOpen` or `ObjIncoming` record.
 +inline constexpr size_t kOxMaxObjectDeps = 1024;
@@ -1107,7 +1108,7 @@ index d09d304..a294eac 100644
  
  struct WorkerProto::ClientHandshakeInfo
 diff --git a/src/libstore/legacy-ssh-store.cc b/src/libstore/legacy-ssh-store.cc
-index cbcc42d..fb09af3 100644
+index cbcc42d..5610e92 100644
 --- a/src/libstore/legacy-ssh-store.cc
 +++ b/src/libstore/legacy-ssh-store.cc
 @@ -15,6 +15,12 @@
@@ -1140,7 +1141,7 @@ index cbcc42d..fb09af3 100644
          conn->sshConn->in.close();
          {
              NullSink nullSink;
-@@ -161,13 +168,105 @@ void LegacySSHStore::addToStore(const ValidPathInfo & info, Source & source, Rep
+@@ -161,13 +168,100 @@ void LegacySSHStore::addToStore(const ValidPathInfo & info, Source & source, Rep
      conn->to << info.registrationTime << info.narSize << info.ultimate;
      ServeProto::write(*this, *conn, info.sigs);
      conn->to << renderContentAddress(info.ca);
@@ -1152,13 +1153,8 @@ index cbcc42d..fb09af3 100644
 +    if (conn->to.isRichActive()) {
 +        auto rich = conn->to.richChannel();
 +        uint64_t objId = conn->to.nextObjectId();
-+        std::filesystem::path localPath(printStorePath(info.path));
-+        bool canRegen = canRegenerateLocalPath(localPath);
-+        auto onRefill = [&](const OxRefillRequest & req) {
-+            if (req.objId != objId || !canRegen)
-+                throw Error("cannot satisfy OxSSH REFILL for legacy ssh object %d", req.objId);
-+            rich->fulfillRefillFromDumpPath(objId, localPath, req.offset, req.len);
-+        };
++        // The destination path does not identify the caller's Source. Never reopen it for REFILL.
++        const OxRichChannel::RefillHandler onRefill{};
 +
 +        try {
 +            conn->to.sendBatchHint(1, info.narSize);
@@ -1170,7 +1166,7 @@ index cbcc42d..fb09af3 100644
 +                kOxDefaultZstdFrameSize,
 +                0,
 +                {},
-+                canRegen);
++                false);
 +            // Flush ordered ServeProto metadata first, then emit raw SPLICE(objId, 0, narSize).
 +            conn->to.spliceObject(objId, 0, info.narSize);
 +
@@ -1266,10 +1262,10 @@ index c266f05..d8c2789 100644
    'path-references.cc',
 diff --git a/src/libstore/oxssh-rich-transport.cc b/src/libstore/oxssh-rich-transport.cc
 new file mode 100644
-index 0000000..678a538
+index 0000000..10b654b
 --- /dev/null
 +++ b/src/libstore/oxssh-rich-transport.cc
-@@ -0,0 +1,1414 @@
+@@ -0,0 +1,1419 @@
 +#include "nix/store/oxssh-rich-transport.hh"
 +
 +#include "nix/util/archive.hh"
@@ -1286,6 +1282,7 @@ index 0000000..678a538
 +#include <algorithm>
 +#include <cctype>
 +#include <cerrno>
++#include <charconv>
 +#include <chrono>
 +#include <cstring>
 +#include <limits>
@@ -1561,7 +1558,26 @@ index 0000000..678a538
 +    socklen_t optLen = sizeof(sockType);
 +    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &optLen) != 0)
 +        return false;
-+    return sockType == SOCK_STREAM;
++    sockaddr_storage peer{};
++    socklen_t len = sizeof(peer);
++    return sockType == SOCK_STREAM && ::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &len) == 0
++           && peer.ss_family == AF_UNIX;
++}
++
++AutoCloseFD takeInheritedRichFd()
++{
++    auto value = getEnv("OXSSH_RICH_FD");
++    if (!value)
++        return {};
++    int fd;
++    auto end = value->data() + value->size();
++    auto parsed = std::from_chars(value->data(), end, fd);
++    if (parsed.ec != std::errc{} || parsed.ptr != end || !validateUnixStreamSocketFd(fd))
++        return {};
++    AutoCloseFD inherited{fd};
++    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
++        throw SysError("setting close-on-exec on OxSSH rich transport");
++    return inherited;
 +}
 +#endif
 +
@@ -1736,26 +1752,21 @@ index 0000000..678a538
 +        return AutoCloseFD{};
 +    }
 +
-+    if (auto fdStr = getEnv("OXSSH_RICH_FD"); fdStr && !fdStr->empty()) {
-+        try {
-+            int parsed = std::stoi(*fdStr);
-+            if (validateUnixStreamSocketFd(parsed)) {
-+                int flags = ::fcntl(parsed, F_GETFD);
-+                if (flags != -1)
-+                    ::fcntl(parsed, F_SETFD, flags | FD_CLOEXEC);
-+                return AutoCloseFD{parsed};
-+            }
-+        } catch (...) {
-+        }
-+    }
++    if (auto inherited = takeInheritedRichFd())
++        return inherited;
 +
-+    if (auto sockPath = getEnv("OXSSH_APP_TRANSPORT_SOCK"); sockPath && !sockPath->empty()) {
++    if (auto sockPath = getEnv("OXSSH_APP_TRANSPORT_SOCK"); sockPath && sockPath->starts_with('/')) {
++#ifdef SOCK_CLOEXEC
++        int sock = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++#else
 +        int sock = ::socket(AF_UNIX, SOCK_STREAM, 0);
++#endif
 +        if (sock >= 0) {
 +            AutoCloseFD fd{sock};
-+            int flags = ::fcntl(sock, F_GETFD);
-+            if (flags != -1)
-+                ::fcntl(sock, F_SETFD, flags | FD_CLOEXEC);
++#ifndef SOCK_CLOEXEC
++            if (::fcntl(sock, F_SETFD, FD_CLOEXEC) == -1)
++                throw SysError("setting close-on-exec on OxSSH rich socket");
++#endif
 +
 +            struct sockaddr_un addr{};
 +            addr.sun_family = AF_UNIX;
@@ -1775,14 +1786,7 @@ index 0000000..678a538
 +void discardInheritedDaemonRichTransportFd()
 +{
 +#ifndef _WIN32
-+    if (auto fdStr = getEnv("OXSSH_RICH_FD"); fdStr && !fdStr->empty()) {
-+        try {
-+            int parsed = std::stoi(*fdStr);
-+            if (validateUnixStreamSocketFd(parsed))
-+                ::close(parsed);
-+        } catch (...) {
-+        }
-+    }
++    (void) takeInheritedRichFd();
 +#endif
 +}
 +
@@ -2213,12 +2217,9 @@ index 0000000..678a538
 +#else
 +    if (!validateUnixStreamSocketFd(fd))
 +        return nullptr;
-+    int dupFd = ::dup(fd);
++    int dupFd = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
 +    if (dupFd < 0)
-+        return nullptr;
-+    int flags = ::fcntl(dupFd, F_GETFD);
-+    if (flags != -1)
-+        ::fcntl(dupFd, F_SETFD, flags | FD_CLOEXEC);
++        throw SysError("duplicating OxSSH rich transport");
 +
 +    auto chan = std::shared_ptr<OxRichChannel>(new OxRichChannel(AutoCloseFD{dupFd}, true));
 +    chan->txCredit_ = 0;
@@ -2685,7 +2686,7 @@ index 0000000..678a538
 +
 +} // namespace nix
 diff --git a/src/libstore/remote-store.cc b/src/libstore/remote-store.cc
-index f0f6720..0810c47 100644
+index f0f6720..1d13439 100644
 --- a/src/libstore/remote-store.cc
 +++ b/src/libstore/remote-store.cc
 @@ -20,9 +20,17 @@
@@ -2734,7 +2735,7 @@ index f0f6720..0810c47 100644
  RemoteStore::ConnectionHandle RemoteStore::getConnection()
  {
      return ConnectionHandle(connections->get());
-@@ -458,7 +480,92 @@ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, Repair
+@@ -458,7 +480,87 @@ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, Repair
      conn->to << renderContentAddress(info.ca) << repair << !checkSigs;
  
      if (conn->protoVersion >= WorkerProto::Version{.number = {1, 23}}) {
@@ -2742,13 +2743,8 @@ index f0f6720..0810c47 100644
 +        if (conn->to.isRichActive()) {
 +            auto rich = conn->to.richChannel();
 +            uint64_t objId = conn->to.nextObjectId();
-+            std::filesystem::path localPath(printStorePath(info.path));
-+            bool canRegen = canRegenerateLocalPath(localPath);
-+            auto onRefill = [&](const OxRefillRequest & req) {
-+                if (req.objId != objId || !canRegen)
-+                    throw Error("cannot satisfy OxSSH REFILL for object %d", req.objId);
-+                rich->fulfillRefillFromDumpPath(objId, localPath, req.offset, req.len);
-+            };
++            // The destination path does not identify the caller's Source. Never reopen it for REFILL.
++            const OxRichChannel::RefillHandler onRefill{};
 +            auto pollDaemonStderr = [&]() { conn.processStderr(nullptr, nullptr, false, false); };
 +
 +            try {
@@ -2762,7 +2758,7 @@ index f0f6720..0810c47 100644
 +                    kOxDefaultZstdFrameSize,
 +                    0,
 +                    {},
-+                    canRegen);
++                    false);
 +
 +                uint64_t off = 0;
 +                while (off < info.narSize) {
@@ -2828,7 +2824,7 @@ index f0f6720..0810c47 100644
      } else if (conn->protoVersion >= WorkerProto::Version{.number = {1, 21}}) {
          conn.processStderr(0, &source);
      } else {
-@@ -477,13 +584,356 @@ void RemoteStore::addMultipleToStore(
+@@ -477,13 +579,336 @@ void RemoteStore::addMultipleToStore(
  
      auto conn(getConnection());
  
@@ -2842,28 +2838,16 @@ index f0f6720..0810c47 100644
 +    if (conn->to.isRichActive()) {
 +        auto rich = conn->to.richChannel();
 +        const size_t nrTotal = pathsToCopy.size();
-+        const bool useSidebandMode2 = conn->protoVersion.features.contains(WorkerProto::featureBulkSideband);
++        const bool useSidebandMode2 = nrTotal <= kOxMaxBatchObjects && conn->protoVersion.features.contains(WorkerProto::featureBulkSideband);
 +
 +        std::vector<uint64_t> objIds;
 +        objIds.reserve(nrTotal);
 +        std::map<StorePath, uint64_t> pathToObjId;
-+        std::vector<std::filesystem::path> localPaths;
-+        localPaths.reserve(nrTotal);
-+        std::vector<bool> canRegen;
-+        canRegen.reserve(nrTotal);
-+        std::unordered_map<uint64_t, std::filesystem::path> regenPaths;
 +
 +        for (size_t i = 0; i < nrTotal; ++i) {
 +            uint64_t objId = conn->to.nextObjectId();
 +            objIds.push_back(objId);
 +            pathToObjId.emplace(pathsToCopy[i].first.path, objId);
-+
-+            std::filesystem::path localPath(printStorePath(pathsToCopy[i].first.path));
-+            bool regen = canRegenerateLocalPath(localPath);
-+            if (regen)
-+                regenPaths.emplace(objId, localPath);
-+            localPaths.push_back(std::move(localPath));
-+            canRegen.push_back(regen);
 +        }
 +
 +        std::vector<std::vector<uint64_t>> depsPerObj(nrTotal);
@@ -2880,16 +2864,8 @@ index f0f6720..0810c47 100644
 +            deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
 +        }
 +
-+        auto onRefill = [&](const OxRefillRequest & req) {
-+            auto it = regenPaths.find(req.objId);
-+            if (it == regenPaths.end())
-+                throw Error(
-+                    "OxSSH requested REFILL for non-regenerable object %d [%d..+%d]",
-+                    req.objId,
-+                    req.offset,
-+                    req.len);
-+            rich->fulfillRefillFromDumpPath(req.objId, it->second, req.offset, req.len);
-+        };
++        // Source factories can read from another store. No local path is authorized for REFILL.
++        const OxRichChannel::RefillHandler onRefill{};
 +
 +        auto pollDaemonStderr = [&]() { conn.processStderr(nullptr, nullptr, false, false); };
 +
@@ -3078,7 +3054,7 @@ index f0f6720..0810c47 100644
 +                        kOxDefaultZstdFrameSize,
 +                        static_cast<uint32_t>(i),
 +                        depsPerObj[i],
-+                        canRegen[i]);
++                        false);
 +
 +                    if (!useSidebandMode2) {
 +                        StringSink metaBuf;
@@ -3186,7 +3162,7 @@ index f0f6720..0810c47 100644
      auto source = sinkToSource([&](Sink & sink) {
          size_t nrTotal = pathsToCopy.size();
          sink << nrTotal;
-@@ -833,6 +1283,101 @@ void RemoteStore::shutdownConnections()
+@@ -833,6 +1258,101 @@ void RemoteStore::shutdownConnections()
  void RemoteStore::narFromPath(const StorePath & path, Sink & sink)
  {
      auto conn(getConnection());
@@ -3310,7 +3286,7 @@ index 4ecf278..c1df485 100644
      return conn;
  }
 diff --git a/src/libstore/ssh.cc b/src/libstore/ssh.cc
-index 3cd3e82..929eae8 100644
+index 3cd3e82..9ab960a 100644
 --- a/src/libstore/ssh.cc
 +++ b/src/libstore/ssh.cc
 @@ -6,6 +6,11 @@
@@ -3343,7 +3319,7 @@ index 3cd3e82..929eae8 100644
      , tmpDir(make_ref<AutoDelete>(createTempDir("", "nix", 0700)))
  {
      checkValidAuthority(authority);
-@@ -159,6 +166,35 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
+@@ -159,6 +166,34 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
      in.create();
      out.create();
  
@@ -3363,9 +3339,8 @@ index 3cd3e82..929eae8 100644
 +            richChildFd = AutoCloseFD{sv[1]};
 +#ifndef SOCK_CLOEXEC
 +            for (int fd : sv) {
-+                int fl = ::fcntl(fd, F_GETFD);
-+                if (fl != -1)
-+                    ::fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
++                if (::fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
++                    throw SysError("setting close-on-exec on OxSSH rich socketpair");
 +            }
 +#endif
 +            offerRichTransport = true;
@@ -3379,7 +3354,7 @@ index 3cd3e82..929eae8 100644
      auto conn = std::make_unique<Connection>();
      ProcessOptions options;
      options.dieWithParent = false;
-@@ -174,6 +210,17 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
+@@ -174,6 +209,17 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
  
              close(in.writeSide.get());
              close(out.readSide.get());
@@ -3397,7 +3372,7 @@ index 3cd3e82..929eae8 100644
  
              if (dup2(in.readSide.get(), STDIN_FILENO) == -1)
                  throw SysError("duping over stdin");
-@@ -182,6 +229,17 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
+@@ -182,6 +228,17 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
              if (logFD != -1 && dup2(logFD, STDERR_FILENO) == -1)
                  throw SysError("duping over stderr");
  
@@ -3408,14 +3383,14 @@ index 3cd3e82..929eae8 100644
 +                    close(childRich);
 +                }
 +                int fdFlags = ::fcntl(3, F_GETFD);
-+                if (fdFlags != -1 && (fdFlags & FD_CLOEXEC))
-+                    ::fcntl(3, F_SETFD, fdFlags & ~FD_CLOEXEC);
++                if (fdFlags == -1 || ::fcntl(3, F_SETFD, fdFlags & ~FD_CLOEXEC) == -1)
++                    throw SysError("passing OxSSH rich transport to ssh");
 +            }
 +
              OsStrings args;
  
              if (!fakeSSH) {
-@@ -189,6 +247,8 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
+@@ -189,6 +246,8 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
                  addCommonSSHOpts(args);
                  if (!socketPath.empty())
                      args.insert(args.end(), {"-S", socketPath.string()});
@@ -3424,7 +3399,7 @@ index 3cd3e82..929eae8 100644
                  if (verbosity >= lvlChatty)
                      args.push_back("-v");
                  args.splice(args.end(), std::move(extraSshArgs));
-@@ -206,6 +266,7 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
+@@ -206,6 +265,7 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
  
      in.readSide = INVALID_DESCRIPTOR;
      out.writeSide = INVALID_DESCRIPTOR;
@@ -3432,7 +3407,7 @@ index 3cd3e82..929eae8 100644
  
      // Wait for the SSH connection to be established,
      // So that we don't overwrite the password prompt with our progress bar.
-@@ -224,6 +285,8 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
+@@ -224,6 +284,8 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
  
      conn->out = std::move(out.readSide);
      conn->in = std::move(in.writeSide);

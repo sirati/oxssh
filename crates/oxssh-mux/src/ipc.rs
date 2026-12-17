@@ -1,5 +1,5 @@
 //! Cross-platform IPC transport for `oxssh-mux`:
-//! - Unix: Unix domain sockets with `0700` parent directory enforcement, `0600`
+//! - Unix: Unix domain sockets with `0700` new directories, `0600`
 //!   socket permissions, stale socket detection/cleanup, and `peer_cred` UID
 //!   verification.
 //! - Windows: local-only named pipes (`reject_remote_clients(true)`).
@@ -16,7 +16,7 @@ mod imp {
     use super::*;
     use std::fs::Permissions;
     use std::io::ErrorKind;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::time::Duration;
     use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::{UnixListener, UnixStream};
@@ -28,56 +28,39 @@ mod imp {
     pub type IpcClientReadHalf = OwnedReadHalf;
     pub type IpcClientWriteHalf = OwnedWriteHalf;
 
-    /// Obtain the effective UID of the current process without any `unsafe` code.
-    ///
-    /// Uses `UnixStream::pair()` + `peer_cred()` (supported natively on Linux and
-    /// modern Unixes), falling back to the owner UID of `fallback_path` when provided.
-    pub fn current_effective_uid(fallback_path: Option<&Path>) -> Result<u32> {
-        if let Ok((a, _b)) = UnixStream::pair()
-            && let Ok(cred) = a.peer_cred()
-        {
-            return Ok(cred.uid());
-        }
-        if let Some(path) = fallback_path {
-            let meta = std::fs::metadata(path)?;
-            return Ok(meta.uid());
-        }
-        Err(OxError::PermissionDenied(
-            "unable to determine current effective UID".into(),
-        ))
+    // Never derive our identity from the endpoint.
+    fn current_effective_uid() -> Result<u32> {
+        let (stream, _peer) = UnixStream::pair()?;
+        Ok(stream.peer_cred()?.uid())
     }
 
     pub struct IpcListener {
         inner: UnixListener,
         path: PathBuf,
         expected_uid: u32,
-        bound_inode: Option<(u64, u64)>,
+        bound_inode: (u64, u64),
     }
 
     impl IpcListener {
         pub async fn bind(path: &Path) -> Result<Self> {
-            ensure_secure_parent_dir(path)?;
-            cleanup_stale_socket(path).await?;
-
+            let expected_uid = current_effective_uid()?;
+            ensure_secure_parent_dir(path, expected_uid)?;
+            cleanup_stale_socket(path, expected_uid).await?;
             let inner = UnixListener::bind(path)?;
-
-            // Restrict the socket inode to owner read/write only (`0600`).
-            if let Err(err) = std::fs::set_permissions(path, Permissions::from_mode(0o600)) {
-                let _ = std::fs::remove_file(path);
-                return Err(OxError::Io(err));
+            let meta = std::fs::symlink_metadata(path)?;
+            if !meta.file_type().is_socket() || meta.uid() != expected_uid {
+                return Err(OxError::PermissionDenied(
+                    "control socket changed during bind".into(),
+                ));
             }
-
-            let expected_uid = current_effective_uid(Some(path))?;
-            let bound_inode = std::fs::symlink_metadata(path)
-                .ok()
-                .map(|m| (m.dev(), m.ino()));
-
-            Ok(Self {
+            let listener = Self {
                 inner,
                 path: path.to_path_buf(),
                 expected_uid,
-                bound_inode,
-            })
+                bound_inode: (meta.dev(), meta.ino()),
+            };
+            std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+            Ok(listener)
         }
 
         pub async fn accept(&mut self) -> Result<IpcServerStream> {
@@ -111,35 +94,30 @@ mod imp {
 
     impl Drop for IpcListener {
         fn drop(&mut self) {
-            if let Some((dev, ino)) = self.bound_inode {
-                if let Ok(meta) = std::fs::symlink_metadata(&self.path)
-                    && meta.dev() == dev
-                    && meta.ino() == ino
-                {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            } else {
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+                && meta.file_type().is_socket()
+                && (meta.dev(), meta.ino()) == self.bound_inode
+            {
                 let _ = std::fs::remove_file(&self.path);
             }
         }
     }
 
     pub async fn connect(path: &Path) -> Result<IpcClientStream> {
+        let expected_uid = current_effective_uid()?;
         let stream = UnixStream::connect(path).await?;
-        if let Ok(expected_uid) = current_effective_uid(None) {
-            let cred = stream.peer_cred().map_err(|err| {
-                OxError::PermissionDenied(format!(
-                    "failed to verify control master peer credentials: {err}"
-                ))
-            })?;
-            if cred.uid() != expected_uid {
-                return Err(OxError::PermissionDenied(format!(
-                    "control master at {} is owned by uid {} (expected {})",
-                    path.display(),
-                    cred.uid(),
-                    expected_uid
-                )));
-            }
+        let cred = stream.peer_cred().map_err(|err| {
+            OxError::PermissionDenied(format!(
+                "failed to verify control master peer credentials: {err}"
+            ))
+        })?;
+        if cred.uid() != expected_uid {
+            return Err(OxError::PermissionDenied(format!(
+                "control master at {} is owned by uid {} (expected {})",
+                path.display(),
+                cred.uid(),
+                expected_uid
+            )));
         }
         Ok(stream)
     }
@@ -156,54 +134,33 @@ mod imp {
         stream.into_split()
     }
 
-    fn ensure_secure_parent_dir(socket_path: &Path) -> Result<()> {
-        let Some(parent) = socket_path.parent() else {
-            return Ok(());
-        };
-        if parent.as_os_str().is_empty() {
-            return Ok(());
+    fn ensure_secure_parent_dir(socket_path: &Path, uid: u32) -> Result<()> {
+        let parent = socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if !parent.try_exists()? {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
-
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-            return Ok(());
-        }
-
+        // ControlPath may point into an existing home or system directory.
+        // Never chmod it. Even sticky directories need a trusted owner.
         let meta = std::fs::metadata(parent)?;
-        if !meta.is_dir() {
-            return Err(OxError::Config(format!(
-                "control path parent {} is not a directory",
+        if !meta.is_dir()
+            || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        {
+            return Err(OxError::PermissionDenied(format!(
+                "unsafe control socket directory {}",
                 parent.display()
             )));
         }
-
-        // Skip chmod on shared sticky directories (such as `/tmp`), relying on
-        // the `0600` socket permissions and `peer_cred` UID check instead.
-        let is_sticky = (meta.mode() & 0o1000) != 0;
-        if is_sticky {
-            return Ok(());
-        }
-
-        if let Ok(our_uid) = current_effective_uid(None) {
-            if meta.uid() == our_uid {
-                if (meta.mode() & 0o077) != 0 {
-                    std::fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-                }
-            } else if meta.uid() != 0 {
-                return Err(OxError::PermissionDenied(format!(
-                    "control path parent {} is owned by uid {} (expected {})",
-                    parent.display(),
-                    meta.uid(),
-                    our_uid
-                )));
-            }
-        }
-
         Ok(())
     }
 
-    async fn cleanup_stale_socket(path: &Path) -> Result<()> {
+    async fn cleanup_stale_socket(path: &Path, uid: u32) -> Result<()> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -221,19 +178,27 @@ mod imp {
         }
 
         // Probe whether a live master is already listening on this socket.
+        if meta.uid() != uid {
+            return Err(OxError::PermissionDenied(
+                "control socket belongs to another user".into(),
+            ));
+        }
         match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(path)).await {
             Ok(Ok(_live_peer)) => Err(OxError::Transport(format!(
                 "control master is already active at {}",
                 path.display()
             ))),
-            Ok(Err(err))
-                if matches!(
-                    err.kind(),
-                    ErrorKind::ConnectionRefused | ErrorKind::NotFound | ErrorKind::AddrNotAvailable
-                ) =>
-            {
+            Ok(Err(err)) if err.kind() == ErrorKind::ConnectionRefused => {
+                let current = std::fs::symlink_metadata(path)?;
+                if !current.file_type().is_socket()
+                    || (current.dev(), current.ino()) != (meta.dev(), meta.ino())
+                {
+                    return Err(OxError::PermissionDenied(
+                        "control socket changed during probe".into(),
+                    ));
+                }
                 tracing::debug!(socket = %path.display(), "removing stale control socket");
-                match tokio::fs::remove_file(path).await {
+                match std::fs::remove_file(path) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
                     Err(e) => Err(OxError::Io(e)),

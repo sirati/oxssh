@@ -234,13 +234,6 @@ fn normalize_loopback_target(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-fn secrets_equal_ct(a: &ResumeSecret, b: &ResumeSecret) -> bool {
-    let mut diff = 0u8;
-    for (&x, &y) in a.0.iter().zip(b.0.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
-}
 
 fn spawn_direct_tcp_qmux_loop(
     listener: TcpListener,
@@ -483,7 +476,7 @@ async fn handle_direct_holder_connection(
                 AuthMethodPayload::SessionResume {
                     session_id,
                     resume_secret,
-                } => session_id == cfg.session_id && secrets_equal_ct(&resume_secret, &cfg.resume_secret),
+                } => session_id == cfg.session_id && resume_secret == cfg.resume_secret,
                 _ => false,
             };
 

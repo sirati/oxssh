@@ -21,6 +21,7 @@ use crate::probe::{
     CompletionCandidate, PrefetchHint, inspect_prompt, is_non_shell_repl_text,
     is_password_prompt_text, looks_like_filepath_token,
 };
+use crate::shell_init::{history_command, validate_prefix};
 
 /// Configuration for [`LocalReadline`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +113,22 @@ impl CompletionCache {
         candidates: Vec<CompletionCandidate>,
         exhausted: bool,
     ) {
+        if validate_prefix(&prefix).is_err() {
+            return;
+        }
+        let mut candidates = candidates;
+        candidates.retain(|candidate| {
+            !candidate.text.is_empty()
+                && !candidate.text.chars().any(char::is_control)
+                && !candidate
+                    .description
+                    .as_deref()
+                    .is_some_and(|s| s.chars().any(char::is_control))
+        });
+        // Limit retained remote buckets across repeated updates.
+        if self.entries.len() >= 256 && !self.entries.contains_key(&prefix) {
+            self.entries.pop_first();
+        }
         self.entries.insert(
             prefix,
             CachedCompletionEntry {
@@ -133,6 +150,9 @@ impl CompletionCache {
             exhausted,
         } = msg
         {
+            if validate_prefix(prefix).is_err() {
+                return false;
+            }
             self.insert(
                 prefix.clone(),
                 *level,
@@ -852,8 +872,7 @@ impl LocalReadline {
             } => {
                 if *incremental {
                     for entry in entries {
-                        let trimmed = entry.trim();
-                        if !trimmed.is_empty() {
+                        if let Some(trimmed) = history_command(entry) {
                             push_history_ring(
                                 &mut self.session_history,
                                 trimmed,
@@ -869,8 +888,7 @@ impl LocalReadline {
                 recent_history, ..
             } => {
                 for entry in recent_history {
-                    let trimmed = entry.trim();
-                    if !trimmed.is_empty() {
+                    if let Some(trimmed) = history_command(entry) {
                         push_history_ring(
                             &mut self.session_history,
                             trimmed,
@@ -935,10 +953,9 @@ impl LocalReadline {
         if !incremental {
             let mut merged = Vec::with_capacity(entries.len() + self.session_history.len());
             for entry in entries {
-                let trimmed = entry.trim();
-                if trimmed.is_empty() {
+                let Some(trimmed) = history_command(&entry) else {
                     continue;
-                }
+                };
                 if merged.last().is_some_and(|last| last == trimmed) {
                     continue;
                 }
@@ -975,10 +992,9 @@ impl LocalReadline {
         }
 
         for entry in entries {
-            let trimmed = entry.trim();
-            if trimmed.is_empty() {
+            let Some(trimmed) = history_command(&entry) else {
                 continue;
-            }
+            };
             push_history_ring(&mut self.history, trimmed, self.config.max_history);
         }
     }
@@ -2054,7 +2070,8 @@ impl LocalReadline {
     fn compute_prefetch_hint(&self) -> Option<PrefetchHint> {
         let before_byte = char_to_byte_idx(&self.line, self.cursor);
         let before = &self.line[..before_byte];
-        if before.is_empty() {
+        // Avoid transmitting private command fragments through speculative completion.
+        if before.is_empty() || before.starts_with(char::is_whitespace) {
             return None;
         }
         let token = current_token(before);
@@ -2117,26 +2134,16 @@ impl LocalReadline {
     }
 
     fn record_session_command(&mut self, raw_cmd: &str) -> Option<String> {
-        if raw_cmd.is_empty() || raw_cmd.starts_with(char::is_whitespace) {
-            return None;
-        }
-        let trimmed = raw_cmd.trim_end();
-        if trimmed.is_empty() {
-            return None;
-        }
+        let trimmed = history_command(raw_cmd)?;
         push_history_ring(&mut self.session_history, trimmed, self.config.max_history);
         push_history_ring(&mut self.history, trimmed, self.config.max_history);
         Some(trimmed.to_owned())
     }
 
     fn replace_tentative_session_command(&mut self, old: &str, new_cmd: &str) {
-        if new_cmd.is_empty() || new_cmd.starts_with(char::is_whitespace) {
+        let Some(trimmed) = history_command(new_cmd) else {
             return;
-        }
-        let trimmed = new_cmd.trim_end();
-        if trimmed.is_empty() {
-            return;
-        }
+        };
         if self.session_history.last().is_some_and(|last| last == old) {
             self.session_history.pop();
         }
@@ -2736,6 +2743,45 @@ mod tests {
         assert!(!pw.handled);
         assert_eq!(pw.wire_bytes, b"s3cr3t");
         assert!(pw.local_render.is_empty());
+    }
+
+    #[test]
+    fn remote_history_and_completions_are_single_line() {
+        let mut rl = active_readline();
+        let private = rl.handle_input(b" private ./file");
+        assert!(private.prefetch_hint.is_none());
+        rl.handle_input(b"\x03");
+        let entries = vec![
+            " private".into(),
+            "x\ry".into(),
+            "x\x1by".into(),
+            "café".into(),
+        ];
+        rl.sync_history(entries.clone(), false);
+        assert_eq!(rl.history(), ["café"]);
+        rl.apply_server_message(&AnsiExtMessage::HistorySync {
+            entries,
+            epoch: 1,
+            total_available: 4,
+            incremental: true,
+        });
+        rl.sync_history(vec![], false);
+        assert_eq!(rl.history(), ["café"]);
+        rl.cache.insert(
+            "git ".into(),
+            1,
+            false,
+            vec![
+                CompletionCandidate::new("bad\nline"),
+                CompletionCandidate::new("bad\x1b[2J"),
+                CompletionCandidate::new("status"),
+            ],
+            true,
+        );
+        assert_eq!(
+            rl.cache.entries["git "].candidates,
+            [CompletionCandidate::new("status")]
+        );
     }
 
     #[test]

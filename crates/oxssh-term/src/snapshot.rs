@@ -524,12 +524,18 @@ impl EventListener for TitleEventListener {
     }
 }
 
-/// Clamp `WindowSize` into safe `alacritty_terminal` bounds (`cols >= 2`, `rows >= 1`).
+// A small resize message can otherwise request billions of cells.
+pub(crate) const MAX_SCREEN_CELLS: usize = 1 << 20;
+pub(crate) const MAX_SCREEN_AXIS: u16 = 4096;
+const MAX_PENDING_REPLIES: usize = 256;
+
+/// Apply the same window bounds to the server mirror and client decoder.
 #[inline]
-fn clamp_window_size(size: WindowSize) -> (u16, u16) {
-    let cols = (size.cols as usize).clamp(MIN_COLUMNS, usize::from(u16::MAX)) as u16;
-    let rows = (size.rows as usize).clamp(MIN_SCREEN_LINES, usize::from(u16::MAX)) as u16;
-    (cols, rows)
+pub(crate) fn clamp_window_size(size: WindowSize) -> (u16, u16) {
+    let cols = (size.cols as usize).clamp(MIN_COLUMNS, usize::from(MAX_SCREEN_AXIS));
+    let max_rows = (MAX_SCREEN_CELLS / cols).min(usize::from(MAX_SCREEN_AXIS));
+    let rows = (size.rows as usize).clamp(MIN_SCREEN_LINES, max_rows);
+    (cols as u16, rows as u16)
 }
 
 /// Primary-screen event & monotonic scrollback telemetry tracked inside [`TerminalMirror`].
@@ -1199,7 +1205,7 @@ impl TerminalMirror {
             return;
         }
         let sig = self.signal_scanner.scan(bytes);
-        if sig.has_decrqm_2026 {
+        if sig.has_decrqm_2026 && self.pending_pty_replies.len() < MAX_PENDING_REPLIES {
             let reply = if sig.decrqm_2026_was_active {
                 DECRQM_2026_ACTIVE_REPLY
             } else {
@@ -1490,6 +1496,20 @@ mod tests {
             pixel_width: 0,
             pixel_height: 0,
         }
+    }
+
+    #[test]
+    fn remote_sizes_and_undrained_replies_are_bounded() {
+        let (cols, rows) = clamp_window_size(size(u32::MAX, u32::MAX));
+        assert_eq!(cols, MAX_SCREEN_AXIS);
+        assert_eq!(usize::from(cols) * usize::from(rows), MAX_SCREEN_CELLS);
+        let mut term = TerminalMirror::new(size(80, 24));
+        for _ in 0..=MAX_PENDING_REPLIES {
+            term.feed(b"\x1b[?2026$p");
+        }
+        assert_eq!(term.take_pending_pty_replies().len(), MAX_PENDING_REPLIES);
+        term.feed(b"\x1b[?2026$p");
+        assert_eq!(term.take_pending_pty_replies().len(), 1);
     }
 
     #[test]

@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::auth_prompt::{Prompt, visible};
 use bytes::Bytes;
 use oxssh_config::{
     AddressFamily, ControlMaster, ControlPersist as ConfigControlPersist, EscapeChar, ForwardAgent,
@@ -694,7 +695,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         .attach
         .as_deref()
         .or(resolved.restore_session.as_deref())
-        .and_then(|name| load_saved_session(&resolved.hostname, resolved.effective_quic_port(), name));
+        .and_then(|name| load_saved_session(&resolved.hostname, resolved.effective_quic_port(), &resolved.user, name));
 
     let initial_fs_batch = if resolved.zero_rtt
         && let Some(ref saved) = saved_attach
@@ -1161,7 +1162,7 @@ async fn connect_with_config(
 
     // Handle `ProxyCommand` if configured (and no `ProxyJump`).
     if jump_specs.is_empty() && let Some(ref proxy_cmd) = resolved.proxy_command {
-        diag_debug1!("Executing proxy command: {}", proxy_cmd);
+        diag_debug1!("Executing proxy command: {}", diag::command_label(proxy_cmd));
         diag_debug1!(
             "Connecting to {} [proxy] port {} (user={}, transport=ssh2).",
             resolved.hostname,
@@ -3039,7 +3040,7 @@ async fn run_ox_quic_session_with_reconnect(
     mut client: OxQuicClient,
     args: &CliArgs,
     resolved: &ResolvedHostConfig,
-    base_params: ConnectParams,
+    mut base_params: ConnectParams,
     jump_specs: Vec<JumpConnectSpec>,
     opts: PrimarySessionOptions,
     forward_registry: ForwardRegistryHandle,
@@ -3050,12 +3051,18 @@ async fn run_ox_quic_session_with_reconnect(
     let mut server_x25519_pub = client.server_x25519_pub();
     let mut host_key_fingerprint = peer_host_key_binding(client.connection())
         .ok()
-        .map(|b| b.fingerprint_sha256)
-        .or_else(|| {
-            opts.saved_attach
-                .as_ref()
-                .and_then(|s| s.host_key_fingerprint.clone())
-        });
+        .map(|b| b.fingerprint_sha256);
+    if let Some(saved) = &opts.saved_attach
+        && (saved.host_key_fingerprint.is_none()
+            || saved.host_key_fingerprint != host_key_fingerprint)
+    {
+        return Err(OxError::HostKeyMismatch(
+            "saved session requires its original SSH host key".into(),
+        ));
+    }
+    // Also pin the in-memory reconnect and background upgrade paths, even
+    // when the initial host policy allows trust on first use.
+    base_params.auth.resume_host_fingerprint.clone_from(&host_key_fingerprint);
 
     let mut session_name = opts.attach_name.clone();
     let mut rich_driver = None;
@@ -3160,6 +3167,7 @@ async fn run_ox_quic_session_with_reconnect(
             return;
         }
         save_session_record(&SavedSessionRecord {
+            remote_user: Some(resolved.user.clone()),
             host: opts.host.clone(),
             quic_port: opts.quic_port,
             session_id: sid,
@@ -3170,6 +3178,7 @@ async fn run_ox_quic_session_with_reconnect(
         });
         if let Some(ref tid) = term_session_id {
             save_terminal_session_record(&TerminalSessionRestoreRecord {
+                remote_user: Some(resolved.user.clone()),
                 term_session_id: tid.clone(),
                 host: opts.host.clone(),
                 quic_port: opts.quic_port,
@@ -4428,7 +4437,7 @@ async fn configure_ox_session_stream(
         diag_debug1!("Sending subsystem: {}", sub);
         stream.request_subsystem(sub).await?;
     } else if let Some(ref cmd) = opts.command {
-        diag_debug1!("Sending command: {}", cmd);
+        diag_debug1!("Sending command: {}", diag::command_label(cmd));
         stream.request_exec(cmd).await?;
     } else {
         diag_debug1!("Entering interactive session.");
@@ -5790,7 +5799,7 @@ async fn run_ssh2_session(
         diag_debug1!("Sending subsystem: {}", sub);
         channel.request_subsystem(sub, true).await?;
     } else if let Some(ref cmd) = opts.command {
-        diag_debug1!("Sending command: {}", cmd);
+        diag_debug1!("Sending command: {}", diag::command_label(cmd));
         channel.exec(cmd.as_bytes(), true).await?;
     } else {
         diag_debug1!("Entering interactive session.");
@@ -6175,7 +6184,7 @@ async fn run_ssh3_session(
         diag_debug1!("Sending subsystem: {}", sub);
         session.request_subsystem(sub).await?;
     } else if let Some(ref cmd) = opts.command {
-        diag_debug1!("Sending command: {}", cmd);
+        diag_debug1!("Sending command: {}", diag::command_label(cmd));
         session.request_exec(cmd).await?;
     } else {
         diag_debug1!("Entering interactive session.");
@@ -6538,7 +6547,7 @@ async fn run_mux_slave_session(
     if let Some(ref sub) = req.subsystem {
         diag_debug1!("Sending subsystem: {}", sub);
     } else if let Some(ref cmd) = req.command {
-        diag_debug1!("Sending command: {}", cmd);
+        diag_debug1!("Sending command: {}", diag::command_label(cmd));
     } else {
         diag_debug1!("Entering interactive session.");
     }
@@ -8762,6 +8771,8 @@ fn find_first_unencrypted_identity_key(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedSessionRecord {
+    #[serde(default)]
+    remote_user: Option<String>,
     host: String,
     quic_port: u16,
     session_id: SessionId,
@@ -8784,6 +8795,7 @@ async fn run_restore_terminal_session() -> Result<i32> {
     // Ensure the persistent `client_sessions.json` also contains this record so 0-RTT
     // ResumeSession lookup via `--attach <session_id>` always hits immediately.
     save_session_record(&SavedSessionRecord {
+        remote_user: record.remote_user.clone(),
         host: record.host.clone(),
         quic_port: record.quic_port,
         session_id: record.session_id,
@@ -8819,41 +8831,27 @@ fn legacy_saved_sessions_file_path() -> PathBuf {
 
 fn load_all_saved_sessions() -> Vec<SavedSessionRecord> {
     let path = saved_sessions_file_path();
-    if let Ok(bytes) = std::fs::read(&path) {
-        return serde_json::from_slice(&bytes).unwrap_or_default();
-    }
-    let legacy = legacy_saved_sessions_file_path();
-    let Ok(bytes) = std::fs::read(&legacy) else {
-        return Vec::new();
+    let bytes = match crate::private_state::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let Ok(bytes) = crate::private_state::read(&legacy_saved_sessions_file_path()) else {
+                return Vec::new();
+            };
+            bytes
+        }
+        Err(_) => return Vec::new(),
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
 fn write_all_saved_sessions(records: &[SavedSessionRecord]) {
     let path = saved_sessions_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = oxssh_platform::privsep::create_private_dir(parent);
-    }
-    if let Ok(bytes) = serde_json::to_vec(records) {
-        let _ = write_private_file_atomic(&path, &bytes);
-    }
-}
-
-fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && oxssh_platform::privsep::create_private_dir(parent).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(records)
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        let _ = crate::private_state::write(&path, &Zeroizing::new(bytes));
     }
-    {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
 }
 
 fn save_session_record(rec: &SavedSessionRecord) {
@@ -8879,11 +8877,24 @@ fn remove_saved_session(host: &str, quic_port: u16, session_id: SessionId) {
     }
 }
 
-fn load_saved_session(host: &str, quic_port: u16, query: &str) -> Option<SavedSessionRecord> {
-    let records = load_all_saved_sessions();
+fn load_saved_session(host: &str, quic_port: u16, user: &str, query: &str) -> Option<SavedSessionRecord> {
+    select_saved_session(load_all_saved_sessions(), host, quic_port, user, query)
+}
+
+fn select_saved_session(
+    records: Vec<SavedSessionRecord>, host: &str, quic_port: u16, user: &str, query: &str,
+) -> Option<SavedSessionRecord> {
     let matching_host: Vec<SavedSessionRecord> = records
         .into_iter()
-        .filter(|r| r.host == host && r.quic_port == quic_port)
+        .filter(|r| {
+            r.host == host && r.quic_port == quic_port
+                && r.host_key_fingerprint.is_some()
+                && match r.remote_user.as_deref() {
+                    Some(owner) => owner == user,
+                    // Before account binding, only select by the full random ID.
+                    None => parse_session_id_hex(query) == Some(r.session_id),
+                }
+        })
         .collect();
 
     if query.eq_ignore_ascii_case("auto") {
@@ -8935,7 +8946,7 @@ fn format_session_table(sessions: &[SessionSummary]) -> String {
         let state = if s.attached { "attached" } else { "detached" };
         out.push_str(&format!(
             "{}  {:<14}  {:<8}  {:>7}  {}\n",
-            s.session_id, name, state, s.idle_secs, s.command
+            s.session_id, visible(name), state, s.idle_secs, visible(&s.command)
         ));
     }
     out
@@ -8951,7 +8962,7 @@ fn make_quic_host_key_prompt() -> HostKeyPromptCallback {
             "The authenticity of host '[{}]:{}' can't be established.\n\
              {} key fingerprint is {}.\n\
              Are you sure you want to continue connecting (yes/no)? ",
-            info.host, info.port, info.key_type, info.fingerprint_sha256
+            visible(&info.host), info.port, visible(&info.key_type), visible(&info.fingerprint_sha256)
         ))
     })
 }
@@ -8959,12 +8970,12 @@ fn make_quic_host_key_prompt() -> HostKeyPromptCallback {
 fn make_ssh2_host_key_prompt() -> HostKeyPromptFn {
     std::sync::Arc::new(|info| {
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                prompt_yes_no(&format!(
+            Prompt::run(move |prompt| {
+                prompt.yes_no(&format!(
                     "The authenticity of host '[{}]:{}' can't be established.\n\
                      {} key fingerprint is {}.\n\
                      Are you sure you want to continue connecting (yes/no)? ",
-                    info.host, info.port, info.key_type, info.fingerprint_sha256
+                    visible(&info.host), info.port, visible(&info.key_type), visible(&info.fingerprint_sha256)
                 ))
             })
             .await
@@ -8976,12 +8987,10 @@ fn make_ssh2_host_key_prompt() -> HostKeyPromptFn {
 fn make_password_callback() -> PasswordCallback {
     std::sync::Arc::new(|user, host| {
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                prompt_secret(&format!("{user}@{host}'s password: "))
+            Prompt::run(move |prompt| {
+                prompt.secret(&format!("{}@{}'s password: ", visible(&user), visible(&host)))
             })
             .await
-            .ok()
-            .flatten()
         })
     })
 }
@@ -8989,12 +8998,10 @@ fn make_password_callback() -> PasswordCallback {
 fn make_passphrase_callback() -> PassphraseCallback {
     std::sync::Arc::new(|path| {
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                prompt_secret(&format!("Enter passphrase for key '{}': ", path.display()))
+            Prompt::run(move |prompt| {
+                prompt.secret(&format!("Enter passphrase for key '{}': ", visible(&path.to_string_lossy())))
             })
             .await
-            .ok()
-            .flatten()
         })
     })
 }
@@ -9002,96 +9009,34 @@ fn make_passphrase_callback() -> PassphraseCallback {
 fn make_kbd_interactive_callback() -> KbdInteractiveCallback {
     std::sync::Arc::new(|challenge| {
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            Prompt::run(move |prompt| {
                 if !challenge.name.is_empty() {
-                    eprintln!("{}", challenge.name);
+                    eprintln!("{}", visible(&challenge.name));
                 }
                 if !challenge.instructions.is_empty() {
-                    eprintln!("{}", challenge.instructions);
+                    eprintln!("{}", visible(&challenge.instructions));
                 }
-                let mut responses = Vec::with_capacity(challenge.prompts.len());
+                let mut responses = Zeroizing::new(Vec::with_capacity(challenge.prompts.len()));
                 for p in &challenge.prompts {
                     if p.echo {
-                        let resp = prompt_line(&p.prompt)?;
+                        let resp = prompt.line(&visible(&p.prompt))?;
                         responses.push(resp);
                     } else {
-                        let resp = prompt_secret(&p.prompt)?;
-                        responses.push((*resp).clone());
+                        let mut resp = prompt.secret(&visible(&p.prompt))?;
+                        responses.push(std::mem::take(&mut *resp));
                     }
                 }
-                Some(responses)
+                Some(std::mem::take(&mut *responses))
             })
             .await
-            .ok()
-            .flatten()
         })
     })
 }
 
 fn prompt_yes_no(msg: &str) -> bool {
-    let Some(ans) = prompt_line(msg) else {
-        return false;
-    };
-    ans.trim().eq_ignore_ascii_case("yes")
-}
-
-fn prompt_line(prompt: &str) -> Option<String> {
-    let mut stderr = io::stderr();
-    let _ = stderr.write_all(prompt.as_bytes());
-    let _ = stderr.flush();
-    let mut line = String::new();
-    io::stdin().read_line(&mut line).ok()?;
-    Some(line.trim_end_matches(['\r', '\n']).to_owned())
-}
-
-fn prompt_secret(prompt: &str) -> Option<Zeroizing<String>> {
-    let mut stderr = io::stderr();
-    let _ = stderr.write_all(prompt.as_bytes());
-    let _ = stderr.flush();
-
-    let raw_ok = crossterm::terminal::enable_raw_mode().is_ok();
-    let mut secret = Zeroizing::new(String::new());
-    let mut stdin = io::stdin();
-    let mut byte = [0u8; 1];
-
-    loop {
-        match stdin.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => match byte[0] {
-                b'\r' | b'\n' => break,
-                0x03 | 0x04 => {
-                    if raw_ok {
-                        let _ = crossterm::terminal::disable_raw_mode();
-                    }
-                    let _ = stderr.write_all(b"\r\n");
-                    let _ = stderr.flush();
-                    return None;
-                }
-                0x7f | 0x08 => {
-                    secret.pop();
-                }
-                b => {
-                    if let Some(ch) = char::from_u32(u32::from(b)) {
-                        secret.push(ch);
-                    }
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                if raw_ok {
-                    let _ = crossterm::terminal::disable_raw_mode();
-                }
-                return None;
-            }
-        }
-    }
-
-    if raw_ok {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
-    let _ = stderr.write_all(b"\r\n");
-    let _ = stderr.flush();
-    Some(secret)
+    Prompt::acquire()
+        .and_then(|prompt| prompt.yes_no(msg))
+        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -9188,8 +9133,9 @@ fn notify_bg_ready_and_detach(fork_after_auth: bool) {
     }
     if let Ok(ready_path) = std::env::var(BG_READY_PATH_ENV)
         && !ready_path.is_empty()
+        && let Ok(mut file) = std::fs::File::create_new(ready_path)
     {
-        let _ = std::fs::write(&ready_path, b"OK\n");
+        let _ = file.write_all(b"OK\n");
     }
     let _ = detach_daemon_session();
 }
@@ -9431,6 +9377,33 @@ fn run_query_option(query: &str) -> Result<i32> {
 mod tests {
     use super::*;
     use oxssh_term::ScreenDiffEngine;
+
+    #[test]
+    fn saved_session_selectors_respect_account_and_pin() {
+        let mut record = SavedSessionRecord {
+            remote_user: Some("alice".into()),
+            host: "test".into(),
+            quic_port: 22,
+            session_id: SessionId([1; 16]),
+            name: Some("work".into()),
+            resume_secret: ResumeSecret([2; 32]),
+            server_x25519_pub: None,
+            host_key_fingerprint: Some("SHA256:test".into()),
+        };
+        let select = |r: &SavedSessionRecord, user: &str, query: &str| {
+            select_saved_session(vec![r.clone()], "test", 22, user, query)
+        };
+        let id = record.session_id.to_string();
+        for query in ["auto", "work", &id] {
+            assert!(select(&record, "alice", query).is_some());
+            assert!(select(&record, "bob", query).is_none());
+        }
+        record.remote_user = None;
+        assert!(select(&record, "alice", "auto").is_none());
+        assert!(select(&record, "alice", &id).is_some());
+        record.host_key_fingerprint = None;
+        assert!(select(&record, "alice", &id).is_none());
+    }
 
     #[test]
     fn shell_assist_status_resyncs_prompt_from_screen_decoder_when_frame_arrives_first() {

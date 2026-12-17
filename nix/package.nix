@@ -15,24 +15,16 @@ rustPlatform.buildRustPackage {
   pname = "oxssh";
   version = workspaceToml.workspace.package.version;
 
-  src = lib.cleanSourceWith {
-    src = ../.;
-    filter =
-      path: _type:
-      let
-        base = baseNameOf path;
-      in
-      !(builtins.elem base [
-        "target"
-        "target-release"
-        "target-darwin"
-        "target-windows"
-        "dist"
-        ".git"
-        ".kache-store"
-        "result"
-      ])
-      && !(lib.hasPrefix "result-" base);
+  # Only ship workspace inputs to builders. Local keys, logs and build
+  # artifacts in a checkout must stay out of the world-readable Nix store.
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../README.md
+      (lib.fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ../crates)
+    ];
   };
 
   cargoLock.lockFile = ../Cargo.lock;

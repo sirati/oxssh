@@ -116,6 +116,9 @@ fn make_server_options(
         allow_virtual_users: true,
         ..ServerAuthOverrides::default()
     };
+    // Map all virtual fixture names to the test process. A production
+    // unprivileged daemon cannot log in as the actual system root account.
+    opts.single_user = true;
     opts.system_notice_config = notice_cfg;
     opts
 }

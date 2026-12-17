@@ -684,6 +684,19 @@ mod unix_signals {
         Ok(signo)
     }
 
+    // kill(0, ...) and kill(-1, ...) have special, broad delivery semantics.
+    fn child_pid(pid: u32) -> Option<libc::pid_t> {
+        libc::pid_t::try_from(pid).ok().filter(|&p| p > 1)
+    }
+
+    #[test]
+    fn rejects_special_and_unrepresentable_signal_targets() {
+        for pid in [0, 1, u32::MAX] {
+            assert_eq!(child_pid(pid), None);
+        }
+        assert_eq!(child_pid(42), Some(42));
+    }
+
     #[allow(unsafe_code)]
     pub(super) fn send_signal(
         master: &dyn MasterPty,
@@ -692,7 +705,8 @@ mod unix_signals {
     ) -> Result<()> {
         let target_pgid = master
             .process_group_leader()
-            .or_else(|| pid.map(|p| p as libc::pid_t))
+            .filter(|&p| p > 1)
+            .or_else(|| pid.and_then(child_pid))
             .ok_or_else(|| OxError::Io(io::Error::other("PTY child has no known PID/PGID")))?;
 
         // Signal the foreground process group first (`-pgid`).
@@ -704,12 +718,12 @@ mod unix_signals {
 
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ESRCH)
-            && let Some(child_pid) = pid
+            && let Some(child_pid) = pid.and_then(child_pid)
         {
             // Fallback to signaling the child PID directly if it hasn't formed
             // a foreground group yet.
             // SAFETY: `kill(child_pid, signo)` signals the child process.
-            if unsafe { libc::kill(child_pid as libc::pid_t, signo) } == 0 {
+            if unsafe { libc::kill(child_pid, signo) } == 0 {
                 return Ok(());
             }
             let fallback_err = io::Error::last_os_error();
@@ -732,21 +746,18 @@ mod unix_signals {
         signo: libc::c_int,
     ) {
         if let Some(fg_pgid) = master.process_group_leader()
-            && fg_pgid > 0
+            && fg_pgid > 1
         {
             // SAFETY: Best-effort signal delivery to the PTY foreground process group.
             unsafe {
                 libc::kill(-fg_pgid, signo);
             }
         }
-        if let Some(child_pid) = pid {
-            let p = child_pid as libc::pid_t;
-            if p > 0 {
-                // SAFETY: Best-effort signal delivery to the child's session process group.
-                unsafe {
-                    libc::kill(-p, signo);
-                    libc::kill(p, signo);
-                }
+        if let Some(p) = pid.and_then(child_pid) {
+            // SAFETY: Signal only the child's session group and the child.
+            unsafe {
+                libc::kill(-p, signo);
+                libc::kill(p, signo);
             }
         }
     }

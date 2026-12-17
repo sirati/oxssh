@@ -9,6 +9,7 @@ pub(super) struct Batch {
     ranges: Vec<Range>,
     total: usize,
     append: bool,
+    expected_size: u64,
     max_read: usize,
     pub(super) upload: bool,
 }
@@ -35,7 +36,7 @@ impl Batch {
         else {
             return Err(SftpErr::permission_denied("unleased SFTP handle"));
         };
-        if token != lease.transfer_token {
+        if !token_matches(&lease.transfer_token, token) {
             return Err(SftpErr::permission_denied("wrong SFTP lease token"));
         }
         let upload = lease.direction == SftpBulkDirection::Upload;
@@ -77,6 +78,7 @@ impl Batch {
             ranges,
             total,
             append: *append,
+            expected_size: lease.expected_size,
             max_read: state.server.max_read_len,
             upload,
         })
@@ -93,6 +95,7 @@ impl Batch {
             ranges,
             total,
             append,
+            expected_size,
             max_read,
             upload,
         } = self;
@@ -123,7 +126,10 @@ impl Batch {
                     let data = &bytes[pos..pos + item.len];
                     pos += item.len;
                     let off = if append {
-                        file.metadata().map(|m| m.len())
+                        // Append ignores the requested offset. Enforce the lease
+                        // against the actual end of file for every range.
+                        file.metadata()
+                            .and_then(|m| append_offset(m.len(), item.len, expected_size))
                     } else {
                         Ok(item.offset)
                     };
@@ -160,6 +166,19 @@ impl Batch {
         .map_err(|e| SftpErr::failure(e.to_string()))?;
         Ok(replies)
     }
+}
+
+fn append_offset(offset: u64, len: usize, expected_size: u64) -> std::io::Result<u64> {
+    if offset
+        .checked_add(len as u64)
+        .is_none_or(|end| expected_size != 0 && end > expected_size)
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "append exceeds bulk lease",
+        ));
+    }
+    Ok(offset)
 }
 
 /// Keep exact intervals, so noncontiguous writes can run alongside writes to
@@ -319,6 +338,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn append_uses_actual_file_size_for_lease_limit() {
+        assert_eq!(append_offset(7, 3, 10).unwrap(), 7);
+        assert!(append_offset(8, 3, 10).is_err());
+        assert!(append_offset(u64::MAX, 1, 0).is_err());
+        assert_eq!(append_offset(8, 3, 0).unwrap(), 8);
+    }
+
+    #[test]
     fn only_disjoint_writes_to_the_same_non_append_handle_may_overtake() {
         let open = || Arc::new(std::fs::File::open(std::env::current_exe().unwrap()).unwrap());
         let range = |offset| Range {
@@ -336,6 +363,7 @@ mod tests {
             ranges: vec![range(8), range(24)],
             total: 16,
             append: false,
+            expected_size: 0,
             max_read: MAX_SFTP_READ_LEN,
             upload: true,
         };

@@ -270,7 +270,11 @@ in
             else
               "/var/log/oxsshd.err.log";
           EnvironmentVariables = {
-            PATH = "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+            # Homebrew directories may be writable by an interactive user.
+            PATH =
+              "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin"
+              + lib.optionalString (cfg.user != null) ":/opt/homebrew/bin:/usr/local/bin"
+              + ":/usr/bin:/bin:/usr/sbin:/sbin";
             RUST_LOG = "info";
           };
         }

@@ -30,6 +30,20 @@ use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--sftp-worker")) {
+        close_child_extra_fds();
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return ExitCode::FAILURE;
+        };
+        let result = rt.block_on(oxssh_server::sftp_worker::run());
+        // A pending blocking stdin read must not hold up process exit on protocol errors.
+        rt.shutdown_background();
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let cli = OxsshdCli::parse();
 
     if let Some(shell) = cli.completions {

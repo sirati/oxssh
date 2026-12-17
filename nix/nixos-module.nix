@@ -323,8 +323,16 @@ in
         wants = [ "sshd-keygen.service" ];
 
         preStart = ''
-          mkdir -p /var/lib/oxssh /run/oxssh/sessions /etc/ssh
-          chmod 0700 /var/lib/oxssh /run/oxssh/sessions
+          mkdir -p /etc/ssh
+          umask 077
+          for dir in /var/lib/oxssh /run/oxssh /run/oxssh/sessions; do
+            if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -O "$dir" ]; }; then
+              echo "Refusing symlink or foreign owner at $dir" >&2
+              exit 1
+            fi
+            mkdir -p "$dir"
+            chmod 0700 "$dir"
+          done
           ${lib.optionalString (builtins.elem "/etc/ssh/ssh_host_ed25519_key" cfg.hostKeys) ''
             if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
               ${pkgs.openssh}/bin/ssh-keygen -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key

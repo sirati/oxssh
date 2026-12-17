@@ -111,12 +111,14 @@ impl HostKeyPair {
     /// Also writes a companion `<path>.pub` file when generating a new key.
     pub fn load_or_generate(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if path.exists() {
+        if path.try_exists()? {
             return Self::load(path, None);
         }
 
         let host_pair = Self::generate_ed25519("oxsshd-host-key")?;
-        write_private_key_atomic(path, &host_pair.private_key)?;
+        if !write_private_key_atomic(path, &host_pair.private_key)? {
+            return Self::load(path, None);
+        }
 
         // Write companion `.pub` file (best-effort alongside newly generated key).
         let mut pub_os = path.as_os_str().to_os_string();
@@ -265,10 +267,16 @@ pub fn validate_key_data(key_data: &KeyData) -> Result<()> {
             }
             Ok(())
         }
-        KeyData::Ed25519(_)
-        | KeyData::Ecdsa(_)
-        | KeyData::SkEd25519(_)
-        | KeyData::SkEcdsaSha2NistP256(_) => Ok(()),
+        KeyData::Ed25519(key) => {
+            let verifying = ed25519_dalek::VerifyingKey::from_bytes(&key.0)
+                .map_err(|_| OxError::Crypto("invalid Ed25519 public key".into()))?;
+            if verifying.is_weak() {
+                return Err(OxError::Crypto("weak Ed25519 public key".into()));
+            }
+            Ok(())
+        }
+        KeyData::SkEd25519(key) => validate_key_data(&KeyData::Ed25519(*key.public_key())),
+        KeyData::Ecdsa(_) | KeyData::SkEcdsaSha2NistP256(_) => Ok(()),
         KeyData::MlDsa44Ed25519(_) => Ok(()),
         KeyData::Certificate(cert) => validate_certificate_keys(cert),
         KeyData::Other(other) => Err(OxError::Crypto(format!(
@@ -405,15 +413,80 @@ pub fn parse_openssh_certificate(input: &str) -> Result<Certificate> {
     Ok(cert)
 }
 
+/// Read a key through one checked descriptor. Configured identity paths
+/// may be symlinks to managed secrets. Internally generated secrets may not.
+pub(crate) fn read_key_material(
+    path: &Path, limit: u64, private: bool, generated: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        if generated { flags |= OFlags::NOFOLLOW; }
+        fs::File::from(open(path, flags, Mode::empty()).map_err(std::io::Error::from)?)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let _ = private;
+        if generated && !path.symlink_metadata()?.is_file() {
+            return Err(OxError::PermissionDenied("invalid secret file".into()));
+        }
+        fs::File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(OxError::Crypto("invalid key file type or length".into()));
+    }
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(OxError::PermissionDenied(format!(
+                "private key must be owned by the current account and accessible only to it: {}",
+                path.display()
+            )));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(OxError::Crypto("oversized key material".into()));
+    }
+    Ok(bytes)
+}
+
+fn key_text(path: &Path, private: bool) -> Result<Zeroizing<String>> {
+    let bytes = read_key_material(path, 1024 * 1024, private, false)?;
+    let pem = std::str::from_utf8(&bytes).map_err(|_| OxError::Crypto("invalid key encoding".into()))?;
+    Ok(Zeroizing::new(pem.to_owned()))
+}
+
+/// Extract the public component of an encrypted or unencrypted identity.
+pub fn identity_public_component(path: &Path) -> Result<PublicKey> {
+    let pem = key_text(path, true)?;
+    let key = PrivateKey::from_openssh(&*pem)
+        .map_err(|_| OxError::Crypto("invalid OpenSSH identity".into()))?;
+    validate_public_key(key.public_key())?;
+    Ok(key.public_key().clone())
+}
+
+/// Read PEM for asynchronous passphrase callbacks without blocking the reactor.
+pub async fn read_private_key_text(path: &Path) -> Result<Zeroizing<String>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || key_text(&path, true)).await
+        .map_err(|_| OxError::Crypto("private key reader stopped".into()))?
+}
+
 /// Load and validate an OpenSSH public key (or certificate) from `path`.
 pub fn load_public_key(path: impl AsRef<Path>) -> Result<PublicKey> {
-    let content = fs::read_to_string(path.as_ref())?;
+    let content = key_text(path.as_ref(), false)?;
     parse_openssh_pubkey(&content)
 }
 
 /// Load, optionally decrypt, and validate an OpenSSH private key from `path`.
 pub fn load_private_key(path: impl AsRef<Path>, passphrase: Option<&str>) -> Result<PrivateKey> {
-    let pem = Zeroizing::new(fs::read_to_string(path.as_ref())?);
+    let pem = key_text(path.as_ref(), true)?;
     let key = PrivateKey::from_openssh(&*pem)
         .map_err(|e| OxError::Crypto(format!("failed to parse OpenSSH private key: {e}")))?;
 
@@ -901,6 +974,16 @@ pub(crate) fn verify_ecdsa_aws_lc(pub_key: &EcdsaPublicKey, msg: &[u8], sig: &Si
 // ============================================================================
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
+    persist_file_atomic(path, bytes, secret, true).map(|_| ())
+}
+
+/// Publish a complete key without replacing a concurrent creator's key.
+/// Returns false when the destination already exists.
+pub(crate) fn create_secret_atomic(path: &Path, bytes: &[u8]) -> Result<bool> {
+    persist_file_atomic(path, bytes, true, false)
+}
+
+fn persist_file_atomic(path: &Path, bytes: &[u8], secret: bool, replace: bool) -> Result<bool> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -936,18 +1019,28 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Resu
     }
     drop(file);
 
+    if !replace {
+        // Link the synced inode in one step without overwriting an existing file.
+        let result = fs::hard_link(&tmp_path, path);
+        fs::remove_file(&tmp_path)?;
+        return match result {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.into()),
+        };
+    }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e.into());
     }
-    Ok(())
+    Ok(true)
 }
 
-fn write_private_key_atomic(path: &Path, private_key: &PrivateKey) -> Result<()> {
+fn write_private_key_atomic(path: &Path, private_key: &PrivateKey) -> Result<bool> {
     let pem = private_key
         .to_openssh(LineEnding::LF)
         .map_err(|e| OxError::Crypto(format!("failed to encode OpenSSH private key: {e}")))?;
-    write_file_atomic(path, pem.as_bytes(), true)
+    create_secret_atomic(path, pem.as_bytes())
 }
 
 #[cfg(test)]
@@ -964,6 +1057,51 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxssh-crypto-{label}-{}", hex::encode(r)));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rejects_small_order_ed25519_keys() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        for bytes in [identity, [0; 32]] {
+            let key = ssh_key::public::Ed25519PublicKey(bytes);
+            assert!(validate_key_data(&KeyData::Ed25519(key)).is_err());
+            let sk = ssh_key::public::SkEd25519::new(key, "ssh:");
+            assert!(validate_key_data(&KeyData::SkEd25519(sk)).is_err());
+        }
+    }
+
+    #[test]
+    fn secret_creation_never_replaces_existing_key() {
+        let dir = unique_temp_dir("key-create");
+        let path = dir.join("key");
+        assert!(create_secret_atomic(&path, b"first").unwrap());
+        assert!(!create_secret_atomic(&path, b"second").unwrap());
+        assert_eq!(fs::read(path).unwrap(), b"first");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_host_key_creation_returns_one_identity() {
+        let dir = unique_temp_dir("concurrent-host");
+        let path = dir.join("host");
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| {
+                    barrier.wait();
+                    HostKeyPair::load_or_generate(&path).unwrap()
+                }))
+                .collect();
+            let keys: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            let persisted = HostKeyPair::load(&path, None).unwrap();
+            for key in keys {
+                assert_eq!(key.public_key(), persisted.public_key());
+            }
+            assert_eq!(load_public_key(dir.join("host.pub")).unwrap(), *persisted.public_key());
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1195,6 +1333,23 @@ mod tests {
         // TLS binding signature created by the subject private key verifies against the parsed cert PublicKey.
         let sig = sign_tls_binding(&user_key, &[9u8; 32], "SHA256:host", "alice").unwrap();
         verify_tls_binding(&parsed, &[9u8; 32], "SHA256:host", "alice", &sig).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_keys_require_owner_only_access_and_generated_secrets_reject_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = unique_temp_dir("private-modes");
+        let path = dir.join("secret");
+        assert!(create_secret_atomic(&path, b"private").unwrap());
+        let alias = dir.join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(read_key_material(&alias, 32, true, true).is_err());
+        assert!(read_key_material(&alias, 32, true, false).is_ok());
+        assert!(read_key_material(&path, 4, true, true).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(key_text(&path, true).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

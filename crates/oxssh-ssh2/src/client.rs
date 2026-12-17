@@ -327,19 +327,23 @@ impl Ssh2ClientConfig {
         }
     }
 
-    fn to_russh_config(&self) -> Arc<client::Config> {
-        Arc::new(client::Config {
+    fn to_russh_config(&self) -> Result<Arc<client::Config>> {
+        let mut preferred = self.effective_preferred();
+        if self.require_post_quantum {
+            crate::kex::require_pq_kex(&mut preferred)?;
+        }
+        Ok(Arc::new(client::Config {
             client_id: SshId::Standard(Cow::Owned(self.client_id.clone())),
             window_size: self.window_size,
             maximum_packet_size: self.maximum_packet_size,
             channel_buffer_size: self.channel_buffer_size,
-            preferred: self.effective_preferred(),
+            preferred,
             inactivity_timeout: self.inactivity_timeout,
             keepalive_interval: self.keepalive_interval,
             keepalive_max: self.keepalive_max,
             nodelay: self.nodelay,
             ..client::Config::default()
-        })
+        }))
     }
 }
 
@@ -3013,7 +3017,7 @@ impl Ssh2Client {
             config.require_post_quantum,
             config.known_hosts.entries().len()
         );
-        let russh_cfg = config.to_russh_config();
+        let russh_cfg = config.to_russh_config()?;
         let (host_key_err_tx, mut host_key_err_rx) = oneshot::channel();
         let (handshake_tx, handshake_rx) = watch::channel(None);
         let (banner_tx, banner_rx) = watch::channel(None);
@@ -3954,7 +3958,7 @@ async fn load_client_private_key(
     passphrase_provider: Option<&PassphraseCallback>,
     batch_mode: bool,
 ) -> Result<PrivateKey> {
-    let pem = Zeroizing::new(tokio::fs::read_to_string(path).await?);
+    let pem = oxssh_crypto::read_private_key_text(path).await?;
 
     // First try OpenSSH private key format directly (covers Ed25519, ECDSA, RSA, ML-DSA).
     if let Ok(key) = PrivateKey::from_openssh(&*pem) {
@@ -4042,11 +4046,9 @@ fn load_identity_public_key(path: &Path) -> Option<PublicKey> {
     if let Ok(pk) = oxssh_crypto::keys::load_public_key(path) {
         return Some(pk);
     }
-    if let Ok(text) = std::fs::read_to_string(path)
-        && let Ok(sk) = PrivateKey::from_openssh(&text)
-    {
-        // OpenSSH private keys embed the unencrypted public key even when passphrase-protected.
-        return Some(sk.public_key().clone());
+    // Public material is also embedded in encrypted OpenSSH private keys.
+    if let Ok(pk) = oxssh_crypto::keys::identity_public_component(path) {
+        return Some(pk);
     }
     if let Ok(sk) = oxssh_crypto::keys::load_private_key(path, None) {
         return Some(sk.public_key().clone());

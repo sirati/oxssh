@@ -91,7 +91,10 @@ fn run_background_supervisor(raw_args: &[String]) -> i32 {
     let mut rand_bytes = [0u8; 8];
     rand::rng().fill_bytes(&mut rand_bytes);
     let ready_dir = oxssh_core::paths::runtime_dir();
-    let _ = oxssh_platform::privsep::create_private_dir(&ready_dir);
+    if let Err(e) = oxssh_platform::privsep::create_private_dir(&ready_dir) {
+        eprintln!("oxssh: cannot prepare private background directory: {e}");
+        return EXIT_CODE_ERROR;
+    }
     let ready_path: PathBuf = ready_dir.join(format!(
         "bg-ready-{}-{}.tmp",
         std::process::id(),

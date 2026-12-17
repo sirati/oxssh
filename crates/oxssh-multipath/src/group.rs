@@ -323,7 +323,7 @@ pub enum JoinOutcome {
         group_id: MultipathGroupId,
         max_paths: usize,
     },
-    /// Duplicate/replayed `(group_id, path_id, attempt_idx)` or already-live `path_id`.
+    /// Replay cache full, duplicate/replayed `(group_id, path_id, attempt_idx)` or already-live `path_id`.
     ReplayRejected,
     /// Invalid keyed MAC, mismatched secret/group binding, or expired timestamp.
     AuthFailed,
@@ -377,13 +377,6 @@ struct GroupEntry {
 }
 
 impl GroupEntry {
-    fn active_or_live_count(&self) -> usize {
-        self.paths
-            .values()
-            .filter(|r| r.state != PathState::Dead)
-            .count()
-    }
-
     fn active_count(&self) -> usize {
         self.paths
             .values()
@@ -422,9 +415,9 @@ impl MultipathGroupTable {
         Self {
             cfg: MultipathGroupConfig {
                 max_paths_per_group: cfg.max_paths_per_group.max(1),
-                max_groups: cfg.max_groups.max(16),
+                max_groups: cfg.max_groups.max(1),
                 max_skew_ms: cfg.max_skew_ms,
-                max_replay_entries: cfg.max_replay_entries.max(64),
+                max_replay_entries: cfg.max_replay_entries.max(1),
             },
             by_handshake: HashMap::new(),
             groups: HashMap::new(),
@@ -439,9 +432,10 @@ impl MultipathGroupTable {
     }
 
     fn gc_replays(&mut self, now_ms: u64) {
-        let cutoff = now_ms.saturating_sub(self.cfg.max_skew_ms.saturating_mul(2));
+        // A future-dated join can remain valid through arrival + 2 * skew, inclusive.
+        let retention = self.cfg.max_skew_ms.saturating_mul(2);
         while let Some(&(ts, key)) = self.replay_expiry.front() {
-            if ts > cutoff && self.seen_joins.len() < self.cfg.max_replay_entries {
+            if now_ms.saturating_sub(ts) <= retention {
                 break;
             }
             self.replay_expiry.pop_front();
@@ -510,7 +504,9 @@ impl MultipathGroupTable {
                 return JoinOutcome::AuthFailed;
             }
 
-            if self.seen_joins.contains_key(&replay_key) {
+            if self.seen_joins.contains_key(&replay_key)
+                || self.seen_joins.len() >= self.cfg.max_replay_entries
+            {
                 return JoinOutcome::ReplayRejected;
             }
 
@@ -519,11 +515,18 @@ impl MultipathGroupTable {
                 if existing_path.state != PathState::Dead {
                     return JoinOutcome::ReplayRejected;
                 }
-            } else if group.active_or_live_count() >= self.cfg.max_paths_per_group {
-                return JoinOutcome::GroupFull {
-                    group_id: existing_gid,
-                    max_paths: self.cfg.max_paths_per_group,
-                };
+            } else if group.paths.len() >= self.cfg.max_paths_per_group {
+                // Reclaim a dead record before admitting a distinct replacement.
+                if let Some(dead) = group.paths.iter().find_map(|(&id, path)| {
+                    (path.state == PathState::Dead).then_some(id)
+                }) {
+                    group.paths.remove(&dead);
+                } else {
+                    return JoinOutcome::GroupFull {
+                        group_id: existing_gid,
+                        max_paths: self.cfg.max_paths_per_group,
+                    };
+                }
             }
 
             self.seen_joins.insert(replay_key, now_ms);
@@ -552,7 +555,9 @@ impl MultipathGroupTable {
         }
 
         // Reject replay of a join packet from a previously closed group within the window.
-        if self.seen_joins.contains_key(&replay_key) {
+        if self.seen_joins.contains_key(&replay_key)
+            || self.seen_joins.len() >= self.cfg.max_replay_entries
+        {
             return JoinOutcome::ReplayRejected;
         }
 
@@ -634,6 +639,7 @@ impl MultipathGroupTable {
     pub fn close_group(&mut self, group_id: MultipathGroupId) -> bool {
         if let Some(removed) = self.groups.remove(&group_id) {
             self.by_handshake.remove(&removed.handshake_id);
+            self.group_order.retain(|gid| *gid != group_id);
             return true;
         }
         false
@@ -871,6 +877,59 @@ mod tests {
 
     fn test_addr_v6(last: u16) -> SocketAddr {
         SocketAddr::from((Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, last), 2222))
+    }
+
+    #[test]
+    fn replay_pressure_preserves_closed_group_through_inclusive_skew_boundary() {
+        let mut table = MultipathGroupTable::new(MultipathGroupConfig {
+            max_replay_entries: 1,
+            max_skew_ms: 10,
+            ..Default::default()
+        });
+        let hid = HandshakeId([7; 16]);
+        let secret = [9; 32];
+        let join = |attempt, time| {
+            MultipathJoinPacket::sign_for_handshake(&secret, hid, PathId(1), attempt, time)
+        };
+        let id = PathIdentity::new(PathId(1), test_addr_v4(1), "quic");
+        let first = join(0, 10);
+        assert!(matches!(
+            table.admit_path(&first, &secret, id.clone(), 0),
+            JoinOutcome::Primary { .. }
+        ));
+        assert!(table.close_group(first.group_id));
+        assert!(table.group_order.is_empty());
+        for packet in [join(1, 20), first] {
+            assert_eq!(
+                table.admit_path(&packet, &secret, id.clone(), 20),
+                JoinOutcome::ReplayRejected
+            );
+        }
+        assert!(matches!(
+            table.admit_path(&join(1, 21), &secret, id, 21),
+            JoinOutcome::Primary { .. }
+        ));
+    }
+
+    #[test]
+    fn replacing_dead_paths_bounds_retained_identities() {
+        let mut table = MultipathGroupTable::new(MultipathGroupConfig {
+            max_paths_per_group: 1,
+            ..Default::default()
+        });
+        for n in 1..=4 {
+            let packet = MultipathJoinPacket::sign_for_handshake(
+                &[1; 32],
+                HandshakeId([2; 16]),
+                PathId(n),
+                0,
+                100,
+            );
+            let id = PathIdentity::new(PathId(n), test_addr_v4(1), "quic");
+            table.admit_path(&packet, &[1; 32], id, 100);
+            assert_eq!(table.get_group(packet.group_id).unwrap().paths.len(), 1);
+            assert!(table.set_path_state(packet.group_id, PathId(n), PathState::Dead));
+        }
     }
 
     #[test]

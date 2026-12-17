@@ -87,10 +87,10 @@ if [ -n "${BASH_VERSION:-}" ] && [[ $- == *i* ]]; then
     cwd_esc="$(_oxssh_json_escape "${PWD:-}")"
     bin_esc="$(_oxssh_json_escape "$bash_bin")"
     while IFS= read -r line; do
-      line="${line#"${line%%[![:space:]]*}"}"
-      # Strip leading history index column
-      line="${line#*[[:space:]]}"
-      line="${line#"${line%%[![:space:]]*}"}"
+      # Consume exactly Bash's index and two separator columns. Extra space is private.
+      [[ "$line" =~ ^[[:blank:]]*[0-9]+[\ *]\ (.*)$ ]] || continue
+      line="${BASH_REMATCH[1]}"
+      [[ "$line" == [[:space:]]* || "$line" == *[[:cntrl:]]* ]] && continue
       [ -z "$line" ] && continue
       if [ "$first" -eq 0 ]; then
         hist_json+=","
@@ -112,9 +112,10 @@ if [ -n "${BASH_VERSION:-}" ] && [[ $- == *i* ]]; then
     local limit="${1:-1000}"
     local line hist_json="" count=0 first=1
     while IFS= read -r line; do
-      line="${line#"${line%%[![:space:]]*}"}"
-      line="${line#*[[:space:]]}"
-      line="${line#"${line%%[![:space:]]*}"}"
+      # Consume exactly Bash's index and two separator columns. Extra space is private.
+      [[ "$line" =~ ^[[:blank:]]*[0-9]+[\ *]\ (.*)$ ]] || continue
+      line="${BASH_REMATCH[1]}"
+      [[ "$line" == [[:space:]]* || "$line" == *[[:cntrl:]]* ]] && continue
       [ -z "$line" ] && continue
       if [ "$first" -eq 0 ]; then
         hist_json+=","
@@ -229,7 +230,7 @@ if [ -n "${ZSH_VERSION:-}" ] && [[ -o interactive ]]; then
     cwd_esc="$(_oxssh_json_escape "${PWD:-}")"
     bin_esc="$(_oxssh_json_escape "$zsh_bin")"
     while IFS= read -r line; do
-      [ -z "$line" ] && continue
+      [[ -z "$line" || "$line" == [[:space:]]* || "$line" == *[[:cntrl:]]* ]] && continue
       if (( ! first )); then
         hist_json+=","
       fi
@@ -250,7 +251,7 @@ if [ -n "${ZSH_VERSION:-}" ] && [[ -o interactive ]]; then
     local limit="${1:-1000}"
     local line hist_json="" count=0 first=1
     while IFS= read -r line; do
-      [ -z "$line" ] && continue
+      [[ -z "$line" || "$line" == [[:space:]]* || "$line" == *[[:cntrl:]]* ]] && continue
       if (( ! first )); then
         hist_json+=","
       fi
@@ -267,7 +268,7 @@ if [ -n "${ZSH_VERSION:-}" ] && [[ -o interactive ]]; then
     local prefix="$1"
     local max_n="${2:-10}"
     if [[ "$prefix" == */* || "$prefix" == .* || "$prefix" == ~* ]]; then
-      print -rl -- ${~prefix}*(N[1,$max_n]) 2>/dev/null
+      print -rl -- "$prefix"*(N[1,$max_n]) 2>/dev/null
     else
       print -rl -- ${(ok)commands[(I)${prefix}*]} ${(ok)builtins[(I)${prefix}*]} ${(ok)functions[(I)${prefix}*]} 2>/dev/null | sort -u | head -n "$max_n"
     fi
@@ -299,17 +300,14 @@ pub const fn generate_zsh_init() -> &'static str {
 
 /// Validate a completion prefix passed to a trusted shell helper to ensure no
 /// control characters or oversized strings are forwarded.
-fn validate_prefix(prefix: &str) -> Result<()> {
+pub(crate) fn validate_prefix(prefix: &str) -> Result<()> {
     if prefix.len() > MAX_TRUSTED_PREFIX_LEN {
         return Err(OxError::Protocol(format!(
             "completion prefix too long ({} > {MAX_TRUSTED_PREFIX_LEN})",
             prefix.len()
         )));
     }
-    if prefix
-        .bytes()
-        .any(|b| b == 0 || b == b'\r' || b == b'\n' || b == 0x1b)
-    {
+    if prefix.chars().any(char::is_control) {
         return Err(OxError::Protocol(
             "completion prefix contains disallowed control bytes".into(),
         ));
@@ -387,8 +385,9 @@ pub fn build_trusted_completion_command(
                 "  COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); ",
                 "  prog=\"${COMP_WORDS[0]}\"; cur=\"${COMP_WORDS[$COMP_CWORD]}\"; ",
                 "  prev=\"\"; if [ \"$COMP_CWORD\" -gt 0 ]; then prev=\"${COMP_WORDS[$((COMP_CWORD-1))]}\"; fi; ",
+                "  [[ \"$prog\" =~ ^[[:alnum:]_][[:alnum:]_.+-]*$ ]] || exit 0; ",
                 "  COMPREPLY=(); ",
-                "  spec=$(complete -p \"$prog\" 2>/dev/null); ",
+                "  spec=$(complete -p -- \"$prog\" 2>/dev/null); ",
                 "  if [ -z \"$spec\" ]; then ",
                 "    if ! declare -F _comp_load >/dev/null 2>&1 && ! declare -F _completion_loader >/dev/null 2>&1; then ",
                 "      unset BASH_COMPLETION_VERSINFO; ",
@@ -402,7 +401,7 @@ pub fn build_trusted_completion_command(
                 "    fi; ",
                 "    if declare -F _comp_load >/dev/null 2>&1; then _comp_load \"$prog\" >/dev/null 2>&1; ",
                 "    elif declare -F _completion_loader >/dev/null 2>&1; then _completion_loader \"$prog\" >/dev/null 2>&1; fi; ",
-                "    spec=$(complete -p \"$prog\" 2>/dev/null); ",
+                "    spec=$(complete -p -- \"$prog\" 2>/dev/null); ",
                 "  fi; ",
                 "  fn=$(printf '%s' \"$spec\" | sed -n 's/.* -F \\([^ ]*\\).*/\\1/p'); ",
                 "  if [ -n \"$fn\" ] && declare -F \"$fn\" >/dev/null 2>&1; then ",
@@ -460,11 +459,11 @@ pub fn build_trusted_completion_command(
                 "p=\"$1\"; limit=\"$2\"; ",
                 "if [[ \"$p\" == *' '* ]]; then ",
                 "  cur=\"${p##* }\"; ",
-                "  for f in ${~cur}*(N[1,$limit]); do ",
+                "  for f in \"$cur\"*(N[1,$limit]); do ",
                 "    [ -d \"$f\" ] && print -r -- \"${f}/\" || print -r -- \"$f\"; ",
                 "  done; ",
                 "elif [[ \"$p\" == */* || \"$p\" == .* || \"$p\" == ~* ]]; then ",
-                "  for f in ${~p}*(N[1,$limit]); do ",
+                "  for f in \"$p\"*(N[1,$limit]); do ",
                 "    [ -d \"$f\" ] && print -r -- \"${f}/\" || print -r -- \"$f\"; ",
                 "  done; ",
                 "else ",
@@ -583,25 +582,24 @@ pub fn build_trusted_history_command(
     }
 }
 
+/// Preserve the shell's leading-space privacy marker and keep recalled text single-line.
+pub(crate) fn history_command(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.starts_with(char::is_whitespace) || raw.chars().any(char::is_control) {
+        return None;
+    }
+    Some(raw.trim_end())
+}
+
 /// Parse newline-separated history output from `history` (bash numbered format)
 /// or `fc -ln` (zsh raw format), deduplicating consecutive identical commands.
 #[must_use]
 pub fn parse_hook_history_output(output: &str, max_entries: usize) -> Vec<String> {
     let mut entries: Vec<String> = Vec::new();
     for raw_line in output.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
+        let command = strip_bash_history_index(raw_line.trim_start()).unwrap_or(raw_line);
+        let Some(cleaned) = history_command(command) else {
             continue;
-        }
-        // Strip optional Bash `history` line number prefix (e.g. "  123  git status").
-        let cleaned = if let Some(rest) = strip_bash_history_index(trimmed) {
-            rest
-        } else {
-            trimmed
         };
-        if cleaned.is_empty() {
-            continue;
-        }
         if entries.last().is_some_and(|prev| prev == cleaned) {
             continue;
         }
@@ -623,17 +621,11 @@ fn strip_bash_history_index(line: &str) -> Option<&str> {
     if i == 0 || i >= bytes.len() {
         return None;
     }
-    // Optional '*' marker for modified history lines in Bash.
-    if bytes[i] == b'*' {
-        i += 1;
-    }
-    if i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        let rest = line[i..].trim_start();
-        if !rest.is_empty() {
-            return Some(rest);
-        }
-    }
-    None
+    // Bash prints a space or '*' marker followed by one delimiter.
+    let suffix = &line[i..];
+    suffix
+        .strip_prefix("  ")
+        .or_else(|| suffix.strip_prefix("* "))
 }
 
 /// Parse newline-separated completion lines (supporting optional `item -- desc`
@@ -779,6 +771,12 @@ mod tests {
             !ls_cands.is_empty(),
             "expected non-empty completion entries for `ls ` in /"
         );
+    }
+
+    #[test]
+    fn history_preserves_privacy_marker_after_index() {
+        let output = "  101  git status\n  102   private\n  103*  private\n private\nok\n";
+        assert_eq!(parse_hook_history_output(output, 10), ["git status", "ok"]);
     }
 
     #[test]

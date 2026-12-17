@@ -2618,6 +2618,12 @@ async fn bulk_sidecar_binds_authenticated_udp_and_qmux_paths_and_rejects_replay(
     assert!(unsupported.bulk_grant.is_none());
     let ext = client.negotiate_extensions(&[EXT_BULK_TRANSPORT_V1]).await.unwrap();
     let grant = ext.bulk_grant.unwrap();
+    let mut mismatched = grant.clone();
+    mismatched.handshake_id[0] ^= 1;
+    assert!(matches!(
+        client.open_bulk_sidecar(&mismatched, 8 << 20, true, false).await,
+        Err(OxError::Protocol(_))
+    ));
     // A warm TCP backup can remain attached to the primary session
     // without absorbing application traffic in automatic SFTP mode.
     let automatic = client.open_bulk_sidecar_with_companion(&grant, 8 << 20, true, false, false).await.unwrap();

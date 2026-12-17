@@ -25,6 +25,7 @@
 //! and OpenSSH host certificates).
 
 use std::fmt;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -51,8 +52,8 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::keys::{
-    HostKeyPair, TLS_CERT_BINDING_DOMAIN, parse_openssh_pubkey, sign_domain_message,
-    ssh_fingerprint_sha256, verify_domain_message, write_file_atomic,
+    HostKeyPair, TLS_CERT_BINDING_DOMAIN, create_secret_atomic, parse_openssh_pubkey,
+    sign_domain_message, ssh_fingerprint_sha256, verify_domain_message,
 };
 use crate::known_hosts::{
     HostKeyPolicy, HostPolicyDecision, HostVerifyResult, KnownHostsStore, verify_host_key_at,
@@ -500,11 +501,7 @@ impl fmt::Debug for PinnedCertSha256Verifier {
 }
 
 fn ct_eq_bytes_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 impl ServerCertVerifier for PinnedCertSha256Verifier {
@@ -690,25 +687,24 @@ pub fn load_or_create_stateless_reset_key(dir: impl AsRef<Path>) -> Result<[u8; 
     let dir = dir.as_ref();
     let path = dir.join(STATELESS_RESET_KEY_FILENAME);
 
-    if path.exists() {
-        let bytes = Zeroizing::new(fs::read(&path)?);
-        let key: [u8; 64] = bytes.as_slice().try_into().map_err(|_| {
-            OxError::Crypto(format!(
-                "invalid stateless reset key length at {} (expected 64 bytes, got {})",
-                path.display(),
-                bytes.len()
-            ))
-        })?;
-        return Ok(key);
+    if !path.try_exists()? {
+        let mut key = Zeroizing::new([0u8; 64]);
+        SystemRandom::new()
+            .fill(&mut *key)
+            .map_err(|_| OxError::Crypto("OS CSPRNG failed generating stateless reset key".into()))?;
+        if create_secret_atomic(&path, &*key)? {
+            return Ok(*key);
+        }
     }
 
-    let mut key = Zeroizing::new([0u8; 64]);
-    SystemRandom::new()
-        .fill(&mut *key)
-        .map_err(|_| OxError::Crypto("OS CSPRNG failed generating stateless reset key".into()))?;
-
-    write_file_atomic(&path, &*key, true)?;
-    Ok(*key)
+    let bytes = crate::keys::read_key_material(&path, 64, true, true)?;
+    bytes.as_slice().try_into().map_err(|_| {
+        OxError::Crypto(format!(
+            "invalid stateless reset key length at {} (expected 64 bytes, got {})",
+            path.display(),
+            bytes.len()
+        ))
+    })
 }
 
 // ============================================================================
@@ -952,10 +948,14 @@ fn parse_x509_spki_and_extension(
     tbs = next;
 
     // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3] EXPLICIT
+    let mut binding = None;
     while !tbs.is_empty() {
         let (tag, val, _, next) = read_der_tlv(tbs)?;
         tbs = next;
         if tag == 0xa3 {
+            if !tbs.is_empty() {
+                return Err(OxError::HostKeyMismatch("trailing fields after X.509 extensions".into()));
+            }
             // Extensions ::= SEQUENCE OF Extension
             let (exts_tag, mut exts_body, _, exts_trail) = read_der_tlv(val)?;
             if exts_tag != 0x30 || !exts_trail.is_empty() {
@@ -985,16 +985,19 @@ fn parse_x509_spki_and_extension(
                         "invalid X.509 Extension extnValue".into(),
                     ));
                 }
-                if oid_val == target_oid_der {
-                    return Ok((spki_der, ext_val.to_vec()));
+                if oid_val == target_oid_der && binding.replace(ext_val).is_some() {
+                    return Err(OxError::HostKeyMismatch(
+                        "duplicate OxSSH host key binding extension".into(),
+                    ));
                 }
             }
         }
     }
 
-    Err(OxError::HostKeyMismatch(
+    let binding = binding.ok_or_else(|| OxError::HostKeyMismatch(
         "TLS certificate is missing required OxSSH host key binding extension".into(),
-    ))
+    ))?;
+    Ok((spki_der, binding.to_vec()))
 }
 
 #[cfg(test)]
@@ -1050,6 +1053,22 @@ mod tests {
             }
         }
         panic!("TLS handshake did not converge");
+    }
+
+    #[test]
+    fn rejects_duplicate_host_binding_extensions() {
+        let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        for value in [b"first".as_slice(), b"second".as_slice()] {
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                OXSSH_HOST_KEY_EXT_OID,
+                encode_der_octet_string(value),
+            ));
+        }
+        let cert = params.self_signed(&key).unwrap();
+        let oid = encode_oid_der(OXSSH_HOST_KEY_EXT_OID).unwrap();
+        let error = parse_x509_spki_and_extension(cert.der(), &oid).unwrap_err();
+        assert!(error.to_string().contains("duplicate OxSSH"));
     }
 
     #[test]

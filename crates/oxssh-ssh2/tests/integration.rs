@@ -944,6 +944,8 @@ async fn password_kbd_interactive_and_encrypted_key_auth() {
     let encrypted = enc_key.encrypt(&mut SysRng, "top-secret-pass").unwrap();
     let pem = encrypted.to_openssh(LineEnding::LF).unwrap();
     std::fs::write(&enc_path, pem.as_bytes()).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&enc_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
 
     let ak = AuthorizedKeysVerifier::parse(&format!(
         "{}\n",
@@ -1728,6 +1730,10 @@ async fn explicit_identity_file_tried_before_unrelated_agent_keys() {
     )
     .unwrap();
 
+    #[cfg(unix)]
+    for key in [&disk_key_path, &enc_key_path, &wrong_key_path] {
+        std::fs::set_permissions(key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    }
     // Server authorizes BOTH `disk_only_key` and `agent_matched_key`, counting verifier invocations.
     let host_pair = HostKeyPair::generate_ed25519("order-host").unwrap();
     let verifier = Arc::new(AuthorizedKeysVerifier::parse(&format!(

@@ -36,13 +36,24 @@ use crate::overlay::{
     FloatingOverlay, OverlayHit, OverlayKind, OverlayRect, compose_snapshot_with_overlay,
 };
 use crate::snapshot::{
-    CellStyle, CursorShape, ScreenSnapshot, SnapshotCell, TermColor, unicode_char_width,
+    CellStyle, CursorShape, MAX_SCREEN_AXIS, MAX_SCREEN_CELLS, ScreenSnapshot, SnapshotCell,
+    TermColor, clamp_window_size, unicode_char_width,
 };
 
 /// Wire format version byte for [`MotionDiffFrame::encode`] / [`MotionDiffFrame::decode`].
 const MOTION_FRAME_VERSION: u8 = 1;
 /// Hard safety cap on number of block copy operations per frame.
 const MAX_BLOCK_COPY_OPS: usize = 512;
+
+fn valid_dimensions(cols: u16, rows: u16) -> bool {
+    (1..=MAX_SCREEN_AXIS).contains(&cols)
+        && (1..=MAX_SCREEN_AXIS).contains(&rows)
+        && usize::from(cols) * usize::from(rows) <= MAX_SCREEN_CELLS
+}
+
+fn scrollback_limit(cols: usize) -> usize {
+    (MAX_SCREEN_CELLS / cols.max(1)).min(16_384)
+}
 
 // L2-resident flat open-addressed shingle hash table (`16,384 x 24 B = 384 KiB`).
 const TABLE_BITS: usize = 14;
@@ -149,6 +160,7 @@ impl MotionDiffFrame {
 pub enum MotionCodecError {
     Truncated,
     UnsupportedVersion(u8),
+    InvalidDimensions(u16, u16),
     TooManyBlockOps(usize),
     FrameTooLarge(usize),
     InvalidBlockCopy(BlockCopyOp),
@@ -160,6 +172,7 @@ impl fmt::Display for MotionCodecError {
         match self {
             Self::Truncated => f.write_str("truncated motion diff frame"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported motion frame version {v}"),
+            Self::InvalidDimensions(cols, rows) => write!(f, "invalid motion grid: {cols}x{rows}"),
             Self::TooManyBlockOps(n) => write!(f, "too many block copy ops: {n}"),
             Self::FrameTooLarge(n) => write!(f, "motion frame residual exceeds limit: {n} bytes"),
             Self::InvalidBlockCopy(op) => write!(f, "out-of-bounds block copy op: {op:?}"),
@@ -238,6 +251,9 @@ pub fn decode_motion_frame(bytes: &[u8]) -> Result<MotionDiffFrame, MotionCodecE
 
     let cols = u16::from_le_bytes([bytes[1], bytes[2]]);
     let rows = u16::from_le_bytes([bytes[3], bytes[4]]);
+    if !valid_dimensions(cols, rows) {
+        return Err(MotionCodecError::InvalidDimensions(cols, rows));
+    }
     let op_count = usize::from(u16::from_le_bytes([bytes[5], bytes[6]]));
     if op_count > MAX_BLOCK_COPY_OPS {
         return Err(MotionCodecError::TooManyBlockOps(op_count));
@@ -286,7 +302,7 @@ pub fn decode_motion_frame(bytes: &[u8]) -> Result<MotionDiffFrame, MotionCodecE
     if bytes.len() < residual_end {
         return Err(MotionCodecError::Truncated);
     }
-    let residual_ansi = bytes[len_end..residual_end].to_vec();
+    let residual_ansi = &bytes[len_end..residual_end];
 
     let (passthrough_ansi, expected_total) = if has_passthrough {
         let pt_len_end = residual_end
@@ -310,9 +326,9 @@ pub fn decode_motion_frame(bytes: &[u8]) -> Result<MotionDiffFrame, MotionCodecE
         if bytes.len() < pt_end {
             return Err(MotionCodecError::Truncated);
         }
-        (bytes[pt_len_end..pt_end].to_vec(), pt_end)
+        (&bytes[pt_len_end..pt_end], pt_end)
     } else {
-        (Vec::new(), residual_end)
+        (&[][..], residual_end)
     };
 
     if bytes.len() > expected_total {
@@ -325,8 +341,8 @@ pub fn decode_motion_frame(bytes: &[u8]) -> Result<MotionDiffFrame, MotionCodecE
         rows,
         is_alt_screen,
         block_copies,
-        residual_ansi,
-        passthrough_ansi,
+        residual_ansi: residual_ansi.to_vec(),
+        passthrough_ansi: passthrough_ansi.to_vec(),
     })
 }
 
@@ -1625,8 +1641,7 @@ impl ClientScreenDecoder {
     /// Create a new decoder initialized to a blank screen of `size`.
     #[must_use]
     pub fn new(size: WindowSize) -> Self {
-        let cols = (size.cols as usize).clamp(2, usize::from(u16::MAX)) as u16;
-        let rows = (size.rows as usize).clamp(1, usize::from(u16::MAX)) as u16;
+        let (cols, rows) = clamp_window_size(size);
         Self {
             shadow: ScreenSnapshot::blank(cols, rows),
             saved_primary: None,
@@ -2205,6 +2220,9 @@ impl ClientScreenDecoder {
         }
         if !applier.scrolled_out.is_empty() {
             self.local_scrolled_out.extend(applier.scrolled_out);
+            let limit = scrollback_limit(usize::from(display.cols));
+            let excess = self.local_scrolled_out.len().saturating_sub(limit);
+            self.local_scrolled_out.drain(..excess);
         }
         if !display.alt_screen && !self.local_cleared_screen {
             let cur_logical = self.local_scrolled_out.len() + usize::from(display.cursor.row);
@@ -2231,8 +2249,7 @@ impl ClientScreenDecoder {
     /// local terminal's already-reflowed lines and scrollback are preserved without clearing
     /// or duplicating rows.
     pub fn resize(&mut self, size: WindowSize) {
-        let cols = (size.cols as usize).clamp(2, usize::from(u16::MAX)) as u16;
-        let rows = (size.rows as usize).clamp(1, usize::from(u16::MAX)) as u16;
+        let (cols, rows) = clamp_window_size(size);
         if self.shadow.cols != cols || self.shadow.rows != rows {
             let was_primary_relative =
                 self.initialized && !self.shadow.alt_screen && self.primary_relative_mode;
@@ -2253,7 +2270,19 @@ impl ClientScreenDecoder {
 
     /// Apply a [`MotionDiffFrame`] to the local shadow buffer and emit clean universal ANSI
     /// transforming the user's real local terminal into the exact decoded screen.
+    /// Invalid or oversized in-memory frames leave the decoder unchanged.
     pub fn decode(&mut self, frame: &MotionDiffFrame) -> Vec<u8> {
+        if !valid_dimensions(frame.cols, frame.rows)
+            || frame.block_copies.len() > MAX_BLOCK_COPY_OPS
+            || frame
+                .block_copies
+                .iter()
+                .any(|op| !op.in_bounds(frame.cols, frame.rows))
+            || frame.residual_ansi.len() > MAX_FRAME_BYTES
+            || frame.passthrough_ansi.len() > MAX_FRAME_BYTES
+        {
+            return Vec::new();
+        }
         if let Some(overlay_state) = self.active_overlay.take() {
             return self.decode_with_active_overlay(frame, overlay_state);
         }
@@ -2346,7 +2375,7 @@ impl ClientScreenDecoder {
                             SnapshotAnsiApplier::new(&mut self.shadow, &mut self.saved_primary);
                         self.parser.advance(&mut applier, &frame.residual_ansi);
                         applier.finish();
-                        scrolled_out = applier.scrolled_out;
+                        scrolled_out = applier.scrolled_out.into();
                         saw_abs_cup = applier.saw_abs_cup;
                         saw_explicit_clear = applier.saw_explicit_clear;
                         saw_clear_saved = applier.saw_clear_saved;
@@ -2733,7 +2762,7 @@ impl ClientScreenDecoder {
             let mut applier = SnapshotAnsiApplier::new(&mut self.shadow, &mut self.saved_primary);
             self.parser.advance(&mut applier, &frame.residual_ansi);
             applier.finish();
-            scrolled_out = applier.scrolled_out;
+            scrolled_out = applier.scrolled_out.into();
             saw_abs_cup = applier.saw_abs_cup;
             saw_explicit_clear = applier.saw_explicit_clear;
             saw_clear_saved = applier.saw_clear_saved;
@@ -3261,7 +3290,7 @@ struct SnapshotAnsiApplier<'a> {
     input_needs_wrap: bool,
     scroll_start: usize,
     scroll_end: usize,
-    scrolled_out: Vec<Vec<SnapshotCell>>,
+    scrolled_out: std::collections::VecDeque<Vec<SnapshotCell>>,
     saw_abs_cup: bool,
     saw_explicit_clear: bool,
     saw_clear_saved: bool,
@@ -3291,7 +3320,7 @@ impl<'a> SnapshotAnsiApplier<'a> {
             input_needs_wrap,
             scroll_start: 0,
             scroll_end: rows,
-            scrolled_out: Vec::new(),
+            scrolled_out: std::collections::VecDeque::new(),
             saw_abs_cup: false,
             saw_explicit_clear: false,
             saw_clear_saved: false,
@@ -3374,12 +3403,15 @@ impl<'a> SnapshotAnsiApplier<'a> {
         let blank = self.blank_with_bg();
 
         // Capture evicted top primary-screen rows so ClientScreenDecoder can preserve
-        // every scrolled line into local scrollback across coalesced bursts.
+        // recent scrollback across bursts without unbounded expansion from CSI S.
         if !self.snap.alt_screen && start == 0 && end == self.rows() {
             for r in 0..k {
                 let row_start = r * cols;
+                if self.scrolled_out.len() >= scrollback_limit(cols) {
+                    self.scrolled_out.pop_front();
+                }
                 self.scrolled_out
-                    .push(self.snap.cells[row_start..row_start + cols].to_vec());
+                    .push_back(self.snap.cells[row_start..row_start + cols].to_vec());
             }
         }
 
@@ -3978,6 +4010,42 @@ mod tests {
     }
 
     #[test]
+    fn invalid_grid_is_rejected_before_decoder_state_changes() {
+        let mut decoder = ClientScreenDecoder::new(size(80, 24));
+        for (cols, rows) in [(0, 24), (80, 0), (u16::MAX, 1), (2048, 2048)] {
+            let frame = MotionDiffFrame {
+                full_resync: true,
+                cols,
+                rows,
+                is_alt_screen: false,
+                block_copies: vec![],
+                residual_ansi: vec![],
+                passthrough_ansi: vec![],
+            };
+            assert_eq!(
+                decoder.decode_bytes(&frame.encode()),
+                Err(MotionCodecError::InvalidDimensions(cols, rows))
+            );
+            assert!(decoder.decode(&frame).is_empty());
+            assert_eq!((decoder.snapshot().cols, decoder.snapshot().rows), (80, 24));
+        }
+    }
+
+    #[test]
+    fn scrollback_expansion_keeps_only_recent_rows() {
+        let mut snap = ScreenSnapshot::blank(2, 1);
+        let mut saved = None;
+        let mut applier = SnapshotAnsiApplier::new(&mut snap, &mut saved);
+        for _ in 0..scrollback_limit(2) {
+            applier.scroll_up_region(0, 1, 1);
+        }
+        applier.snap.cells[0].ch = 'x';
+        applier.scroll_up_region(0, 1, 1);
+        assert_eq!(applier.scrolled_out.len(), scrollback_limit(2));
+        assert_eq!(applier.scrolled_out.back().unwrap()[0].ch, 'x');
+    }
+
+    #[test]
     fn encode_decode_motion_frame_roundtrip_and_bounds_validation() {
         let frame = MotionDiffFrame {
             full_resync: false,
@@ -4003,7 +4071,7 @@ mod tests {
                 },
             ],
             residual_ansi: b"\x1b[1;51H\x1b[32m99.4%\x1b[m".to_vec(),
-            passthrough_ansi: Vec::new(),
+            passthrough_ansi: b"\x1b[c".to_vec(),
         };
 
         let wire = frame.encode();
@@ -4011,9 +4079,17 @@ mod tests {
         let decoded = MotionDiffFrame::decode(&wire).expect("valid motion frame");
         assert_eq!(decoded, frame);
 
+        for end in 0..wire.len() {
+            assert_eq!(
+                MotionDiffFrame::decode(&wire[..end]),
+                Err(MotionCodecError::Truncated)
+            );
+        }
+        let mut trailing = wire;
+        trailing.push(0);
         assert_eq!(
-            MotionDiffFrame::decode(&wire[..5]),
-            Err(MotionCodecError::Truncated)
+            MotionDiffFrame::decode(&trailing),
+            Err(MotionCodecError::TrailingBytes(1))
         );
         let bad_frame = MotionDiffFrame {
             full_resync: false,

@@ -24,7 +24,8 @@ quinn.workspace = true
 quinn-proto.workspace = true
 bytes.workspace = true
 tokio.workspace = true
-blake3.workspace = true
+blake3 = { workspace = true, features = ["zeroize"] }
+zeroize.workspace = true
 chacha20poly1305.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

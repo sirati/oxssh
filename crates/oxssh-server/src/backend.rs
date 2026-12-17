@@ -606,7 +606,7 @@ impl OxConnEntry {
         match ext {
             oxssh_core::EXT_BULK_TRANSPORT_V1 => true,
             oxssh_core::EXT_APP_TRANSPORT_V1 => self.effective.permit_rich_transport && forced.is_none(),
-            oxssh_core::EXT_SFTP_BULK_V1 | oxssh_core::EXT_SFTP_PIPELINE_V3 => forced
+            oxssh_core::EXT_SFTP_BULK_V1 | oxssh_core::EXT_SFTP_PIPELINE_V3 => can_access_user_files(self.account.uid) && forced
                 .or_else(|| self.effective.subsystems.get("sftp").map(String::as_str))
                 .is_some_and(is_internal_sftp_command),
             oxssh_core::EXT_TRUSTED_PROXY_V1 => self.effective.permit_bulk_relay,
@@ -642,9 +642,14 @@ struct Ssh2ConnEntry {
     channels: HashMap<oxssh_ssh2::russh::ChannelId, Ssh2ChannelState>,
 }
 
+// QUIC stream IDs are unique only within a single connection.
+type Ssh3ConversationKey = ([u8; oxssh_ssh3::SSH3_CONVERSATION_ID_LEN], u64);
+
+fn ssh3_key(conv: &AuthenticatedConversation) -> Ssh3ConversationKey {
+    (conv.conversation_id, conv.conversation_control_stream_id)
+}
+
 struct Ssh3ConnEntry {
-    #[allow(dead_code)]
-    conv: AuthenticatedConversation,
     effective: EffectiveServerConfig,
     account: UserAccountSummary,
     permissions: AuthorizedPermissions,
@@ -665,8 +670,7 @@ pub struct OxServerRuntime {
     challenge_pool: Option<ServerChallengePoolHandle>,
     ox_conns: HashMap<OxConnectionId, OxConnEntry>,
     ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
-    ssh3_conns: HashMap<u64, Ssh3ConnEntry>,
-    session_owners: HashMap<SessionId, String>,
+    ssh3_conns: HashMap<Ssh3ConversationKey, Ssh3ConnEntry>,
 }
 
 impl OxServerRuntime {
@@ -701,7 +705,6 @@ impl OxServerRuntime {
             ox_conns: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
-            session_owners: HashMap::new(),
         }
     }
 
@@ -762,7 +765,6 @@ impl OxServerRuntime {
                             }
                         }
                         Some(RuntimeControlCmd::SessionEnded { session_id }) => {
-                            self.session_owners.remove(&session_id);
                             if let Some(pool) = self.challenge_pool.clone() {
                                 tokio::spawn(async move {
                                     let _ = pool.revoke_session(session_id).await;
@@ -921,7 +923,7 @@ impl OxServerRuntime {
                     .privsep
                     .get_effective_policy(&conn.username, conn.peer_addr.ip())
                     .await;
-                let (effective, account) = match policy {
+                let (mut effective, account) = match policy {
                     Ok(bundle) => (bundle.effective, bundle.account),
                     Err(err) => {
                         warn!(user = %conn.username, error = %err, "policy lookup failed after auth");
@@ -929,6 +931,15 @@ impl OxServerRuntime {
                         return;
                     }
                 };
+                if conn.scoped_session_id.is_some() {
+                    // Resume credentials authorize attachment only, regardless of key defaults.
+                    effective.disable_forwarding = true;
+                } else if enforce_root_forced_command_policy(
+                    &conn.username, &effective, &conn.permissions,
+                ).is_err() {
+                    conn.close(b"forced command required");
+                    return;
+                }
                 if !effective.login_allowed {
                     conn.close(b"login not allowed");
                     return;
@@ -1093,11 +1104,6 @@ impl OxServerRuntime {
                     Ok(sec) => sec,
                     Err(_) => return,
                 };
-                if persist {
-                    self.session_owners
-                        .insert(session_id, conn.username.clone());
-                }
-
                 let require_post_quantum = self.config_rx.borrow().require_post_quantum;
                 let ctx = OxSessionLaunchContext {
                     rich_driver,
@@ -1152,29 +1158,7 @@ impl OxServerRuntime {
                     return;
                 }
 
-                // Check ownership if tracked.
-                if !self.single_user
-                    && let Some(owner) = self.session_owners.get(&session_id)
-                    && owner != &conn.username
-                {
-                    debug!(
-                        user = %conn.username,
-                        owner = %owner,
-                        %session_id,
-                        "session resume rejected: session belongs to another user"
-                    );
-                    let _ = write_message(
-                        &mut send,
-                        &OxMessage::ErrorNotice {
-                            code: 403,
-                            message: "session resume rejected".into(),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    return;
-                }
-
+                let single_user = self.single_user;
                 let sessions = self.sessions.clone();
                 let sessions_dir = self.sessions_dir.clone();
                 let runtime_ctrl_tx = self.runtime_ctrl_tx.clone();
@@ -1184,15 +1168,16 @@ impl OxServerRuntime {
                 let caps = conn.capabilities;
 
                 tokio::spawn(async move {
+                    let owner = (!single_user).then_some(conn.username.as_str());
                     let attachment = match sessions
-                        .resume(session_id, resume_secret.clone(), last_acked_offset)
+                        .resume_for(session_id, resume_secret.clone(), last_acked_offset, owner)
                         .await
                     {
                         Ok(att) => Ok(att),
                         Err(OxError::SessionNotFound(_)) => {
                             let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
                             sessions
-                                .resume(session_id, resume_secret, last_acked_offset)
+                                .resume_for(session_id, resume_secret, last_acked_offset, owner)
                                 .await
                         }
                         Err(e) => Err(e),
@@ -1312,22 +1297,16 @@ impl OxServerRuntime {
             OxServerEvent::SessionList { conn, reply } => {
                 let sessions = self.sessions.clone();
                 let sessions_dir = self.sessions_dir.clone();
-                let owners = self.session_owners.clone();
                 let user = conn.username.clone();
                 let scoped_sid = conn.scoped_session_id;
                 let single_user = self.single_user;
                 tokio::spawn(async move {
                     let _ = sessions.discover_surviving_sessions(&sessions_dir).await;
-                    let list = sessions.list_sessions().await.unwrap_or_default();
+                    let owner = (!single_user).then_some(user.as_str());
+                    let list = sessions.list_sessions_for(owner).await.unwrap_or_default();
                     let filtered: Vec<SessionSummary> = list
                         .into_iter()
-                        .filter(|s| {
-                            scoped_sid.is_none_or(|sid| sid == s.session_id)
-                                && (single_user
-                                    || owners
-                                        .get(&s.session_id)
-                                        .is_none_or(|owner| owner == &user))
-                        })
+                        .filter(|s| scoped_sid.is_none_or(|sid| sid == s.session_id))
                         .collect();
                     let _ = reply.send(filtered);
                 });
@@ -1336,17 +1315,13 @@ impl OxServerRuntime {
                 if conn.scoped_session_id.is_some_and(|sid| sid != session_id) {
                     return;
                 }
-                if !self.single_user
-                    && let Some(owner) = self.session_owners.get(&session_id)
-                    && owner != &conn.username
-                {
-                    return;
-                }
-                self.session_owners.remove(&session_id);
+                let owner = (!self.single_user).then(|| conn.username.clone());
                 let sessions = self.sessions.clone();
                 let challenge_pool = self.challenge_pool.clone();
                 tokio::spawn(async move {
-                    let _ = sessions.terminate(session_id).await;
+                    if sessions.terminate_for(session_id, owner.as_deref()).await.is_err() {
+                        return;
+                    }
                     if let Some(pool) = challenge_pool {
                         let _ = pool.revoke_session(session_id).await;
                     }
@@ -1474,7 +1449,9 @@ impl OxServerRuntime {
                 recv,
                 responder,
             } => {
-                if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
+                if let Some(entry) = self.ox_conns.get(&conn.conn_id)
+                    && can_access_user_files(entry.account.uid)
+                {
                     let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
                     spawn_ox_streamlocal_open(pol, socket_path, recv, responder);
                 } else {
@@ -1490,7 +1467,9 @@ impl OxServerRuntime {
                 unlink,
                 reply,
             } => {
-                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
+                let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id)
+                    && can_access_user_files(entry.account.uid)
+                {
                     let perms = conn.permissions.clone();
                     let pol = ForwardingPolicy::new(&entry.effective, &perms);
                     handle_ox_streamlocal_listen(
@@ -1593,16 +1572,10 @@ impl OxServerRuntime {
         if !policy.effective.login_allowed {
             return None;
         }
-        if !self.single_user
-            && let Some(owner) = self.session_owners.get(&session_id)
-            && owner != username
-        {
-            return None;
-        }
-
+        let owner = (!self.single_user).then_some(username);
         let valid = match self
             .sessions
-            .verify_resume_secret(session_id, resume_secret.clone())
+            .verify_resume_secret_for(session_id, resume_secret.clone(), owner)
             .await
         {
             Ok(v) => v,
@@ -1613,7 +1586,7 @@ impl OxServerRuntime {
                     .await;
                 match self
                     .sessions
-                    .verify_resume_secret(session_id, resume_secret)
+                    .verify_resume_secret_for(session_id, resume_secret, owner)
                     .await
                 {
                     Ok(v) => v,
@@ -1632,9 +1605,6 @@ impl OxServerRuntime {
         if !valid {
             return None;
         }
-        self.session_owners
-            .entry(session_id)
-            .or_insert_with(|| username.to_owned());
         Some(default_authorized_permissions())
     }
 
@@ -1858,16 +1828,8 @@ impl OxServerRuntime {
                 };
 
                 if is_internal_sftp_command(&target_cmd) {
-                    match build_internal_sftp_server(&target_cmd, &entry.effective, &entry.account) {
-                        Ok(sftp) => {
-                            let _ = reply.send(SessionRequestReply::AcceptStream);
-                            let stream = ch.into_stream();
-                            tokio::spawn(async move {
-                                if let Err(err) = sftp.serve(stream).await {
-                                    debug!(error = %err, "SSH2 internal-sftp ended");
-                                }
-                            });
-                        }
+                    match SftpEndpoint::new(&target_cmd, &entry.effective, &entry.account) {
+                        Ok(sftp) => sftp.start_ssh2(ch, reply),
                         Err(err) => {
                             warn!(error = %err, "failed initializing internal-sftp for SSH2");
                             let _ = reply.send(SessionRequestReply::Reject);
@@ -2003,7 +1965,9 @@ impl OxServerRuntime {
                 acceptor,
                 ..
             } => {
-                if let Some(entry) = self.ssh2_conns.get(&conn_id) {
+                if let Some(entry) = self.ssh2_conns.get(&conn_id)
+                    && can_access_user_files(entry.account.uid)
+                {
                     let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
                     spawn_ssh2_direct_streamlocal(pol, socket_path, channel, acceptor);
                 } else {
@@ -2055,7 +2019,9 @@ impl OxServerRuntime {
                 session_handle,
                 reply,
             } => {
-                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
+                let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id)
+                    && can_access_user_files(entry.account.uid)
+                {
                     let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
                     handle_ssh2_streamlocal_listen(
                         pol,
@@ -2121,14 +2087,8 @@ impl OxServerRuntime {
                 let _ = reply.send(SessionRequestReply::Reject);
                 return;
             };
-            match build_internal_sftp_server(fc, &entry.effective, &entry.account) {
-                Ok(sftp) => {
-                    let _ = reply.send(SessionRequestReply::AcceptStream);
-                    let stream = ch.into_stream();
-                    tokio::spawn(async move {
-                        let _ = sftp.serve(stream).await;
-                    });
-                }
+            match SftpEndpoint::new(fc, &entry.effective, &entry.account) {
+                Ok(sftp) => sftp.start_ssh2(ch, reply),
                 Err(_) => {
                     let _ = reply.send(SessionRequestReply::Reject);
                 }
@@ -2387,10 +2347,12 @@ impl OxServerRuntime {
                     .permissions
                     .clone()
                     .unwrap_or_else(default_authorized_permissions);
+                if enforce_root_forced_command_policy(&conv.username, &bundle.effective, &perms).is_err() {
+                    return;
+                }
                 self.ssh3_conns.insert(
-                    conv.conversation_control_stream_id,
+                    ssh3_key(&conv),
                     Ssh3ConnEntry {
-                        conv,
                         effective: bundle.effective,
                         account: bundle.account,
                         permissions: perms,
@@ -2399,10 +2361,11 @@ impl OxServerRuntime {
                 );
             }
             Ssh3ServerEvent::ConversationClosed {
+                conversation_id,
                 conversation_control_stream_id,
                 ..
             } => {
-                self.ssh3_conns.remove(&conversation_control_stream_id);
+                self.ssh3_conns.remove(&(conversation_id, conversation_control_stream_id));
             }
             Ssh3ServerEvent::SessionOpened {
                 conversation,
@@ -2410,7 +2373,7 @@ impl OxServerRuntime {
             } => {
                 let Some(entry) = self
                     .ssh3_conns
-                    .get(&conversation.conversation_control_stream_id)
+                    .get(&ssh3_key(&conversation))
                 else {
                     return;
                 };
@@ -2440,7 +2403,7 @@ impl OxServerRuntime {
             } => {
                 if let Some(entry) = self
                     .ssh3_conns
-                    .get(&conversation.conversation_control_stream_id)
+                    .get(&ssh3_key(&conversation))
                 {
                     let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
                     spawn_ssh3_direct_tcp(pol, target_host, target_port, stream);
@@ -2455,7 +2418,7 @@ impl OxServerRuntime {
             } => {
                 if let Some(entry) = self
                     .ssh3_conns
-                    .get(&conversation.conversation_control_stream_id)
+                    .get(&ssh3_key(&conversation))
                 {
                     let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
                     spawn_ssh3_direct_udp(pol, target_host, target_port, channel);
@@ -2467,7 +2430,7 @@ impl OxServerRuntime {
             } => {
                 if let Some(entry) = self
                     .ssh3_conns
-                    .get_mut(&conversation.conversation_control_stream_id)
+                    .get_mut(&ssh3_key(&conversation))
                 {
                     let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
                     let uid = entry.account.uid;
@@ -2622,13 +2585,9 @@ async fn drive_ox_session_open(
 
             if is_internal_sftp_command(&sub_cmd) {
                 let _ = send.set_priority(StreamPriority::Bulk.as_i32());
-                match build_internal_sftp_server(&sub_cmd, &ctx.effective, &ctx.account) {
+                match SftpEndpoint::new(&sub_cmd, &ctx.effective, &ctx.account) {
                     Ok(sftp) => {
-                        let result = if let Some(driver) = ctx.sftp_driver {
-                            crate::sftp_bulk::serve(sftp, recv, send, driver).await
-                        } else {
-                            sftp.serve_split(recv, send).await
-                        };
+                        let result = sftp.serve_quic(recv, send, ctx.sftp_driver).await;
                         if let Err(err) = result {
                             debug!(error = %err, "oxssh/1 internal-sftp ended");
                         }
@@ -2671,8 +2630,8 @@ async fn drive_ox_session_open(
                 && is_internal_sftp_command(fc)
             {
                 let _ = send.set_priority(StreamPriority::Bulk.as_i32());
-                if let Ok(sftp) = build_internal_sftp_server(fc, &ctx.effective, &ctx.account) {
-                    let _ = sftp.serve_split(recv, send).await;
+                if let Ok(sftp) = SftpEndpoint::new(fc, &ctx.effective, &ctx.account) {
+                    let _ = sftp.serve_quic(recv, send, None).await;
                 }
                 return;
             }
@@ -2740,6 +2699,7 @@ async fn drive_ox_session_open(
     let spawned = match ctx
         .privsep
         .spawn_session(SpawnSessionRequest {
+            exec_grant: None,
             username: ctx.conn.username.clone(),
             name: ctx.name,
             command: spawn_cmd,
@@ -3649,7 +3609,13 @@ async fn drive_ssh3_session(
     }
 
     // Subsystem / `ForceCommand internal-sftp`
-    if let Ssh3Launch::Subsystem(ref name) = launch {
+    if matches!(launch, Ssh3Launch::Subsystem(_))
+        || forced.as_deref().is_some_and(is_internal_sftp_command)
+    {
+        let name = match &launch {
+            Ssh3Launch::Subsystem(name) => name.as_str(),
+            _ => "sftp",
+        };
         let sub_cmd = match forced.clone().or_else(|| effective.subsystems.get(name).cloned()) {
             Some(c) => c,
             None => {
@@ -3659,7 +3625,7 @@ async fn drive_ssh3_session(
             }
         };
         if is_internal_sftp_command(&sub_cmd) {
-            if let Ok(sftp) = build_internal_sftp_server(&sub_cmd, &effective, &account) {
+            if let Ok(sftp) = SftpEndpoint::new(&sub_cmd, &effective, &account) {
                 let (client_side, server_side) = tokio::io::duplex(256 * 1024);
                 let sftp_task = tokio::spawn(async move {
                     let _ = sftp.serve(server_side).await;
@@ -4180,6 +4146,24 @@ pub async fn run_privsep_net_child(
     Ok(bound_addrs)
 }
 
+// Release even if a policy rejection, a failed response write, or task
+// cancellation prevents the connection handler from reaching its normal exit.
+struct ExecGrantGuard {
+    parent: PrivsepAuthHandle,
+    token: Option<ResumeSecret>,
+}
+
+impl Drop for ExecGrantGuard {
+    fn drop(&mut self) {
+        if let Some(grant) = self.token.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let parent = self.parent.clone();
+            runtime.spawn(async move { parent.release_exec_grant(grant).await; });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_privsep_ox_connection(
     _conn_id: OxConnectionId,
@@ -4197,6 +4181,7 @@ async fn handle_privsep_ox_connection(
     let peer_addr = conn.remote_address();
     let peer_ip = peer_addr.ip();
 
+    let mut guard = ExecGrantGuard { parent: privsep.clone(), token: None };
     let auth_fut = async {
         let (mut ctrl_send, mut ctrl_recv) = conn
             .accept_bi()
@@ -4342,6 +4327,7 @@ async fn handle_privsep_ox_connection(
                     )
                     .await?;
                 if out.accepted {
+                    guard.token.clone_from(&out.exec_grant);
                     write_message(
                         &mut ctrl_send,
                         &OxMessage::ServerHello {
@@ -4369,7 +4355,7 @@ async fn handle_privsep_ox_connection(
                         .permissions
                         .map(Into::into)
                         .unwrap_or_else(default_authorized_permissions);
-                    return Ok((username, perms, None, ctrl_send, ctrl_recv));
+                    return Ok((username, perms, None, out.exec_grant, ctrl_send, ctrl_recv));
                 }
                 debug!(%peer_addr, user = %username, reason = %out.message, "privsep 0-RTT fresh connect rejected");
                 let _ = ddos.record_auth_fail(peer_ip).await;
@@ -4555,7 +4541,7 @@ async fn handle_privsep_ox_connection(
                             },
                         )
                         .await?;
-                        return Ok((user, perms, Some(session_id), ctrl_send, ctrl_recv));
+                        return Ok((user, perms, Some(session_id), None, ctrl_send, ctrl_recv));
                     }
                     debug!(%peer_addr, %user, "privsep SessionResume auth method rejected");
                     failed += 1;
@@ -4585,6 +4571,7 @@ async fn handle_privsep_ox_connection(
 
             let out = privsep.verify_auth(&user, peer_addr, privsep_method).await?;
             if out.accepted {
+                guard.token.clone_from(&out.exec_grant);
                 write_message(
                     &mut ctrl_send,
                     &OxMessage::AuthResult {
@@ -4599,7 +4586,7 @@ async fn handle_privsep_ox_connection(
                     .permissions
                     .map(Into::into)
                     .unwrap_or_else(default_authorized_permissions);
-                return Ok((user, perms, None, ctrl_send, ctrl_recv));
+                return Ok((user, perms, None, out.exec_grant, ctrl_send, ctrl_recv));
             }
             if let Some(ch) = out.challenge {
                 write_message(
@@ -4660,7 +4647,7 @@ async fn handle_privsep_ox_connection(
         }
     };
 
-    let (username, _perms, scoped_session_id, mut ctrl_send, mut ctrl_recv) =
+    let (username, perms, scoped_session_id, exec_grant, mut ctrl_send, mut ctrl_recv) =
         match tokio::time::timeout(login_grace, auth_fut).await {
             Ok(Ok(ok)) => ok,
             Ok(Err(e)) => return Err(e),
@@ -4672,6 +4659,12 @@ async fn handle_privsep_ox_connection(
 
     permit.release();
     let _ = event_tx;
+
+    let policy = privsep.get_effective_policy(&username, peer_ip).await?;
+    if !policy.effective.login_allowed {
+        return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
+    }
+    privsep_exec_policy(&username, &policy.effective, &perms)?;
 
     // Minimal post-auth control + session loop for privsep child (`Ping`, `SessionOpen` -> parent `SpawnSession`).
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Result<OxMessage>>(64);
@@ -4701,6 +4694,7 @@ async fn handle_privsep_ox_connection(
                 let privsep_c = privsep.clone();
                 let sessions_c = sessions.clone();
                 let user_c = username.clone();
+                let exec_grant = exec_grant.clone();
                 tokio::spawn(async move {
                     if let Ok(OxMessage::SessionOpen { name, persist }) = read_message(&mut recv).await {
                         if scoped_session_id.is_some() {
@@ -4715,8 +4709,8 @@ async fn handle_privsep_ox_connection(
                             let _ = send.finish();
                             return;
                         }
-                        let Ok(sid) = generate_session_id() else { return; };
-                        let Ok(secret) = generate_resume_secret() else { return; };
+                        let Some(token) = exec_grant.as_ref() else { return; };
+                        let Ok((sid, secret)) = privsep_c.reserve_exec(token).await else { return; };
                         if write_message(&mut send, &OxMessage::SessionOpened {
                             session_id: sid,
                             resume_secret: secret.clone(),
@@ -4726,6 +4720,7 @@ async fn handle_privsep_ox_connection(
                         if let Ok(OxMessage::ExecRequest { command }) = read_message(&mut recv).await {
                             let res = privsep_c
                                 .spawn_session(SpawnSessionRequest {
+                                    exec_grant,
                                     username: user_c,
                                     name,
                                     command: SpawnCommandSpec::Command(command),
@@ -4743,6 +4738,10 @@ async fn handle_privsep_ox_connection(
                                 })
                                 .await;
                             if let Ok(spawned) = res {
+                                if let Some(relay) = spawned.relay {
+                                    privsep_c.bridge_exec(relay, send, recv).await;
+                                    return;
+                                }
                                 if let Some(h) = spawned.local_handle {
                                     let _ = sessions_c.register_local(h).await;
                                 } else if let Some(dir) = spawned.ipc_path.as_ref().and_then(|p| p.parent()) {
@@ -4760,6 +4759,9 @@ async fn handle_privsep_ox_connection(
     }
 
     ctrl_reader_task.abort();
+    if let Some(grant) = guard.token.take() {
+        privsep.release_exec_grant(grant).await;
+    }
     Ok(())
 }
 
@@ -5050,20 +5052,105 @@ fn read_motd_bytes() -> Option<Vec<u8>> {
     }
 }
 
+pub(crate) fn privsep_exec_policy(
+    username: &str,
+    eff: &EffectiveServerConfig,
+    perms: &AuthorizedPermissions,
+) -> Result<Option<String>> {
+    enforce_root_forced_command_policy(username, eff, perms)?;
+    let forced = effective_force_command(eff, perms);
+    // This minimal driver has no in-process subsystem handler.
+    if forced.is_some_and(is_internal_sftp_command) {
+        return Err(OxError::PermissionDenied("internal-sftp requires subsystem support".into()));
+    }
+    Ok(forced.map(str::to_owned))
+}
+
 fn effective_force_command<'a>(
     eff: &'a EffectiveServerConfig,
     perms: &'a AuthorizedPermissions,
 ) -> Option<&'a str> {
     eff.force_command
         .as_deref()
-        .or(perms.force_command.as_deref())
         .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"))
+        // Only server configuration recognizes the "none" sentinel. A key's
+        // literal command must never fall back to a client-selected command.
+        .or(perms.force_command.as_deref())
 }
 
 fn is_internal_sftp_command(cmd: &str) -> bool {
     cmd.split_whitespace()
         .next()
         .is_some_and(|first| first == "internal-sftp")
+}
+
+// In-process filesystem handlers cannot switch credentials per async task.
+fn can_access_user_files(uid: u32) -> bool {
+    oxssh_platform::current_euid() == uid
+}
+
+// Credential changes are process-wide. The privileged daemon must not open
+// a user's file on its behalf, even briefly during subsystem initialization.
+enum SftpEndpoint {
+    Local(Box<InternalSftpServer>),
+    Worker(Box<crate::sftp_worker::SftpWorker>),
+}
+
+impl SftpEndpoint {
+    fn new(cmd: &str, eff: &EffectiveServerConfig, account: &UserAccountSummary) -> Result<Self> {
+        if can_access_user_files(account.uid) {
+            Ok(Self::Local(Box::new(build_internal_sftp_server(cmd, eff, account)?)))
+        } else {
+            Ok(Self::Worker(Box::new(crate::sftp_worker::SftpWorker::spawn(cmd, eff, account)?)))
+        }
+    }
+
+    fn start_ssh2(
+        mut self,
+        channel: oxssh_ssh2::russh::Channel<oxssh_ssh2::russh::server::Msg>,
+        reply: oneshot::Sender<SessionRequestReply>,
+    ) {
+        // Keep the backend actor responsive while the worker verifies its
+        // credentials and initializes the jail. Never accept on setup failure.
+        tokio::spawn(async move {
+            if let Self::Worker(worker) = &mut self
+                && worker.prepare().await.is_err()
+            {
+                let _ = reply.send(SessionRequestReply::Reject);
+                return;
+            }
+            if reply.send(SessionRequestReply::AcceptStream).is_ok()
+                && let Err(err) = self.serve(channel.into_stream()).await
+            {
+                debug!(error = %err, "SSH2 internal-sftp ended");
+            }
+        });
+    }
+
+    async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        self, stream: S,
+    ) -> Result<()> {
+        match self {
+            Self::Local(server) => server.serve(stream).await,
+            Self::Worker(worker) => worker.serve(stream).await,
+        }
+    }
+
+    async fn serve_quic(
+        self,
+        recv: quinn::RecvStream,
+        send: quinn::SendStream,
+        driver: Option<quinn_bulk::BulkSidecarDriver>,
+    ) -> Result<()> {
+        match (self, driver) {
+            (Self::Local(server), Some(driver)) => crate::sftp_bulk::serve(*server, recv, send, driver).await,
+            (Self::Local(server), None) => server.serve_split(recv, send).await,
+            (Self::Worker(worker), None) => worker.serve_split(recv, send).await,
+            (Self::Worker(_), Some(_)) => Err(OxError::PermissionDenied(
+                "cross-user SFTP requires an isolated, ordered stream".into(),
+            )),
+        }
+    }
 }
 
 /// Parse OpenSSH `internal-sftp` flags (`-R`, `-d <dir>`, `-u <octal_umask>`) combined with
@@ -5073,6 +5160,11 @@ pub fn build_internal_sftp_server(
     eff: &EffectiveServerConfig,
     account: &UserAccountSummary,
 ) -> Result<InternalSftpServer> {
+    if !can_access_user_files(account.uid) {
+        return Err(OxError::PermissionDenied(
+            "internal-sftp must run as the authenticated user".into(),
+        ));
+    }
     let mut read_only = false;
     let mut start_dir_arg: Option<PathBuf> = None;
     let mut umask: Option<u32> = None;
@@ -5145,7 +5237,7 @@ pub fn build_internal_sftp_server(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_session_env(
+pub(crate) fn build_session_env(
     eff: &EffectiveServerConfig,
     perms: &AuthorizedPermissions,
     account: &UserAccountSummary,
@@ -5184,7 +5276,11 @@ fn build_session_env(
     #[cfg(target_os = "linux")]
     {
         let mut runtime_env = Vec::new();
-        oxssh_session::apply_linux_user_runtime_env(&mut runtime_env, account.uid);
+        // The child's environment is cleared. Validate the target account's
+        // directory and bus even when the daemon itself inherited both names.
+        oxssh_session::apply_linux_user_runtime_env_with_base(
+            &mut runtime_env, account.uid, Path::new("/run/user"), false, false,
+        );
         for (k, v) in runtime_env {
             map.insert(k, v);
         }
@@ -5268,6 +5364,8 @@ fn spawn_piped_command(
         cmd
     };
 
+    #[cfg(unix)]
+    c.env_clear().env("PATH", "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin");
     c.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -5345,6 +5443,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_process_filesystem_access_requires_matching_uid() {
+        let uid = oxssh_platform::current_euid();
+        assert!(can_access_user_files(uid));
+        assert!(!can_access_user_files(uid.wrapping_add(1)));
+    }
+
+    #[test]
+    fn privsep_exec_honors_server_and_key_commands() {
+        let mut eff = ServerConfig::default().resolve_for_login("alice", &[], "127.0.0.1".parse().unwrap());
+        let mut perms = default_authorized_permissions();
+        assert_eq!(privsep_exec_policy("alice", &eff, &perms).unwrap(), None);
+        for literal in ["none", "", "restricted"] {
+            perms.force_command = Some(literal.into());
+            assert_eq!(privsep_exec_policy("alice", &eff, &perms).unwrap().as_deref(), Some(literal));
+        }
+        eff.force_command = Some("server-command".into());
+        assert_eq!(privsep_exec_policy("alice", &eff, &perms).unwrap().as_deref(), Some("server-command"));
+        eff.force_command = Some("internal-sftp -R".into());
+        assert!(privsep_exec_policy("alice", &eff, &perms).is_err());
+        eff.force_command = None;
+        perms.force_command = None;
+        eff.permit_root_login = PermitRootLogin::ForcedCommandsOnly;
+        assert!(privsep_exec_policy("root", &eff, &perms).is_err());
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

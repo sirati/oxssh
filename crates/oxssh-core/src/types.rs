@@ -31,11 +31,8 @@ pub struct ResumeSecret(pub [u8; 32]);
 
 impl PartialEq for ResumeSecret {
     fn eq(&self, other: &Self) -> bool {
-        let mut diff = 0u8;
-        for (&x, &y) in self.0.iter().zip(other.0.iter()) {
-            diff |= x ^ y;
-        }
-        std::hint::black_box(diff) == 0
+        use subtle::ConstantTimeEq;
+        bool::from(self.0.ct_eq(&other.0))
     }
 }
 

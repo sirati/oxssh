@@ -80,7 +80,7 @@ impl Capabilities {
 }
 
 /// Supported authentication methods on `oxssh/1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthMethodPayload {
     /// OpenSSH public key or OpenSSH user certificate signature bound to the TLS exporter secret.
     PublicKey {
@@ -102,6 +102,20 @@ pub enum AuthMethodPayload {
         session_id: SessionId,
         resume_secret: ResumeSecret,
     },
+}
+
+// Protocol error paths may log unexpected frames. Keep all contents private,
+// including newly added fields on existing variants.
+impl fmt::Debug for AuthMethodPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::PublicKey { .. } => "PublicKey",
+            Self::PublicKeyProbe { .. } => "PublicKeyProbe",
+            Self::Password { .. } => "Password",
+            Self::KeyboardInteractiveResponse { .. } => "KeyboardInteractiveResponse",
+            Self::SessionResume { .. } => "SessionResume",
+        })
+    }
 }
 
 /// Single-use forward-secret 0-RTT challenge issued by the server after full authentication.
@@ -200,7 +214,7 @@ impl SystemNoticeEvent {
 }
 
 /// All protocol control and stream header messages in `oxssh/1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OxMessage {
     // ---- Handshake & 0-RTT ----
     ClientHello {
@@ -605,8 +619,93 @@ pub enum OxMessage {
     },
 }
 
+// Protocol error paths may log unexpected frames. Keep all contents private,
+// including newly added fields on existing variants.
+impl fmt::Debug for OxMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ClientHello { .. } => "ClientHello",
+            Self::ServerHello { .. } => "ServerHello",
+            Self::AuthRequest { .. } => "AuthRequest",
+            Self::AuthChallenge { .. } => "AuthChallenge",
+            Self::AuthResult { .. } => "AuthResult",
+            Self::SessionOpen { .. } => "SessionOpen",
+            Self::SessionOpened { .. } => "SessionOpened",
+            Self::SessionResume { .. } => "SessionResume",
+            Self::SessionResumed { .. } => "SessionResumed",
+            Self::SessionData { .. } => "SessionData",
+            Self::SessionInput { .. } => "SessionInput",
+            Self::SessionAck { .. } => "SessionAck",
+            Self::SessionListRequest => "SessionListRequest",
+            Self::SessionListResponse { .. } => "SessionListResponse",
+            Self::SessionEnd { .. } => "SessionEnd",
+            Self::PtyRequest { .. } => "PtyRequest",
+            Self::ShellRequest => "ShellRequest",
+            Self::ExecRequest { .. } => "ExecRequest",
+            Self::SubsystemRequest { .. } => "SubsystemRequest",
+            Self::EnvRequest { .. } => "EnvRequest",
+            Self::WindowChange { .. } => "WindowChange",
+            Self::SignalRequest { .. } => "SignalRequest",
+            Self::ExitStatus { .. } => "ExitStatus",
+            Self::ExitSignal { .. } => "ExitSignal",
+            Self::DirectTcpOpen { .. } => "DirectTcpOpen",
+            Self::ReverseTcpListen { .. } => "ReverseTcpListen",
+            Self::ReverseTcpCancel { .. } => "ReverseTcpCancel",
+            Self::ReverseTcpAccepted { .. } => "ReverseTcpAccepted",
+            Self::DirectUdpOpen { .. } => "DirectUdpOpen",
+            Self::ReverseUdpListen { .. } => "ReverseUdpListen",
+            Self::ReverseUdpCancel { .. } => "ReverseUdpCancel",
+            Self::UdpDatagram { .. } => "UdpDatagram",
+            Self::StreamLocalOpen { .. } => "StreamLocalOpen",
+            Self::StreamLocalListen { .. } => "StreamLocalListen",
+            Self::StreamLocalCancel { .. } => "StreamLocalCancel",
+            Self::StreamLocalAccepted { .. } => "StreamLocalAccepted",
+            Self::AgentForwardRequest => "AgentForwardRequest",
+            Self::AgentChannelOpen => "AgentChannelOpen",
+            Self::X11ForwardRequest { .. } => "X11ForwardRequest",
+            Self::X11ChannelOpen { .. } => "X11ChannelOpen",
+            Self::TunnelOpen { .. } => "TunnelOpen",
+            Self::TunnelPacket { .. } => "TunnelPacket",
+            Self::ProxyJumpUdpOpen { .. } => "ProxyJumpUdpOpen",
+            Self::StdioForwardOpen { .. } => "StdioForwardOpen",
+            Self::ChannelResponse { .. } => "ChannelResponse",
+            Self::Ping { .. } => "Ping",
+            Self::Pong { .. } => "Pong",
+            Self::KeystrokeChaff { .. } => "KeystrokeChaff",
+            Self::RedundancyFeedback { .. } => "RedundancyFeedback",
+            Self::GracefulRestartNotice { .. } => "GracefulRestartNotice",
+            Self::ErrorNotice { .. } => "ErrorNotice",
+            Self::ScreenDiffFrame { .. } => "ScreenDiffFrame",
+            Self::ScreenDiffControl { .. } => "ScreenDiffControl",
+            Self::ShellAssistConfig { .. } => "ShellAssistConfig",
+            Self::ShellAssistPayload { .. } => "ShellAssistPayload",
+            Self::ShellAssistPrefetch { .. } => "ShellAssistPrefetch",
+            Self::MultipathGroupRequest { .. } => "MultipathGroupRequest",
+            Self::MultipathGroupGrant { .. } => "MultipathGroupGrant",
+            Self::MultipathJoin { .. } => "MultipathJoin",
+            Self::MultipathJoinAck { .. } => "MultipathJoinAck",
+            Self::MultipathStripe { .. } => "MultipathStripe",
+            Self::MultipathStripeAck { .. } => "MultipathStripeAck",
+            Self::ZeroRttDeviceRegister { .. } => "ZeroRttDeviceRegister",
+            Self::ZeroRttChallengeReplenish { .. } => "ZeroRttChallengeReplenish",
+            Self::ZeroRttChallengeHello { .. } => "ZeroRttChallengeHello",
+            Self::SystemNotice { .. } => "SystemNotice",
+            Self::SessionHandoff { .. } => "SessionHandoff",
+            Self::ZeroRttSessionChallengeRequest { .. } => "ZeroRttSessionChallengeRequest",
+            Self::ZeroRttSessionChallengeReplenish { .. } => "ZeroRttSessionChallengeReplenish",
+            Self::ExtensionNegotiate { .. } => "ExtensionNegotiate",
+            Self::ExtensionNegotiateReply { .. } => "ExtensionNegotiateReply",
+            Self::BulkSidecarAuth { .. } => "BulkSidecarAuth",
+            Self::TrustedRelayOpen { .. } => "TrustedRelayOpen",
+            Self::TrustedRelayAck { .. } => "TrustedRelayAck",
+            Self::RichTransportOpen { .. } => "RichTransportOpen",
+            Self::RichTransportAck { .. } => "RichTransportAck",
+        })
+    }
+}
+
 /// Authenticated bulk sidecar grant returned inside [`OxMessage::ExtensionNegotiateReply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BulkSidecarGrantWire {
     /// Primary session handshake identifier.
     pub handshake_id: [u8; 16],
@@ -618,10 +717,31 @@ pub struct BulkSidecarGrantWire {
     pub max_datagram_bytes: u16,
 }
 
+// Protocol error paths may log unexpected frames. Keep all contents private,
+// including newly added fields on existing variants.
+impl fmt::Debug for BulkSidecarGrantWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BulkSidecarGrantWire").finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod extension_wire_tests {
     use super::*;
     use crate::wire::{OXSSH_PROTO_VERSION, decode_payload, encode_payload};
+
+    #[test]
+    fn diagnostics_only_identify_the_message_kind() {
+        let auth = AuthMethodPayload::Password { password: "sensitive".into() };
+        assert_eq!(format!("{auth:?}"), "Password");
+        let msg = OxMessage::AuthRequest { username: "alice".into(), method: auth };
+        assert_eq!(format!("{msg:?}"), "AuthRequest");
+        let grant = BulkSidecarGrantWire {
+            handshake_id: [0;16], grant_token: [99;32], max_rx_ram_bytes: 4096,
+            max_datagram_bytes: 1200,
+        };
+        assert!(!format!("{grant:?}").contains("99"));
+    }
 
     #[test]
     fn append_only_extension_variants_roundtrip_and_preserve_existing_tags() {

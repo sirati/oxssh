@@ -340,7 +340,7 @@ async fn drive_inbound_control_stream(
 // ============================================================================
 
 /// Parsed HTTP/3 Extended CONNECT request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExtendedConnectRequest {
     pub method: String,
     pub protocol: Option<String>,
@@ -348,6 +348,17 @@ pub struct ExtendedConnectRequest {
     pub authority: String,
     pub path: String,
     pub headers: HeaderMap,
+}
+
+impl std::fmt::Debug for ExtendedConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtendedConnectRequest")
+            .field("method", &self.method)
+            .field("protocol", &self.protocol)
+            .field("path", &"[REDACTED]")
+            .field("header_count", &self.headers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ExtendedConnectRequest {
@@ -430,9 +441,15 @@ impl ExtendedConnectRequest {
                 let hdr_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                     OxError::Protocol(format!("invalid HTTP/3 header name: {name:?}"))
                 })?;
-                let hdr_val = HeaderValue::from_str(&value).map_err(|_| {
+                let mut hdr_val = HeaderValue::from_str(&value).map_err(|_| {
                     OxError::Protocol(format!("invalid HTTP/3 header value for {name:?}"))
                 })?;
+                if hdr_name == "authorization" {
+                    if headers.contains_key(&hdr_name) {
+                        return Err(OxError::Protocol("duplicate Authorization header".into()));
+                    }
+                    hdr_val.set_sensitive(true);
+                }
                 headers.append(hdr_name, hdr_val);
             }
         }
@@ -622,7 +639,7 @@ pub fn qpack_encode_headers(fields: &[(String, String)]) -> Result<Bytes> {
         let lower_name = name.to_ascii_lowercase();
         let name_bytes = lower_name.as_bytes();
         let val_bytes = value.as_bytes();
-        let sensitive = lower_name == "authorization" || lower_name == "cookie";
+        let sensitive = matches!(lower_name.as_str(), "authorization" | "cookie" | ":path");
 
         if !sensitive && let Some(exact_idx) = qpack_static_find_exact(name_bytes, val_bytes) {
             // Indexed Field Line (static): 1 1 <6-bit index>
@@ -1145,6 +1162,15 @@ mod tests {
     }
 
     #[test]
+    fn qpack_never_indexes_secret_request_fields() {
+        for name in [":path", "authorization", "cookie"] {
+            let encoded = qpack_encode_headers(&[(name.into(), "secret".into())]).unwrap();
+            // After the two-byte prefix, expect a static name reference with N set.
+            assert_eq!(encoded[2] & 0xf0, 0x70);
+        }
+    }
+
+    #[test]
     fn qpack_extended_connect_ssh3_roundtrip_and_huffman_interop() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1168,6 +1194,16 @@ mod tests {
         let encoded = qpack_encode_headers(&req.to_header_fields()).unwrap();
         let decoded_fields = qpack_decode_headers(&encoded, 65_536).unwrap();
         let decoded = ExtendedConnectRequest::from_header_fields(decoded_fields).unwrap();
+
+        assert!(decoded.headers["authorization"].is_sensitive());
+        for request in [&req, &decoded] {
+            let debug = format!("{request:?}");
+            assert!(!debug.contains("secret-ssh3-endpoint"));
+            assert!(!debug.contains("payload.sig"));
+        }
+        let mut duplicate = req.to_header_fields();
+        duplicate.push(("Authorization".into(), "Basic dTpw".into()));
+        assert!(ExtendedConnectRequest::from_header_fields(duplicate).is_err());
 
         assert_eq!(decoded.method, "CONNECT");
         assert_eq!(decoded.protocol.as_deref(), Some("ssh3"));

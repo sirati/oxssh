@@ -1343,12 +1343,22 @@ pub trait LinkConnector: Send + Sync + 'static {
 
 /// Built-in [`LinkConnector`] that opens direct TCP streams to `remote`, sets
 /// `TCP_NODELAY`, and writes the 24-byte `"QMUX"` [`Hello`] handshake.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpLinkConnector {
     remote: SocketAddr,
     session_token: [u8; SESSION_TOKEN_LEN],
     total_slots: u16,
     connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for TcpLinkConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpLinkConnector")
+            .field("remote", &self.remote)
+            .field("total_slots", &self.total_slots)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TcpLinkConnector {

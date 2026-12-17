@@ -40,18 +40,25 @@ impl TokenContext {
             .unwrap_or(&self.local_hostname)
     }
 
-    /// Computes `%C`: deterministic 40-char lowercase hex BLAKE3 digest of `%l%h%p%r`.
-    ///
-    /// Truncated to 160 bits (40 hex characters) so `ControlPath ~/.ssh/cm-%C` matches
-    /// OpenSSH's 40-character `%C` width and fits comfortably inside `sun_path`.
+    /// Keep the OpenSSH-compatible 40 hex character width. Frame each
+    /// field so host, port and username boundaries cannot be reinterpreted.
     pub fn connection_hash(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(self.local_hostname.as_bytes());
-        hasher.update(self.remote_host.as_bytes());
-        hasher.update(self.remote_port.to_string().as_bytes());
-        hasher.update(self.remote_user.as_bytes());
-        let hash = hasher.finalize();
-        hex::encode(&hash.as_bytes()[..20])
+        let mut hasher = blake3::Hasher::new_derive_key("oxssh control path v2");
+        for field in [
+            self.local_hostname.as_bytes(),
+            self.remote_host.as_bytes(),
+            &self.remote_port.to_be_bytes(),
+            self.remote_user.as_bytes(),
+            self.jump_host.as_deref().unwrap_or_default().as_bytes(),
+            self.host_key_alias
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        ] {
+            hasher.update(&(field.len() as u64).to_be_bytes());
+            hasher.update(field);
+        }
+        hex::encode(&hasher.finalize().as_bytes()[..20])
     }
 }
 
@@ -68,11 +75,21 @@ impl TokenContext {
 /// - `%L` first component of local hostname
 /// - `%l` full local hostname
 /// - `%d` local user home directory
-/// - `%C` BLAKE3 hash (40 hex chars) of `%l%h%p%r`
+/// - `%C` route-specific BLAKE3 hash (40 hex chars)
 /// - `%k` host key alias (or remote hostname)
 /// - `%j` jump host
 /// - `%T` local tunnel device name
 pub fn expand_tokens(input: &str, ctx: &TokenContext) -> Result<String> {
+    expand(input, ctx, false)
+}
+
+/// Only validate substituted fields. Configured shell syntax remains intact.
+/// Quoting a value without knowing the surrounding shell grammar is unsafe.
+pub(crate) fn expand_command(input: &str, ctx: &TokenContext) -> Result<String> {
+    expand(input, ctx, true)
+}
+
+fn expand(input: &str, ctx: &TokenContext, command: bool) -> Result<String> {
     if !input.contains('%') {
         return Ok(input.to_string());
     }
@@ -90,6 +107,7 @@ pub fn expand_tokens(input: &str, ctx: &TokenContext) -> Result<String> {
                 "trailing '%' in token string: '{input}'"
             )));
         };
+        let start = out.len();
         match tok {
             '%' => out.push('%'),
             'h' => out.push_str(&ctx.remote_host),
@@ -112,6 +130,21 @@ pub fn expand_tokens(input: &str, ctx: &TokenContext) -> Result<String> {
             other => {
                 return Err(OxError::Config(format!(
                     "unsupported percent token '%{other}' in '{input}'"
+                )));
+            }
+        }
+        if command && tok != '%' {
+            let value = &out[start..];
+            if value.starts_with('-')
+                || !value.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || "._-@,:/+".contains(c)
+                        || (cfg!(unix) && c == '%')
+                        || (tok == 'j' && matches!(c, '[' | ']'))
+                })
+            {
+                return Err(OxError::Config(format!(
+                    "unsafe value for %{tok} in command"
                 )));
             }
         }
@@ -245,13 +278,50 @@ mod tests {
     }
 
     #[test]
+    fn control_path_separates_routes_and_field_boundaries() {
+        let mut a = sample_ctx();
+        a.remote_host = "server1".into();
+        a.remote_port = 23;
+        let mut b = a.clone();
+        b.remote_host = "server".into();
+        b.remote_port = 123;
+        assert_ne!(a.connection_hash(), b.connection_hash());
+        let mut c = a.clone();
+        c.jump_host = None;
+        assert_ne!(a.connection_hash(), c.connection_hash());
+        c = a.clone();
+        c.host_key_alias = None;
+        assert_ne!(a.connection_hash(), c.connection_hash());
+    }
+
+    #[test]
+    fn only_shell_bound_substitutions_need_command_validation() {
+        let mut ctx = sample_ctx();
+        ctx.remote_user = "name with spaces".into();
+        assert_eq!(expand_tokens("%r", &ctx).unwrap(), ctx.remote_user);
+        assert!(expand_command("echo %r", &ctx).is_err());
+        assert_eq!(
+            expand_command("echo %%r && echo %h", &ctx).unwrap(),
+            "echo %r && echo 10.0.0.5"
+        );
+        for value in [
+            "-option",
+            "two words",
+            "a;b",
+            "bad\nline",
+            "a'b",
+            "a$b",
+            "a|b",
+        ] {
+            ctx.remote_host = value.to_owned();
+            assert!(expand_command("helper '%h'", &ctx).is_err());
+        }
+    }
+
+    #[test]
     fn expands_all_tokens() {
         let ctx = sample_ctx();
-        let expanded = expand_tokens(
-            "%%|%h|%n|%p|%r|%u|%i|%L|%l|%d|%k|%j|%T",
-            &ctx,
-        )
-        .unwrap();
+        let expanded = expand_tokens("%%|%h|%n|%p|%r|%u|%i|%L|%l|%d|%k|%j|%T", &ctx).unwrap();
         assert_eq!(
             expanded,
             "%|10.0.0.5|prod-db|2222|deploy|alice|1000|workstation|workstation.corp.local|/home/alice|prod-alias|bastion|tun0"

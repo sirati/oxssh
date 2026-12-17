@@ -44,6 +44,13 @@ fn zero_rtt_seal_open_and_tamper_rejection() {
     let opened = open_zero_rtt(&env, &server_sk).unwrap();
     assert_eq!(opened, pt);
 
+    let mut oversized = env.clone();
+    oversized.ciphertext.resize(oxssh_core::MAX_ZERO_RTT_TOKEN_BYTES + 17, 0);
+    assert!(matches!(
+        open_zero_rtt(&oversized, &server_sk),
+        Err(oxssh_core::OxError::FrameTooLarge { .. })
+    ));
+
     // Tampering attempt_idx in AAD must break authentication.
     env.attempt_idx = 1;
     assert!(open_zero_rtt(&env, &server_sk).is_err());
@@ -250,4 +257,38 @@ fn capabilities_opt_in_defaults_and_extended_messages_roundtrip() {
         let decoded: OxMessage = decode_payload(&encoded[FRAME_HEADER_LEN..]).unwrap();
         assert_eq!(msg, decoded);
     }
+}
+
+#[test]
+fn replay_cache_preserves_live_entries_under_pressure_and_at_expiry() {
+    let mut table = ReplayDedupTable::new(10, 16);
+    let id = |i| HandshakeId([i; 16]);
+    for i in 0..16 {
+        assert_eq!(table.check_and_record(id(i), 0, 10, 0), DedupOutcome::AcceptFirst);
+    }
+    assert_eq!(table.check_and_record(id(16), 0, 10, 10), DedupOutcome::ReplayAttack);
+    assert_eq!(table.check_and_record(id(0), 0, 10, 20), DedupOutcome::ReplayAttack);
+    assert_eq!(
+        table.check_and_record(id(0), 1, 10, 20),
+        DedupOutcome::BenignDuplicate { winning_attempt: 0 }
+    );
+    assert_eq!(table.check_and_record(id(16), 0, 21, 21), DedupOutcome::AcceptFirst);
+    assert_eq!(table.len(), 1);
+}
+
+#[test]
+fn wire_rejects_noncanonical_lengths_and_truncated_enum_tags() {
+    assert!(decode_payload::<String>(&[0x80, 0]).is_err());
+    let mut overflow = [0x80; 10];
+    overflow[9] = 2;
+    assert!(decode_payload::<Vec<u8>>(&overflow).is_err());
+    assert!(decode_payload::<Option<bool>>(&[2]).is_err());
+    #[derive(serde::Deserialize)]
+    enum Tag {
+        First,
+    }
+    assert!(decode_payload::<Tag>(&[0x80, 0x80, 0x80, 0x80, 0x10]).is_err());
+    assert!(decode_payload::<Tag>(&[0]).is_ok());
+    let valid = "x".repeat(128);
+    assert_eq!(decode_payload::<String>(&encode_payload(&valid).unwrap()).unwrap(), valid);
 }

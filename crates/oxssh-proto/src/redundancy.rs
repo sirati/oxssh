@@ -113,7 +113,7 @@ impl SlidingDedupWindow {
             self.bitmap[0] |= 1;
             true
         } else {
-            let age = (-diff) as u32;
+            let age = diff.unsigned_abs();
             if age >= Self::WINDOW_SIZE {
                 return false;
             }
@@ -294,6 +294,7 @@ mod tests {
     fn sliding_dedup_window_handles_duplicates_and_reordering() {
         let mut w = SlidingDedupWindow::new();
         assert!(w.check_and_insert(10));
+        assert!(!w.check_and_insert(10 + (1 << 31))); // ambiguous half-range
         assert!(!w.check_and_insert(10)); // dup
         assert!(w.check_and_insert(15));
         assert!(w.check_and_insert(12)); // out-of-order within window

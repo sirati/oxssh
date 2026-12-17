@@ -511,8 +511,8 @@ pub struct ControlMasterActor<B: MuxBackend> {
 }
 
 impl<B: MuxBackend> ControlMasterActor<B> {
-    /// Bind the IPC listener at `config.control_path` (enforcing `0700` parent
-    /// directory permissions, `0600` socket permissions, stale socket cleanup,
+    /// Bind the IPC listener at `config.control_path` (creating new parent
+    /// directories with `0700`, enforcing `0600` sockets, stale socket cleanup,
     /// and `peer_cred` UID enforcement on Unix) and return the actor paired
     /// with its lock-free `ControlMasterHandle`.
     pub async fn bind(

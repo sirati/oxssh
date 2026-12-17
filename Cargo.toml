@@ -113,7 +113,7 @@ ssh-key = { version = "=0.7.0-rc.13", features = ["ed25519", "ecdsa", "rsa", "en
 ssh-encoding = "=0.4.0-rc.2"
 blake3 = "1.8"
 chacha20poly1305 = "0.10"
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 rand = "0.9"
 zeroize = { version = "1.8", features = ["derive"] }

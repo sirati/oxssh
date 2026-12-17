@@ -64,7 +64,7 @@ pub struct Ssh3ServerConfig {
     pub url_path: String,
     /// Optional single-store OpenSSH `authorized_keys` verifier for conversation-bound JWT auth.
     pub authorized_keys: Option<AuthorizedKeysVerifier>,
-    /// Optional per-user `authorized_keys` lookup (checked before `authorized_keys`).
+    /// Authoritative per-user lookup. A denial never falls back to the shared key store.
     pub authorized_keys_for_user: Option<AuthorizedKeysLookup>,
     /// Optional HTTP Basic password verifier (disabled by default).
     pub password_verifier: Option<PasswordVerifier>,
@@ -268,6 +268,7 @@ pub enum Ssh3ServerEvent {
     ConversationEstablished(AuthenticatedConversation),
     /// An authenticated conversation's Extended CONNECT control stream closed.
     ConversationClosed {
+        conversation_id: [u8; SSH3_CONVERSATION_ID_LEN],
         conversation_control_stream_id: u64,
         username: String,
     },
@@ -516,6 +517,7 @@ impl Ssh3ServerHandler {
                     if let Some(conv) = conversations.remove(&closed_conv_id) {
                         let _ = event_tx
                             .send(Ssh3ServerEvent::ConversationClosed {
+                                conversation_id,
                                 conversation_control_stream_id: closed_conv_id,
                                 username: conv.username,
                             })
@@ -600,8 +602,9 @@ impl Ssh3ServerHandler {
 
                         let (username, auth_method, permissions) = match auth_result {
                             Ok(ok) => ok,
-                            Err(err) => {
-                                tracing::debug!(peer = %peer_addr, error = %err, "SSH3 auth rejected");
+                            Err(_) => {
+                                // External verifier errors can contain credentials.
+                                tracing::debug!(peer = %peer_addr, "SSH3 auth rejected");
                                 if !self.config.auth_failure_floor.is_zero() {
                                     let jitter_ms = rand::rng().next_u64() % 21;
                                     tokio::time::sleep_until(
@@ -861,6 +864,17 @@ impl Ssh3ServerHandler {
         }
 
         let _ = shutdown_tx.send(true);
+        // Connection loss can win the race with a per-stream close notice.
+        // Retire each remaining conversation under its original exporter ID.
+        for (conversation_control_stream_id, conv) in conversations {
+            if event_tx.send(Ssh3ServerEvent::ConversationClosed {
+                conversation_id,
+                conversation_control_stream_id,
+                username: conv.username,
+            }).await.is_err() {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -891,15 +905,12 @@ impl Ssh3ServerHandler {
                     .ok()
                     .map(|c| c.effective_username().to_owned());
 
-                let verifier = user_hint
-                    .as_deref()
-                    .and_then(|u| {
-                        self.config
-                            .authorized_keys_for_user
-                            .as_ref()
-                            .and_then(|lookup| lookup(u, peer_addr.ip()))
-                    })
-                    .or_else(|| self.config.authorized_keys.clone());
+                let verifier = match &self.config.authorized_keys_for_user {
+                    Some(lookup) => user_hint.as_deref()
+                        .filter(|user| !user.is_empty())
+                        .and_then(|user| lookup(user, peer_addr.ip())),
+                    None => self.config.authorized_keys.clone(),
+                };
 
                 if let Some(ref ak_verifier) = verifier {
                     match verify_ssh3_jwt_against_authorized_keys(

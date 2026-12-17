@@ -433,7 +433,9 @@ pub fn parse_tab_completion_output(
     let sent_trimmed = sent_input.trim_end();
     if edited.len() > sent_trimmed.len() && edited.starts_with(sent_trimmed) {
         let completed_token = if sent_input.ends_with(' ') {
-            edited[sent_input.len().min(edited.len())..]
+            edited
+                .strip_prefix(sent_input)
+                .unwrap_or_default()
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
@@ -854,7 +856,15 @@ impl PtyShellProber {
     }
 
     fn push_unique_completion_task(&mut self, task: CompletionProbeTask) {
-        if self.probed_prefixes.contains(&task.prefix) {
+        // These bytes are typed directly into an interactive PTY before Tab.
+        if std::iter::once(&task.prefix)
+            .chain(task.program.iter())
+            .chain(task.subcommand.iter())
+            .chain(task.filter_token.iter())
+            .any(|value| crate::shell_init::validate_prefix(value).is_err())
+            || self.completion_queue.len() >= 256
+            || self.probed_prefixes.contains(&task.prefix)
+        {
             return;
         }
         if self.completion_queue.iter().any(|t| t.prefix == task.prefix) {
@@ -1013,6 +1023,9 @@ impl PtyShellProber {
                     b"\x15".to_vec()
                 };
 
+                if self.probed_prefixes.len() >= 4096 {
+                    self.probed_prefixes.clear();
+                }
                 self.probed_prefixes.insert(task.prefix.clone());
 
                 let is_filepath = task.is_filepath_query || looks_like_filepath_list(&cands);
@@ -1196,16 +1209,15 @@ impl PtyShellProber {
         if !trim_pref.is_empty()
             && let Some(rest) = full.strip_prefix(trim_pref)
         {
-            return rest.trim_start().to_owned();
+            return rest.to_owned();
         }
         String::new()
     }
 
     fn record_history_entry(&mut self, entry: &str) {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
+        let Some(trimmed) = crate::shell_init::history_command(entry) else {
             return;
-        }
+        };
         if self.history.last().is_some_and(|last| last == trimmed) {
             return;
         }
@@ -1447,6 +1459,26 @@ mod tests {
             level: 1,
         });
         assert!(prober.pump_next_probe(&m).is_empty());
+    }
+
+    #[test]
+    fn reject_unsafe_probe_input_and_mismatched_inline_prefix() {
+        let mut prober = PtyShellProber::new(ProbeConfig::default(), true);
+        for prefix in ["bad\r", "bad\t", "bad\x03", "bad\x1b", "bad\u{009b}"] {
+            prober.enqueue_prefetch(PrefetchHint::FilePath {
+                prefix: prefix.into(),
+                token: "file".into(),
+            });
+        }
+        assert!(prober.completion_queue.is_empty());
+        prober.record_history_entry(" private");
+        assert!(prober.history().is_empty());
+
+        let mut mirror = TerminalMirror::new(win_size(80, 24));
+        mirror.feed(b"$ ");
+        let before = mirror.snapshot();
+        mirror.feed("git界".as_bytes());
+        assert!(parse_tab_completion_output(&before, &mirror.snapshot(), "$ ", "git ").is_empty());
     }
 
     #[test]

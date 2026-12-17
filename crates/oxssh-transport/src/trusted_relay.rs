@@ -285,6 +285,9 @@ async fn dial(
         .map_err(|e| OxError::Transport(e.to_string()))?
         .await
         .map_err(|e| OxError::Transport(e.to_string()))?;
+    if crate::negotiated_alpn(&c).as_deref() != Some(ALPN_OXSSH_BULK_V1) {
+        return Err(OxError::Protocol("expected relay oxssh-bulk/1 ALPN".into()));
+    }
     let (mut send, mut recv) = c
         .open_bi()
         .await

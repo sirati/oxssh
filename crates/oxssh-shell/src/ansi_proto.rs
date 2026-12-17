@@ -553,7 +553,7 @@ impl AnsiExtStreamParser {
                     warn!(byte, "aborting malformed OXSSH1 APC frame on illegal byte");
                     self.reset_discard();
                     self.step(byte, clean, messages);
-                } else if self.pending_raw.len() + 1 >= MAX_ANSI_FRAME_BYTES {
+                } else if self.pending_raw.len() + 1 + APC_ST.len() > MAX_ANSI_FRAME_BYTES {
                     self.oversized_frames = self.oversized_frames.saturating_add(1);
                     warn!("aborting oversized OXSSH1 APC frame");
                     self.pending_raw.clear();
@@ -624,7 +624,12 @@ impl AnsiExtStreamParser {
                         warn!("aborting oversized tmux-wrapped OXSSH1 frame");
                         self.pending_raw.clear();
                         self.dcs_inner.clear();
-                        self.state = ParserState::DcsOversizedDrain;
+                        // This byte may be the first half of the final ST.
+                        self.state = if byte == 0x1b {
+                            ParserState::DcsOversizedDrainEsc
+                        } else {
+                            ParserState::DcsOversizedDrain
+                        };
                     } else {
                         self.flush_to_clean(clean);
                         self.step(byte, clean, messages);
@@ -831,6 +836,22 @@ mod tests {
             assert!(tmux.starts_with(TMUX_DCS_PREFIX));
             assert!(tmux.ends_with(APC_ST));
             assert_eq!(decode_apc_frame(&tmux).expect("decode tmux"), msg);
+        }
+    }
+
+    #[test]
+    fn one_byte_over_limit_resumes_after_split_terminator() {
+        for mut frame in [APC_PREFIX.to_vec(), wrap_tmux_passthrough(APC_PREFIX)] {
+            if frame.starts_with(TMUX_DCS_PREFIX) {
+                frame.truncate(frame.len() - APC_ST.len());
+            }
+            frame.resize(MAX_ANSI_FRAME_BYTES - 1, b'a');
+            frame.push(0x1b);
+            let mut parser = AnsiExtStreamParser::new(true);
+            assert_eq!(parser.feed(&frame), (vec![], vec![]));
+            assert_eq!(parser.feed(b"\\visible"), (b"visible".to_vec(), vec![]));
+            assert_eq!(parser.oversized_frames(), 1);
+            assert_eq!(parser.malformed_frames(), 0);
         }
     }
 

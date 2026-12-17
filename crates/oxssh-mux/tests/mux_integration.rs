@@ -643,6 +643,48 @@ async fn backend_closure_cleanly_terminates_master() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unix_private_new_directory_and_replaced_socket_survive_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempSocketDir::new("new");
+    let sock = tmp.socket_path("ctl.sock");
+    let (backend, _stats_rx) = spawn_mock_backend();
+    let bound = ControlMasterActor::bind(
+        ControlMasterConfig::new(&sock, ControlPersist::Yes),
+        backend,
+    )
+    .await
+    .unwrap();
+    let mode = std::fs::metadata(&tmp.dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    std::fs::rename(&sock, tmp.socket_path("old")).unwrap();
+    let _replacement = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    drop(bound);
+    assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_rejects_writable_parent_without_changing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempSocketDir::new("unsafe");
+    std::fs::create_dir(&tmp.dir).unwrap();
+    std::fs::set_permissions(&tmp.dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = tmp.socket_path("ctl.sock");
+    let (backend, _) = spawn_mock_backend();
+    let result = ControlMasterActor::spawn(
+        ControlMasterConfig::new(&sock, ControlPersist::Yes),
+        backend,
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(!sock.exists());
+    assert_eq!(std::fs::metadata(&tmp.dir).unwrap().permissions().mode() & 0o777, 0o777);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unix_permissions_stale_socket_cleanup_and_active_protection() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -658,7 +700,7 @@ async fn unix_permissions_stale_socket_cleanup_and_active_protection() {
     }
     assert!(sock.exists());
 
-    // 2. Starting ControlMasterActor must tighten parent dir to 0700, remove the
+    // 2. Starting ControlMasterActor must preserve parent permissions, remove the
     //    stale socket, bind cleanly, and set socket mode to 0600.
     let (backend, _stats_rx) = spawn_mock_backend();
     let (mut handle, join) = ControlMasterActor::spawn(
@@ -669,7 +711,7 @@ async fn unix_permissions_stale_socket_cleanup_and_active_protection() {
     .unwrap();
 
     let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700, "parent dir must be tightened to 0700");
+    assert_eq!(dir_mode, 0o755, "existing parent permissions must be preserved");
 
     let sock_mode = std::fs::symlink_metadata(&sock)
         .unwrap()

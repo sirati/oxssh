@@ -188,10 +188,16 @@ impl ZstdFramePipeline {
 
     /// Decompress and concatenate independent frames in order.
     pub fn decompress_all_frames(&mut self, frames: &[CompressedFrame]) -> Result<Vec<u8>> {
-        let total_hint: usize = frames.iter().map(|f| f.raw_len).sum();
-        let mut out = Vec::with_capacity(total_hint);
+        let mut out = Vec::new();
         for frame in frames {
             let decoded = self.decompress_frame(&frame.payload, frame.is_compressed)?;
+            if decoded.len() != frame.raw_len {
+                return Err(BulkError::InvalidWireFormat(
+                    "frame raw length mismatch".into(),
+                ));
+            }
+            out.try_reserve(decoded.len())
+                .map_err(|_| BulkError::RamBudgetExceeded)?;
             out.extend_from_slice(&decoded);
         }
         Ok(out)

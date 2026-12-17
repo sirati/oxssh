@@ -133,6 +133,20 @@ fn verifier_for_keys(keys: &[&PrivateKey]) -> AuthorizedKeysVerifier {
 }
 
 #[tokio::test]
+async fn per_user_denial_takes_precedence_over_shared_keys() {
+    let key = gen_ed25519_key();
+    let mut config = Ssh3ServerConfig::new("/per-user", verifier_for_keys(&[&key]));
+    config.authorized_keys_for_user = Some(Arc::new(|_, _| None));
+    let harness = spawn_test_server(config).await;
+    let client = Ssh3ClientConfig::new(
+        format!("localhost:{}", harness.server_addr.port()),
+        "/per-user", "alice", Ssh3ClientAuth::public_key(key),
+    );
+    let result = Ssh3Client::dial(&harness.client_endpoint, harness.server_addr, "localhost", client).await;
+    assert!(matches!(result, Err(OxError::AuthFailed(_))));
+}
+
+#[tokio::test]
 async fn secret_url_path_mismatch_returns_404_and_rejects_unauthenticated_channel() {
     let user_key = gen_ed25519_key();
     let server_cfg = Ssh3ServerConfig::new("/my-hidden-ssh3-path", verifier_for_keys(&[&user_key]));

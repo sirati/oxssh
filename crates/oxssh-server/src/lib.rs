@@ -19,6 +19,7 @@ pub mod forwarding;
 pub mod holder_direct;
 pub mod privsep_ipc;
 pub mod shell_assist;
+pub mod sftp_worker;
 
 pub use auth::{
     AsyncPasswordVerifier, AuthorizedKeysBundle, ServerAuthOverrides, SyncPasswordVerifier,

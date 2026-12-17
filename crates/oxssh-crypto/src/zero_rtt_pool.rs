@@ -70,7 +70,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::keys::{
     HostKeyPair, ct_eq_sha256, dummy_ed25519_public_key, parse_openssh_pubkey, sign_ecdsa_aws_lc,
     ssh_fingerprint_sha256, validate_private_key, validate_public_key, verify_ecdsa_aws_lc,
-    write_file_atomic,
+    create_secret_atomic, write_file_atomic,
 };
 
 /// Wire format version for forward-secret challenge-pool 0-RTT envelopes.
@@ -2377,21 +2377,21 @@ impl LocalFileSealer {
     /// Load or atomically create a `0600` 32-byte ChaCha20Poly1305 wrapping key under `config_dir`.
     pub fn open_or_create(config_dir: impl AsRef<Path>) -> Result<Self> {
         let key_path = config_dir.as_ref().join(CLIENT_LOCAL_SEALER_KEY_FILENAME);
-        let key = if key_path.exists() {
-            let raw = Zeroizing::new(fs::read(&key_path)?);
-            let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
-                OxError::Crypto(format!(
-                    "invalid client vault wrapping key length at {}",
-                    key_path.display()
-                ))
-            })?;
-            Zeroizing::new(arr)
-        } else {
-            let mut arr = Zeroizing::new([0u8; 32]);
-            fill_random(&mut *arr)?;
-            write_file_atomic(&key_path, &*arr, true)?;
-            arr
-        };
+        let mut key = Zeroizing::new([0u8; 32]);
+        if !key_path.try_exists()? {
+            fill_random(&mut *key)?;
+            if create_secret_atomic(&key_path, &*key)? {
+                return Ok(Self { key, key_path });
+            }
+        }
+        let raw = crate::keys::read_key_material(&key_path, 32, true, true)?;
+        if raw.len() != key.len() {
+            return Err(OxError::Crypto(format!(
+                "invalid client vault wrapping key length at {}",
+                key_path.display()
+            )));
+        }
+        key.copy_from_slice(&raw);
         Ok(Self { key, key_path })
     }
 

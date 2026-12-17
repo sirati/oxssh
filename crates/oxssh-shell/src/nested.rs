@@ -19,7 +19,7 @@ use oxssh_core::{OxError, Result};
 use oxssh_term::{SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END, ScreenSnapshot, TerminalMirror};
 use serde::{Deserialize, Serialize};
 
-use crate::ansi_proto::AnsiExtMessage;
+use crate::ansi_proto::{AnsiExtMessage, MAX_ANSI_FRAME_BYTES};
 
 /// Maximum nested OxSSH relay hop depth to prevent routing loops.
 pub const MAX_NESTED_HOP_DEPTH: u8 = 16;
@@ -113,8 +113,8 @@ impl NestedViewport {
     pub const fn fits_within(&self, outer_cols: u16, outer_rows: u16) -> bool {
         self.cols > 0
             && self.rows > 0
-            && self.col.saturating_add(self.cols) <= outer_cols
-            && self.row.saturating_add(self.rows) <= outer_rows
+            && self.cols <= outer_cols.saturating_sub(self.col)
+            && self.rows <= outer_rows.saturating_sub(self.row)
     }
 
     /// Compose an `inner` viewport expressed in this viewport's coordinate frame
@@ -401,6 +401,12 @@ pub fn decode_nested_screen_diff(msg: &AnsiExtMessage) -> Result<Option<Vec<u8>>
     let AnsiExtMessage::NestedScreenDiff { ansi_diff_b64, .. } = msg else {
         return Ok(None);
     };
+    if ansi_diff_b64.len() > MAX_ANSI_FRAME_BYTES {
+        return Err(OxError::FrameTooLarge {
+            actual: ansi_diff_b64.len(),
+            max: MAX_ANSI_FRAME_BYTES,
+        });
+    }
     let bytes = URL_SAFE_NO_PAD
         .decode(ansi_diff_b64.as_bytes())
         .map_err(|e| OxError::Protocol(format!("invalid base64 in NestedScreenDiff: {e}")))?;
@@ -620,7 +626,7 @@ impl NestedRelayState {
                 }
             }
             AnsiExtMessage::HistorySync { .. } | AnsiExtMessage::CompletionCacheUpdate { .. } => {
-                if self.is_relay_active() {
+                if self.is_relay_active() && self.inner_shell_assist_opt_in {
                     action.forward_upstream.push(msg);
                 }
             }
@@ -633,10 +639,13 @@ impl NestedRelayState {
             } => {
                 let next_hop = hop_depth.saturating_add(1);
                 if self.is_relay_active() && next_hop <= MAX_NESTED_HOP_DEPTH {
-                    let mapped_viewport = match self.viewport {
-                        Some(outer_vp) => outer_vp.compose(viewport),
-                        None => viewport,
-                    };
+                    let outer = self
+                        .viewport
+                        .unwrap_or_else(|| NestedViewport::full(self.outer_cols, self.outer_rows));
+                    if !viewport.fits_within(outer.cols, outer.rows) {
+                        return action;
+                    }
+                    let mapped_viewport = outer.compose(viewport);
                     self.last_forwarded_generation = generation;
                     action.forward_upstream.push(AnsiExtMessage::NestedScreenDiff {
                         hop_depth: next_hop,
@@ -687,6 +696,63 @@ mod tests {
             pixel_width: 0,
             pixel_height: 0,
         }
+    }
+
+    #[test]
+    fn reject_oversized_nested_payload_and_overflowing_viewport() {
+        let viewport = NestedViewport {
+            col: u16::MAX - 1,
+            ..NestedViewport::full(3, 1)
+        };
+        assert!(!viewport.fits_within(u16::MAX, 1));
+        let msg = AnsiExtMessage::NestedScreenDiff {
+            hop_depth: 1,
+            viewport,
+            generation: 1,
+            full_resync: true,
+            ansi_diff_b64: "a".repeat(MAX_ANSI_FRAME_BYTES + 1),
+        };
+        assert!(matches!(
+            decode_nested_screen_diff(&msg),
+            Err(OxError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn relay_requires_shell_assist_for_history() {
+        let mut relay = NestedRelayState::new(true, 80, 24, 1000);
+        relay.handle_inner_message(
+            AnsiExtMessage::ClientBeacon {
+                protocol_version: 1,
+                session_nonce: 1,
+                advertised_cols: 80,
+                advertised_rows: 24,
+                shell_assist_opt_in: false,
+                nested_passthrough_opt_in: true,
+                hop_depth: 0,
+            },
+            None,
+        );
+        assert!(relay.is_relay_active());
+        let history = AnsiExtMessage::HistorySync {
+            epoch: 1,
+            total_available: 1,
+            entries: vec!["ls".into()],
+            incremental: true,
+        };
+        assert!(
+            relay
+                .handle_inner_message(history, None)
+                .forward_upstream
+                .is_empty()
+        );
+        let diff = encode_nested_screen_diff(0, NestedViewport::full(81, 24), 1, true, b"");
+        assert!(
+            relay
+                .handle_inner_message(diff, None)
+                .forward_upstream
+                .is_empty()
+        );
     }
 
     #[test]

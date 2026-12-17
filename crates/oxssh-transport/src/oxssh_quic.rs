@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use oxssh_core::{
-    ALPN_OXSSH_BULK_V1, DEFAULT_MAX_CHANNELS_PER_CONN, EXT_BULK_TRANSPORT_V1, FlakyMetrics,
+    ALPN_OXSSH_BULK_V1, ALPN_OXSSH_V1, DEFAULT_MAX_CHANNELS_PER_CONN, EXT_BULK_TRANSPORT_V1, FlakyMetrics,
     HandshakeId, OxError, Result, ResumeSecret, SessionId, StreamPriority, TunnelMode, WindowSize,
     actor::ask,
 };
@@ -158,6 +158,48 @@ pub fn peer_host_key_binding(conn: &quinn::Connection) -> Result<EmbeddedHostKey
         .first()
         .ok_or_else(|| OxError::HostKeyMismatch("empty peer TLS certificate chain".into()))?;
     extract_and_verify_host_key_binding(leaf.as_ref())
+}
+
+fn require_primary_alpn(conn: &quinn::Connection) -> Result<()> {
+    if negotiated_alpn(conn).as_deref() != Some(ALPN_OXSSH_V1) {
+        return Err(OxError::Protocol("expected oxssh/1 ALPN".into()));
+    }
+    Ok(())
+}
+
+fn validate_server_hello(msg: &OxMessage, offered: Capabilities) -> Result<()> {
+    if let OxMessage::ServerHello {
+        version, accepted, duplicate_winner, capabilities, ..
+    } = msg
+    {
+        if *version != OXSSH_PROTO_VERSION {
+            return Err(OxError::Protocol("unsupported ServerHello version".into()));
+        }
+        if *accepted && (*duplicate_winner || offered.intersect(*capabilities) != *capabilities) {
+            return Err(OxError::Protocol("invalid ServerHello negotiation".into()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn server_hello_must_respect_version_and_client_opt_ins() {
+    let offered = Capabilities::client_default();
+    let hello = |version, duplicate_winner, capabilities| OxMessage::ServerHello {
+        version,
+        accepted: true,
+        duplicate_winner,
+        capabilities,
+        server_time_ms: 0,
+        banner: None,
+        resumed_session: None,
+    };
+    let v = OXSSH_PROTO_VERSION;
+    assert!(validate_server_hello(&hello(v, false, offered), offered).is_ok());
+    assert!(validate_server_hello(&hello(v, false, Capabilities::default()), offered).is_ok());
+    assert!(validate_server_hello(&hello(v + 1, false, offered), offered).is_err());
+    assert!(validate_server_hello(&hello(v, true, offered), offered).is_err());
+    assert!(validate_server_hello(&hello(v, false, Capabilities::all()), offered).is_err());
 }
 
 fn set_stream_priority(send: &quinn::SendStream, priority: StreamPriority) {
@@ -827,6 +869,9 @@ pub struct OxAuthConfig {
     pub kbd_interactive_auth: bool,
     pub kbd_interactive_handler: Option<KbdInteractiveCallback>,
     pub session_resume: Option<(SessionId, ResumeSecret)>,
+    /// Additional SSH host identity pin for a live reconnect to the daemon.
+    /// A direct holder uses its independently pinned TLS certificate instead.
+    pub resume_host_fingerprint: Option<String>,
     pub batch_mode: bool,
 }
 
@@ -862,6 +907,7 @@ impl OxAuthConfig {
             kbd_interactive_auth: true,
             kbd_interactive_handler: None,
             session_resume: None,
+            resume_host_fingerprint: None,
             batch_mode: false,
         }
     }
@@ -2356,6 +2402,14 @@ impl OxQuicClient {
         adaptive_socket: Option<Arc<AdaptiveRedundancySocket>>,
         options: OxHandshakeOptions,
     ) -> Result<Self> {
+        require_primary_alpn(&conn)?;
+        if let Some(expected) = &options.auth.resume_host_fingerprint
+            && peer_host_key_binding(&conn)?.fingerprint_sha256 != *expected
+        {
+            return Err(OxError::HostKeyMismatch(
+                "session reconnect host key differs from the original authenticated key".into(),
+            ));
+        }
         let timeout = options.timeout;
         let (mut ctrl_send, mut ctrl_recv) = tokio::time::timeout(timeout, conn.open_bi())
             .await
@@ -2407,6 +2461,7 @@ impl OxQuicClient {
                     )
                 })??;
 
+            validate_server_hello(&server_hello, options.capabilities)?;
             match server_hello {
                 OxMessage::ServerHello {
                     accepted: true,
@@ -2507,6 +2562,7 @@ impl OxQuicClient {
                 .await
                 .map_err(|_| OxError::Timeout("timed out reading ServerHello".into()))??;
 
+            validate_server_hello(&server_hello, options.capabilities)?;
             match server_hello {
                 OxMessage::ServerHello {
                     accepted: false,
@@ -2565,6 +2621,7 @@ impl OxQuicClient {
             match zero_rtt_res {
                 OxMessage::AuthResult {
                     ok: true,
+                    key_accepted_probe: false,
                     server_x25519_pub: srv_pub,
                     ..
                 } => {
@@ -2989,6 +3046,7 @@ impl OxQuicClient {
         is_tcp_companion: bool,
         qmux_links: Option<usize>,
     ) -> Result<u16> {
+        require_primary_alpn(&conn)?;
         let (mut send, mut recv) =
             tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, conn.open_bi())
                 .await
@@ -3492,6 +3550,9 @@ impl OxQuicClient {
         sibling: Option<&BondedPathSnapshot>,
     ) -> Result<BulkSidecarClientHandle> {
         const SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
+        if grant.handshake_id != self.handshake_id.0 {
+            return Err(OxError::Protocol("bulk grant belongs to another handshake".into()));
+        }
         let (path, endpoint, is_qmux) = match sibling {
             None => (&self.conn, &self.endpoint, self.is_tcp_qmux()),
             Some(s) => (&s.conn, &s.endpoint, s.info.transport_kind == OxTransportKind::TcpQmux),
@@ -3714,7 +3775,12 @@ impl OxQuicClient {
                 accepted: true,
                 custody_ram_bytes: granted_ram,
                 ..
-            } => Ok((send, recv, granted_ram)),
+            } if (256 * 1024..=custody_ram_bytes).contains(&granted_ram) => {
+                Ok((send, recv, granted_ram))
+            }
+            OxMessage::TrustedRelayAck { accepted: true, .. } => {
+                Err(OxError::Protocol("invalid relay custody grant".into()))
+            }
             OxMessage::TrustedRelayAck {
                 accepted: false,
                 message,
@@ -4359,6 +4425,7 @@ async fn run_client_auth_sequence(
         .await?;
         if let OxMessage::AuthResult {
             ok: true,
+            key_accepted_probe: false,
             server_x25519_pub,
             ..
         } = read_message(recv).await?
@@ -4519,6 +4586,7 @@ async fn run_client_auth_sequence(
             match read_message(recv).await? {
                 OxMessage::AuthResult {
                     ok: true,
+                    key_accepted_probe: false,
                     server_x25519_pub,
                     ..
                 } => {
@@ -4597,6 +4665,7 @@ async fn run_client_auth_sequence(
             match read_message(recv).await? {
                 OxMessage::AuthResult {
                     ok: true,
+                    key_accepted_probe: false,
                     server_x25519_pub,
                     ..
                 } => {
@@ -4623,6 +4692,29 @@ async fn run_client_auth_sequence(
     Err(OxError::AuthFailed(format!(
         "all oxssh/1 authentication methods failed for user '{user}'"
     )))
+}
+
+// A probe only authorizes the signing step. Authentication requires a separate
+// successful response after submission of the TLS exporter signature.
+fn probe_accepted(reply: OxMessage) -> Result<bool> {
+    match reply {
+        OxMessage::AuthResult { ok: false, key_accepted_probe, .. } => Ok(key_accepted_probe),
+        _ => Err(OxError::Protocol("invalid PublicKeyProbe response".into())),
+    }
+}
+
+#[test]
+fn public_key_probe_cannot_complete_authentication() {
+    let reply = |ok, key_accepted_probe| OxMessage::AuthResult {
+        ok,
+        key_accepted_probe,
+        message: String::new(),
+        server_x25519_pub: None,
+    };
+    assert!(probe_accepted(reply(false, true)).unwrap());
+    assert!(!probe_accepted(reply(false, false)).unwrap());
+    assert!(probe_accepted(reply(true, false)).is_err());
+    assert!(probe_accepted(reply(true, true)).is_err());
 }
 
 /// Probe the server with `PublicKeyProbe` first; only sign the TLS-bound transcript if accepted.
@@ -4676,56 +4768,17 @@ async fn try_pubkey_auth_one(
     )
     .await?;
 
-    match read_message(recv).await? {
-        OxMessage::AuthResult {
-            key_accepted_probe: true,
-            ..
-        } => {
-            debug!(
-                target: "oxssh_diag::d1",
-                "Server accepts key: {} {} {}{}",
-                label,
-                alg,
-                fp,
-                cert_tag
-            );
-        }
-        OxMessage::AuthResult {
-            ok: false,
-            key_accepted_probe: false,
-            ..
-        } => {
-            debug!(
-                target: "oxssh_diag::d2",
-                "Server rejected key: {} {} {}{}",
-                label,
-                alg,
-                fp,
-                cert_tag
-            );
-            return Ok(None);
-        }
-        OxMessage::AuthResult {
-            ok: true,
-            server_x25519_pub,
-            ..
-        } => {
-            debug!(
-                target: "oxssh_diag::d1",
-                "Server accepts key: {} {} {}{}",
-                label,
-                alg,
-                fp,
-                cert_tag
-            );
-            return Ok(Some(server_x25519_pub));
-        }
-        other => {
-            return Err(OxError::Protocol(format!(
-                "expected AuthResult after PublicKeyProbe, got {other:?}"
-            )));
-        }
+    if !probe_accepted(read_message(recv).await?)? {
+        debug!(
+            target: "oxssh_diag::d2",
+            "Server rejected key: {} {} {}{}", label, alg, fp, cert_tag
+        );
+        return Ok(None);
     }
+    debug!(
+        target: "oxssh_diag::d1",
+        "Server accepts key: {} {} {}{}", label, alg, fp, cert_tag
+    );
 
     // Step 2: Sign TLS-exporter-bound transcript and submit `PublicKey`.
     let signature_blob = sign_tls_binding(private_key, exporter_secret, host_key_fp, username)?;
@@ -4745,6 +4798,7 @@ async fn try_pubkey_auth_one(
     match read_message(recv).await? {
         OxMessage::AuthResult {
             ok: true,
+            key_accepted_probe: false,
             server_x25519_pub,
             ..
         } => Ok(Some(server_x25519_pub)),
@@ -4928,60 +4982,17 @@ async fn try_agent_auth_sequence(
             )
             .await?;
 
-            match read_message(recv).await? {
-                OxMessage::AuthResult {
-                    key_accepted_probe: true,
-                    ..
-                } => {
-                    debug!(
-                        target: "oxssh_diag::d1",
-                        "Server accepts key: {} {} {} agent{}",
-                        label,
-                        alg,
-                        fp,
-                        cert_tag
-                    );
-                }
-                OxMessage::AuthResult {
-                    ok: false,
-                    key_accepted_probe: false,
-                    ..
-                } => {
-                    debug!(
-                        target: "oxssh_diag::d2",
-                        "Server rejected agent key: {} {} {}{}",
-                        label,
-                        alg,
-                        fp,
-                        cert_tag
-                    );
-                    continue;
-                }
-                OxMessage::AuthResult {
-                    ok: true,
-                    server_x25519_pub,
-                    ..
-                } => {
-                    debug!(
-                        target: "oxssh_diag::d1",
-                        "Server accepts key: {} {} {} agent{}",
-                        label,
-                        alg,
-                        fp,
-                        cert_tag
-                    );
-                    return Ok(Some(OxAuthOutcome {
-                        server_x25519_pub,
-                        method: "publickey(agent)".into(),
-                        key_fingerprint: Some(fp),
-                    }));
-                }
-                other => {
-                    return Err(OxError::Protocol(format!(
-                        "expected AuthResult after agent PublicKeyProbe, got {other:?}"
-                    )));
-                }
+            if !probe_accepted(read_message(recv).await?)? {
+                debug!(
+                    target: "oxssh_diag::d2",
+                    "Server rejected agent key: {} {} {}{}", label, alg, fp, cert_tag
+                );
+                continue;
             }
+            debug!(
+                target: "oxssh_diag::d1",
+                "Server accepts agent key: {} {} {}{}", label, alg, fp, cert_tag
+            );
 
             // Step 2: Key was accepted by server; request signature from agent.
             let hash_alg = match pubkey.algorithm() {
@@ -5022,6 +5033,7 @@ async fn try_agent_auth_sequence(
             match read_message(recv).await? {
                 OxMessage::AuthResult {
                     ok: true,
+                    key_accepted_probe: false,
                     server_x25519_pub,
                     ..
                 } => {
@@ -5058,7 +5070,7 @@ async fn load_key_with_passphrase(
     passphrase_provider: Option<&PassphraseCallback>,
     batch_mode: bool,
 ) -> Result<PrivateKey> {
-    let pem = Zeroizing::new(tokio::fs::read_to_string(path).await?);
+    let pem = oxssh_crypto::read_private_key_text(path).await?;
     let key = PrivateKey::from_openssh(&*pem)
         .map_err(|e| OxError::Crypto(format!("failed to parse private key: {e}")))?;
     if key.is_encrypted() {
@@ -6553,6 +6565,7 @@ impl OxQuicServer {
         event_tx: mpsc::Sender<OxServerEvent>,
         adaptive_socket: Option<Arc<AdaptiveRedundancySocket>>,
     ) -> Result<()> {
+        require_primary_alpn(&conn)?;
         let (_sock_tx, sock_rx) = watch::channel(adaptive_socket);
         let sock_rx_opt = Some(sock_rx);
         let peer_addr = conn.remote_address();
@@ -9400,14 +9413,14 @@ async fn dispatch_stream_open(
                 recv,
             }
         }
-        other => {
+        _ => {
             let mut s = send;
             let _ = write_message(
                 &mut s,
                 &OxMessage::ChannelResponse {
                     ok: false,
                     bound_port: None,
-                    message: format!("unexpected stream header: {other:?}"),
+                    message: "unexpected stream header".into(),
                 },
             )
             .await;

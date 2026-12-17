@@ -155,7 +155,7 @@ impl SftpBulkDirection {
 }
 
 /// Wire request body for `SSH_FXP_EXTENDED("oxssh-bulk@oxssh.dev")` (following `ext_name`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SftpBulkExtRequest {
     /// Acquire an exclusive bulk lease for an open `handle` and/or `path`.
     Acquire {
@@ -171,6 +171,29 @@ pub enum SftpBulkExtRequest {
         handle: String,
         transfer_token: [u8; SFTP_BULK_TOKEN_LEN],
     },
+}
+
+impl std::fmt::Debug for SftpBulkExtRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Acquire {
+                handle,
+                path,
+                direction,
+                expected_size,
+            } => f
+                .debug_struct("Acquire")
+                .field("handle", handle)
+                .field("path", path)
+                .field("direction", direction)
+                .field("expected_size", expected_size)
+                .finish(),
+            Self::Release { handle, .. } => f
+                .debug_struct("Release")
+                .field("handle", handle)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl SftpBulkExtRequest {
@@ -240,7 +263,7 @@ impl SftpBulkExtRequest {
 }
 
 /// Serialized reply returned inside `SSH_FXP_EXTENDED_REPLY` for an `oxssh-bulk@oxssh.dev` acquire.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SftpBulkLeaseReply {
     pub transfer_token: [u8; SFTP_BULK_TOKEN_LEN],
     pub handle: String,
@@ -248,6 +271,17 @@ pub struct SftpBulkLeaseReply {
     pub canonical_path: String,
     pub file_size: u64,
     pub direction: SftpBulkDirection,
+}
+
+impl std::fmt::Debug for SftpBulkLeaseReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SftpBulkLeaseReply")
+            .field("handle", &self.handle)
+            .field("canonical_path", &self.canonical_path)
+            .field("file_size", &self.file_size)
+            .field("direction", &self.direction)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SftpBulkLeaseReply {
@@ -310,7 +344,6 @@ pub struct SftpBulkLeaseRequest {
 }
 
 /// Event sent to a registered [`SftpBulkLeaseHook`] actor.
-#[derive(Debug)]
 pub enum SftpBulkLeaseEvent {
     /// Acquire a bulk transfer token for a validated, exclusively leased handle.
     Acquire {
@@ -324,6 +357,25 @@ pub enum SftpBulkLeaseEvent {
         canonical_path: PathBuf,
         reason: SftpBulkRevokeReason,
     },
+}
+
+impl std::fmt::Debug for SftpBulkLeaseEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Acquire { request, .. } => f.debug_tuple("Acquire").field(request).finish(),
+            Self::Revoke {
+                handle,
+                canonical_path,
+                reason,
+                ..
+            } => f
+                .debug_struct("Revoke")
+                .field("handle", handle)
+                .field("canonical_path", canonical_path)
+                .field("reason", reason)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Optional lock-free hook connecting [`InternalSftpServer`] to a session's bulk sidecar actor.
@@ -556,6 +608,8 @@ impl SftpConfig {
 pub struct InternalSftpServer {
     canonical_start_dir: PathBuf,
     canonical_jail: Option<PathBuf>,
+    #[cfg(unix)]
+    jail_identity: Option<(u64, u64)>,
     /// Components of `canonical_start_dir` relative to `canonical_jail` when jailed.
     jailed_start_rel: Vec<String>,
     read_only: bool,
@@ -617,6 +671,13 @@ impl InternalSftpServer {
 
         Ok(Self {
             canonical_start_dir,
+            #[cfg(unix)]
+            jail_identity: canonical_jail
+                .as_ref()
+                .map(std::fs::metadata)
+                .transpose()?
+                .as_ref()
+                .map(file_id),
             canonical_jail,
             jailed_start_rel,
             read_only: config.read_only,
@@ -813,6 +874,18 @@ impl InternalSftpServer {
         raw_path: &str,
         follow_final_symlink: bool,
     ) -> std::result::Result<(PathBuf, String), SftpErr> {
+        // The configured root can itself be replaced between requests.
+        #[cfg(unix)]
+        if Some(file_id(
+            &std::fs::symlink_metadata(jail).map_err(SftpErr::from_io)?,
+        )) != self.jail_identity
+        {
+            return Err(SftpErr::permission_denied("root jail changed"));
+        }
+        #[cfg(windows)]
+        if std::fs::canonicalize(jail).map_err(SftpErr::from_io)? != jail {
+            return Err(SftpErr::permission_denied("root jail changed"));
+        }
         let components = self.lexical_jailed_components(raw_path, &self.jailed_start_rel)?;
         let real = resolve_components_in_jail(jail, &components, follow_final_symlink)?;
         let virtual_path = host_to_virtual_path(jail, &real)?;
@@ -1137,6 +1210,16 @@ fn write_all_at_portable(
     Ok(())
 }
 
+fn token_matches(expected: &[u8; SFTP_BULK_TOKEN_LEN], supplied: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(expected, supplied).is_ok()
+}
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
 struct ActiveBulkLease {
     direction: SftpBulkDirection,
     expected_size: u64,
@@ -1146,6 +1229,8 @@ struct ActiveBulkLease {
 
 enum OpenHandle {
     File {
+        #[cfg(unix)]
+        identity: (u64, u64),
         file: Arc<std::fs::File>,
         canonical_path: PathBuf,
         virtual_path: String,
@@ -1534,15 +1619,20 @@ impl<'a> SftpSessionState<'a> {
 
         let (real_path, virtual_path) = self.server.resolve_path(&raw_path, true)?;
 
-        // Reject opening an existing directory as a regular file.
+        self.check_lease_conflict(&real_path, None, false).await?;
+        // A FIFO can block the worker indefinitely before we get a descriptor.
         let existed_before = match tokio::fs::metadata(&real_path).await {
             Ok(meta) => {
                 if meta.is_dir() {
                     return Err(SftpErr::failure("cannot open directory with SSH_FXP_OPEN"));
                 }
+                if self.server.canonical_jail.is_some() && !meta.is_file() {
+                    return Err(SftpErr::unsupported("jailed OPEN requires a regular file"));
+                }
                 true
             }
-            Err(_) => false,
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Err(err) => return Err(SftpErr::from_io(err)),
         };
 
         let mut opts = OpenOptions::new();
@@ -1590,6 +1680,8 @@ impl<'a> SftpSessionState<'a> {
         let std_file = Arc::new(file.into_std().await);
 
         let handle_id = self.alloc_handle(OpenHandle::File {
+            #[cfg(unix)]
+            identity: file_id(&std_file.metadata().map_err(SftpErr::from_io)?),
             file: std_file,
             canonical_path,
             virtual_path,
@@ -1822,6 +1914,7 @@ impl<'a> SftpSessionState<'a> {
         let attrs = FileAttrs::decode(cur)?;
         let (real_path, _) = self.server.resolve_path(&raw_path, true)?;
 
+        self.check_lease_conflict(&real_path, None, false).await?;
         apply_attrs_to_path(&real_path, &attrs).await?;
         Ok(status_reply(id, SSH_FX_OK, "ok"))
     }
@@ -1897,7 +1990,7 @@ impl<'a> SftpSessionState<'a> {
             match reader.next_entry().await.map_err(SftpErr::from_io)? {
                 Some(dir_entry) => {
                     let name = dir_entry.file_name().to_string_lossy().into_owned();
-                    let meta = match tokio::fs::symlink_metadata(dir_entry.path()).await {
+                    let meta = match dir_entry.metadata().await {
                         Ok(m) => m,
                         Err(_) => continue,
                     };
@@ -1935,6 +2028,7 @@ impl<'a> SftpSessionState<'a> {
         if self.server.canonical_jail.as_deref() == Some(real_path.as_path()) {
             return Err(SftpErr::permission_denied("cannot remove root jail"));
         }
+        self.check_lease_conflict(&real_path, None, false).await?;
         tokio::fs::remove_file(&real_path)
             .await
             .map_err(SftpErr::from_io)?;
@@ -2025,6 +2119,8 @@ impl<'a> SftpSessionState<'a> {
             return Err(SftpErr::permission_denied("cannot rename root jail"));
         }
 
+        self.check_lease_conflict(&old_real, None, false).await?;
+        self.check_lease_conflict(&new_real, None, false).await?;
         if !allow_overwrite && tokio::fs::symlink_metadata(&new_real).await.is_ok() {
             return Err(SftpErr::failure("rename target already exists"));
         }
@@ -2118,6 +2214,7 @@ impl<'a> SftpSessionState<'a> {
             let target_comps = self
                 .server
                 .lexical_jailed_components(&raw_target, &parent_rel)?;
+            resolve_components_in_jail(jail, &target_comps, true)?;
             if raw_target.starts_with('/') || raw_target.starts_with('\\') {
                 // Absolute virtual target inside jail maps onto canonical jail prefix.
                 let mut host_target = jail.clone();
@@ -2126,6 +2223,12 @@ impl<'a> SftpSessionState<'a> {
                 }
                 host_target
             } else {
+                // Unix treats backslashes as filename bytes, while the
+                // virtual path parser counts them as directory separators.
+                #[cfg(unix)]
+                if raw_target.contains('\\') {
+                    return Err(SftpErr::permission_denied("ambiguous symlink target"));
+                }
                 PathBuf::from(&raw_target)
             }
         } else {
@@ -2242,14 +2345,18 @@ impl<'a> SftpSessionState<'a> {
                     ));
                 }
                 let (real_path, virtual_path) = self.server.resolve_path(&path, true)?;
+                self.check_lease_conflict(&real_path, None, true).await?;
                 let existed_before = match tokio::fs::metadata(&real_path).await {
                     Ok(meta) => {
-                        if meta.is_dir() {
-                            return Err(SftpErr::failure("cannot bulk-lease a directory"));
+                        if !meta.is_file() {
+                            return Err(SftpErr::unsupported(
+                                "bulk transfer requires a regular file",
+                            ));
                         }
                         true
                     }
-                    Err(_) => false,
+                    Err(err) if err.kind() == ErrorKind::NotFound => false,
+                    Err(err) => return Err(SftpErr::from_io(err)),
                 };
 
                 let mut opts = OpenOptions::new();
@@ -2297,11 +2404,6 @@ impl<'a> SftpSessionState<'a> {
                         "bulk lease target escapes root jail",
                     ));
                 }
-                if self.is_path_leased(&canonical_path) {
-                    return Err(SftpErr::permission_denied(
-                        "target path is already leased for bulk transfer",
-                    ));
-                }
 
                 let meta = file.metadata().await.map_err(SftpErr::from_io)?;
                 if !meta.is_file() {
@@ -2313,6 +2415,8 @@ impl<'a> SftpSessionState<'a> {
                 let std_file = Arc::new(file.into_std().await);
 
                 let new_handle = self.alloc_handle(OpenHandle::File {
+                    #[cfg(unix)]
+                    identity: file_id(&meta),
                     file: std_file,
                     canonical_path: canonical_path.clone(),
                     virtual_path: virtual_path.clone(),
@@ -2386,12 +2490,6 @@ impl<'a> SftpSessionState<'a> {
                     )
                 };
 
-                if self.is_path_leased(&canonical_path) {
-                    return Err(SftpErr::permission_denied(
-                        "target path is already leased for bulk transfer",
-                    ));
-                }
-
                 let meta = tokio::task::spawn_blocking(move || file.metadata())
                     .await
                     .map_err(|e| SftpErr::failure(format!("metadata task failed: {e}")))?
@@ -2401,6 +2499,25 @@ impl<'a> SftpSessionState<'a> {
                         "bulk transfer requires a regular file",
                     ));
                 }
+                // The hook receives a pathname. Do not authorize a replacement
+                // file using the rights of a previously opened descriptor.
+                let current = tokio::fs::canonicalize(&canonical_path)
+                    .await
+                    .map_err(SftpErr::from_io)?;
+                if current != canonical_path {
+                    return Err(SftpErr::permission_denied("bulk handle path changed"));
+                }
+                #[cfg(unix)]
+                if file_id(
+                    &tokio::fs::metadata(&current)
+                        .await
+                        .map_err(SftpErr::from_io)?,
+                ) != file_id(&meta)
+                {
+                    return Err(SftpErr::permission_denied("bulk handle file changed"));
+                }
+                self.check_lease_conflict(&current, Some(&handle), true)
+                    .await?;
                 (handle, false, canonical_path, virtual_path, meta.len())
             };
 
@@ -2489,7 +2606,7 @@ impl<'a> SftpSessionState<'a> {
             };
             let matches = bulk_lease
                 .as_ref()
-                .is_some_and(|l| l.transfer_token == transfer_token);
+                .is_some_and(|l| token_matches(&l.transfer_token, &transfer_token));
             if !matches {
                 return Err(SftpErr::permission_denied(
                     "invalid or mismatched bulk lease token",
@@ -2507,15 +2624,48 @@ impl<'a> SftpSessionState<'a> {
         Ok(status_reply(id, SSH_FX_OK, "ok"))
     }
 
-    fn is_path_leased(&self, canonical_path: &Path) -> bool {
-        self.handles.values().any(|entry| match entry {
-            OpenHandle::File {
-                canonical_path: p,
-                bulk_lease: Some(_),
+    // A new exclusive lease must also exclude existing ordinary handles.
+    // Check before OPEN can truncate, including aliases through Unix hard links.
+    async fn check_lease_conflict(
+        &self,
+        path: &Path,
+        own_handle: Option<&str>,
+        acquiring: bool,
+    ) -> std::result::Result<(), SftpErr> {
+        #[cfg(unix)]
+        let mut target = None;
+        for (key, entry) in &self.handles {
+            let OpenHandle::File {
+                canonical_path,
+                bulk_lease,
+                #[cfg(unix)]
+                identity,
                 ..
-            } => p == canonical_path,
-            _ => false,
-        })
+            } = entry
+            else {
+                continue;
+            };
+            if Some(key.as_str()) == own_handle || (!acquiring && bulk_lease.is_none()) {
+                continue;
+            }
+            if canonical_path.starts_with(path) {
+                return Err(SftpErr::permission_denied("conflicting bulk lease"));
+            }
+            #[cfg(unix)]
+            {
+                if target.is_none() {
+                    target = Some(match tokio::fs::symlink_metadata(path).await {
+                        Ok(meta) => Some(file_id(&meta)),
+                        Err(err) if err.kind() == ErrorKind::NotFound => None,
+                        Err(err) => return Err(SftpErr::from_io(err)),
+                    });
+                }
+                if target == Some(Some(*identity)) {
+                    return Err(SftpErr::permission_denied("conflicting bulk lease"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3778,6 +3928,122 @@ mod tests {
         drop(wire);
         server_task.await.unwrap().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bulk_debug_output_omits_transfer_tokens() {
+        let transfer_token = [173; SFTP_BULK_TOKEN_LEN];
+        let reply = SftpBulkLeaseReply {
+            transfer_token,
+            handle: "h".into(),
+            canonical_path: "/file".into(),
+            file_size: 1,
+            direction: SftpBulkDirection::Download,
+        };
+        let request = SftpBulkExtRequest::Release {
+            handle: "h".into(),
+            transfer_token,
+        };
+        let event = SftpBulkLeaseEvent::Revoke {
+            transfer_token,
+            handle: "h".into(),
+            canonical_path: "/file".into(),
+            reason: SftpBulkRevokeReason::Released,
+        };
+        assert!(!format!("{reply:?} {request:?} {event:?}").contains("173"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jail_rejects_replaced_root_and_unsafe_link_targets() {
+        let root = make_temp_dir("oxssh-jail");
+        let jail = root.join("jail");
+        std::fs::create_dir(&jail).unwrap();
+        std::os::unix::fs::symlink(&root, jail.join("outside")).unwrap();
+        let server = InternalSftpServer::new(SftpConfig::new(&jail).with_root_jail(&jail)).unwrap();
+        let mut state = SftpSessionState::new(&server);
+        let _socket = std::os::unix::net::UnixListener::bind(jail.join("socket")).unwrap();
+        let mut open = BytesMut::new();
+        put_bytes(&mut open, b"socket");
+        open.put_u32(SSH_FXF_READ);
+        FileAttrs::default().encode(&mut open);
+        let err = state
+            .handle_open(1, &mut WireReader::new(&open), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, SSH_FX_OP_UNSUPPORTED);
+        for target in ["outside/file", r"a\b/../../file"] {
+            let mut body = BytesMut::new();
+            put_bytes(&mut body, target.as_bytes());
+            put_bytes(&mut body, b"link");
+            let err = state
+                .handle_symlink(1, &mut WireReader::new(&body))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, SSH_FX_PERMISSION_DENIED);
+            assert!(std::fs::symlink_metadata(jail.join("link")).is_err());
+        }
+        std::fs::rename(&jail, root.join("old")).unwrap();
+        std::os::unix::fs::symlink(&root, &jail).unwrap();
+        assert_eq!(
+            server.resolve_path("file", true).unwrap_err().code,
+            SSH_FX_PERMISSION_DENIED
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lease_excludes_aliases_and_rejects_replaced_handle_path() {
+        let root = make_temp_dir("oxssh-lease");
+        let file = root.join("file");
+        std::fs::write(&file, b"original").unwrap();
+        std::fs::hard_link(&file, root.join("alias")).unwrap();
+        let server = InternalSftpServer::new(SftpConfig::new(&root).with_root_jail(&root)).unwrap();
+        let mut state = SftpSessionState::new(&server);
+        let direction = SftpBulkDirection::Download;
+        let (_, reply) = state
+            .handle_bulk_acquire(1, String::new(), "file".into(), direction, 0)
+            .await
+            .unwrap();
+        let lease = SftpBulkLeaseReply::decode(&mut WireReader::new(&reply[4..])).unwrap();
+        let mut wrong = lease.transfer_token;
+        wrong[0] ^= 1;
+        assert_eq!(
+            state
+                .handle_bulk_release(2, lease.handle.clone(), wrong)
+                .unwrap_err()
+                .code,
+            SSH_FX_PERMISSION_DENIED
+        );
+        for path in ["file", "alias"] {
+            let mut body = BytesMut::new();
+            put_bytes(&mut body, path.as_bytes());
+            body.put_u32(SSH_FXF_WRITE | SSH_FXF_TRUNC);
+            FileAttrs::default().encode(&mut body);
+            let err = state
+                .handle_open(2, &mut WireReader::new(&body), false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, SSH_FX_PERMISSION_DENIED);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        state
+            .handle_bulk_release(3, lease.handle.clone(), lease.transfer_token)
+            .unwrap();
+        let err = state
+            .handle_bulk_acquire(4, String::new(), "alias".into(), direction, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, SSH_FX_PERMISSION_DENIED);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, b"replacement").unwrap();
+        let err = state
+            .handle_bulk_acquire(5, lease.handle, String::new(), direction, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, SSH_FX_PERMISSION_DENIED);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

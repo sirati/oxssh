@@ -179,6 +179,12 @@ pub fn resolve_user_account(
 
     match UserIdentity::lookup(username) {
         Ok(id) => {
+            let euid = oxssh_platform::current_euid();
+            if euid != 0 && euid != id.uid {
+                return Err(OxError::PermissionDenied(
+                    "unprivileged server cannot assume another user identity".into(),
+                ));
+            }
             let groups = lookup_user_group_names(&id.username);
             Ok(UserAccountSummary {
                 username: id.username,
@@ -229,7 +235,9 @@ pub fn enforce_root_forced_command_policy(
 ) -> Result<()> {
     if username == "root"
         && eff.permit_root_login == PermitRootLogin::ForcedCommandsOnly
-        && eff.force_command.is_none()
+        && eff.force_command.as_deref().is_none_or(|cmd| {
+            cmd.trim().is_empty() || cmd.trim().eq_ignore_ascii_case("none")
+        })
         && perms.force_command.is_none()
     {
         return Err(OxError::AuthFailed(
@@ -643,14 +651,17 @@ pub async fn resolve_authorized_keys_bundle(
     let account = account.expect("account is Some when policy resolution succeeded");
 
     let mut raw_lines = if let Some(ref static_v) = overrides.static_authorized_keys {
-        // Re-serialize static entries so IPC transport preserves entries cleanly.
+        // A static verifier has no lossless text export. Never turn restricted
+        // entries into bare keys or discard a revocation attached to the verifier.
         let mut out = String::new();
         for entry in static_v.entries() {
-            if let Ok(k) = oxssh_crypto::format_openssh_pubkey(&entry.public_key) {
-                if entry.options.cert_authority {
-                    out.push_str("cert-authority ");
-                }
-                out.push_str(&k);
+            if entry.options != oxssh_crypto::AuthorizedKeyOptions::default() {
+                return Err(OxError::Config(
+                    "static key options cannot be exported over privsep IPC".into(),
+                ));
+            }
+            if static_v.authorize(username, &entry.public_key, peer_ip).is_ok() {
+                out.push_str(&oxssh_crypto::format_openssh_pubkey(&entry.public_key)?);
                 out.push('\n');
             }
         }

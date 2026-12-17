@@ -847,7 +847,8 @@ impl AuthorizedKeysVerifier {
 /// - `CertType::User`
 /// - Subject and CA algorithm strength (rejecting DSA / RSA < 2048)
 /// - CA signature & validity window (`valid_after <= now_unix < valid_before`)
-/// - Principal match (against `allowed_principals` if provided, else `username`)
+/// - Principal match (against `allowed_principals` if provided, else `username`).
+///   Only a per-account CA entry without a principal restriction accepts an empty list.
 /// - Critical options (`force-command`, `source-address`, `verify-required`), **rejecting any
 ///   unrecognized critical option fail-closed**
 /// - Extensions (`permit-pty`, `permit-port-forwarding`, `permit-agent-forwarding`,
@@ -875,8 +876,10 @@ pub fn validate_user_certificate(
 
     verify_certificate_signature_and_validity(cert, now_unix, &ca_fps)?;
 
-    // Principal check: empty `valid_principals` is a wildcard cert per OpenSSH spec;
-    // otherwise must match either an entry in `allowed_principals` or `username`.
+    // Only an unrestricted per-account CA entry can authorize a wildcard certificate.
+    if cert.valid_principals().is_empty() && (allowed_principals.is_some() || ak_options.is_none()) {
+        return Err(OxError::AuthFailed("user certificate requires explicit principals".into()));
+    }
     if !cert.valid_principals().is_empty() {
         let matched = match allowed_principals {
             Some(list) => cert
@@ -1696,6 +1699,38 @@ mod tests {
     fn gen_key() -> PrivateKey {
         let mut rng = UnwrapErr(SysRng);
         PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()
+    }
+
+    #[test]
+    fn wildcard_user_certificate_requires_unrestricted_per_account_ca() {
+        let ca = gen_key();
+        let mut builder = CertBuilder::new_with_random_nonce(
+            &mut UnwrapErr(SysRng),
+            gen_key().public_key().key_data().clone(),
+            100,
+            200,
+        )
+        .unwrap();
+        builder
+            .cert_type(CertType::User)
+            .unwrap()
+            .all_principals_valid()
+            .unwrap();
+        let cert = builder.sign(&ca).unwrap();
+        let key = ca.public_key().to_openssh().unwrap();
+        let global = AuthorizedKeysVerifier::new()
+            .with_trusted_user_cas(vec![ca.public_key().clone()])
+            .unwrap();
+        let restricted = AuthorizedKeysVerifier::parse(&format!(
+            "cert-authority,principals=\"deploy\" {key}"
+        ));
+        assert_eq!(restricted.entries().len(), 1);
+        let local = AuthorizedKeysVerifier::parse(&format!("cert-authority {key}"));
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for verifier in [global, restricted] {
+            assert!(verifier.authorize_certificate_at("alice", &cert, peer, 150).is_err());
+        }
+        local.authorize_certificate_at("alice", &cert, peer, 150).unwrap();
     }
 
     #[test]

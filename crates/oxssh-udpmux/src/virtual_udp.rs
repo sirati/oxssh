@@ -383,7 +383,10 @@ enum BridgeCmd {
 }
 
 enum BridgeInternalEvent {
-    ClientRequestedShutdown([u8; SESSION_TOKEN_LEN]),
+    ClientRequestedShutdown {
+        token: [u8; SESSION_TOKEN_LEN],
+        stopped: watch::Receiver<bool>,
+    },
 }
 
 struct ServerClientSession {
@@ -440,6 +443,8 @@ impl MuxServerBridgeHandle {
         reader: BoxRead,
         writer: BoxWrite,
     ) -> Result<()> {
+        // Direct callers can construct Hello without going through the wire decoder.
+        crate::frame::validate_slots(hello.slot_idx, hello.total_slots)?;
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(BridgeCmd::AttachLink {
@@ -458,6 +463,7 @@ impl MuxServerBridgeHandle {
     /// into this bridge. Exits automatically when the bridge shuts down.
     pub fn serve_listener(&self, listener: TcpListener) -> JoinHandle<()> {
         let handle = self.clone();
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(handle.tx.max_capacity()));
         tokio::spawn(async move {
             loop {
                 if handle.tx.is_closed() {
@@ -469,8 +475,12 @@ impl MuxServerBridgeHandle {
                     res = listener.accept() => {
                         match res {
                             Ok((stream, peer)) => {
+                                let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+                                    continue;
+                                };
                                 let h = handle.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     if let Err(e) = h.accept_stream(stream).await {
                                         debug!(%peer, error = %e, "rejected QMUX link");
                                     }
@@ -553,7 +563,7 @@ impl MuxServerBridge {
     pub fn spawn(config: MuxServerConfig) -> MuxServerBridgeHandle {
         let handshake_timeout = config.handshake_timeout;
         let (tx, rx) = mpsc::channel(256);
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::channel(256);
 
         let actor = MuxServerBridgeActor {
             config,
@@ -585,14 +595,14 @@ impl MuxServerBridge {
 struct MuxServerBridgeActor {
     config: MuxServerConfig,
     sessions: HashMap<[u8; SESSION_TOKEN_LEN], ServerClientSession>,
-    ev_tx: mpsc::UnboundedSender<BridgeInternalEvent>,
+    ev_tx: mpsc::Sender<BridgeInternalEvent>,
 }
 
 impl MuxServerBridgeActor {
     async fn run(
         mut self,
         mut cmd_rx: mpsc::Receiver<BridgeCmd>,
-        mut ev_rx: mpsc::UnboundedReceiver<BridgeInternalEvent>,
+        mut ev_rx: mpsc::Receiver<BridgeInternalEvent>,
     ) {
         let sweep_period = (self.config.idle_timeout / 4)
             .clamp(Duration::from_millis(500), Duration::from_secs(30));
@@ -602,8 +612,6 @@ impl MuxServerBridgeActor {
 
         loop {
             tokio::select! {
-                biased;
-
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(BridgeCmd::Shutdown) | None => break,
@@ -613,7 +621,11 @@ impl MuxServerBridgeActor {
 
                 Some(ev) = ev_rx.recv() => {
                     match ev {
-                        BridgeInternalEvent::ClientRequestedShutdown(token) => {
+                        BridgeInternalEvent::ClientRequestedShutdown { token, stopped } => {
+                            // A token may have been reused after this session was removed.
+                            if *stopped.borrow() {
+                                continue;
+                            }
                             if let Some(session) = self.sessions.remove(&token) {
                                 debug!("client requested QMUX session shutdown");
                                 session.close().await;
@@ -701,7 +713,6 @@ impl MuxServerBridgeActor {
         }
 
         // Normalize target address for sending on loopback if the QUIC server bound unspecified.
-        let target_is_unspecified = self.config.quic_udp_target.ip().is_unspecified();
         let target_send_addr = normalize_local_target(self.config.quic_udp_target);
         let loopback_bind = if target_send_addr.is_ipv6() {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
@@ -747,7 +758,10 @@ impl MuxServerBridgeActor {
                                 }
                             }
                             KIND_SHUTDOWN => {
-                                let _ = ev_tx.send(BridgeInternalEvent::ClientRequestedShutdown(token));
+                                let _ = ev_tx.send(BridgeInternalEvent::ClientRequestedShutdown {
+                                    token,
+                                    stopped: stop_rx_in,
+                                }).await;
                                 break;
                             }
                             KIND_KEEPALIVE | KIND_TELEMETRY => {}
@@ -760,7 +774,6 @@ impl MuxServerBridgeActor {
 
         // Task 2: Local QUIC UDP replies -> Mux pool outbound.
         let pool_out = pool.clone();
-        let expected_port = target_send_addr.port();
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_PAYLOAD];
             loop {
@@ -774,12 +787,7 @@ impl MuxServerBridgeActor {
                     recv_res = udp_sock.recv_from(&mut buf) => {
                         match recv_res {
                             Ok((n, from)) => {
-                                let valid_peer = if target_is_unspecified {
-                                    from.port() == expected_port && from.ip().is_loopback()
-                                } else {
-                                    from == target_send_addr
-                                };
-                                if !valid_peer {
+                                if from != target_send_addr {
                                     continue;
                                 }
                                 let frame = Frame::data(
@@ -841,7 +849,7 @@ impl MuxServerBridgeActor {
     }
 }
 
-fn normalize_local_target(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn normalize_local_target(addr: SocketAddr) -> SocketAddr {
     if addr.ip().is_unspecified() {
         if addr.is_ipv6() {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
@@ -875,6 +883,27 @@ mod tests {
         let client_cfg = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
 
         (server_cfg, client_cfg)
+    }
+
+    #[tokio::test]
+    async fn direct_attachment_validates_slots_before_allocating_a_session() {
+        let bridge =
+            MuxServerBridge::spawn(MuxServerConfig::new("127.0.0.1:1234".parse().unwrap()));
+        let hello = Hello {
+            session_token: random_session_token(),
+            slot_idx: 1,
+            total_slots: 1,
+        };
+        let result = bridge
+            .attach_link(
+                hello,
+                Box::new(tokio::io::empty()),
+                Box::new(tokio::io::sink()),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(bridge.active_sessions().await.unwrap(), 0);
+        bridge.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -346,14 +346,6 @@ pub fn verify_host_key_at(
 ) -> HostVerifyResult {
     let actual_fp = ssh_fingerprint_sha256(presented_key);
 
-    // Reject weak presented keys (DSA / RSA < 2048) before trusting.
-    if validate_public_key(presented_key).is_err() {
-        return HostVerifyResult::Mismatch {
-            expected: "valid non-DSA key (>=2048-bit RSA or modern curve/PQ)".into(),
-            actual: actual_fp,
-        };
-    }
-
     let subject_key_data: &KeyData = match presented_key.key_data().certificate() {
         Some(cert) => cert.public_key(),
         None => presented_key.key_data(),
@@ -377,6 +369,14 @@ pub fn verify_host_key_at(
         {
             return HostVerifyResult::Revoked;
         }
+    }
+
+    // Reject weak presented keys (DSA / RSA < 2048) before trusting.
+    if validate_public_key(presented_key).is_err() {
+        return HostVerifyResult::Mismatch {
+            expected: "valid non-DSA key (>=2048-bit RSA or modern curve/PQ)".into(),
+            actual: actual_fp,
+        };
     }
 
     // 2. If server presented an OpenSSH host certificate, validate against matching `@cert-authority`.
@@ -427,7 +427,16 @@ pub fn verify_host_key_at(
         }
     }
 
-    if expected_fps.is_empty() {
+    // An explicit plain pin is still valid, but CA-covered hosts are already known.
+    if expected_fps.is_empty() && store.entries.iter().any(|entry| {
+        entry.marker == KnownHostMarker::CertAuthority
+            && entry.host_spec.matches_any_port_if_unbracketed(host, port)
+    }) {
+        HostVerifyResult::Mismatch {
+            expected: "host certificate signed by a configured CA".into(),
+            actual: actual_fp,
+        }
+    } else if expected_fps.is_empty() {
         HostVerifyResult::Unknown
     } else {
         HostVerifyResult::Mismatch {
@@ -501,9 +510,10 @@ pub fn append_known_host(
 
     let clean_host = strip_brackets(host);
     if clean_host.is_empty()
+        || clean_host.starts_with(['!', '@', '#'])
         || clean_host
             .chars()
-            .any(|c| c.is_whitespace() || c == ',' || c == '\r' || c == '\n' || c == '|')
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '|' | '*' | '?' | '[' | ']'))
     {
         return Err(OxError::Config(format!(
             "invalid hostname for known_hosts entry: {host:?}"
@@ -539,7 +549,7 @@ pub fn append_known_host(
     }
 
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
+    opts.read(true).append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -556,13 +566,10 @@ pub fn append_known_host(
         if last[0] != b'\n' {
             needs_leading_newline = true;
         }
-        file.seek(SeekFrom::End(0))?;
     }
 
-    if needs_leading_newline {
-        file.write_all(b"\n")?;
-    }
-    writeln!(file, "{host_token} {key_str}")?;
+    let prefix = if needs_leading_newline { "\n" } else { "" };
+    file.write_all(format!("{prefix}{host_token} {key_str}\n").as_bytes())?;
     file.sync_all()?;
     Ok(())
 }
@@ -783,6 +790,11 @@ mod tests {
         let k1 = gen_key();
         let k2 = gen_key();
 
+        for host in ["*", "*.example", "host?", "!host", "#host", "@revoked", "host,other"] {
+            assert!(append_known_host(&path, host, 22, k1.public_key(), false).is_err());
+        }
+        assert!(!path.exists());
+
         append_known_host(&path, "hashed.example.org", 22, k1.public_key(), true).unwrap();
         append_known_host(&path, "alt.example.org", 2222, k2.public_key(), true).unwrap();
 
@@ -813,6 +825,13 @@ mod tests {
     }
 
     #[test]
+    fn revocation_takes_priority_over_algorithm_rejection() {
+        let key = PublicKey::from(ssh_key::public::Ed25519PublicKey([0; 32]));
+        let store = KnownHostsStore::parse(&format!("@revoked * {}", key.to_openssh().unwrap()));
+        assert_eq!(store.verify("host", 22, &key), HostVerifyResult::Revoked);
+    }
+
+    #[test]
     fn cert_authority_and_revoked_host_keys() {
         let mut rng = UnwrapErr(SysRng);
         let ca_key = gen_key();
@@ -839,6 +858,16 @@ mod tests {
         let ca_pub_str = ca_key.public_key().to_openssh().unwrap();
         let kh = format!("@cert-authority *.internal {ca_pub_str}\n");
         let store = KnownHostsStore::parse(&kh);
+
+        let raw = verify_host_key_at(&store, "srv1.internal", 2222, host_key.public_key(), 1_500);
+        assert!(matches!(HostKeyPolicy::AcceptNew.evaluate(&raw), HostPolicyDecision::Reject(_)));
+        let pinned = KnownHostsStore::parse(&format!(
+            "{kh}[srv1.internal]:2222 {}\n", host_key.public_key().to_openssh().unwrap()
+        ));
+        assert_eq!(
+            verify_host_key_at(&pinned, "srv1.internal", 2222, host_key.public_key(), 1_500),
+            HostVerifyResult::Trusted
+        );
 
         // Valid within validity window and matching principal (both port 22 and custom port 2222).
         assert_eq!(

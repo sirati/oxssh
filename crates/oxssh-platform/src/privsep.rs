@@ -798,6 +798,9 @@ mod unix_impl {
                 )));
             }
 
+            if idx == 0 && require_private_leaf && !meta.is_file() {
+                return Err(OxError::PermissionDenied("private key must be a regular file".into()));
+            }
             if idx == 0 && require_private_leaf && (mode & 0o077) != 0 {
                 return Err(OxError::PermissionDenied(format!(
                     "StrictModes: private file {} has overly permissive mode {:04o} (must not be group/world accessible)",
@@ -835,8 +838,13 @@ mod unix_impl {
             Err(err) => return Err(OxError::Io(err)),
         }
 
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = dir.metadata()?;
+        if !meta.is_dir() {
             return Err(OxError::PermissionDenied(format!(
                 "private directory path {} is not a real directory",
                 path.display()
@@ -844,7 +852,7 @@ mod unix_impl {
         }
 
         let euid = current_euid();
-        if meta.uid() != euid && euid != 0 {
+        if meta.uid() != euid {
             return Err(OxError::PermissionDenied(format!(
                 "private directory {} is owned by uid {}, expected {}",
                 path.display(),
@@ -853,7 +861,7 @@ mod unix_impl {
             )));
         }
 
-        std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
+        dir.set_permissions(Permissions::from_mode(0o700))?;
         Ok(())
     }
 
@@ -1039,6 +1047,10 @@ mod tests {
 
         let uid = current_euid();
         let guard = make_strict_modes_safe_temp_dir("strict");
+        assert!(check_private_key_modes(&guard.0, uid).is_err());
+        let link = guard.0.join("link");
+        std::os::unix::fs::symlink(&guard.0, &link).unwrap();
+        assert!(create_private_dir(&link).is_err());
         let file = guard.0.join("authorized_keys");
         std::fs::write(&file, b"ssh-ed25519 AAAA test\n").expect("write file");
         std::fs::set_permissions(&file, Permissions::from_mode(0o600)).expect("chmod 0600");

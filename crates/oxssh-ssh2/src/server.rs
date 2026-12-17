@@ -539,10 +539,14 @@ impl Ssh2ServerConfig {
             validate_certificate_keys(cert)?;
         }
 
-        let preferred = self
+        let mut preferred = self
             .preferred
             .clone()
             .unwrap_or_else(|| preferred_algorithms(self.require_post_quantum, false));
+
+        if self.require_post_quantum {
+            crate::kex::require_pq_kex(&mut preferred)?;
+        }
 
         let russh_max_auth_attempts = if self.max_auth_attempts == 0 {
             0
@@ -1386,7 +1390,7 @@ impl server::Handler for Ssh2ServerHandler {
             return Err(russh::Error::Disconnect);
         }
         if let Some(ref e) = eff
-            && !e.login_allowed
+            && (!e.login_allowed || (user == "root" && e.permit_root_login != PermitRootLogin::Yes))
         {
             return self.record_auth_failure(started, eff.as_ref()).await;
         }
@@ -1589,8 +1593,8 @@ impl server::Handler for Ssh2ServerHandler {
                 Ok(Auth::Accept)
             }
             Ok(None) => self.record_auth_failure(started, eff.as_ref()).await,
-            Err(e) => {
-                warn!(conn = %self.conn_id, user, error = %e, "password verifier error");
+            Err(_) => {
+                warn!(conn = %self.conn_id, user, "password verifier error");
                 self.record_auth_failure(started, eff.as_ref()).await
             }
         }
@@ -1614,15 +1618,24 @@ impl server::Handler for Ssh2ServerHandler {
             return self.record_auth_failure(started, eff.as_ref()).await;
         };
         if let Some(ref e) = eff
-            && (!e.login_allowed || !e.kbd_interactive_authentication)
+            && (!e.login_allowed
+                || !e.kbd_interactive_authentication
+                || (user == "root" && e.permit_root_login != PermitRootLogin::Yes))
         {
             return self.record_auth_failure(started, eff.as_ref()).await;
         }
 
-        let answers = response.map(|resp| {
-            resp.map(|b| String::from_utf8_lossy(&b).into_owned())
-                .collect::<Vec<_>>()
-        });
+        // Never normalize distinct invalid byte sequences to the same credential.
+        let answers = match response
+            .map(|resp| {
+                resp.map(|b| std::str::from_utf8(&b).map(str::to_owned))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .transpose()
+        {
+            Ok(answers) => answers,
+            Err(_) => return self.record_auth_failure(started, eff.as_ref()).await,
+        };
 
         match verifier(
             user.to_owned(),
@@ -1654,8 +1667,8 @@ impl server::Handler for Ssh2ServerHandler {
                     prompts: Cow::Owned(prompts),
                 })
             }
-            Err(e) => {
-                warn!(conn = %self.conn_id, user, error = %e, "keyboard-interactive verifier error");
+            Err(_) => {
+                warn!(conn = %self.conn_id, user, "keyboard-interactive verifier error");
                 self.record_auth_failure(started, eff.as_ref()).await
             }
         }
@@ -2250,6 +2263,39 @@ impl server::Handler for Ssh2ServerHandler {
 mod tests {
     use super::*;
     use ssh_key::private::{Ed25519Keypair, KeypairData};
+
+    #[tokio::test]
+    async fn root_policy_applies_to_none_and_keyboard_interactive() {
+        use russh::server::Handler;
+        let host = HostKeyPair::generate_ed25519("test").unwrap();
+        for policy in [
+            PermitRootLogin::No,
+            PermitRootLogin::ProhibitPassword,
+            PermitRootLogin::ForcedCommandsOnly,
+            PermitRootLogin::Yes,
+        ] {
+            let auth = Ssh2ServerAuth {
+                allow_none: true,
+                ..Default::default()
+            }
+            .with_kbd_interactive_verifier(Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok(KbdInteractiveStep::Accept(default_authorized_permissions())) })
+            }));
+            let mut cfg = Ssh2ServerConfig::from_host_key_pair(&host, auth)
+                .with_server_policy(Arc::new(ServerConfig {
+                    permit_root_login: policy,
+                    kbd_interactive_authentication: true,
+                    ..Default::default()
+                }));
+            cfg.auth_rejection_time = Duration::ZERO;
+            let (server, _backend) = Ssh2Server::new(cfg).unwrap();
+            let none = server.make_handler(None).auth_none("root").await.unwrap();
+            let kbd = server.make_handler(None)
+                .auth_keyboard_interactive("root", "", None).await.unwrap();
+            assert_eq!(matches!(none, Auth::Accept), policy == PermitRootLogin::Yes);
+            assert_eq!(matches!(kbd, Auth::Accept), policy == PermitRootLogin::Yes);
+        }
+    }
 
     #[test]
     fn ca_probe_certificate_distinguishes_plain_vs_ca_verifiers() {

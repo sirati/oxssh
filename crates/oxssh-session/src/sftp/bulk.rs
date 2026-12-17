@@ -105,7 +105,10 @@ async fn receive(driver: &BulkSidecarDriver, id: u32, token: &Token) -> Result<V
         .sink
         .into_object(id)
         .ok_or_else(|| OxError::Protocol("missing SFTP object".into()))?;
-    if !data.starts_with(token) {
+    if !data
+        .get(..token.len())
+        .is_some_and(|prefix| token_matches(token, prefix))
+    {
         return Err(OxError::Protocol("SFTP object does not match lease".into()));
     }
     tracing::debug!(

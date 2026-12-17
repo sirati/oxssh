@@ -336,6 +336,11 @@ async fn test2_single_port_serves_quic_ssh2_ssh3_and_qmux_simultaneously() {
 
     let mut cfg = base_test_server_config();
     cfg.ssh3_enabled = true;
+    cfg.match_blocks.push(ServerMatchBlock {
+        user: Some(vec!["ssh3-restricted".into()]),
+        force_command: Some("printf restricted".into()),
+        ..ServerMatchBlock::default()
+    });
     let server = RunningServer::start(make_server_options(
         cfg,
         host_key,
@@ -361,6 +366,17 @@ async fn test2_single_port_serves_quic_ssh2_ssh3_and_qmux_simultaneously() {
     .expect("QUIC connect")
     .into_ox_quic()
     .expect("OxQuic variant");
+    // A reconnect must retain the original server identity even when a
+    // newly loaded known_hosts database would allow first-use trust.
+    let mut wrong_pin = make_connect_params(port, "alice", user_key.clone(), TransportMode::Quic);
+    wrong_pin.auth.resume_host_fingerprint = Some("SHA256:wrong".into());
+    assert!(HandshakeRacer::connect(wrong_pin).await.is_err());
+    let mut pinned = make_connect_params(port, "alice", user_key.clone(), TransportMode::Quic);
+    pinned.auth.resume_host_fingerprint = Some(
+        oxssh_transport::peer_host_key_binding(quic_client.connection()).unwrap().fingerprint_sha256,
+    );
+    HandshakeRacer::connect(pinned).await.unwrap().into_ox_quic().unwrap().close();
+
     let (stdout, _stderr, code) = ox_exec_collect(&quic_client, "printf 'ok-quic'").await;
     assert_eq!(stdout, b"ok-quic");
     assert_eq!(code, 0);
@@ -396,12 +412,34 @@ async fn test2_single_port_serves_quic_ssh2_ssh3_and_qmux_simultaneously() {
     .expect("SSH3 connect")
     .into_ssh3()
     .expect("Ssh3 variant");
+    // Independent QUIC connections reuse control stream IDs. Their session
+    // policy must remain isolated even when both conversations are active.
+    let restricted = HandshakeRacer::connect(make_connect_params(
+        port,
+        "ssh3-restricted",
+        user_key.clone(),
+        TransportMode::Ssh3,
+    ))
+    .await
+    .expect("second SSH3 connect")
+    .into_ssh3()
+    .expect("Ssh3 variant");
+    let restricted_out = restricted.exec("printf ignored").await.expect("forced exec");
+    assert_eq!(restricted_out.stdout, b"restricted");
     let out3 = ssh3_client
         .exec("printf 'ok-ssh3'")
         .await
         .expect("ssh3 exec");
     assert_eq!(out3.stdout, b"ok-ssh3");
     assert_eq!(out3.exit_status, Some(0));
+    restricted.close();
+    // Closing a second connection as the same user must not retire the first.
+    let other_alice = HandshakeRacer::connect(make_connect_params(
+        port, "alice", user_key.clone(), TransportMode::Ssh3,
+    )).await.unwrap().into_ssh3().unwrap();
+    other_alice.close();
+    let still_live = ssh3_client.exec("printf 'still-live'").await.unwrap();
+    assert_eq!(still_live.stdout, b"still-live");
     ssh3_client.close();
 
     // 2d. QUIC over `QMUX` TCP->UDP multiplexer on the exact same TCP port!

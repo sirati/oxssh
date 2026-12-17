@@ -3,7 +3,7 @@
 //!
 //! - Zero locks (`Mutex` / `RwLock` are never used anywhere in this crate).
 //! - `#![forbid(unsafe_code)]` across every module.
-//! - Cross-platform IPC: Unix domain sockets with `0700` parent directories,
+//! - Cross-platform IPC: Unix domain sockets with `0700` new directories,
 //!   `0600` socket mode, stale socket cleanup, and `peer_cred` UID verification
 //!   on Unix; local-only named pipes on Windows.
 

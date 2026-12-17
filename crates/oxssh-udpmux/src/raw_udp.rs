@@ -28,6 +28,8 @@ use crate::pool::MuxPoolHandle;
 pub struct RawUdpClientConfig {
     /// Local UDP bind addresses; index `i` maps to wire `port_idx = i as u8`.
     /// Passing port `0` requests an OS-assigned ephemeral port.
+    /// Each port has one return route shared by all senders. Use separate ports
+    /// for independent clients and restrict access to trusted senders.
     pub bind_addrs: Vec<SocketAddr>,
     /// If true and a `bind_addr` is `127.0.0.1:<non-zero>`, also attempt to bind
     /// `[::1]:<port>` for the same `port_idx` so clients resolving `localhost` to
@@ -147,11 +149,14 @@ impl MuxRawUdpBridge {
                             match recv_res {
                                 Ok((n, from)) => {
                                     if last_peer != Some(from) {
-                                        last_peer = Some(from);
-                                        let _ = r_tx.try_send((
+                                        // Never forward a request if its return route was dropped.
+                                        if r_tx.try_send((
                                             port_idx,
                                             PeerRoute { peer: from, sock_slot },
-                                        ));
+                                        )).is_err() {
+                                            continue;
+                                        }
+                                        last_peer = Some(from);
                                     }
                                     let frame = Frame::data(
                                         port_idx,
@@ -253,6 +258,7 @@ impl MuxRawUdpBridge {
         let mut local_addrs: Vec<SocketAddr> = Vec::with_capacity(config.targets.len());
 
         for &target in &config.targets {
+            let target = crate::virtual_udp::normalize_local_target(target);
             let mut v4 = None;
             let mut v6 = None;
 
@@ -309,9 +315,10 @@ impl MuxRawUdpBridge {
         for (idx, slot) in target_slots.iter().enumerate() {
             let port_idx = idx as u8;
             for (maybe_pair, from_v6) in [(&slot.v4, false), (&slot.v6, true)] {
-                let Some((sock, _)) = maybe_pair else {
+                let Some((sock, target)) = maybe_pair else {
                     continue;
                 };
+                let target = *target;
                 let sock = sock.clone();
                 let pool_out = pool.clone();
                 let mut stop_rx = stop_tx.subscribe();
@@ -327,7 +334,10 @@ impl MuxRawUdpBridge {
                             }
                             recv_res = sock.recv_from(&mut buf) => {
                                 match recv_res {
-                                    Ok((n, _from)) => {
+                                    Ok((n, from)) => {
+                                        if from != target {
+                                            continue;
+                                        }
                                         let frame = Frame::data(
                                             port_idx,
                                             Bytes::copy_from_slice(&buf[..n]),
@@ -450,6 +460,52 @@ mod tests {
     use crate::pool::{MuxPool, MuxPoolConfig, TcpLinkConnector, spawn_link_supervisors};
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn session_tokens_are_omitted_from_debug_output() {
+        let token = [171; 16];
+        let hello = crate::frame::Hello::new(token, 0, 1).unwrap();
+        let connector = TcpLinkConnector::new("127.0.0.1:22".parse().unwrap(), token, 1);
+        assert!(!format!("{hello:?} {connector:?}").contains("171"));
+    }
+
+    #[tokio::test]
+    async fn only_configured_udp_service_can_reply() {
+        let service = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (pool, inbound) = MuxPool::spawn(MuxPoolConfig {
+            num_links: 1,
+            enable_keepalives: false,
+            telemetry_interval: Duration::ZERO,
+            ..Default::default()
+        })
+        .unwrap();
+        let (local, mut remote) = tokio::io::duplex(1024);
+        let (rd, wr) = tokio::io::split(local);
+        let _down = pool
+            .install_link(0, Box::new(rd), Box::new(wr))
+            .await
+            .unwrap();
+        let bridge = MuxRawUdpBridge::spawn_server(
+            pool,
+            inbound,
+            RawUdpServerConfig::new(vec![service.local_addr().unwrap()]),
+        )
+        .await
+        .unwrap();
+        let addr = bridge.local_addrs()[0];
+        other.send_to(b"unrelated", addr).await.unwrap();
+        service.send_to(b"reply", addr).await.unwrap();
+        let frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::frame::read_frame(&mut remote),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&frame.payload[..], b"reply");
+        bridge.shutdown().await;
+    }
 
     #[tokio::test]
     async fn raw_udp_multi_port_forwarding_over_20_tcp_links() {

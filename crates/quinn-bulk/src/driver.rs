@@ -143,13 +143,30 @@ impl BulkSource for MemoryBulkSource {
 }
 
 /// In-memory [`BulkSink`] collecting reassembled objects and computing exact whole-object BLAKE3.
-#[derive(Debug, Default)]
+/// The default aggregate object length limit is 256 MiB, including holes in sparse writes.
+#[derive(Debug)]
 pub struct MemoryBulkSink {
+    remaining_bytes: usize,
     objects: BTreeMap<u32, Vec<u8>>,
     committed: BTreeMap<u32, [u8; 32]>,
 }
 
+impl Default for MemoryBulkSink {
+    fn default() -> Self {
+        Self::with_byte_limit(256 * 1024 * 1024)
+    }
+}
+
 impl MemoryBulkSink {
+    /// Set an aggregate length limit across all retained objects.
+    pub fn with_byte_limit(limit: usize) -> Self {
+        Self {
+            remaining_bytes: limit,
+            objects: BTreeMap::new(),
+            committed: BTreeMap::new(),
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -169,13 +186,23 @@ impl MemoryBulkSink {
 
 impl BulkSink for MemoryBulkSink {
     fn write_at(&mut self, object_id: u32, offset: u64, data: &[u8]) -> std::io::Result<()> {
-        let buf = self.objects.entry(object_id).or_default();
+        if self.committed.contains_key(&object_id) {
+            return Err(std::io::Error::other("object already committed"));
+        }
         let start = usize::try_from(offset).map_err(std::io::Error::other)?;
         let end = start
             .checked_add(data.len())
             .ok_or_else(|| std::io::Error::other("sink offset overflow"))?;
-        if buf.len() < end {
+        let growth = end.saturating_sub(self.objects.get(&object_id).map_or(0, Vec::len));
+        if growth > self.remaining_bytes {
+            return Err(std::io::Error::other("memory sink byte limit exceeded"));
+        }
+        let buf = self.objects.entry(object_id).or_default();
+        if growth > 0 {
+            buf.try_reserve_exact(growth)
+                .map_err(std::io::Error::other)?;
             buf.resize(end, 0);
+            self.remaining_bytes -= growth;
         }
         buf[start..end].copy_from_slice(data);
         Ok(())
@@ -272,6 +299,7 @@ impl BulkSource for FileBulkSender {
 
 /// File-backed [`BulkSink`] writing completed frames out of order to disk and flushing on commit.
 pub struct FileBulkReceiver {
+    object_id: Option<u32>,
     path: PathBuf,
     file: File,
     verified_blake3: Option<[u8; 32]>,
@@ -287,10 +315,20 @@ impl FileBulkReceiver {
             .write(true)
             .open(&path_buf)?;
         Ok(Self {
+            object_id: None,
             path: path_buf,
             file,
             verified_blake3: None,
         })
+    }
+
+    fn bind_object(&mut self, id: u32) -> std::io::Result<()> {
+        if self.verified_blake3.is_some() || *self.object_id.get_or_insert(id) != id {
+            return Err(std::io::Error::other(
+                "unexpected object for single-file sink",
+            ));
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -308,12 +346,14 @@ impl FileBulkReceiver {
 }
 
 impl BulkSink for FileBulkReceiver {
-    fn write_at(&mut self, _object_id: u32, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    fn write_at(&mut self, object_id: u32, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.bind_object(object_id)?;
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.write_all(data)
     }
 
-    fn verify_blake3(&mut self, _object_id: u32) -> std::io::Result<Option<[u8; 32]>> {
+    fn verify_blake3(&mut self, object_id: u32) -> std::io::Result<Option<[u8; 32]>> {
+        self.bind_object(object_id)?;
         self.file.flush()?;
         self.file.seek(SeekFrom::Start(0))?;
         let mut hasher = blake3::Hasher::new();
@@ -330,11 +370,14 @@ impl BulkSink for FileBulkReceiver {
 
     fn finish_object(
         &mut self,
-        _object_id: u32,
+        object_id: u32,
         verified_blake3: [u8; 32],
         total_bytes: u64,
     ) -> std::io::Result<()> {
-        self.file.set_len(total_bytes)?;
+        self.bind_object(object_id)?;
+        if self.file.metadata()?.len() != total_bytes {
+            return Err(std::io::Error::other("object length mismatch"));
+        }
         self.file.flush()?;
         self.verified_blake3 = Some(verified_blake3);
         Ok(())
@@ -461,15 +504,15 @@ impl BulkSidecarDriver {
 
     fn for_stream(&self, stream: quinn::StreamId, id: u32) -> Result<Self> {
         let mut transfer = self.clone();
-        let mut key = [0; 32];
+        let mut key = zeroize::Zeroizing::new([0; 32]);
         self.conns[0]
             .export_keying_material(
-                &mut key,
+                &mut key[..],
                 b"EXPORTER-quinn-bulk-custody-v1",
                 &u64::from(stream).to_be_bytes(),
             )
             .map_err(|_| QuinnBulkError::Crypto("custody exporter".into()))?;
-        transfer.e2e_cipher = Some(Arc::new(E2eChunkCipher::from_exporter_secret(&key, id)));
+        transfer.e2e_cipher = Some(Arc::new(E2eChunkCipher::from_exporter_secret(&key[..], id)));
         Ok(transfer)
     }
 
@@ -582,10 +625,22 @@ impl BulkSidecarDriver {
         }
 
         let mut ids = HashSet::new();
-        if sources.len() > MAX_OBJECTS || sources.iter().any(|s| !ids.insert(s.object_id())) {
+        let object_ids: Vec<_> = sources
+            .iter()
+            .take(MAX_OBJECTS)
+            .map(|s| s.object_id())
+            .collect();
+        if sources.len() > MAX_OBJECTS || object_ids.iter().any(|&id| !ids.insert(id)) {
             return Err(QuinnBulkError::Protocol(
                 "duplicate or excessive object IDs".into(),
             ));
+        }
+        // A custody cipher derived below is already unique to its QUIC stream.
+        if let Some(cipher) = &self.e2e_cipher {
+            if cipher.transfer_id() != transfer_id {
+                return Err(QuinnBulkError::Crypto("E2E transfer ID mismatch".into()));
+            }
+            cipher.begin_send()?;
         }
         let start = Instant::now();
         let (rx_tx, mut rx_rx) = mpsc::channel::<(u16, Bytes)>(256);
@@ -601,13 +656,6 @@ impl BulkSidecarDriver {
             self
         };
         let e2e_encrypted = driver.e2e_cipher.is_some();
-        if driver
-            .e2e_cipher
-            .as_ref()
-            .is_some_and(|c| c.transfer_id() != transfer_id)
-        {
-            return Err(QuinnBulkError::Crypto("E2E transfer ID mismatch".into()));
-        }
         let use_uni_fallback = driver.will_use_uni_fallback();
 
         let effective_chunk_size = if use_uni_fallback {
@@ -651,10 +699,11 @@ impl BulkSidecarDriver {
         ));
         let mut prepared = Vec::with_capacity(sources.len());
         let mut total_raw_bytes = 0u64;
-        for src in &mut sources {
+        for (src, obj_id) in sources.iter_mut().zip(object_ids) {
             let spec = driver.prepare_source(
                 &mut spool,
                 src.as_mut(),
+                obj_id,
                 effective_chunk_size,
                 e2e_encrypted,
             )?;
@@ -1289,6 +1338,13 @@ impl BulkSidecarDriver {
         let mut wire_bytes_rx = 0u64;
 
         if use_uni_fallback {
+            let overhead = BULK_DATAGRAM_HEADER_LEN
+                + if e2e_encrypted {
+                    E2E_CHUNK_TAG_BYTES
+                } else {
+                    0
+                };
+            let frame_lengths = (overhead + 1)..=(overhead + chunk_size);
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<(BulkDatagramHeader, Bytes)>(256);
             let mut accept_handles = tokio::task::JoinSet::new();
             for conn in &driver.conns {
@@ -1297,6 +1353,7 @@ impl BulkSidecarDriver {
                 }
                 let c = conn.clone();
                 let tx_outer = chunk_tx.clone();
+                let frame_lengths = frame_lengths.clone();
                 accept_handles.spawn(async move {
                     let mut readers = tokio::task::JoinSet::new();
                     while let Ok(mut uni) = c.accept_uni().await {
@@ -1305,11 +1362,12 @@ impl BulkSidecarDriver {
                             break;
                         }
                         let tx = tx_outer.clone();
+                        let frame_lengths = frame_lengths.clone();
                         readers.spawn(async move {
                             let mut len_buf = [0u8; 4];
                             while uni.read_exact(&mut len_buf).await.is_ok() {
                                 let frame_len = u32::from_be_bytes(len_buf) as usize;
-                                if !(BULK_DATAGRAM_HEADER_LEN..=256 * 1024).contains(&frame_len) {
+                                if !frame_lengths.contains(&frame_len) {
                                     break;
                                 }
                                 let mut raw = vec![0u8; frame_len];
@@ -1729,10 +1787,10 @@ impl BulkSidecarDriver {
         &self,
         spool: &mut impl Write,
         source: &mut dyn BulkSource,
+        obj_id: u32,
         chunk_size: usize,
         e2e_encrypted: bool,
     ) -> Result<BulkObjectSpec> {
-        let obj_id = source.object_id();
         let total_raw_bytes = source.total_len();
         let frame_raw_bytes = match self.config.compression {
             ObjectCompression::Raw => 256 * 1024usize,

@@ -10,6 +10,8 @@
 
 use oxssh_session::sftp::bulk as sftp_bulk;
 
+mod auth_prompt;
+mod private_state;
 mod rich;
 mod bulk_session;
 pub mod cli;

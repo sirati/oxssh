@@ -2,7 +2,7 @@
 //! Every allocation is capped by `MAX_FRAME_BYTES` before reading payload bytes
 //! so an unauthenticated or malicious peer cannot induce OOM.
 
-use bytes::{BufMut, BytesMut};
+use zeroize::Zeroizing;
 use oxssh_core::{MAX_FRAME_BYTES, OxError, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -18,17 +18,17 @@ pub const FRAME_HEADER_LEN: usize = 4;
 /// Encode any serializable protocol message into a bounded length-prefixed buffer.
 /// Uses compact length-prefixed JSON/bincode-free canonical serialization or custom binary.
 pub fn encode_message(msg: &OxMessage) -> Result<Vec<u8>> {
-    let payload = encode_payload(msg)?;
+    let payload = Zeroizing::new(encode_payload(msg)?);
     if payload.len() > MAX_FRAME_BYTES {
         return Err(OxError::FrameTooLarge {
             actual: payload.len(),
             max: MAX_FRAME_BYTES,
         });
     }
-    let mut out = BytesMut::with_capacity(FRAME_HEADER_LEN + payload.len());
-    out.put_u32(payload.len() as u32);
-    out.put_slice(&payload);
-    Ok(out.to_vec())
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
 }
 
 /// Decode a single `OxMessage` from an async reader with strict length cap.
@@ -42,14 +42,14 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<OxMess
             max: MAX_FRAME_BYTES,
         });
     }
-    let mut buf = vec![0u8; len];
+    let mut buf = Zeroizing::new(vec![0u8; len]);
     reader.read_exact(&mut buf).await?;
     decode_payload(&buf)
 }
 
 /// Write a single `OxMessage` to an async writer and flush.
 pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &OxMessage) -> Result<()> {
-    let frame = encode_message(msg)?;
+    let frame = Zeroizing::new(encode_message(msg)?);
     writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
@@ -393,6 +393,12 @@ impl<'de> BinaryDeserializer<'de> {
         let mut shift = 0u32;
         for _ in 0..10 {
             let b = self.read_u8()?;
+            if shift == 63 && b > 1 {
+                return Err(CodecErr("varint overflow".into()));
+            }
+            if shift != 0 && b == 0 {
+                return Err(CodecErr("noncanonical varint".into()));
+            }
             out |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
                 return Ok(out);
@@ -403,7 +409,8 @@ impl<'de> BinaryDeserializer<'de> {
     }
 
     fn read_bounded_len(&mut self) -> std::result::Result<usize, CodecErr> {
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?)
+            .map_err(|_| CodecErr("length overflow".into()))?;
         if len > MAX_FRAME_BYTES || len > self.input.len().saturating_sub(self.pos) {
             return Err(CodecErr(format!("bounded length rejected: {len}")));
         }
@@ -507,7 +514,8 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         v.visit_newtype_struct(self)
     }
     fn deserialize_seq<V: de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, CodecErr> {
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?)
+            .map_err(|_| CodecErr("length overflow".into()))?;
         // Every element consumes at least 1 byte (or is unit, capped strictly to prevent OOM).
         if len > MAX_FRAME_BYTES {
             return Err(CodecErr(format!("sequence length exceeds cap: {len}")));
@@ -530,7 +538,8 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         v.visit_seq(SeqAccess { de: self, remaining: len })
     }
     fn deserialize_map<V: de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, CodecErr> {
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?)
+            .map_err(|_| CodecErr("length overflow".into()))?;
         if len > MAX_FRAME_BYTES {
             return Err(CodecErr(format!("map length exceeds cap: {len}")));
         }
@@ -556,7 +565,8 @@ impl<'de> de::Deserializer<'de> for &mut BinaryDeserializer<'de> {
         self,
         v: V,
     ) -> std::result::Result<V::Value, CodecErr> {
-        let idx = self.read_varint()? as u32;
+        let idx = u32::try_from(self.read_varint()?)
+            .map_err(|_| CodecErr("enum tag overflow".into()))?;
         v.visit_u32(idx)
     }
     fn deserialize_ignored_any<V: de::Visitor<'de>>(

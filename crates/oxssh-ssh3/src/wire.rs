@@ -1145,19 +1145,20 @@ pub struct Ssh3JwtClaims {
 }
 
 impl Ssh3JwtClaims {
-    /// Extract the effective SSH username from `iss` / `sub`.
+    /// OxSSH issues a literal username as issuer and `ssh3` as subject.
+    /// Legacy user-bearing subjects must agree with the issuer. Return an
+    /// empty name on ambiguity so neither lookup nor verification accepts it.
     pub fn effective_username(&self) -> &str {
-        if let Some(u) = self.sub.strip_prefix("ssh3-")
-            && !u.is_empty()
+        let user = if self.sub == "ssh3" {
+            self.iss.as_str()
+        } else if let Some(user) = self.sub.strip_prefix("ssh3-")
+            && (self.iss == user || self.iss == "ssh3" || self.iss == self.sub)
         {
-            return u;
-        }
-        if let Some(u) = self.iss.strip_prefix("ssh3-")
-            && !u.is_empty()
-        {
-            return u;
-        }
-        self.iss.as_str()
+            user
+        } else {
+            return "";
+        };
+        if user.chars().any(char::is_control) { "" } else { user }
     }
 }
 
@@ -1476,9 +1477,9 @@ pub fn verify_ssh3_jwt_at(
     }
 
     // Verify temporal validity and bounded token lifetime.
-    if claims.exp < claims.iat {
+    if claims.exp <= claims.iat {
         return Err(OxError::AuthFailed(
-            "SSH3 JWT exp is earlier than iat".into(),
+            "SSH3 JWT exp must follow iat".into(),
         ));
     }
     if claims.exp - claims.iat > max_lifetime_secs {
@@ -1488,7 +1489,7 @@ pub fn verify_ssh3_jwt_at(
             max_lifetime_secs
         )));
     }
-    if now_unix > claims.exp.saturating_add(clock_skew_secs) {
+    if now_unix.saturating_sub(clock_skew_secs) >= claims.exp {
         return Err(OxError::AuthFailed("SSH3 JWT has expired".into()));
     }
     if claims.iat > now_unix.saturating_add(clock_skew_secs) {
@@ -2206,6 +2207,13 @@ mod tests {
             )
             .unwrap();
             assert_eq!(claims.effective_username(), "alice");
+            let mut identity = claims.clone();
+            identity.iss = "ssh3-alice".into();
+            assert_eq!(identity.effective_username(), "ssh3-alice");
+            identity.sub = "ssh3-bob".into();
+            assert_eq!(identity.effective_username(), "");
+            identity.iss = "bob".into();
+            assert_eq!(identity.effective_username(), "bob");
 
             // Wrong TLS exporter conversation ID MUST fail (anti-replay across connections).
             assert!(
@@ -2265,6 +2273,20 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn jwt_expiration_is_exclusive_with_and_without_skew() {
+        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
+        let id = [1; SSH3_CONVERSATION_ID_LEN];
+        let token = sign_ssh3_jwt_at(&key, "alice", &id, 100, 60, None).unwrap();
+        for skew in [0, 30] {
+            let verify = |now| {
+                verify_ssh3_jwt_at(&token, key.public_key(), &id, None, now, skew, 300)
+            };
+            assert!(verify(159 + skew).is_ok());
+            assert!(verify(160 + skew).is_err());
         }
     }
 

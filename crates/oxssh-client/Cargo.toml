@@ -56,3 +56,11 @@ serde_json.workspace = true
 zeroize.workspace = true
 hex.workspace = true
 rand.workspace = true
+tempfile = "3.27"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { version = "1", features = ["event", "fs", "termios"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["pty"] }

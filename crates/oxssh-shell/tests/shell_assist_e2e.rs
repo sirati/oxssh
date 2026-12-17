@@ -896,6 +896,7 @@ fn e2e_bash_init_script_emits_valid_apc_frame_in_real_bash() {
         "history -s 'cmd1'; history -s 'cmd2'; history -s 'cmd3'; ",
         "history -s 'cmd4'; history -s 'cmd5'; history -s 'cmd6'; history -s 'cmd7'; ",
         "_oxssh_prompt_hook; ",
+        "history -s ' private'; ",
         "TMUX=/tmp/tmux-1000/default,1,0 _oxssh_prompt_hook"
     );
     let output = std::process::Command::new(&bash_bin)
@@ -952,8 +953,13 @@ fn e2e_bash_init_script_emits_valid_apc_frame_in_real_bash() {
     }
 
     match &msgs[1] {
-        AnsiExtMessage::ShellHookHello { prompt_epoch, .. } => {
+        AnsiExtMessage::ShellHookHello {
+            prompt_epoch,
+            recent_history,
+            ..
+        } => {
             assert_eq!(*prompt_epoch, 2);
+            assert_eq!(recent_history, &["cmd4", "cmd5", "cmd6", "cmd7"]);
         }
         other => panic!("unexpected second (tmux) hook message: {other:?}"),
     }

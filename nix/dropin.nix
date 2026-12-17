@@ -21,7 +21,7 @@ runCommand "oxssh-dropin-${oxssh.version}"
     ln -s "${oxssh}/bin/oxssh" "$out/bin/oxssh"
     ln -s "${oxssh}/bin/oxsshd" "$out/bin/oxsshd"
     ln -s "${oxssh}/bin/oxssh" "$out/bin/ssh"
-    ln -s "${opensshBin}" "$out/bin/ssh2"
+    ln -s -- ${lib.escapeShellArg opensshBin} "$out/bin/ssh2"
 
     oxssh_bash=""
     for cand in \

@@ -76,7 +76,7 @@ impl Ssh3ClientAuth {
 }
 
 /// Configuration for establishing an [`Ssh3Client`] conversation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Ssh3ClientConfig {
     /// HTTP/3 `:authority` header (e.g. `"example.com:443"`).
     pub authority: String,
@@ -92,6 +92,16 @@ pub struct Ssh3ClientConfig {
     pub max_packet_size: u64,
     /// Timeout for HTTP/3 SETTINGS exchange and Extended CONNECT response.
     pub connect_timeout: Duration,
+}
+
+impl fmt::Debug for Ssh3ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ssh3ClientConfig")
+            .field("authority", &self.authority)
+            .field("url_path", &"[REDACTED]")
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Ssh3ClientConfig {
@@ -271,11 +281,10 @@ impl Ssh3Client {
         };
 
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("authorization"),
-            HeaderValue::from_str(&auth_header.to_header_value())
-                .map_err(|_| OxError::Protocol("invalid characters in Authorization header".into()))?,
-        );
+        let mut authorization = HeaderValue::from_str(&auth_header.to_header_value())
+            .map_err(|_| OxError::Protocol("invalid characters in Authorization header".into()))?;
+        authorization.set_sensitive(true);
+        headers.insert(HeaderName::from_static("authorization"), authorization);
         headers.insert(
             HeaderName::from_static("user-agent"),
             HeaderValue::from_str(&config.user_agent)
@@ -1090,4 +1099,22 @@ fn spawn_client_inbound_dispatcher(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_debug_hides_secret_path_and_credentials() {
+        let config = Ssh3ClientConfig::new(
+            "example.org",
+            "/secret-path",
+            "alice",
+            Ssh3ClientAuth::Password("secret-password".into()),
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("secret-path"));
+        assert!(!debug.contains("secret-password"));
+    }
 }

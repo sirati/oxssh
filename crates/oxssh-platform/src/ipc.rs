@@ -249,12 +249,56 @@ impl AsyncWrite for LocalIpcStream {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn check_socket_directory(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_dir()
+        || (meta.uid() != privsep::current_euid() && meta.uid() != 0)
+        || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+    {
+        return Err(OxError::PermissionDenied(format!(
+            "unsafe IPC directory {}", path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub(crate) struct SocketIdentity(u64, u64);
+
+#[cfg(unix)]
+impl SocketIdentity {
+    fn owned(meta: &std::fs::Metadata, path: &Path) -> Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if !meta.file_type().is_socket() || meta.uid() != privsep::current_euid() {
+            return Err(OxError::PermissionDenied(format!(
+                "expected an owned Unix socket at {}",
+                path.display()
+            )));
+        }
+        Ok(Self(meta.dev(), meta.ino()))
+    }
+
+    pub(crate) fn remove(self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() || (meta.dev(), meta.ino()) != (self.0, self.1) {
+            return Err(io::Error::other("IPC socket replaced"));
+        }
+        std::fs::remove_file(path)
+    }
+}
+
 /// Cross-platform local IPC listener (`0600` Unix domain socket with peer UID
 /// verification on Unix, local-only Tokio named pipe server on Windows).
 pub struct LocalIpcListener {
     path: PathBuf,
     #[cfg(unix)]
     listener: tokio::net::UnixListener,
+    #[cfg(unix)]
+    pub(crate) socket_identity: SocketIdentity,
     #[cfg(unix)]
     expected_peer_uid: u32,
     #[cfg(windows)]
@@ -273,15 +317,18 @@ impl LocalIpcListener {
     pub fn bind(path: &Path, expected_peer_uid: Option<u32>) -> Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::FileTypeExt;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            check_socket_directory(parent)?;
 
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if !meta.file_type().is_socket() {
-                    return Err(OxError::PermissionDenied(format!(
-                        "refusing to overwrite non-socket file at {}",
-                        path.display()
-                    )));
-                }
+            let existing = match std::fs::symlink_metadata(path) {
+                Ok(meta) => Some(SocketIdentity::owned(&meta, path)?),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+            if let Some(identity) = existing {
                 // Probe whether another process is actively listening.
                 match std::os::unix::net::UnixStream::connect(path) {
                     Ok(_) => {
@@ -290,21 +337,22 @@ impl LocalIpcListener {
                             format!("IPC socket {} is already active", path.display()),
                         )));
                     }
-                    Err(_) => {
-                        let _ = std::fs::remove_file(path);
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                        identity.remove(path)?;
                     }
+                    Err(err) => return Err(err.into()),
                 }
             }
 
             let listener = tokio::net::UnixListener::bind(path)?;
-            privsep::set_mode_0600(path)?;
-
-            let uid = expected_peer_uid.unwrap_or_else(privsep::current_euid);
-            Ok(Self {
+            let bound = Self {
                 path: path.to_path_buf(),
                 listener,
-                expected_peer_uid: uid,
-            })
+                socket_identity: SocketIdentity::owned(&std::fs::symlink_metadata(path)?, path)?,
+                expected_peer_uid: expected_peer_uid.unwrap_or_else(privsep::current_euid),
+            };
+            privsep::set_mode_0600(path)?;
+            Ok(bound)
         }
 
         #[cfg(windows)]
@@ -382,7 +430,7 @@ impl LocalIpcListener {
 #[cfg(unix)]
 impl Drop for LocalIpcListener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.socket_identity.remove(&self.path);
     }
 }
 
@@ -430,6 +478,23 @@ mod tests {
         server_task.await.expect("server join");
         assert!(!sock_path.exists(), "socket file must be removed on Drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_ipc_recovers_stale_socket_but_preserves_replacement() {
+        let dir = std::env::temp_dir().join(format!("ox-ipc-{:016x}", rand::random::<u64>()));
+        privsep::create_private_dir(&dir).unwrap();
+        let path = dir.join("s");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let listener = LocalIpcListener::bind(&path, None).unwrap();
+        assert!(LocalIpcListener::bind(&path, None).is_err());
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(listener);
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        drop(replacement);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

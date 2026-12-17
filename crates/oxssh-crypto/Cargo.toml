@@ -37,3 +37,6 @@ hmac.workspace = true
 hkdf.workspace = true
 tracing.workspace = true
 serde.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }

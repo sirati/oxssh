@@ -970,6 +970,31 @@ impl BoundedObjectSpool {
         })
     }
 
+    // Sparse compressed staging consumes tree nodes even before logical bytes exist.
+    // Return true when the next in-memory write must spill instead.
+    fn check_extent_limits(&self) -> Result<bool> {
+        let mut ranges = 0usize;
+        let mut segments = 0usize;
+        for object in self.objects.values() {
+            ranges += object.logical_ranges.ranges.len();
+            if let ObjectStorage::Ram(ram) = &object.storage {
+                segments += ram.segments.len();
+            }
+            if let Some(z) = &object.zstd_state {
+                match &z.pending_compressed {
+                    PendingCompressed::Ram(ram) => segments += ram.segments.len(),
+                    PendingCompressed::Disk { ranges: staged, .. } => ranges += staged.ranges.len(),
+                }
+            }
+        }
+        if ranges >= 131_072 {
+            return Err(RichError::ProtocolViolation(
+                "too many sparse object extents".into(),
+            ));
+        }
+        Ok(segments >= 65_536)
+    }
+
     fn write_logical_bytes(&mut self, obj_id: u64, offset: u64, bytes: Bytes) -> Result<()> {
         let end = offset + bytes.len() as u64;
         let (declared_total_len, uncovered, is_disk) = {
@@ -1002,28 +1027,7 @@ impl BoundedObjectSpool {
             });
         }
 
-        // A byte quota alone permits millions of sparse one-byte writes to
-        // exhaust memory through tree nodes. Bound metadata separately from
-        // payload and spill fragmented in-memory buffers before they grow.
-        let (ranges, segments) =
-            self.objects
-                .values()
-                .fold((0usize, 0usize), |(ranges, segments), object| {
-                    let count = match &object.storage {
-                        ObjectStorage::Ram(ram) => ram.segments.len(),
-                        ObjectStorage::Disk(_) => 0,
-                    };
-                    (
-                        ranges + object.logical_ranges.ranges.len(),
-                        segments + count,
-                    )
-                });
-        if ranges >= 131_072 {
-            return Err(RichError::ProtocolViolation(
-                "too many sparse object extents".into(),
-            ));
-        }
-        if segments >= 65_536 && !is_disk {
+        if self.check_extent_limits()? && !is_disk {
             self.spill_object_to_disk(obj_id)?;
         }
         self.access_counter += 1;
@@ -1114,14 +1118,8 @@ impl BoundedObjectSpool {
         if eff_offset == compressed_cursor {
             // Fast path: chunk extends the contiguous compressed prefix directly.
             if let Err(err) = self.decode_contiguous_zstd(obj_id, &eff_bytes) {
-                if matches!(
-                    err,
-                    RichError::DecompressionBomb { .. }
-                        | RichError::DecompressionFailed(_)
-                        | RichError::LengthMismatch { .. }
-                ) {
-                    self.purge_and_mark_failed(obj_id);
-                }
+                // The decoder may already have consumed bytes before storage failed.
+                self.purge_and_mark_failed(obj_id);
                 return Err(err);
             }
         } else {
@@ -1136,7 +1134,9 @@ impl BoundedObjectSpool {
                 matches!(z.pending_compressed, PendingCompressed::Disk { .. })
             };
 
-            if !is_pending_disk {
+            if self.check_extent_limits()? && !is_pending_disk {
+                self.spill_pending_compressed_to_disk(obj_id)?;
+            } else if !is_pending_disk {
                 let add_est = eff_bytes.len() as u64;
                 if self.ram_used_bytes.saturating_add(add_est) > self.config.ram_budget_bytes {
                     self.ensure_ram_headroom(add_est, None)?;
@@ -1247,14 +1247,8 @@ impl BoundedObjectSpool {
             };
 
             if let Err(err) = self.decode_contiguous_zstd(obj_id, &seg) {
-                if matches!(
-                    err,
-                    RichError::DecompressionBomb { .. }
-                        | RichError::DecompressionFailed(_)
-                        | RichError::LengthMismatch { .. }
-                ) {
-                    self.purge_and_mark_failed(obj_id);
-                }
+                // The decoder may already have consumed bytes before storage failed.
+                self.purge_and_mark_failed(obj_id);
                 return Err(err);
             }
         }
@@ -1604,6 +1598,51 @@ impl Drop for BoundedObjectSpool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_zstd_output_cannot_be_committed() {
+        let compressed = compress_zstd_frames(b"abcd", 4, 1).unwrap();
+        for staged in [false, true] {
+            let mut spool = BoundedObjectSpool::new(SpoolConfig {
+                ram_budget_bytes: 1,
+                spool_quota_bytes: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            spool
+                .open_object(1, None, ObjectCodec::ZstdFrames { frame_size: 4 })
+                .unwrap();
+            let split = compressed.len() - usize::from(staged);
+            if staged {
+                spool
+                    .write_at(1, split as u64, compressed.slice(split..))
+                    .unwrap();
+            }
+            assert!(matches!(
+                spool.write_at(1, 0, compressed.slice(..split)),
+                Err(RichError::SpoolQuotaExceeded { .. })
+            ));
+            assert!(matches!(
+                spool.finish_object(1, None),
+                Err(RichError::ObjectAborted { .. })
+            ));
+            assert_eq!(spool.stats().ram_used_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn pending_zstd_segments_share_the_ram_extent_limit() {
+        let mut spool = BoundedObjectSpool::new(SpoolConfig::default()).unwrap();
+        spool
+            .open_object(1, None, ObjectCodec::ZstdFrames { frame_size: 4 })
+            .unwrap();
+        for offset in 1..=65_536 {
+            spool
+                .write_at(1, offset * 2, Bytes::from_static(b"x"))
+                .unwrap();
+        }
+        assert!(spool.check_extent_limits().unwrap());
+    }
 
     #[test]
     fn interval_set_merges_overlaps_and_adjacent_ranges() {

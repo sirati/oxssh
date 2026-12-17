@@ -186,7 +186,7 @@ pub struct SignedHostTranscript {
 }
 
 /// Authentication method evaluated inside the privileged parent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum PrivsepAuthMethod {
     PublicKeyProbe {
         public_key_openssh: String,
@@ -225,6 +225,9 @@ pub struct PrivsepAuthChallenge {
 /// Result of `PrivsepRequest::VerifyAuth`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyAuthOutcome {
+    /// Opaque capability issued only on the parent IPC boundary.
+    #[serde(default)]
+    pub(crate) exec_grant: Option<ResumeSecret>,
     pub accepted: bool,
     pub probe_ok: bool,
     pub message: String,
@@ -262,6 +265,9 @@ pub struct SpawnPtySpec {
 /// subprocess or in-process `SessionHolder`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnSessionRequest {
+    /// Required for requests from the separate network process.
+    #[serde(default)]
+    pub exec_grant: Option<ResumeSecret>,
     pub username: String,
     pub name: Option<String>,
     pub command: SpawnCommandSpec,
@@ -296,6 +302,8 @@ pub struct SpawnedSessionInfo {
     pub direct_endpoint: Option<DirectSurvivalEndpoint>,
     #[serde(skip)]
     pub local_handle: Option<SessionHolderHandle>,
+    #[serde(default)]
+    pub(crate) relay: Option<ResumeSecret>,
 }
 
 impl std::fmt::Debug for SpawnedSessionInfo {
@@ -309,7 +317,7 @@ impl std::fmt::Debug for SpawnedSessionInfo {
 }
 
 /// Minimal privileged IPC request vocabulary from unprivileged network child -> privileged parent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum PrivsepRequest {
     GetHostPublicInfo,
     SignHostTranscript {
@@ -333,6 +341,9 @@ pub enum PrivsepRequest {
         peer_ip: IpAddr,
     },
     SpawnSession(SpawnSessionRequest),
+    ReserveExec(ResumeSecret),
+    ReleaseExecGrant(ResumeSecret),
+    ExecIo(ResumeSecret, broker::Input),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -348,7 +359,7 @@ pub enum PrivsepErrorKind {
 }
 
 /// Privileged parent IPC response vocabulary.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum PrivsepResponse {
     HostPublicInfo(HostPublicInfo),
     SignedHostTranscript(SignedHostTranscript),
@@ -360,11 +371,27 @@ pub enum PrivsepResponse {
     },
     EffectivePolicy(Box<EffectivePolicyBundle>),
     SessionSpawned(SpawnedSessionInfo),
+    ExecReserved(SessionId, ResumeSecret),
+    ExecGrantReleased,
+    ExecIo(broker::Output),
     Error {
         kind: PrivsepErrorKind,
         message: String,
     },
 }
+
+// These types carry password responses, exporter material, key options
+// and client-provided command lines. Never dump a payload on an IPC error.
+macro_rules! private_debug {
+    ($($name:ty),+) => {
+        $(impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "([REDACTED])"))
+            }
+        })+
+    };
+}
+private_debug!(PrivsepAuthMethod, PrivsepRequest, PrivsepResponse);
 
 fn ox_err_to_privsep(err: &OxError) -> (PrivsepErrorKind, String) {
     let kind = match err {
@@ -403,15 +430,15 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(value)
-        .map_err(|e| OxError::Protocol(format!("privsep IPC encode failed: {e}")))?;
+    let payload = Zeroizing::new(serde_json::to_vec(value)
+        .map_err(|e| OxError::Protocol(format!("privsep IPC encode failed: {e}")))?);
     if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
         return Err(OxError::FrameTooLarge {
             actual: payload.len(),
             max: MAX_FRAME_BYTES,
         });
     }
-    let mut frame = Vec::with_capacity(4 + payload.len());
+    let mut frame = Zeroizing::new(Vec::with_capacity(4 + payload.len()));
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(&payload);
     writer.write_all(&frame).await?;
@@ -426,11 +453,10 @@ where
     T: DeserializeOwned,
 {
     let mut hdr = [0u8; 4];
-    match reader.read_exact(&mut hdr).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(OxError::Io(err)),
+    if reader.read(&mut hdr[..1]).await? == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut hdr[1..]).await?;
     let len = u32::from_be_bytes(hdr) as usize;
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(OxError::FrameTooLarge {
@@ -438,7 +464,7 @@ where
             max: MAX_FRAME_BYTES,
         });
     }
-    let mut buf = vec![0u8; len];
+    let mut buf = Zeroizing::new(vec![0u8; len]);
     reader.read_exact(&mut buf).await?;
     let val = serde_json::from_slice(&buf)
         .map_err(|e| OxError::Protocol(format!("privsep IPC decode failed: {e}")))?;
@@ -577,15 +603,22 @@ impl PrivsepAuthHandle {
                                 }
                                 ok => Ok(ok),
                             };
-                            waiter.complete(res);
+                            if let Some(grant) = waiter.complete(res) {
+                                // A cancelled login has no connection guard to release its grant.
+                                // ID zero is reserved for cleanup and has no pending waiter.
+                                if wire_out_tx.send(PrivsepFrame {
+                                    request_id: 0,
+                                    payload: PrivsepRequest::ReleaseExecGrant(grant),
+                                }).await.is_err() { break; }
+                            }
                         }
                     }
-                    maybe_cmd = cmd_rx.recv() => {
+                    maybe_cmd = cmd_rx.recv(), if pending.len() < 256 => {
                         let Some(cmd) = maybe_cmd else {
                             break;
                         };
                         let id = next_id;
-                        next_id = next_id.wrapping_add(1);
+                        next_id = next_id.wrapping_add(1).max(1);
                         let (req, waiter) = match cmd {
                             PrivsepActorCmd::Request { req, reply } => {
                                 (*req, PendingIpcWaiter::Raw(reply))
@@ -605,7 +638,7 @@ impl PrivsepAuthHandle {
                             .is_err()
                         {
                             if let Some(w) = pending.remove(&id) {
-                                w.complete(Err(OxError::ActorClosed(
+                                let _ = w.complete(Err(OxError::ActorClosed(
                                     "privsep IPC writer closed".into(),
                                 )));
                             }
@@ -616,7 +649,7 @@ impl PrivsepAuthHandle {
             }
 
             for (_, waiter) in pending {
-                waiter.complete(Err(OxError::ActorClosed(
+                let _ = waiter.complete(Err(OxError::ActorClosed(
                     "privsep IPC channel closed".into(),
                 )));
             }
@@ -744,6 +777,17 @@ impl PrivsepAuthHandle {
             ))),
         }
     }
+    pub(crate) async fn reserve_exec(&self, token: &ResumeSecret) -> Result<(SessionId, ResumeSecret)> {
+        match self.send_request(PrivsepRequest::ReserveExec(token.clone())).await? {
+            PrivsepResponse::ExecReserved(id, secret) => Ok((id, secret)),
+            _ => Err(OxError::Protocol("invalid parent exec reservation".into())),
+        }
+    }
+
+    pub(crate) async fn release_exec_grant(&self, token: ResumeSecret) {
+        let _ = self.send_request(PrivsepRequest::ReleaseExecGrant(token)).await;
+    }
+
 }
 
 enum PendingIpcWaiter {
@@ -752,11 +796,12 @@ enum PendingIpcWaiter {
 }
 
 impl PendingIpcWaiter {
-    fn complete(self, res: Result<PrivsepResponse>) {
+    fn complete(self, res: Result<PrivsepResponse>) -> Option<ResumeSecret> {
         match self {
-            Self::Raw(tx) => {
-                let _ = tx.send(res);
-            }
+            Self::Raw(tx) => match tx.send(res) {
+                Err(Ok(PrivsepResponse::AuthVerified(out))) => out.exec_grant,
+                _ => None,
+            },
             Self::Verifier(tx) => {
                 let mapped = res.and_then(|resp| match resp {
                     PrivsepResponse::AuthorizedKeys { bundle, effective } => {
@@ -768,6 +813,7 @@ impl PendingIpcWaiter {
                     ))),
                 });
                 let _ = tx.send(mapped);
+                None
             }
         }
     }
@@ -779,6 +825,9 @@ impl PendingIpcWaiter {
 
 /// Privileged parent IPC server driving requests from the unprivileged network child.
 pub struct PrivsepParentServer;
+
+mod exec_grants;
+pub mod broker;
 
 impl PrivsepParentServer {
     /// Serve framed [`PrivsepRequest`] messages from `reader` and write responses to `writer`
@@ -802,18 +851,22 @@ impl PrivsepParentServer {
             }
         });
 
+        let grants = exec_grants::registry();
+        let broker = broker::Broker::new();
+        let capacity = Arc::new(tokio::sync::Semaphore::new(64));
         while let Some(frame) =
             read_framed::<_, PrivsepFrame<PrivsepRequest>>(&mut reader).await?
         {
+            let permit = capacity.clone().acquire_owned().await
+                .map_err(|_| OxError::Protocol("privsep server stopped".into()))?;
+            let grants = grants.clone();
+            let broker = broker.clone();
             let auth = authority.clone();
             let tx = out_tx.clone();
             let request_id = frame.request_id;
-            let mut req = frame.payload;
-            if let PrivsepRequest::SpawnSession(ref mut s) = req {
-                s.require_ipc = true;
-            }
             tokio::spawn(async move {
-                let resp = match auth.send_request(req).await {
+                let _permit = permit;
+                let resp = match broker.dispatch(&auth, &grants, frame.payload).await {
                     Ok(ok) => ok,
                     Err(err) => {
                         let (kind, message) = ox_err_to_privsep(&err);
@@ -905,6 +958,7 @@ async fn execute_privileged_request(
                 EffectivePolicyBundle { effective, account },
             )))
         }
+        PrivsepRequest::ExecIo(..) | PrivsepRequest::ReserveExec(_) | PrivsepRequest::ReleaseExecGrant(_) => Err(OxError::Protocol("invalid grant context".into())),
         PrivsepRequest::SpawnSession(spawn_req) => {
             let spawned = spawn_session_in_parent(cfg, spawn_req).await?;
             Ok(PrivsepResponse::SessionSpawned(spawned))
@@ -959,6 +1013,7 @@ async fn verify_auth_in_parent(
                 }
             };
             Ok(VerifyAuthOutcome {
+                exec_grant: None,
                 accepted: false,
                 probe_ok: ok,
                 message: if ok {
@@ -1041,6 +1096,7 @@ async fn verify_auth_in_parent(
                     unreachable!("all_ok implies authz_res is Ok");
                 };
                 Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: true,
                     probe_ok: false,
                     message: "public key authenticated".into(),
@@ -1059,6 +1115,7 @@ async fn verify_auth_in_parent(
                     "privsep public key auth rejected"
                 );
                 Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: false,
                     probe_ok: false,
                     message: GENERIC_AUTH_FAILED_MSG.into(),
@@ -1145,6 +1202,7 @@ async fn verify_auth_in_parent(
                     unreachable!("all_ok implies authz_res is Ok");
                 };
                 Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: true,
                     probe_ok: false,
                     message: "0-RTT fresh connect authenticated".into(),
@@ -1163,6 +1221,7 @@ async fn verify_auth_in_parent(
                     "privsep 0-RTT fresh auth rejected"
                 );
                 Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: false,
                     probe_ok: false,
                     message: GENERIC_ZERO_RTT_REJECTED_MSG.into(),
@@ -1184,6 +1243,7 @@ async fn verify_auth_in_parent(
             .await?
             {
                 Some((perms, eff)) => Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: true,
                     probe_ok: false,
                     message: "password authenticated".into(),
@@ -1192,6 +1252,7 @@ async fn verify_auth_in_parent(
                     challenge: None,
                 }),
                 None => Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: false,
                     probe_ok: false,
                     message: GENERIC_AUTH_FAILED_MSG.into(),
@@ -1211,6 +1272,7 @@ async fn verify_auth_in_parent(
             ) else {
                 tracing::debug!(user = %username, %peer_ip, "privsep keyboard-interactive user lookup failed");
                 return Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: false,
                     probe_ok: false,
                     message: GENERIC_AUTH_FAILED_MSG.into(),
@@ -1222,6 +1284,7 @@ async fn verify_auth_in_parent(
             if !eff.login_allowed || !eff.kbd_interactive_authentication {
                 tracing::debug!(user = %username, %peer_ip, "privsep keyboard-interactive disabled by policy");
                 return Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: false,
                     probe_ok: false,
                     message: GENERIC_AUTH_FAILED_MSG.into(),
@@ -1233,6 +1296,7 @@ async fn verify_auth_in_parent(
             if let Some(ref kbd) = cfg.overrides.kbd_interactive_verifier {
                 match kbd(username.to_owned(), peer_ip, responses).await? {
                     OxKbdStep::Accept(perms) => Ok(VerifyAuthOutcome {
+                        exec_grant: None,
                         accepted: true,
                         probe_ok: false,
                         message: "keyboard-interactive authenticated".into(),
@@ -1245,6 +1309,7 @@ async fn verify_auth_in_parent(
                         instruction,
                         prompts,
                     } => Ok(VerifyAuthOutcome {
+                        exec_grant: None,
                         accepted: false,
                         probe_ok: false,
                         message: "challenge issued".into(),
@@ -1257,6 +1322,7 @@ async fn verify_auth_in_parent(
                         }),
                     }),
                     OxKbdStep::Reject => Ok(VerifyAuthOutcome {
+                        exec_grant: None,
                         accepted: false,
                         probe_ok: false,
                         message: GENERIC_AUTH_FAILED_MSG.into(),
@@ -1268,6 +1334,7 @@ async fn verify_auth_in_parent(
             } else {
                 tracing::debug!(user = %username, %peer_ip, "no keyboard-interactive backend configured");
                 Ok(VerifyAuthOutcome {
+                    exec_grant: None,
                     accepted: false,
                     probe_ok: false,
                     message: GENERIC_AUTH_FAILED_MSG.into(),
@@ -1470,6 +1537,7 @@ async fn spawn_session_in_parent(
     let cmd = build_session_command(&req.command, req.pty.as_ref(), session_env, cwd, user_drop);
     let label = cmd.display_label();
     let sess_cfg = SessionConfig {
+        owner: req.persist.then_some(account.username),
         session_id,
         resume_secret: resume_secret.clone(),
         name: req.name,
@@ -1492,6 +1560,7 @@ async fn spawn_session_in_parent(
         resume_secret,
         ipc_path,
         direct_endpoint: None,
+        relay: None,
         local_handle: Some(handle),
     })
 }
@@ -1560,6 +1629,7 @@ pub async fn spawn_detached_holder_subprocess(
         resume_secret,
         ipc_path: ready.ipc_path,
         direct_endpoint: ready.direct_endpoint,
+        relay: None,
         local_handle: None,
     })
 }
@@ -1635,6 +1705,7 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     );
     let label = cmd.display_label();
     let session_cfg = SessionConfig {
+        owner: spec.enable_direct_survival.then_some(spec.username),
         session_id: spec.session_id,
         resume_secret: spec.resume_secret,
         name: spec.name,
@@ -1907,8 +1978,10 @@ mod tests {
         let host_key = Arc::new(HostKeyPair::generate_ed25519("privsep-test-host").unwrap());
         let mut rng = UnwrapErr(SysRng);
         let user_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
-        let verifier =
-            AuthorizedKeysVerifier::parse(&user_key.public_key().to_openssh().unwrap());
+        let verifier = AuthorizedKeysVerifier::parse(&format!(
+            "restrict,command=\"only-this\" {}",
+            user_key.public_key().to_openssh().unwrap()
+        ));
 
         let cfg = ServerConfig {
             allow_users: vec!["alice".into()],
@@ -1964,6 +2037,12 @@ mod tests {
         .unwrap();
         let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
+        assert!(child_client.sign_host_transcript("invalid".to_owned(), vec![0;32]).await.is_err());
+        let probe = child_client.verify_auth("alice", peer, PrivsepAuthMethod::PublicKeyProbe {
+            public_key_openssh: user_key.public_key().to_openssh().unwrap(),
+            certificate_openssh: None,
+        }).await.unwrap();
+        assert!(probe.probe_ok && !probe.accepted && probe.exec_grant.is_none());
         let ok = child_client
             .verify_auth(
                 "alice",
@@ -1978,6 +2057,43 @@ mod tests {
             .await
             .unwrap();
         assert!(ok.accepted, "alice must be authenticated");
+
+        let ticket = ok.exec_grant.expect("verified login must issue an IPC capability");
+        let mut request = SpawnSessionRequest {
+            username: "alice".into(), name: None, exec_grant: None,
+            command: SpawnCommandSpec::Command("true".into()), pty: None,
+            env: vec![], cwd: None, persist: false, require_ipc: false,
+            session_id: None, resume_secret: None, idle_timeout_secs: 0,
+            ring_capacity: 0, survival_bind_ip: None, require_post_quantum: false,
+        };
+        assert!(child_client.spawn_session(request.clone()).await.is_err());
+        request.exec_grant = Some(ticket.clone());
+        let reserve = || child_client.reserve_exec(&ticket);
+        let (sid, secret) = reserve().await.unwrap();
+        request.session_id = Some(sid);
+        request.resume_secret = Some(secret);
+        request.username = "bob".into();
+        assert!(child_client.spawn_session(request.clone()).await.is_err());
+        request.username = "alice".into();
+        // A reservation is consumed even when policy checks reject the request.
+        assert!(child_client.spawn_session(request.clone()).await.is_err());
+        let (sid, secret) = reserve().await.unwrap();
+        request.session_id = Some(sid);
+        request.resume_secret = Some(secret);
+        request.env.push(("UNAUTHORIZED".into(), "test".into()));
+        assert!(child_client.spawn_session(request.clone()).await.is_err());
+        request.env.clear();
+        let (sid, secret) = reserve().await.unwrap();
+        request.session_id = Some(sid);
+        request.resume_secret = Some(secret);
+        child_client.release_exec_grant(ticket).await;
+        assert!(child_client.spawn_session(request).await.is_err());
+        let perms = ok.permissions.expect("verified key permissions");
+        assert_eq!(perms.force_command.as_deref(), Some("only-this"));
+        assert!(!perms.allow_port_forwarding);
+        // A raw-key bundle cannot represent these options. Fail closed instead
+        // of silently exporting an unrestricted verifier to the child.
+        assert!(child_client.resolve_authorized_keys("alice", peer.ip()).await.is_err());
 
         // Bob is NOT in AllowUsers -> rejected by parent!
         let denied = child_client
@@ -1997,6 +2113,18 @@ mod tests {
 
         drop(child_client);
         parent_task.await.unwrap();
+    }
+
+    #[test]
+    fn cancelled_login_returns_unclaimed_capability_for_release() {
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        let token = generate_resume_secret().unwrap();
+        let reply = PrivsepResponse::AuthVerified(VerifyAuthOutcome {
+            accepted: true, probe_ok: false, message: "ok".into(),
+            permissions: None, effective: None, challenge: None, exec_grant: Some(token.clone()),
+        });
+        assert_eq!(PendingIpcWaiter::Raw(tx).complete(Ok(reply)), Some(token));
     }
 
     #[test]

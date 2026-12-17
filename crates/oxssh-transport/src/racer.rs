@@ -178,6 +178,9 @@ pub struct UnifiedAuthConfig {
     pub kbd_interactive_handler: Option<KbdInteractiveCallback>,
     pub ssh3_bearer_token: Option<Zeroizing<String>>,
     pub session_resume: Option<(SessionId, ResumeSecret)>,
+    /// Additional SSH host identity pin for a live reconnect to the daemon.
+    /// A direct holder uses its independently pinned TLS certificate instead.
+    pub resume_host_fingerprint: Option<String>,
     pub batch_mode: bool,
 }
 
@@ -214,6 +217,7 @@ impl UnifiedAuthConfig {
             kbd_interactive_handler: None,
             ssh3_bearer_token: None,
             session_resume: None,
+            resume_host_fingerprint: None,
             batch_mode: false,
         }
     }
@@ -267,6 +271,7 @@ impl UnifiedAuthConfig {
             kbd_interactive_handler: None,
             ssh3_bearer_token: None,
             session_resume: None,
+            resume_host_fingerprint: None,
             batch_mode: ssh2.batch_mode,
         }
     }
@@ -288,6 +293,7 @@ impl UnifiedAuthConfig {
             kbd_interactive_auth: self.kbd_interactive_auth,
             kbd_interactive_handler: self.kbd_interactive_handler.clone(),
             session_resume: self.session_resume.clone(),
+            resume_host_fingerprint: self.resume_host_fingerprint.clone(),
             batch_mode: self.batch_mode,
         }
     }

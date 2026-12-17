@@ -178,6 +178,14 @@ fn wire_relay_feedback_manifest_commit_and_envelope_roundtrip() {
             frame_blake3: [0xCD; 32],
         }],
     };
+    let mut truncated = manifest.encode().to_vec();
+    truncated.truncate(truncated.len() - 57);
+    let count = truncated.len() - 4;
+    truncated[count..].copy_from_slice(&262_144u32.to_be_bytes());
+    assert!(matches!(
+        ObjectManifest::decode(&truncated),
+        Err(BulkError::InvalidWireFormat(_))
+    ));
     let ctrl_m = ControlMessage::ObjectManifest(manifest);
     let framed = ctrl_m.encode_frame();
     let (dec_m, consumed) = ControlMessage::decode_frame(&framed).unwrap();
@@ -193,6 +201,12 @@ fn wire_relay_feedback_manifest_commit_and_envelope_roundtrip() {
         e2e_mac: Some([0xEF; 32]),
         error_code: 0,
     };
+    let mut malformed = ack.encode().to_vec();
+    malformed[8] = 2;
+    assert!(CommitAck::decode(&malformed).is_err());
+    malformed[8] = 1;
+    malformed.push(0);
+    assert!(CommitAck::decode(&malformed).is_err());
     let ctrl_ack = ControlMessage::CommitAck(ack);
     let framed_ack = ctrl_ack.encode_frame();
     let (dec_ack, _) = ControlMessage::decode_frame(&framed_ack).unwrap();
@@ -365,6 +379,9 @@ fn zstd_independent_frames_roundtrip_bypass_and_bomb_rejection() {
     assert_eq!(f2, &compressible[512 * 1024..]);
     let full = pipe.decompress_all_frames(&frames).unwrap();
     assert_eq!(full, compressible);
+    let mut malformed = frames.clone();
+    malformed[0].raw_len = usize::MAX;
+    assert!(pipe.decompress_all_frames(&malformed).is_err());
 
     // 2. Incompressible pseudorandom data must trigger raw bypass (> 96% rule).
     let mut rng = SplitMix64(0xfeed_face_cafe_babe);
@@ -1477,4 +1494,33 @@ fn proactive_mds_tiny_object_recovers_drops_without_retx() {
         reassembled.extend_from_slice(&b);
     }
     assert_eq!(blake3::hash(&reassembled), expected_hash);
+}
+
+#[test]
+fn generation_member_varint_rejects_high_bits_outside_u32() {
+    let descriptor = GenDescriptor {
+        transfer_id: 1,
+        object_id: 2,
+        gen_id: 3,
+        shard_len: 4,
+        members: vec![u32::MAX],
+    };
+    let mut wire = descriptor.encode().to_vec();
+    assert_eq!(GenDescriptor::decode(&wire).unwrap(), descriptor);
+    *wire.last_mut().unwrap() |= 0x10;
+    assert!(GenDescriptor::decode(&wire).is_err());
+}
+
+#[test]
+fn control_frame_rejects_internal_trailing_bytes_but_allows_next_frame() {
+    let msg = ControlMessage::TransferComplete { transfer_id: 7 };
+    let frame = msg.encode_frame();
+    let mut stream = frame.to_vec();
+    stream.extend_from_slice(&frame);
+    assert_eq!(
+        ControlMessage::decode_frame(&stream).unwrap(),
+        (msg, frame.len())
+    );
+    stream[..4].copy_from_slice(&6u32.to_be_bytes());
+    assert!(ControlMessage::decode_frame(&stream).is_err());
 }

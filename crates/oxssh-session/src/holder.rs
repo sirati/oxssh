@@ -103,9 +103,6 @@ pub fn parse_session_id_hex(s: &str) -> Option<SessionId> {
     Some(SessionId(arr))
 }
 
-fn secrets_equal_ct(a: &ResumeSecret, b: &ResumeSecret) -> bool {
-    aws_lc_rs::constant_time::verify_slices_are_equal(&a.0, &b.0).is_ok()
-}
 
 /// Process launch specification for a new [`SessionHolder`].
 #[derive(Debug, Clone)]
@@ -172,6 +169,8 @@ pub enum SessionProcess {
 /// Configuration for spawning a persistent [`SessionHolder`].
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
+    /// Authenticated login for a persistent session, supplied by the trusted launcher.
+    pub owner: Option<String>,
     pub session_id: SessionId,
     pub resume_secret: ResumeSecret,
     pub name: Option<String>,
@@ -190,6 +189,7 @@ impl SessionConfig {
     /// Create a default configuration with fresh random `SessionId` and `ResumeSecret`.
     pub fn new(command_label: impl Into<String>) -> Result<Self> {
         Ok(Self {
+            owner: None,
             session_id: generate_session_id()?,
             resume_secret: generate_resume_secret()?,
             name: None,
@@ -248,6 +248,9 @@ pub struct DirectSurvivalEndpoint {
 /// Detailed live status snapshot of a [`SessionHolder`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
+    /// Local metadata carried separately in OwnedSummary to preserve legacy Summary frames.
+    #[serde(skip)]
+    pub owner: Option<String>,
     pub session_id: SessionId,
     pub name: Option<String>,
     pub attached: bool,
@@ -1174,6 +1177,7 @@ impl SessionHolder {
                 .map_or(0, |since| since.elapsed().as_secs())
         };
         SessionInfo {
+            owner: self.config.owner.clone(),
             session_id: self.config.session_id,
             name: self.config.name.clone(),
             attached: !self.attached.is_empty(),
@@ -1550,7 +1554,7 @@ impl SessionHolder {
                 resume_secret,
                 reply,
             } => {
-                let ok = secrets_equal_ct(&resume_secret, &self.config.resume_secret);
+                let ok = resume_secret == self.config.resume_secret;
                 let _ = reply.send(ok);
                 true
             }
@@ -1561,7 +1565,7 @@ impl SessionHolder {
             } => {
                 let uses_session_input_seq = match auth {
                     AttachAuth::ResumeSecret(secret) => {
-                        if !secrets_equal_ct(&secret, &self.config.resume_secret) {
+                        if secret != self.config.resume_secret {
                             let _ = reply.send(Err(OxError::AuthFailed(
                                 "invalid session resume secret".to_owned(),
                             )));
@@ -2387,6 +2391,7 @@ enum IpcServerMsg {
         kind: IpcErrorKind,
         message: String,
     },
+    OwnedSummary(SessionInfo, String),
 }
 
 fn ox_error_to_ipc(err: OxError) -> (IpcErrorKind, String) {
@@ -2529,7 +2534,13 @@ async fn handle_ipc_connection(
         };
         match msg {
             IpcClientMsg::QuerySummary => match handle.info().await {
-                Ok(info) => write_ipc_msg(&mut stream, &IpcServerMsg::Summary(info)).await?,
+                Ok(mut info) => {
+                    let summary = match info.owner.take() {
+                        Some(owner) => IpcServerMsg::OwnedSummary(info, owner),
+                        None => IpcServerMsg::Summary(info),
+                    };
+                    write_ipc_msg(&mut stream, &summary).await?;
+                }
                 Err(err) => {
                     let (kind, message) = ox_error_to_ipc(err);
                     write_ipc_msg(&mut stream, &IpcServerMsg::Error { kind, message }).await?;
@@ -2867,12 +2878,33 @@ enum PendingIpcReply {
     ForegroundProcess(oneshot::Sender<Result<Option<ForegroundProcessInfo>>>),
 }
 
+// Authenticate each connection before sending secrets or commands. The
+// listener at a discovered path may have changed since the summary probe.
+async fn connect_holder(sock_path: &Path) -> Result<LocalIpcStream> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(sock_path)?;
+        if !meta.file_type().is_socket() || meta.uid() != oxssh_platform::current_euid() {
+            return Err(OxError::PermissionDenied("untrusted session socket".into()));
+        }
+    }
+    let stream = LocalIpcStream::connect(sock_path).await?;
+    #[cfg(unix)]
+    stream.verify_peer_uid(oxssh_platform::current_euid())?;
+    Ok(stream)
+}
+
 async fn query_ipc_summary(sock_path: &Path) -> Result<SessionInfo> {
-    let mut stream = LocalIpcStream::connect(sock_path).await?;
+    let mut stream = connect_holder(sock_path).await?;
     write_ipc_msg(&mut stream, &IpcClientMsg::QuerySummary).await?;
     let mut reader = CancelSafeFrameBuf::new();
     match reader.read_next::<IpcServerMsg>(&mut stream).await? {
         Some(IpcServerMsg::Summary(info)) => Ok(info),
+        Some(IpcServerMsg::OwnedSummary(mut info, owner)) => {
+            info.owner = Some(owner);
+            Ok(info)
+        }
         Some(IpcServerMsg::Error { kind, message }) => Err(ipc_to_ox_error(kind, message)),
         _ => Err(OxError::Protocol(
             "unexpected IPC response to QuerySummary".to_owned(),
@@ -2881,7 +2913,7 @@ async fn query_ipc_summary(sock_path: &Path) -> Result<SessionInfo> {
 }
 
 async fn verify_secret_via_ipc(sock_path: &Path, resume_secret: ResumeSecret) -> Result<bool> {
-    let mut stream = LocalIpcStream::connect(sock_path).await?;
+    let mut stream = connect_holder(sock_path).await?;
     write_ipc_msg(&mut stream, &IpcClientMsg::VerifySecret { resume_secret }).await?;
     let mut reader = CancelSafeFrameBuf::new();
     match reader.read_next::<IpcServerMsg>(&mut stream).await? {
@@ -2894,7 +2926,7 @@ async fn verify_secret_via_ipc(sock_path: &Path, resume_secret: ResumeSecret) ->
 }
 
 async fn query_ipc_snapshot(sock_path: &Path) -> Result<Option<ScreenSnapshot>> {
-    let mut stream = LocalIpcStream::connect(sock_path).await?;
+    let mut stream = connect_holder(sock_path).await?;
     write_ipc_msg(&mut stream, &IpcClientMsg::QuerySnapshot).await?;
     let mut reader = CancelSafeFrameBuf::new();
     match reader.read_next::<IpcServerMsg>(&mut stream).await? {
@@ -2907,7 +2939,7 @@ async fn query_ipc_snapshot(sock_path: &Path) -> Result<Option<ScreenSnapshot>> 
 }
 
 async fn terminate_via_ipc(sock_path: &Path) -> Result<()> {
-    let mut stream = LocalIpcStream::connect(sock_path).await?;
+    let mut stream = connect_holder(sock_path).await?;
     write_ipc_msg(&mut stream, &IpcClientMsg::Terminate { request_id: 1 }).await?;
     let mut reader = CancelSafeFrameBuf::new();
     match reader.read_next::<IpcServerMsg>(&mut stream).await? {
@@ -2932,7 +2964,7 @@ async fn attach_via_ipc(
     auth: AttachAuth,
     last_acked_offset: u64,
 ) -> Result<SessionAttachment> {
-    let mut stream = LocalIpcStream::connect(sock_path).await?;
+    let mut stream = connect_holder(sock_path).await?;
     write_ipc_msg(
         &mut stream,
         &IpcClientMsg::Attach {
@@ -3089,6 +3121,7 @@ async fn run_ipc_client_bridge(
                 }
                 IpcServerMsg::Error { .. }
                 | IpcServerMsg::Summary(_)
+                | IpcServerMsg::OwnedSummary(..)
                 | IpcServerMsg::Snapshot(_)
                 | IpcServerMsg::SecretVerified(_)
                 | IpcServerMsg::AttachedHeader { .. }
@@ -3264,16 +3297,28 @@ async fn run_ipc_client_bridge(
 enum RegistryEntry {
     Local {
         handle: SessionHolderHandle,
+        owner: Option<String>,
         name: Option<String>,
     },
     RemoteIpc {
         session_id: SessionId,
         socket_path: PathBuf,
+        owner: Option<String>,
         name: Option<String>,
     },
 }
 
 impl RegistryEntry {
+    fn owner(&self) -> Option<&str> {
+        match self {
+            Self::Local { owner, .. } | Self::RemoteIpc { owner, .. } => owner.as_deref(),
+        }
+    }
+
+    fn permits(&self, required_owner: Option<&str>) -> bool {
+        required_owner.is_none_or(|user| !user.is_empty() && self.owner() == Some(user))
+    }
+
     fn session_id(&self) -> SessionId {
         match self {
             Self::Local { handle, .. } => handle.session_id(),
@@ -3290,7 +3335,13 @@ impl RegistryEntry {
     async fn info(&self) -> Result<SessionInfo> {
         match self {
             Self::Local { handle, .. } => handle.info().await,
-            Self::RemoteIpc { socket_path, .. } => query_ipc_summary(socket_path).await,
+            Self::RemoteIpc { socket_path, .. } => {
+                let info = query_ipc_summary(socket_path).await?;
+                if info.session_id != self.session_id() || info.owner.as_deref() != self.owner() {
+                    return Err(OxError::PermissionDenied("session identity changed".into()));
+                }
+                Ok(info)
+            }
         }
     }
 
@@ -3349,6 +3400,7 @@ enum RegistryCmd {
     },
     Remove {
         session_id: SessionId,
+        required_owner: Option<String>,
         reply: oneshot::Sender<Option<RegistryEntry>>,
     },
     Prune {
@@ -3408,8 +3460,13 @@ impl SessionRegistryActor {
                     RegistryCmd::Snapshot { reply } => {
                         let _ = reply.send(actor_state.sessions.values().cloned().collect());
                     }
-                    RegistryCmd::Remove { session_id, reply } => {
-                        let _ = reply.send(actor_state.sessions.remove(&session_id));
+                    RegistryCmd::Remove { session_id, required_owner, reply } => {
+                        let entry = match actor_state.sessions.entry(session_id) {
+                            std::collections::hash_map::Entry::Occupied(slot)
+                                if slot.get().permits(required_owner.as_deref()) => Some(slot.remove()),
+                            _ => None,
+                        };
+                        let _ = reply.send(entry);
                     }
                     RegistryCmd::Prune { session_ids } => {
                         for id in session_ids {
@@ -3450,6 +3507,7 @@ impl SessionRegistryHandle {
         let info = handle.info().await?;
         actor::ask(&self.tx, |reply| RegistryCmd::Register {
             entry: RegistryEntry::Local {
+                owner: info.owner.clone(),
                 handle: handle.clone(),
                 name,
             },
@@ -3464,6 +3522,7 @@ impl SessionRegistryHandle {
         let info = handle.info().await?;
         actor::ask(&self.tx, |reply| RegistryCmd::Register {
             entry: RegistryEntry::Local {
+                owner: info.owner.clone(),
                 handle,
                 name: info.name.clone(),
             },
@@ -3502,9 +3561,10 @@ impl SessionRegistryHandle {
             {
                 if let Some(stem) = file_name.strip_suffix(".ipc")
                     && let Some(sid) = parse_session_id_hex(stem)
-                    && let Ok(pipe_str) = std::fs::read_to_string(&entry_path)
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
                 {
-                    let pipe_path = PathBuf::from(pipe_str.trim());
+                    // Never let marker contents redirect credentials to a different pipe.
+                    let pipe_path = session_ipc_path(dir, sid);
                     candidates.push((sid, pipe_path, entry_path));
                 }
             }
@@ -3519,6 +3579,7 @@ impl SessionRegistryHandle {
             match probe {
                 Ok(Ok(info)) if info.session_id == parsed_sid => {
                     to_register.push(RegistryEntry::RemoteIpc {
+                        owner: info.owner.clone(),
                         session_id: parsed_sid,
                         socket_path: sock_path,
                         name: info.name.clone(),
@@ -3571,11 +3632,22 @@ impl SessionRegistryHandle {
     /// List live summaries of all active local and discovered IPC sessions,
     /// pruning any entries whose holder has exited.
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        self.list_sessions_for(None).await
+    }
+
+    /// Restrict listing to an authenticated login in multi-user mode.
+    pub async fn list_sessions_for(
+        &self,
+        required_owner: Option<&str>,
+    ) -> Result<Vec<SessionSummary>> {
         let entries = actor::ask(&self.tx, |reply| RegistryCmd::Snapshot { reply }).await?;
         let mut summaries = Vec::with_capacity(entries.len());
         let mut dead = Vec::new();
 
         for entry in entries {
+            if !entry.permits(required_owner) {
+                continue;
+            }
             match entry.info().await {
                 Ok(info) => summaries.push(info.to_summary()),
                 Err(_) => dead.push(entry.session_id()),
@@ -3641,13 +3713,17 @@ impl SessionRegistryHandle {
         session_id: SessionId,
         resume_secret: ResumeSecret,
     ) -> Result<bool> {
-        let entry = actor::ask(&self.tx, |reply| RegistryCmd::Lookup {
-            session_id,
-            reply,
-        })
-        .await?
-        .ok_or_else(|| OxError::SessionNotFound(session_id.to_string()))?;
+        self.verify_resume_secret_for(session_id, resume_secret, None).await
+    }
 
+    /// Check ownership before forwarding a resume secret to the holder.
+    pub async fn verify_resume_secret_for(
+        &self,
+        session_id: SessionId,
+        resume_secret: ResumeSecret,
+        required_owner: Option<&str>,
+    ) -> Result<bool> {
+        let entry = self.lookup_for(session_id, required_owner).await?;
         entry.verify_resume_secret(resume_secret).await
     }
 
@@ -3673,6 +3749,15 @@ impl SessionRegistryHandle {
         auth: AttachAuth,
         last_acked_offset: u64,
     ) -> Result<SessionAttachment> {
+        let entry = self.lookup_for(session_id, None).await?;
+        entry.attach(auth, last_acked_offset).await
+    }
+
+    async fn lookup_for(
+        &self,
+        session_id: SessionId,
+        required_owner: Option<&str>,
+    ) -> Result<RegistryEntry> {
         let entry = actor::ask(&self.tx, |reply| RegistryCmd::Lookup {
             session_id,
             reply,
@@ -3680,6 +3765,22 @@ impl SessionRegistryHandle {
         .await?
         .ok_or_else(|| OxError::SessionNotFound(session_id.to_string()))?;
 
+        if !entry.permits(required_owner) {
+            return Err(OxError::PermissionDenied("session owner mismatch".into()));
+        }
+        Ok(entry)
+    }
+
+    /// Resume only the entry whose ownership was checked, including after rediscovery.
+    pub async fn resume_for(
+        &self,
+        session_id: SessionId,
+        resume_secret: ResumeSecret,
+        last_acked_offset: u64,
+        required_owner: Option<&str>,
+    ) -> Result<SessionAttachment> {
+        let entry = self.lookup_for(session_id, required_owner).await?;
+        let auth = AttachAuth::ResumeSecret(resume_secret);
         entry.attach(auth, last_acked_offset).await
     }
 
@@ -3703,7 +3804,17 @@ impl SessionRegistryHandle {
 
     /// Terminate and unregister a session (both local and IPC-backed).
     pub async fn terminate(&self, session_id: SessionId) -> Result<()> {
+        self.terminate_for(session_id, None).await
+    }
+
+    /// Check ownership and remove the entry in one registry operation.
+    pub async fn terminate_for(
+        &self,
+        session_id: SessionId,
+        required_owner: Option<&str>,
+    ) -> Result<()> {
         let entry = actor::ask(&self.tx, |reply| RegistryCmd::Remove {
+            required_owner: required_owner.map(str::to_owned),
             session_id,
             reply,
         })
@@ -4055,6 +4166,32 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn holder_client_rejects_symlink_before_sending_secret() {
+        let dir = std::env::temp_dir().join(format!("oxssh-{}", generate_session_id().unwrap()));
+        create_private_dir(&dir).unwrap();
+        let socket = dir.join("holder.sock");
+        let alias = dir.join("alias.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::os::unix::fs::symlink(&socket, &alias).unwrap();
+        assert!(matches!(
+            timeout(
+                Duration::from_secs(2),
+                verify_secret_via_ipc(&alias, generate_resume_secret().unwrap()),
+            )
+            .await
+            .expect("client must reject the alias before waiting for a response"),
+            Err(OxError::PermissionDenied(_))
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn session_holder_ipc_survives_simulated_registry_restart() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -4063,11 +4200,12 @@ mod tests {
         let sessions_dir =
             std::env::temp_dir().join(format!("oxssh-sess-{}", hex::encode(rnd)));
 
-        let cfg = SessionConfig::new("sh")
+        let mut cfg = SessionConfig::new("sh")
             .expect("cfg")
             .with_name("survive-restart")
             .with_ipc_dir(&sessions_dir)
             .with_idle_timeout(Duration::from_secs(30));
+        cfg.owner = Some("alice".into());
         let sid = cfg.session_id;
         let secret = cfg.resume_secret.clone();
 
@@ -4144,7 +4282,20 @@ mod tests {
         assert_eq!(discovered[0].name.as_deref(), Some("survive-restart"));
         assert!(!discovered[0].attached);
 
-        let listed = registry2.list_sessions().await.expect("list");
+        assert_eq!(discovered[0].owner.as_deref(), Some("alice"));
+        let bob = Some("bob");
+        assert!(registry2.list_sessions_for(bob).await.unwrap().is_empty());
+        assert!(registry2.terminate_for(sid, bob).await.is_err());
+        assert!(matches!(
+            registry2.verify_resume_secret_for(sid, secret.clone(), bob).await,
+            Err(OxError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            registry2.resume_for(sid, secret.clone(), last_acked, bob).await,
+            Err(OxError::PermissionDenied(_))
+        ));
+        let alice = Some("alice");
+        let listed = registry2.list_sessions_for(alice).await.expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].session_id, sid);
 
@@ -4157,7 +4308,7 @@ mod tests {
 
         // Reattach via new registry over IPC and verify exact missed bytes replayed!
         let mut att2 = registry2
-            .resume(sid, secret, last_acked)
+            .resume_for(sid, secret, last_acked, alice)
             .await
             .expect("resume over IPC");
         assert_eq!(att2.replay_from_offset(), last_acked);
@@ -4196,7 +4347,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&seen2).contains("DUP_OVER_IPC"));
 
         // Terminate over IPC and confirm socket is cleaned up.
-        registry2.terminate(sid).await.expect("terminate via ipc");
+        registry2.terminate_for(sid, alice).await.expect("terminate via ipc");
         let sock_path = session_ipc_path(&sessions_dir, sid);
         timeout(Duration::from_secs(2), async {
             while sock_path.exists() {
@@ -4729,6 +4880,20 @@ mod tests {
             .expect("discover surviving pty");
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].session_id, sid);
+
+        // A legacy or unowned holder cannot be claimed even with the correct secret.
+        assert_eq!(discovered[0].owner, None);
+        let user = Some("alice");
+        assert!(registry2.list_sessions_for(user).await.unwrap().is_empty());
+        assert!(registry2.terminate_for(sid, user).await.is_err());
+        assert!(matches!(
+            registry2.verify_resume_secret_for(sid, secret.clone(), user).await,
+            Err(OxError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            registry2.resume_for(sid, secret.clone(), 0, user).await,
+            Err(OxError::PermissionDenied(_))
+        ));
 
         // Live snapshot works over IPC even before attaching!
         let pre_attach_snap = registry2

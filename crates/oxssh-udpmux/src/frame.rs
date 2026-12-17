@@ -86,11 +86,22 @@ pub fn random_session_token() -> [u8; SESSION_TOKEN_LEN] {
 }
 
 /// Stream handshake sent once at the start of every parallel TCP / `direct-tcpip` link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The token is a bearer capability sent in cleartext on plain TCP. Protect the
+/// outer connection where link membership or raw UDP traffic requires authentication.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Hello {
     pub session_token: [u8; SESSION_TOKEN_LEN],
     pub slot_idx: u16,
     pub total_slots: u16,
+}
+
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("slot_idx", &self.slot_idx)
+            .field("total_slots", &self.total_slots)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Hello {
@@ -143,7 +154,7 @@ impl Hello {
     }
 }
 
-fn validate_slots(slot_idx: u16, total_slots: u16) -> Result<()> {
+pub(crate) fn validate_slots(slot_idx: u16, total_slots: u16) -> Result<()> {
     if total_slots == 0 || total_slots > MAX_SLOTS {
         return Err(OxError::Protocol(format!(
             "invalid total_slots {total_slots} (must be in 1..={MAX_SLOTS})"

@@ -264,7 +264,7 @@ impl GenDescriptor {
                 crate::gf256::MAX_SOURCE_SHARDS
             )));
         }
-        let delta_coded = cur.read_u8()? != 0;
+        let delta_coded = cur.read_bool()?;
         let mut members = Vec::with_capacity(count);
         let mut prev = 0u32;
         for i in 0..count {
@@ -279,6 +279,7 @@ impl GenDescriptor {
             members.push(val);
             prev = val;
         }
+        cur.finish()?;
         Ok(Self {
             transfer_id,
             object_id,
@@ -932,7 +933,7 @@ impl ObjectManifest {
                 )));
             }
         };
-        let e2e_encrypted = cur.read_u8()? != 0;
+        let e2e_encrypted = cur.read_bool()?;
         let priority = cur.read_u32()?;
         let blake3_hash = cur.read_array::<32>()?;
 
@@ -940,6 +941,12 @@ impl ObjectManifest {
         if deps_len > 65_536 {
             return Err(BulkError::InvalidWireFormat(
                 "ObjectManifest deps count exceeds 65536".into(),
+            ));
+        }
+        // Each dependency takes four bytes, followed by the frame count.
+        if cur.remaining().len() < deps_len * 4 + 4 {
+            return Err(BulkError::InvalidWireFormat(
+                "truncated dependency table".into(),
             ));
         }
         let mut deps = Vec::with_capacity(deps_len);
@@ -953,6 +960,11 @@ impl ObjectManifest {
                 "ObjectManifest frames count exceeds 262144".into(),
             ));
         }
+        if cur.remaining().len() != frames_len * 57 {
+            return Err(BulkError::InvalidWireFormat(
+                "invalid frame table length".into(),
+            ));
+        }
         let mut frames = Vec::with_capacity(frames_len);
         for _ in 0..frames_len {
             let raw_offset = cur.read_u64()?;
@@ -960,7 +972,7 @@ impl ObjectManifest {
             let wire_len = cur.read_u32()?;
             let start_chunk = cur.read_u32()?;
             let chunk_count = cur.read_u32()?;
-            let is_compressed = cur.read_u8()? != 0;
+            let is_compressed = cur.read_bool()?;
             let frame_blake3 = cur.read_array::<32>()?;
             frames.push(FrameMeta {
                 raw_offset,
@@ -1031,16 +1043,17 @@ impl CommitAck {
         let mut cur = Reader::new(src);
         let transfer_id = cur.read_u32()?;
         let object_id = cur.read_u32()?;
-        let ok = cur.read_u8()? != 0;
+        let ok = cur.read_bool()?;
         let bytes_committed = cur.read_u64()?;
         let verified_blake3 = cur.read_array::<32>()?;
-        let has_mac = cur.read_u8()? != 0;
+        let has_mac = cur.read_bool()?;
         let e2e_mac = if has_mac {
             Some(cur.read_array::<32>()?)
         } else {
             None
         };
         let error_code = cur.read_u16()?;
+        cur.finish()?;
         Ok(Self {
             transfer_id,
             object_id,
@@ -1135,39 +1148,45 @@ impl ControlMessage {
     pub fn decode_body(src: &[u8]) -> Result<Self> {
         let mut cur = Reader::new(src);
         let tag = cur.read_u8()?;
-        match tag {
-            CTRL_TAG_TRANSFER_INIT => Ok(Self::TransferInit {
+        let msg = match tag {
+            CTRL_TAG_TRANSFER_INIT => Self::TransferInit {
                 transfer_id: cur.read_u32()?,
                 object_count: cur.read_u32()?,
                 max_rx_ram_bytes: cur.read_u64()?,
                 chunk_size: cur.read_u16()?,
-                e2e_encrypted: cur.read_u8()? != 0,
-                use_uni_fallback: cur.read_u8()? != 0,
-            }),
-            CTRL_TAG_OBJECT_MANIFEST => Ok(Self::ObjectManifest(ObjectManifest::decode(
-                cur.remaining(),
-            )?)),
-            CTRL_TAG_GEN_DESCRIPTOR => {
-                Ok(Self::GenDescriptor(GenDescriptor::decode(cur.remaining())?))
+                e2e_encrypted: cur.read_bool()?,
+                use_uni_fallback: cur.read_bool()?,
+            },
+            CTRL_TAG_OBJECT_MANIFEST => {
+                return Ok(Self::ObjectManifest(ObjectManifest::decode(
+                    cur.remaining(),
+                )?));
             }
-            CTRL_TAG_COMMIT_ACK => Ok(Self::CommitAck(CommitAck::decode(cur.remaining())?)),
-            CTRL_TAG_TRANSFER_COMPLETE => Ok(Self::TransferComplete {
+            CTRL_TAG_GEN_DESCRIPTOR => {
+                return Ok(Self::GenDescriptor(GenDescriptor::decode(cur.remaining())?));
+            }
+            CTRL_TAG_COMMIT_ACK => return Ok(Self::CommitAck(CommitAck::decode(cur.remaining())?)),
+            CTRL_TAG_TRANSFER_COMPLETE => Self::TransferComplete {
                 transfer_id: cur.read_u32()?,
-            }),
+            },
             CTRL_TAG_ABORT => {
                 let transfer_id = cur.read_u32()?;
                 let len = cur.read_u16()? as usize;
                 let raw = cur.read_slice(len)?;
                 let reason = String::from_utf8_lossy(raw).into_owned();
-                Ok(Self::Abort {
+                Self::Abort {
                     transfer_id,
                     reason,
-                })
+                }
             }
-            other => Err(BulkError::InvalidWireFormat(format!(
-                "unknown ControlMessage tag 0x{other:02x}"
-            ))),
-        }
+            other => {
+                return Err(BulkError::InvalidWireFormat(format!(
+                    "unknown ControlMessage tag 0x{other:02x}"
+                )));
+            }
+        };
+        cur.finish()?;
+        Ok(msg)
     }
 
     /// Decode a length-prefixed frame `[u32 len][body]`.
@@ -1248,6 +1267,23 @@ impl<'a> Reader<'a> {
         Ok(self.read_slice(1)?[0])
     }
 
+    fn finish(&self) -> Result<()> {
+        if !self.remaining().is_empty() {
+            return Err(BulkError::InvalidWireFormat(
+                "trailing message bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_bool(&mut self) -> Result<bool> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(BulkError::InvalidWireFormat("invalid boolean".into())),
+        }
+    }
+
     fn read_u16(&mut self) -> Result<u16> {
         let s = self.read_slice(2)?;
         Ok(u16::from_be_bytes([s[0], s[1]]))
@@ -1277,6 +1313,9 @@ impl<'a> Reader<'a> {
         let mut shift = 0u32;
         for _ in 0..5 {
             let b = self.read_u8()?;
+            if shift == 28 && b > 0x0f {
+                return Err(BulkError::InvalidWireFormat("varint u32 overflow".into()));
+            }
             result |= u32::from(b & 0x7f) << shift;
             if (b & 0x80) == 0 {
                 return Ok(result);

@@ -8,3 +8,5 @@ It also supports:
 - Proxy jumping through heterogeneous protocols.
 - Multiplexing UDP over multiple TCP SSHv2 connections, either by running a helper process on the remote host or by using multiple SSHv2 connections without a helper when proxy jumping to SSH3 or QuicOxSSH.
 - Negotiated bulk transfers for the built-in SFTP subsystem and applications that can describe independent objects. See [Bulk transfers](BULK.md).
+
+See [SECURITY.md](SECURITY.md) for deployment boundaries, compatibility changes and verification commands.

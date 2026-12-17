@@ -57,7 +57,7 @@ No `Mutex`, `RwLock`, or `parking_lot` lock is permitted anywhere in the workspa
 
 ## Security & privilege separation
 
-- `#![forbid(unsafe_code)]` workspace-wide (only `oxssh-platform` allows strictly scoped, audited OS syscall wrappers).
-- Two-process privilege separation on Unix: unprivileged network/QUIC/SSH parser child vs privileged parent holding host keys and performing user drops (`setgroups`/`setgid`/`setuid`), `closefrom`, and `StrictModes` realpath checks.
+- `#![forbid(unsafe_code)]` workspace-wide (only `oxssh-platform` allows explicitly scoped OS syscall wrappers).
+- Optional two-process privilege separation on Unix for the UDP-only network child: unprivileged network/QUIC/SSH parser child vs privileged parent holding host keys and performing user drops (`setgroups`/`setgid`/`setuid`), `closefrom`, and `StrictModes` realpath checks.
 - Detached per-session holder processes (`oxsshd --session-holder`) running as the authenticated user over private IPC sockets/named pipes, surviving network drops, IP changes, and `oxsshd` daemon restarts (assisted by persistent QUIC stateless reset keys).
-- DDoS protection actor: QUIC Stateless Retry tokens under flood, `MaxStartups`, per-IP connection rate limiting, OpenSSH-style `PerSourcePenalties` with IPv6 `/64` bucketing, and hard caps on every wire allocation.
+- DDoS protection actor: QUIC Stateless Retry tokens under flood, `MaxStartups`, per-IP connection rate limiting, OpenSSH-style `PerSourcePenalties` with IPv6 `/64` bucketing, and bounded protocol frames.

@@ -36,7 +36,15 @@ pub type AgentStream = LocalIpcStream;
 ///   `SSH_AUTH_SOCK` if set, otherwise [`WINDOWS_DEFAULT_AGENT_PIPE`].
 pub async fn connect_local_agent(override_path: Option<&Path>) -> Result<AgentStream> {
     let path = resolve_local_agent_path(override_path)?;
-    LocalIpcStream::connect(&path).await
+    let stream = LocalIpcStream::connect(&path).await?;
+    // Forwarded sockets may be served by a privileged sshd.
+    #[cfg(unix)]
+    let stream = {
+        let unix = stream.into_unix_stream();
+        privsep::verify_peer_uid_or_root(&unix, privsep::current_euid())?;
+        LocalIpcStream::from_unix_stream(unix)
+    };
+    Ok(stream)
 }
 
 fn resolve_local_agent_path(override_path: Option<&Path>) -> Result<PathBuf> {
@@ -73,6 +81,8 @@ fn resolve_local_agent_path(override_path: Option<&Path>) -> Result<PathBuf> {
 pub struct AgentForwardGuard {
     socket_path: PathBuf,
     socket_dir: Option<PathBuf>,
+    #[cfg(unix)]
+    socket_identity: crate::ipc::SocketIdentity,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -94,9 +104,9 @@ impl Drop for AgentForwardGuard {
         let _ = self.shutdown_tx.send(true);
         #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = self.socket_identity.remove(&self.socket_path);
             if let Some(dir) = &self.socket_dir {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir(dir);
             }
         }
     }
@@ -146,7 +156,15 @@ impl AgentForwardListener {
                 }
             };
             let dir = parent.join(format!("oxssh-agent-{suffix}"));
-            privsep::create_private_dir(&dir)?;
+            use std::os::unix::fs::DirBuilderExt;
+            if !parent.try_exists()? {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&parent)?;
+            }
+            crate::ipc::check_socket_directory(&parent)?;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
             let sock = dir.join(format!("a.{}", std::process::id()));
             (Some(dir), sock)
         };
@@ -166,7 +184,7 @@ impl AgentForwardListener {
             Err(err) => {
                 #[cfg(unix)]
                 if let Some(dir) = &socket_dir {
-                    let _ = std::fs::remove_dir_all(dir);
+                    let _ = std::fs::remove_dir(dir);
                 }
                 return Err(err);
             }
@@ -177,23 +195,27 @@ impl AgentForwardListener {
         // user's shell can connect to `SSH_AUTH_SOCK`.
         #[cfg(unix)]
         if privsep::current_euid() == 0 && expected_uid != 0 {
-            let target_gid = privsep::UserIdentity::lookup_by_uid(expected_uid)
-                .map(|id| id.gid)
-                .unwrap_or(0);
-            if let Some(dir) = &socket_dir
-                && let Err(err) = privsep::chown_path(dir, expected_uid, target_gid)
-            {
-                let _ = std::fs::remove_dir_all(dir);
-                return Err(err);
-            }
-            if let Err(err) = privsep::chown_path(&socket_path, expected_uid, target_gid) {
+            use std::os::unix::fs::lchown;
+            // Keep the directory inaccessible until socket setup is complete.
+            let transfer = || -> Result<()> {
+                let gid = privsep::UserIdentity::lookup_by_uid(expected_uid)?.gid;
+                lchown(&socket_path, Some(expected_uid), Some(gid))?;
                 if let Some(dir) = &socket_dir {
-                    let _ = std::fs::remove_dir_all(dir);
+                    lchown(dir, Some(expected_uid), Some(gid))?;
+                }
+                Ok(())
+            };
+            if let Err(err) = transfer() {
+                drop(listener);
+                if let Some(dir) = &socket_dir {
+                    let _ = std::fs::remove_dir(dir);
                 }
                 return Err(err);
             }
         }
 
+        #[cfg(unix)]
+        let socket_identity = listener.socket_identity;
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -209,8 +231,15 @@ impl AgentForwardListener {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok(stream) => {
-                                if tx.send(stream).await.is_err() {
-                                    break;
+                                // The guard can be dropped while a separate receiver is full.
+                                tokio::select! {
+                                    biased;
+                                    _ = shutdown_rx.changed() => break,
+                                    result = tx.send(stream) => {
+                                        if result.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -232,6 +261,8 @@ impl AgentForwardListener {
             guard: AgentForwardGuard {
                 socket_path,
                 socket_dir,
+                #[cfg(unix)]
+                socket_identity,
                 shutdown_tx,
             },
         })
@@ -325,6 +356,25 @@ mod tests {
             !sock_dir.exists(),
             "agent private dir must be removed when AgentForwardListener drops"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_preserves_replaced_socket_and_unrelated_files() {
+        let listener = AgentForwardListener::bind(privsep::current_euid()).unwrap();
+        let path = listener.socket_path().to_owned();
+        let dir = listener.socket_dir().unwrap().to_owned();
+        let other = dir.join("other");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        drop(listener);
+        tokio::task::yield_now().await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&other).unwrap(), b"other");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[cfg(unix)]

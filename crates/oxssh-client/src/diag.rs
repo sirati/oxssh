@@ -244,10 +244,14 @@ pub fn ensure_log_file(path: Option<&Path>) -> Result<()> {
     }
     let home = paths::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let expanded = expand_tilde(&path.to_string_lossy(), &home);
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&expanded)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&expanded)
         .map_err(|e| {
             OxError::Io(io::Error::new(
                 e.kind(),
@@ -566,19 +570,21 @@ fn transport_mode_name(mode: TransportMode) -> &'static str {
     }
 }
 
-/// Mask values of obviously sensitive environment variable names in `debug2:` output.
+/// Keep the executable name when it is a simple word. Command arguments
+/// and shell assignments can contain credentials even in verbose mode.
+pub(crate) fn command_label(command: &str) -> &str {
+    command.split_ascii_whitespace().next().filter(|name| {
+        name.len() <= 256 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+    }).unwrap_or("[REDACTED]")
+}
+
+/// Environment names cannot reliably indicate sensitivity. Only expose
+/// simple locale and terminal identifiers in verbose authentication logs.
 pub fn format_env_for_diag(key: &str, val: &str) -> String {
-    let upper = key.to_ascii_uppercase();
-    if upper.contains("SECRET")
-        || upper.contains("TOKEN")
-        || upper.contains("PASS")
-        || upper.contains("API_KEY")
-        || upper.contains("PRIVATE_KEY")
-    {
-        format!("{key}=[REDACTED]")
-    } else {
-        format!("{key}={val}")
-    }
+    let public = matches!(key, "LANG" | "TERM" | "COLORTERM" | "LC_ALL" | "LC_CTYPE")
+        && val.len() <= 128 && val.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b));
+    let value = if public { val } else { "[REDACTED]" };
+    format!("{}={value}", crate::auth_prompt::visible(key))
 }
 
 /// Returns `true` if `target` belongs to OxSSH's own workspace crates or diagnostic targets.
@@ -871,6 +877,15 @@ macro_rules! diag_debug3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbose_logs_do_not_disclose_command_arguments_or_arbitrary_environment_values() {
+        assert_eq!(command_label("tool --key private"), "tool");
+        assert_eq!(command_label("CREDENTIAL=private tool"), "[REDACTED]");
+        assert_eq!(format_env_for_diag("DATABASE_URL", "private"), "DATABASE_URL=[REDACTED]");
+        assert_eq!(format_env_for_diag("LANG", "en_US.UTF-8"), "LANG=en_US.UTF-8");
+        assert_eq!(format_env_for_diag("TERM", "bad\nline"), "TERM=[REDACTED]");
+    }
 
     #[test]
     fn post_connect_suppresses_all_tracing_without_verbose() {

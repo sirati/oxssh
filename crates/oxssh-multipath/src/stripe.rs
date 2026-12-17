@@ -64,6 +64,11 @@ pub struct StripeFrame {
 }
 
 impl StripeFrame {
+    fn valid_flags(flags: u8) -> bool {
+        matches!(flags, STRIPE_FLAG_ACK | STRIPE_FLAG_NACK)
+            || flags & !(STRIPE_FLAG_REDUNDANT | STRIPE_FLAG_RETRANSMIT | STRIPE_FLAG_FIN) == 0
+    }
+
     pub fn data(stripe_seq: u64, stream_id: u32, payload: Bytes) -> Self {
         Self {
             stripe_seq,
@@ -109,6 +114,9 @@ impl StripeFrame {
         ]);
         let stream_id = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
         let flags = buf[12];
+        if !Self::valid_flags(flags) {
+            return Err(OxError::Protocol("invalid multipath stripe flags".into()));
+        }
         let payload_len = u32::from_be_bytes([buf[13], buf[14], buf[15], buf[16]]) as usize;
 
         if payload_len > MAX_FRAME_BYTES {
@@ -245,7 +253,11 @@ impl StripeAck {
         let cumulative_seq = u64::from_be_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
-        let has_echoed = buf[8] != 0;
+        let has_echoed = match buf[8] {
+            0 => false,
+            1 => true,
+            _ => return Err(OxError::Protocol("invalid StripeAck echo flag".into())),
+        };
         let echoed_raw = u64::from_be_bytes([
             buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16],
         ]);
@@ -658,7 +670,10 @@ pub struct MultipathBond {
     inflight: BTreeMap<u64, InflightEntry>,
     inflight_bytes: usize,
     deferred_sends: VecDeque<PendingSend>,
+    deferred_bytes: usize,
     upstream_queue: VecDeque<DeliveredFrame>,
+    upstream_bytes: usize,
+    require_attached_path: bool,
     next_send_seq: u64,
     frames_since_ack: u32,
     last_rx_data_seq: Option<u64>,
@@ -682,6 +697,7 @@ impl MultipathBond {
 
     /// Spawn a new [`MultipathBond`] actor consuming frames from an externally supplied
     /// `inbound_rx: mpsc::Receiver<(PathId, StripeFrame)>`.
+    /// The caller must authenticate and authorize path IDs on this receive-only interface.
     pub fn spawn_with_inbound(
         cfg: MultipathBondConfig,
         inbound_rx: mpsc::Receiver<(PathId, StripeFrame)>,
@@ -708,7 +724,10 @@ impl MultipathBond {
             inflight: BTreeMap::new(),
             inflight_bytes: 0,
             deferred_sends: VecDeque::new(),
+            deferred_bytes: 0,
             upstream_queue: VecDeque::new(),
+            upstream_bytes: 0,
+            require_attached_path: inbound_tx.is_some(),
             next_send_seq: 0,
             frames_since_ack: 0,
             last_rx_data_seq: None,
@@ -777,12 +796,14 @@ impl MultipathBond {
                     match permit {
                         Ok(p) => {
                             if let Some(frame) = self.upstream_queue.pop_front() {
+                                self.upstream_bytes -= frame.payload.len();
                                 p.send(frame);
                             }
                         }
                         Err(_) => {
                             // Upstream consumer dropped; clear queue to avoid unbounded growth.
                             self.upstream_queue.clear();
+                            self.upstream_bytes = 0;
                         }
                     }
                 }
@@ -794,7 +815,11 @@ impl MultipathBond {
                 }
 
                 // Process inbound frames from all bonded physical paths.
-                inbound = inbound_rx.recv(), if inbound_open => {
+                // Backpressure a slow consumer. One insert can additionally release
+                // the bounded reorder window when it fills a gap.
+                inbound = inbound_rx.recv(), if inbound_open
+                    && self.upstream_queue.len() < self.cfg.max_buffered_frames.max(1)
+                    && self.upstream_bytes < self.cfg.max_buffered_bytes.max(1) => {
                     match inbound {
                         Some((path_id, frame)) => {
                             self.handle_inbound(path_id, frame);
@@ -911,7 +936,18 @@ impl MultipathBond {
                 false
             }
             BondCmd::Send(pending) => {
-                if self.can_accept_inflight(pending.payload.len()) {
+                let len = pending.payload.len();
+                let limit = if self.cfg.enable_ack_retransmit {
+                    MAX_FRAME_BYTES.min(self.cfg.max_inflight_bytes)
+                } else {
+                    MAX_FRAME_BYTES
+                };
+                if len > limit {
+                    let _ = pending.reply.send(Err(OxError::FrameTooLarge {
+                        actual: len,
+                        max: limit,
+                    }));
+                } else if self.can_accept_inflight(len) {
                     let res = self.execute_send(
                         pending.stream_id,
                         pending.class,
@@ -919,7 +955,14 @@ impl MultipathBond {
                         pending.flags,
                     );
                     let _ = pending.reply.send(res);
+                } else if self.deferred_sends.len() >= self.cfg.max_inflight_frames
+                    || self.deferred_bytes.saturating_add(len) > self.cfg.max_inflight_bytes
+                {
+                    let _ = pending.reply.send(Err(OxError::RateLimited(
+                        "multipath send backlog full".into(),
+                    )));
                 } else {
+                    self.deferred_bytes += len;
                     self.deferred_sends.push_back(pending);
                 }
                 false
@@ -949,6 +992,7 @@ impl MultipathBond {
                 break;
             }
             if let Some(pending) = self.deferred_sends.pop_front() {
+                self.deferred_bytes -= pending.payload.len();
                 let res = self.execute_send(
                     pending.stream_id,
                     pending.class,
@@ -1203,6 +1247,15 @@ impl MultipathBond {
     }
 
     fn handle_inbound(&mut self, path_id: PathId, frame: StripeFrame) {
+        if !StripeFrame::valid_flags(frame.flags) || frame.payload.len() > MAX_FRAME_BYTES {
+            return;
+        }
+        // External receive-only bonds rely on the caller to validate path membership.
+        if self.require_attached_path
+            && self.paths.get(&path_id).is_none_or(|path| path.tx.is_none())
+        {
+            return;
+        }
         let now_us = self.now_us();
         let now_ms = now_us / 1000;
 
@@ -1241,6 +1294,7 @@ impl MultipathBond {
                 let recovered_gap = ready.len() > 1;
                 let delivered_count = ready.len() as u32;
                 for f in ready {
+                    self.upstream_bytes += f.payload.len();
                     self.upstream_queue.push_back(DeliveredFrame {
                         stripe_seq: f.stripe_seq,
                         stream_id: f.stream_id,
@@ -1286,6 +1340,12 @@ impl MultipathBond {
             warn!("ignoring malformed StripeAck payload");
             return;
         };
+
+        if ack.cumulative_seq > self.next_send_seq
+            || ack.selective_seqs.iter().any(|&seq| seq >= self.next_send_seq)
+        {
+            return;
+        }
 
         // Sample RTT using Karn's algorithm on clean single-path non-retransmitted frames.
         if let Some(echo_seq) = ack.echoed_seq
@@ -1336,6 +1396,10 @@ impl MultipathBond {
             warn!("ignoring malformed MissingSeqRequest payload");
             return;
         };
+
+        if req.cumulative_ack > self.next_send_seq {
+            return;
+        }
 
         // First clear anything already below cumulative_ack.
         let cum_acked: Vec<u64> = self
@@ -1779,6 +1843,144 @@ mod tests {
         let huge_jump = StripeFrame::data(100, 1, Bytes::from_static(b"attack"));
         assert_eq!(buf.insert(huge_jump, 140), ReorderOutcome::BufferFull);
         assert_eq!(buf.overflow_drops(), 1);
+    }
+
+    #[test]
+    fn ambiguous_control_flags_are_rejected() {
+        for flags in [
+            STRIPE_FLAG_ACK | STRIPE_FLAG_NACK,
+            STRIPE_FLAG_ACK | STRIPE_FLAG_FIN,
+            0x80,
+        ] {
+            let mut frame = StripeFrame::data(0, 0, Bytes::new());
+            frame.flags = flags;
+            assert!(StripeFrame::decode(frame.encode()).is_err());
+        }
+        let mut ack = [0; 19];
+        ack[8] = 2;
+        assert!(StripeAck::decode(&ack).is_err());
+    }
+
+    #[tokio::test]
+    async fn internal_bond_ignores_removed_and_unknown_paths() {
+        let (bond, mut delivered) = MultipathBond::spawn(Default::default());
+        let inbound = bond.inbound_sender().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        bond.add_path(PathId(1), PathMetrics::default(), tx.clone())
+            .await
+            .unwrap();
+        bond.add_path(PathId(2), PathMetrics::default(), tx)
+            .await
+            .unwrap();
+        bond.remove_path(PathId(1)).await.unwrap();
+        for n in [1, 3, 2] {
+            inbound
+                .send((PathId(n), StripeFrame::data(0, n, Bytes::new())))
+                .await
+                .unwrap();
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(2), delivered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.stream_id, 2);
+        bond.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_reader_backpressures_inbound_until_delivery_resumes() {
+        let cfg = MultipathBondConfig {
+            delivered_channel_capacity: 64,
+            max_buffered_bytes: 1,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let (bond, mut delivered) = MultipathBond::spawn_with_inbound(cfg, rx);
+        for n in 0..66 {
+            let frame = StripeFrame::data(n, 1, Bytes::from_static(b"x"));
+            tokio::time::timeout(Duration::from_secs(2), tx.send((PathId(1), frame)))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // The channel holds 64 frames and the actor can queue one more.
+        let snapshot = bond.snapshot().await.unwrap();
+        assert_eq!(snapshot.next_expected_recv_seq, 65);
+        for n in 0..66 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), delivered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.stripe_seq, n);
+        }
+        bond.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_send_cannot_block_deferred_queue() {
+        let cfg = MultipathBondConfig {
+            max_inflight_bytes: 1,
+            ..Default::default()
+        };
+        let (bond, _delivered) = MultipathBond::spawn(cfg);
+        let (tx, _rx) = mpsc::channel(8);
+        bond.add_path(PathId(1), PathMetrics::default(), tx)
+            .await
+            .unwrap();
+        let send = bond.send(0, TrafficClass::Bulk, Bytes::from_static(b"ab"));
+        let result = tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(OxError::FrameTooLarge { .. })));
+        assert_eq!(
+            bond.send(0, TrafficClass::Bulk, Bytes::from_static(b"a"))
+                .await
+                .unwrap(),
+            0
+        );
+        bond.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn impossible_control_sequences_do_not_clear_inflight_data() {
+        let (bond, mut delivered) = MultipathBond::spawn(Default::default());
+        let inbound = bond.inbound_sender().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let path = PathId(1);
+        bond.add_path(path, PathMetrics::default(), tx)
+            .await
+            .unwrap();
+        bond.send(0, TrafficClass::Bulk, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        let ack = StripeAck {
+            cumulative_seq: 2,
+            echoed_seq: None,
+            selective_seqs: vec![],
+        };
+        let nack = MissingSeqRequest {
+            stream_id: 0,
+            cumulative_ack: 2,
+            missing_seqs: vec![],
+        };
+        inbound
+            .send((path, ack.into_control_frame()))
+            .await
+            .unwrap();
+        inbound
+            .send((path, nack.into_control_frame()))
+            .await
+            .unwrap();
+        inbound
+            .send((path, StripeFrame::data(0, 0, Bytes::new())))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), delivered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bond.snapshot().await.unwrap().inflight_frames, 1);
+        bond.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -153,6 +153,14 @@ pub fn preferred_algorithms(require_post_quantum: bool, advertise_host_certs: bo
     }
 }
 
+pub(crate) fn require_pq_kex(preferred: &mut Preferred) -> Result<()> {
+    preferred.kex.to_mut().retain(|k| OXSSH_PQ_ONLY_KEX_ORDER.contains(k));
+    if !preferred.kex.iter().any(is_post_quantum_kex) {
+        return Err(OxError::Config("no post-quantum KEX configured".into()));
+    }
+    Ok(())
+}
+
 /// Apply optional OpenSSH `ssh_config` compatibility overrides (`kexalgorithms`,
 /// `ciphers`, `macs`, `hostkeyalgorithms`) onto a base [`Preferred`] list.
 ///
@@ -169,9 +177,9 @@ pub fn apply_compat_overrides(
             let k = kex::Name::try_from(name).map_err(|()| {
                 OxError::Config(format!("unsupported KexAlgorithm override: {name}"))
             })?;
-            if k == kex::NONE {
+            if k == kex::NONE || name.ends_with("-sha1") {
                 return Err(OxError::Config(
-                    "insecure 'none' KEX algorithm is not permitted".into(),
+                    "insecure KEX algorithm is not permitted".into(),
                 ));
             }
             if !parsed.contains(&k) {
@@ -223,9 +231,9 @@ pub fn apply_compat_overrides(
         for name in mac_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let m = mac::Name::try_from(name)
                 .map_err(|()| OxError::Config(format!("unsupported MAC override: {name}")))?;
-            if m == mac::NONE {
+            if !OXSSH_MAC_ORDER.contains(&m) {
                 return Err(OxError::Config(
-                    "insecure 'none' MAC algorithm is not permitted".into(),
+                    "unsupported or insecure MAC algorithm is not permitted".into(),
                 ));
             }
             if !parsed.contains(&m) {
@@ -263,12 +271,9 @@ pub fn apply_compat_overrides(
         if keys.is_empty() && certs.is_empty() {
             return Err(OxError::Config("empty HostKeyAlgorithms list".into()));
         }
-        if !keys.is_empty() {
-            base.key = Cow::Owned(keys);
-        }
-        if !certs.is_empty() {
-            base.host_key_certificates = Cow::Owned(certs);
-        }
+        // A replacement list also clears any omitted category.
+        base.key = Cow::Owned(keys);
+        base.host_key_certificates = Cow::Owned(certs);
     }
 
     Ok(base)
@@ -379,6 +384,36 @@ mod tests {
         assert!(pref.kex.contains(&kex::SNTRUP761X25519_SHA512_OPENSSH));
         assert!(!pref.kex.contains(&kex::CURVE25519));
         assert!(!pref.kex.contains(&kex::DH_G14_SHA256));
+    }
+
+    #[test]
+    fn overrides_respect_algorithm_restrictions() {
+        for (option, value) in [
+            ("macs", "hmac-sha1"),
+            ("macs", "hmac-sha1-etm@openssh.com"),
+            ("kexalgorithms", "diffie-hellman-group14-sha1"),
+        ] {
+            let options = BTreeMap::from([(option.into(), value.into())]);
+            assert!(apply_compat_overrides(default_preferred(), &options).is_err());
+        }
+        for (name, cert) in [
+            ("ssh-ed25519", false),
+            ("ssh-ed25519-cert-v01@openssh.com", true),
+        ] {
+            let options = BTreeMap::from([("hostkeyalgorithms".into(), name.into())]);
+            let pref = apply_compat_overrides(preferred_algorithms(false, true), &options).unwrap();
+            assert_eq!(pref.key.is_empty(), cert);
+            assert_eq!(pref.host_key_certificates.is_empty(), !cert);
+        }
+    }
+
+    #[test]
+    fn pq_policy_filters_custom_preferences_and_requires_real_kex() {
+        let mut pref = default_preferred();
+        require_pq_kex(&mut pref).unwrap();
+        assert_eq!(pref.kex.as_ref(), OXSSH_PQ_ONLY_KEX_ORDER);
+        pref.kex = Cow::Owned(vec![kex::CURVE25519, kex::EXTENSION_SUPPORT_AS_CLIENT]);
+        assert!(require_pq_kex(&mut pref).is_err());
     }
 
     #[test]

@@ -1447,8 +1447,8 @@ impl AdaptiveRedundancySocket {
 
         for read_idx in 0..count {
             let orig_meta = meta[read_idx];
-            let orig_len = orig_meta.len.min(bufs[read_idx].len());
-            if orig_len == 0 {
+            let orig_len = orig_meta.len;
+            if orig_len == 0 || orig_len > bufs[read_idx].len() {
                 continue;
             }
             let orig_stride = if orig_meta.stride == 0 {
@@ -1467,10 +1467,12 @@ impl AdaptiveRedundancySocket {
                 };
                 match decoded {
                     Some(hdr) => {
-                        if !self.handle_wrapped_rx(orig_meta.addr, hdr, now_ms) {
+                        let new_len = orig_len - REDUNDANCY_HEADER_LEN;
+                        if new_len > bufs[write_idx].len()
+                            || !self.handle_wrapped_rx(orig_meta.addr, hdr, now_ms)
+                        {
                             continue;
                         }
-                        let new_len = orig_len - REDUNDANCY_HEADER_LEN;
                         if write_idx == read_idx {
                             bufs[read_idx].copy_within(REDUNDANCY_HEADER_LEN..orig_len, 0);
                         } else {
@@ -1485,6 +1487,9 @@ impl AdaptiveRedundancySocket {
                         write_idx += 1;
                     }
                     None => {
+                        if orig_len > bufs[write_idx].len() {
+                            continue;
+                        }
                         self.shared
                             .raw_packets_received
                             .fetch_add(1, Ordering::Relaxed);
@@ -1500,6 +1505,9 @@ impl AdaptiveRedundancySocket {
                     }
                 }
             } else {
+                if orig_len > bufs[write_idx].len() {
+                    continue;
+                }
                 // GRO coalesced batch: process each sub-datagram of `orig_stride` bytes.
                 let (new_len, new_stride) =
                     self.process_gro_slot(&mut bufs[read_idx][..orig_len], orig_stride, orig_meta.addr, now_ms);
@@ -1546,23 +1554,12 @@ impl AdaptiveRedundancySocket {
             };
 
             let (payload_start, payload_len, expected_stride) = match decoded {
-                Some(hdr) => {
-                    if !self.handle_wrapped_rx(peer, hdr, now_ms) {
-                        src_off = end;
-                        continue;
-                    }
-                    (
-                        src_off + REDUNDANCY_HEADER_LEN,
-                        chunk_len - REDUNDANCY_HEADER_LEN,
-                        orig_stride.saturating_sub(REDUNDANCY_HEADER_LEN),
-                    )
-                }
-                None => {
-                    self.shared
-                        .raw_packets_received
-                        .fetch_add(1, Ordering::Relaxed);
-                    (src_off, chunk_len, orig_stride)
-                }
+                Some(_) => (
+                    src_off + REDUNDANCY_HEADER_LEN,
+                    chunk_len - REDUNDANCY_HEADER_LEN,
+                    orig_stride.saturating_sub(REDUNDANCY_HEADER_LEN),
+                ),
+                None => (src_off, chunk_len, orig_stride),
             };
 
             if payload_len == 0 {
@@ -1571,13 +1568,24 @@ impl AdaptiveRedundancySocket {
             }
 
             // Ensure every non-last chunk in the compacted GRO slot shares the exact same stride.
-            if let Some(s) = out_stride {
-                if prev_was_short || payload_len > s || expected_stride != s {
-                    // Guard against forged mixed wrapped/vanilla datagrams inside one GRO buffer.
+            if let Some(s) = out_stride
+                && (prev_was_short || payload_len > s || expected_stride != s)
+            {
+                // Guard against forged mixed wrapped/vanilla datagrams inside one GRO buffer.
+                src_off = end;
+                continue;
+            }
+
+            // Rejected mixed-stride chunks must not change capability or replay state.
+            if let Some(header) = decoded {
+                if !self.handle_wrapped_rx(peer, header, now_ms) {
                     src_off = end;
                     continue;
                 }
             } else {
+                self.shared.raw_packets_received.fetch_add(1, Ordering::Relaxed);
+            }
+            if out_stride.is_none() {
                 out_stride = Some(if payload_len == expected_stride {
                     expected_stride
                 } else {
@@ -2082,6 +2090,50 @@ mod tests {
         .await;
         let (dn, _) = vanilla_client.recv_from(&mut rx_buf).await.unwrap();
         assert_eq!(&rx_buf[..dn], &quic_short);
+    }
+
+    #[tokio::test]
+    async fn batch_compaction_respects_unequal_receive_buffers() {
+        let sock = AdaptiveRedundancySocket::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            RedundancyConfig::server(),
+        )
+        .unwrap();
+        let mut small = [0; 8];
+        let mut large = [0x41; 32];
+        let mut bufs = [IoSliceMut::new(&mut small), IoSliceMut::new(&mut large)];
+        let mut meta = [RecvMeta::default(); 2];
+        meta[0].len = 9;
+        meta[1].len = 32;
+        assert_eq!(sock.process_rx_batch(2, &mut bufs, &mut meta), 0);
+        meta[1].len = 8;
+        assert_eq!(sock.process_rx_batch(2, &mut bufs, &mut meta), 1);
+        assert_eq!(small, [0x41; 8]);
+    }
+
+    #[tokio::test]
+    async fn rejected_gro_chunk_does_not_mark_peer_or_consume_sequence() {
+        let sock = AdaptiveRedundancySocket::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            RedundancyConfig::server(),
+        )
+        .unwrap();
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 55555));
+        let header = RedundancyHeader {
+            seq: 42,
+            copy_idx: 0,
+            total_copies: 2,
+            rtt_sensitive: true,
+        };
+        let mut batch = [0x41; 50];
+        batch[25..25 + REDUNDANCY_HEADER_LEN].copy_from_slice(&header.encode());
+        assert_eq!(sock.process_gro_slot(&mut batch, 25, peer, 1), (25, 25));
+        assert!(!sock.is_peer_redundancy_capable(peer));
+        assert_eq!(
+            sock.process_gro_slot(&mut batch[25..], 25, peer, 2),
+            (20, 20)
+        );
+        assert!(sock.is_peer_redundancy_capable(peer));
     }
 
     #[tokio::test]

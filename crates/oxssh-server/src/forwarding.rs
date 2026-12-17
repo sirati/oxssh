@@ -185,9 +185,9 @@ impl<'a> ForwardingPolicy<'a> {
     }
 
     pub fn check_tunnel(&self, mode: TunnelMode) -> Result<()> {
-        if self.eff.disable_forwarding {
+        if self.eff.disable_forwarding || !self.perms.allow_port_forwarding {
             return Err(OxError::PermissionDenied(
-                "tunnel forwarding disabled by DisableForwarding".into(),
+                "tunnel forwarding disabled by server or key policy".into(),
             ));
         }
         let allowed = matches!(
@@ -238,15 +238,24 @@ impl<'a> ForwardingPolicy<'a> {
 /// Drop guard stopping a remote Unix domain socket listener and unlinking its socket file.
 pub struct StreamLocalListenerGuard {
     stop_tx: watch::Sender<bool>,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(unix)]
     socket_path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_socket().then(|| (meta.dev(), meta.ino()))
 }
 
 impl Drop for StreamLocalListenerGuard {
     fn drop(&mut self) {
         let _ = self.stop_tx.send(true);
         #[cfg(unix)]
-        {
+        if socket_identity(&self.socket_path) == Some(self.identity) {
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
@@ -661,14 +670,23 @@ pub fn handle_ox_streamlocal_listen(
         // Apply OpenSSH StreamLocalBindMask (umask semantics over 0o666; default 0o177 -> 0o600).
         let effective_mask = if bind_mask == 0 { 0o177 } else { bind_mask & 0o777 };
         let perm_mode = 0o666 & !effective_mask;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(perm_mode));
+        let Some(identity) = socket_identity(&path) else {
+            return OxControlReply::reject("failed to identify bound Unix socket");
+        };
+        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(perm_mode)).is_err() {
+            if socket_identity(&path) == Some(identity) {
+                let _ = std::fs::remove_file(&path);
+            }
+            return OxControlReply::reject("failed to set Unix socket permissions");
+        }
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         state.streamlocal.insert(
             socket_path.clone(),
             StreamLocalListenerGuard {
                 stop_tx,
-                socket_path: path.clone(),
+                socket_path: path,
+                identity,
             },
         );
 
@@ -697,7 +715,6 @@ pub fn handle_ox_streamlocal_listen(
                     }
                 }
             }
-            let _ = std::fs::remove_file(&path);
         });
 
         OxControlReply::ok(None, "listening")
@@ -1110,12 +1127,16 @@ pub fn handle_ssh2_streamlocal_listen(
         let Ok(listener) = tokio::net::UnixListener::bind(&path) else {
             return false;
         };
+        let Some(identity) = socket_identity(&path) else {
+            return false;
+        };
         let (stop_tx, mut stop_rx) = watch::channel(false);
         state.streamlocal.insert(
             socket_path.clone(),
             StreamLocalListenerGuard {
                 stop_tx,
-                socket_path: path.clone(),
+                socket_path: path,
+                identity,
             },
         );
         let sp = socket_path;
@@ -1141,7 +1162,6 @@ pub fn handle_ssh2_streamlocal_listen(
                     }
                 }
             }
-            let _ = std::fs::remove_file(&path);
         });
         true
     }
@@ -1463,6 +1483,23 @@ mod tests {
     use oxssh_config::{AllowForwarding, ServerConfig};
     use oxssh_ssh2::default_authorized_permissions;
 
+    #[cfg(unix)]
+    #[test]
+    fn listener_cleanup_preserves_replacement_files() {
+        let path = std::env::temp_dir().join(format!("oxssh-{}", rand::random::<u64>()));
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let guard = StreamLocalListenerGuard {
+            stop_tx: watch::channel(false).0,
+            socket_path: path.clone(),
+            identity: socket_identity(&path).unwrap(),
+        };
+        std::fs::remove_file(&path).unwrap();
+        std::fs::File::create_new(&path).unwrap();
+        drop(guard);
+        assert!(path.is_file());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn forwarding_policy_enforces_server_and_key_restrictions() {
         let cfg = ServerConfig {
@@ -1491,8 +1528,10 @@ mod tests {
         assert_eq!(pol.resolve_bind_host("0.0.0.0"), "127.0.0.1");
 
         // Key-level restriction must further narrow permissions.
+        perms.allow_port_forwarding = false;
         perms.allow_agent_forwarding = false;
         let pol2 = ForwardingPolicy::new(&eff, &perms);
         assert!(pol2.check_agent_forwarding().is_err());
+        assert!(pol2.check_tunnel(TunnelMode::PointToPoint).is_err());
     }
 }

@@ -21,7 +21,7 @@ use oxssh_core::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::wire::{decode_payload, encode_payload};
 
@@ -88,7 +88,7 @@ pub fn seal_zero_rtt(
     plaintext: &ZeroRttPlaintext,
     server_x25519_pub: &[u8; 32],
 ) -> Result<ZeroRttEnvelope> {
-    let raw = encode_payload(plaintext)?;
+    let raw = Zeroizing::new(encode_payload(plaintext)?);
     if raw.len() > MAX_ZERO_RTT_TOKEN_BYTES {
         return Err(OxError::FrameTooLarge {
             actual: raw.len(),
@@ -157,10 +157,11 @@ pub fn open_zero_rtt(
             envelope.version
         )));
     }
-    if envelope.ciphertext.len() > MAX_ZERO_RTT_TOKEN_BYTES + 64 {
+    // The only expansion over the sealed plaintext is the Poly1305 tag.
+    if envelope.ciphertext.len() > MAX_ZERO_RTT_TOKEN_BYTES + 16 {
         return Err(OxError::FrameTooLarge {
             actual: envelope.ciphertext.len(),
-            max: MAX_ZERO_RTT_TOKEN_BYTES + 64,
+            max: MAX_ZERO_RTT_TOKEN_BYTES + 16,
         });
     }
 
@@ -196,6 +197,7 @@ pub fn open_zero_rtt(
             },
         )
         .map_err(|_| OxError::Crypto("0-RTT authentication failed".into()))?;
+    let raw = Zeroizing::new(raw);
 
     let pt: ZeroRttPlaintext = decode_payload(&raw)?;
     if pt.handshake_id != envelope.handshake_id || pt.attempt_idx != envelope.attempt_idx {
