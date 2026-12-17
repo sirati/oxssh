@@ -2618,6 +2618,16 @@ async fn bulk_sidecar_binds_authenticated_udp_and_qmux_paths_and_rejects_replay(
     assert!(unsupported.bulk_grant.is_none());
     let ext = client.negotiate_extensions(&[EXT_BULK_TRANSPORT_V1]).await.unwrap();
     let grant = ext.bulk_grant.unwrap();
+    // A warm TCP backup can remain attached to the primary session
+    // without absorbing application traffic in automatic SFTP mode.
+    let automatic = client.open_bulk_sidecar_with_companion(&grant, 8 << 20, true, false, false).await.unwrap();
+    assert_eq!(automatic.path_count(), 1);
+    let (_, group, direct, _) = rx.recv().await.unwrap();
+    assert_eq!(group, grant.grant_token[..16]);
+    assert!(client.has_tcp_companion());
+    automatic.close();
+    drop(direct);
+    let grant = client.negotiate_extensions(&[EXT_BULK_TRANSPORT_V1]).await.unwrap().bulk_grant.unwrap();
     // Request stateless Retry on both sidecars. Congestion profiles must
     // survive the new post-Retry CID, but never authorize the transfer.
     let mut permits = Vec::new();

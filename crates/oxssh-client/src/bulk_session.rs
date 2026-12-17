@@ -35,7 +35,7 @@ pub(crate) async fn prepare(
         return None;
     }
     let sidecar = client
-        .open_bulk_sidecar(&grant, bytes, interactive, require_pq)
+        .open_bulk_sidecar_with_companion(&grant, bytes, interactive, require_pq, rich || !auto_sftp)
         .await
         .map_err(
             |error| tracing::debug!(%error, "using ordered session after sidecar setup failure"),

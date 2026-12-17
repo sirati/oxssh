@@ -6,7 +6,9 @@ Run `sftp -S oxssh user@host` or `scp -S oxssh file user@host:destination`.
 The default `SftpBulk auto` selects pipelined transfers when the measured RTT
 is at least 100 ms, the client budget is at least 2 MiB and the remote OxSSH
 server advertises pipeline support for its built-in SFTP subsystem. This
-avoids extra setup on short paths. Use `-o SftpBulk=no` for ordinary SFTP,
+avoids extra setup on short paths. With direct UDP, automatic SFTP leaves
+the warm TCP companion on the control connection. Explicit split policies
+and forced bulk transfers can still use both paths. Use `-o SftpBulk=no` for ordinary SFTP,
 or `-o SftpBulk=yes` to request bulk transfers even on short paths and
 with older OxSSH servers that support only serial ranges. SSHv2, SSH3 and
 external SFTP servers retain the ordinary byte stream.

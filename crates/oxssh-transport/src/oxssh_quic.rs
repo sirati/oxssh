@@ -3427,6 +3427,21 @@ impl OxQuicClient {
         interactive_coexistence: bool,
         require_post_quantum: bool,
     ) -> Result<BulkSidecarClientHandle> {
+        self.open_bulk_sidecar_with_companion(
+            grant, max_rx_ram_bytes, interactive_coexistence, require_post_quantum, true,
+        ).await
+    }
+
+    /// Keep a warm TCP backup on the primary session without necessarily
+    /// striping this transfer onto the same bottleneck a second time.
+    pub async fn open_bulk_sidecar_with_companion(
+        &self,
+        grant: &BulkSidecarGrantWire,
+        max_rx_ram_bytes: u64,
+        interactive_coexistence: bool,
+        require_post_quantum: bool,
+        use_companion: bool,
+    ) -> Result<BulkSidecarClientHandle> {
         let mut group_id = [0; 16];
         group_id.copy_from_slice(&grant.grant_token[..16]);
         let negotiated_ram = max_rx_ram_bytes.min(grant.max_rx_ram_bytes);
@@ -3444,7 +3459,12 @@ impl OxQuicClient {
         // Authenticate each additional path with a fresh single-use grant. Sequential
         // attachment gives both endpoints the same path indices without a reorder RPC.
         let siblings = self.bonded_sibling_paths_rx.borrow().clone();
-        for path in siblings.iter().filter(|s| s.conn.close_reason().is_none()).take(7) {
+        let include_tcp = use_companion || self.is_tcp_qmux()
+            || matches!(self.multipath_policy(), SplitPolicy::EqualSplit | SplitPolicy::Weighted(_));
+        for path in siblings.iter()
+            .filter(|s| (include_tcp || !s.info.is_tcp_companion) && s.conn.close_reason().is_none())
+            .take(7)
+        {
             let Ok(ext) = self.negotiate_extensions(&[EXT_BULK_TRANSPORT_V1]).await else {
                 continue;
             };
