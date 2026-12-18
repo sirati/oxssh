@@ -7,6 +7,7 @@
   pkg-config,
   perl,
   zstd,
+  pam ? null,
 }:
 let
   workspaceToml = lib.importTOML ../Cargo.toml;
@@ -28,6 +29,11 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+
+  # Pin the dynamically loaded Linux-PAM runtime to the system closure.
+  env = lib.optionalAttrs stdenv.hostPlatform.isLinux {
+    OXSSH_LIBPAM_PATH = "${lib.getLib pam}/lib/libpam.so.0";
+  };
 
   nativeBuildInputs = [
     installShellFiles

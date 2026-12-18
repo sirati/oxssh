@@ -33,23 +33,27 @@ pub(super) async fn start(
     // `sessions_dir` when `persist == true`) via `PrivsepAuthHandle::spawn_session`!
     let spawned = match ctx
         .privsep
-        .spawn_session(SpawnSessionRequest {
-            exec_grant: None,
-            username: ctx.conn.username.clone(),
-            name: ctx.name,
-            command: spawn_cmd,
-            pty: pty_spec,
-            env,
-            cwd: cwd.clone(),
-            persist: ctx.persist,
-            require_ipc: false,
-            session_id: Some(ctx.session_id),
-            resume_secret: Some(ctx.resume_secret.clone()),
-            idle_timeout_secs: ctx.effective.session_timeout_secs,
-            ring_capacity: DEFAULT_SESSION_RING_BYTES,
-            survival_bind_ip: Some(ctx.server_addr.ip()),
-            require_post_quantum: ctx.require_post_quantum,
-        })
+        .spawn_user_session(
+            SpawnSessionRequest {
+                exec_grant: None,
+                username: ctx.conn.username.clone(),
+                name: ctx.name,
+                command: spawn_cmd,
+                pty: pty_spec,
+                env,
+                cwd: cwd.clone(),
+                persist: ctx.persist,
+                require_ipc: false,
+                session_id: Some(ctx.session_id),
+                resume_secret: Some(ctx.resume_secret.clone()),
+                idle_timeout_secs: ctx.effective.session_timeout_secs,
+                ring_capacity: DEFAULT_SESSION_RING_BYTES,
+                survival_bind_ip: Some(ctx.server_addr.ip()),
+                require_post_quantum: ctx.require_post_quantum,
+            },
+            ctx.conn.peer_addr.ip(),
+            &ctx.account,
+        )
         .await
     {
         Ok(s) => s,

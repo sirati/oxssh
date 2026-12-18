@@ -46,7 +46,11 @@ pub(super) fn apply(
     {
         return Ok(());
     }
-    let other = key;
+    let other = if key == "pubkeyacceptedkeytypes" {
+        "pubkeyacceptedalgorithms"
+    } else {
+        key
+    };
 
     if is_compat_openssh_keyword(other) {
         let value = match other {
@@ -57,7 +61,10 @@ pub(super) fn apply(
             | "hostkeyalgorithms"
             | "revokedhostkeys"
             | "casignaturealgorithms"
-            | "requiredrsasize" => option.single()?,
+            | "requiredrsasize"
+            | "preferredauthentications"
+            | "kbdinteractivedevices"
+            | "pubkeyacceptedalgorithms" => option.single()?,
             _ => split_config_tokens(rest)?.join(" "),
         };
         if value.is_empty() {

@@ -67,7 +67,9 @@ impl RevokedKeys {
                     }
                 }
                 KRL_SECTION_FINGERPRINT_SHA1 => {
-                    // Skip legacy SHA-1 fingerprint entries safely; SHA-256 and explicit keys are supported.
+                    return Err(OxError::Config(
+                        "unsupported SHA-1 revocation section in KRL".into(),
+                    ));
                 }
                 KRL_SECTION_CERTIFICATES => {
                     let ca_blob = Vec::<u8>::decode(&mut sec)
@@ -185,6 +187,18 @@ impl RevokedKeys {
 
     /// Returns `true` if `cert` is revoked by subject key, CA key, serial number, or key ID.
     pub fn is_certificate_revoked(&self, cert: &Certificate) -> bool {
+        // OpenSSH displays the subject fingerprint, but a KRL may include
+        // the digest of the entire certificate encoding as well.
+        let Ok(wire) = cert.to_bytes() else {
+            return true;
+        };
+        let full = format!(
+            "SHA256:{}",
+            BASE64_NO_PAD.encode(sha256_digest(&SHA256, &wire))
+        );
+        if self.is_fingerprint_revoked(&full) {
+            return true;
+        }
         let subject_fp = key_data_fingerprint_sha256(cert.public_key());
         if self.is_fingerprint_revoked(&subject_fp) {
             return true;

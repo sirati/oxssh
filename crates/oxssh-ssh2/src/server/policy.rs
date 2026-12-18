@@ -56,9 +56,20 @@ impl Ssh2ServerHandler {
     }
 
     pub(super) async fn reject_pubkey_probe(
-        &self,
+        &mut self,
         started: tokio::time::Instant,
+        eff: Option<&EffectiveServerConfig>,
     ) -> std::result::Result<Auth, russh::Error> {
+        // An explicit max-pk-ok:N grants exactly N free rejected offers.
+        // An accepted probe only grants permission to attempt a signature.
+        let prior = self.rejected_offers;
+        self.rejected_offers = self.rejected_offers.saturating_add(1);
+        if eff
+            .and_then(|e| e.key_policy.max_pk_ok())
+            .is_some_and(|limit| prior >= limit)
+        {
+            return self.record_auth_failure(started, eff).await;
+        }
         let floor = self.auth_rejection_time.min(Duration::from_millis(20));
         if !floor.is_zero() {
             tokio::time::sleep_until(started + floor).await;
@@ -131,7 +142,7 @@ impl Ssh2ServerHandler {
     /// Record an actual failed authentication attempt (`auth_publickey`,
     /// `auth_openssh_certificate`, `auth_password`, or `auth_keyboard_interactive`),
     /// apply constant-time `auth_rejection_time`, and disconnect once `max_auth_attempts`
-    /// is reached. Unsigned `PublicKeyOffer` probes NEVER call this helper.
+    /// is reached. Rejected probes count after an explicit max-pk-ok budget.
     pub(super) async fn record_auth_failure(
         &mut self,
         started: tokio::time::Instant,
@@ -151,6 +162,9 @@ impl Ssh2ServerHandler {
             );
             return Err(russh::Error::Disconnect);
         }
-        Ok(Auth::reject())
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(self.next_methods(eff)),
+            partial_success: false,
+        })
     }
 }

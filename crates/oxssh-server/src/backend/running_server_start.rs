@@ -12,6 +12,9 @@ impl RunningServer {
         algorithms: &std::collections::BTreeMap<String, String>,
     ) -> Result<Self> {
         options.config.validate()?;
+        if options.config.use_pam {
+            crate::pam::validate()?;
+        }
         if options.host_keys.is_empty() {
             return Err(OxError::Config(
                 "RunningServer requires at least one host key".into(),
@@ -98,6 +101,7 @@ impl RunningServer {
             banner_text,
             Some(nologin_check),
         );
+        ssh2_cfg.live_server_policy = Some(config_rx.clone());
         let degraded = options.config.tcp_enabled
             && crate::algorithms::configure(
                 &mut ssh2_cfg,

@@ -22,11 +22,14 @@ pub(super) struct Login {
     account: UserAccountSummary,
     presented_key: Option<String>,
     user: String,
-    peer: SocketAddr,
+    pub(super) peer: SocketAddr,
     permissions: AuthorizedPermissions,
 }
 
+mod keyboard;
 pub(super) enum Action {
+    TakePrompt(ResumeSecret, oneshot::Sender<Option<keyboard::Pending>>),
+    SavePrompt(ResumeSecret, keyboard::Pending, oneshot::Sender<Result<()>>),
     Issue(Box<Login>, oneshot::Sender<Result<ResumeSecret>>),
     Reserve(
         ResumeSecret,

@@ -39,6 +39,7 @@ pub(super) async fn drive_ssh3_session(
         return;
     }
 
+    let login = crate::pam_exec::Login::for_user(&effective, &account, Some(conv.peer_addr));
     // Subsystem / `ForceCommand internal-sftp`
     if matches!(launch, Ssh3Launch::Subsystem(_))
         || forced.as_deref().is_some_and(is_internal_sftp_command)
@@ -59,7 +60,7 @@ pub(super) async fn drive_ssh3_session(
             }
         };
         if is_internal_sftp_command(&sub_cmd) {
-            if let Ok(sftp) = SftpEndpoint::new(&sub_cmd, &effective, &account) {
+            if let Ok(sftp) = SftpEndpoint::new(&sub_cmd, &effective, &account, login) {
                 let (client_side, server_side) = tokio::io::duplex(256 * 1024);
                 let sftp_task = tokio::spawn(async move {
                     let _ = sftp.serve(server_side).await;
@@ -123,7 +124,16 @@ pub(super) async fn drive_ssh3_session(
             Some(c) => PtyCommand::Command(c),
             None => PtyCommand::Shell(None),
         };
-        let Ok(async_pty) = spawn_pty(pty_cmd, &env, cwd.as_deref(), pty.size, user_drop) else {
+        let Ok(async_pty) = crate::pam_exec::pty(
+            login.as_ref(),
+            pty_cmd,
+            &env,
+            cwd.as_deref(),
+            pty.size,
+            user_drop,
+        )
+        .await
+        else {
             let _ = writer.send_exit_status(127).await;
             let _ = writer.finish();
             return;
@@ -179,12 +189,15 @@ pub(super) async fn drive_ssh3_session(
         let _ = writer.finish();
     } else {
         let user_drop = piped_user_drop(&account);
-        let mut child = match spawn_piped_command(
+        let mut child = match crate::pam_exec::piped(
+            login.as_ref(),
             effective_cmd.as_deref(),
             &env,
             cwd.as_deref(),
             user_drop.as_ref(),
-        ) {
+        )
+        .await
+        {
             Ok(c) => c,
             Err(_) => {
                 let _ = writer.send_exit_status(127).await;
@@ -214,13 +227,13 @@ pub(super) async fn drive_ssh3_session(
                     match maybe_out {
                         Some((false, bytes)) => {
                             if writer.send_stdout(Bytes::from(bytes)).await.is_err() {
-                                let _ = child.kill().await;
+                                crate::pam_exec::stop(&mut child,login.is_some()).await;
                                 break;
                             }
                         }
                         Some((true, bytes)) => {
                             if writer.send_stderr(Bytes::from(bytes)).await.is_err() {
-                                let _ = child.kill().await;
+                                crate::pam_exec::stop(&mut child,login.is_some()).await;
                                 break;
                             }
                         }
@@ -239,7 +252,7 @@ pub(super) async fn drive_ssh3_session(
                             }
                         }
                         Some(Ssh3ChannelMessage::Request { request: Ssh3ChannelRequest::Signal { .. }, .. }) => {
-                            let _ = child.start_kill();
+                            crate::pam_exec::stop(&mut child,login.is_some()).await;
                         }
                         Some(_) => {}
                         None => {

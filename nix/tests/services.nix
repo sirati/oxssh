@@ -11,6 +11,17 @@ let
       { services.oxsshd.enable = true; }
     ];
   };
+  withPam = linux.extendModules {
+    modules = [
+      {
+        services.oxsshd = {
+          usePAM = true;
+          kbdInteractiveAuthentication = true;
+          authenticationMethods = [ "publickey,keyboard-interactive:pam" ];
+        };
+      }
+    ];
+  };
   darwinPath =
     user:
     let
@@ -43,6 +54,9 @@ assert !(lib.hasInfix "/usr/local/bin" (darwinPath null));
 assert lib.hasInfix "/opt/homebrew" (darwinPath "alice");
 assert linux.config.services.oxsshd.permitRootLogin == "no";
 assert !linux.config.services.oxsshd.passwordAuthentication;
+assert !linux.config.services.oxsshd.usePAM;
+assert withPam.config.security.pam.services.sshd.startSession;
+assert !withPam.config.services.oxsshd.passwordAuthentication;
 pkgs.runCommand "oxssh-services-test" { } ''
   mkdir etc
   touch etc/ssh_host_ed25519_key

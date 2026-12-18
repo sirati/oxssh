@@ -128,9 +128,7 @@ pub fn load_and_apply_config_with_algorithms(
     }
 
     if cfg.use_pam {
-        tracing::warn!(
-            "UsePAM yes requested but OxSSH does not run PAM authentication, account or session modules"
-        );
+        crate::pam::validate()?;
     }
     Ok((cfg, algorithms))
 }

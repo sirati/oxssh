@@ -24,6 +24,8 @@ let
     host_keys = cfg.hostKeys;
     authorized_keys_files = cfg.authorizedKeysFiles;
     permit_root_login = cfg.permitRootLogin;
+    use_pam = cfg.usePAM;
+    authentication_methods = cfg.authenticationMethods;
     password_authentication = cfg.passwordAuthentication;
     kbd_interactive_authentication = cfg.kbdInteractiveAuthentication;
     pubkey_authentication = cfg.pubkeyAuthentication;
@@ -76,6 +78,10 @@ in
         home = "/var/empty";
       };
 
+      # Reuse an existing sshd stack. Never relax OpenSSH's PAM policy.
+      security.pam.services.sshd = lib.mkIf (cfg.usePAM && !config.services.openssh.enable) {
+        startSession = lib.mkDefault true;
+      };
       environment.etc."oxssh/oxsshd.toml".source = configFile;
 
       networking.firewall = lib.mkIf cfg.openFirewall {

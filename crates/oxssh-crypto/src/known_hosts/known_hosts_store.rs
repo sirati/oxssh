@@ -8,10 +8,18 @@ impl KnownHostsStore {
 
     /// Attach only SSH2 algorithm lists, excluding unrelated options and secrets.
     pub fn set_ssh2_algorithms(&mut self, options: &std::collections::BTreeMap<String, String>) {
-        self.ssh2_algorithms = ["macs", "ciphers", "kexalgorithms", "hostkeyalgorithms"]
-            .into_iter()
-            .filter_map(|k| options.get(k).map(|v| (k.to_owned(), v.clone())))
-            .collect();
+        self.ssh2_algorithms = [
+            "macs",
+            "ciphers",
+            "kexalgorithms",
+            "hostkeyalgorithms",
+            "preferredauthentications",
+            "kbdinteractivedevices",
+            "pubkeyacceptedalgorithms",
+        ]
+        .into_iter()
+        .filter_map(|k| options.get(k).map(|v| (k.to_owned(), v.clone())))
+        .collect();
     }
 
     pub fn ssh2_algorithms(&self) -> &std::collections::BTreeMap<String, String> {

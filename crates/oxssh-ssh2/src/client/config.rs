@@ -129,11 +129,21 @@ impl Ssh2ClientConfig {
             .filter(|p| *p != Path::new("/dev/null") && *p != Path::new("none"))
             .cloned();
 
-        let has_ca = store
-            .entries()
-            .iter()
-            .any(|e| e.marker == KnownHostMarker::CertAuthority);
-        let base_pref = preferred_algorithms(resolved.require_post_quantum, has_ca);
+        store.set_ssh2_algorithms(&resolved.compat_options);
+        store.set_host_trust_options(
+            &resolved.compat_options,
+            resolved.known_hosts_command_args()?,
+        )?;
+        store.prepare_host_key_order(
+            resolved
+                .host_key_alias
+                .as_deref()
+                .unwrap_or(&resolved.hostname),
+            resolved.port,
+        )?;
+        let has_ca = store.advertises_host_certificates();
+        let mut base_pref = preferred_algorithms(resolved.require_post_quantum, has_ca);
+        store.order_host_keys(base_pref.key.to_mut());
         let (preferred, warnings, errors) =
             crate::kex::resolve_compat_overrides(base_pref, &resolved.compat_options);
         for message in warnings {

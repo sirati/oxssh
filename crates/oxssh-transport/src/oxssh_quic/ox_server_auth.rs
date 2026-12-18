@@ -89,6 +89,10 @@ pub struct OxServerAuth {
     pub password: Option<OxPasswordVerifier>,
     pub kbd_interactive: Option<OxKbdInteractiveVerifier>,
     pub resume_verifier: Option<OxResumeVerifier>,
+    /// Optional final account and authentication-method policy on every primary login.
+    pub login_verifier: Option<OxLoginVerifier>,
+    /// A new verifier for each interactive exchange. Takes precedence over kbd_interactive.
+    pub kbd_interactive_factory: Option<OxKbdInteractiveFactory>,
 }
 
 impl fmt::Debug for OxServerAuth {
@@ -109,6 +113,8 @@ impl OxServerAuth {
             password: None,
             kbd_interactive: None,
             resume_verifier: None,
+            login_verifier: None,
+            kbd_interactive_factory: None,
         }
     }
 
@@ -118,6 +124,8 @@ impl OxServerAuth {
             password: None,
             kbd_interactive: None,
             resume_verifier: None,
+            login_verifier: None,
+            kbd_interactive_factory: None,
         }
     }
 

@@ -1,6 +1,8 @@
 use super::*;
 
 mod agent_keys;
+mod client_policy;
+use client_policy::ClientPolicy;
 mod dispatch;
 mod identity_files;
 mod methods;
@@ -128,6 +130,8 @@ impl HandleOwner {
 pub(super) struct ClientActor {
     handle: HandleOwner,
     cached_rsa_hash: Option<Option<HashAlg>>,
+    min_rsa_bits: u32,
+    auth_policy: ClientPolicy,
     auth_summary_tx: watch::Sender<Option<AuthSummary>>,
 }
 
@@ -135,11 +139,14 @@ impl ClientActor {
     pub(super) fn spawn(
         handle: client::Handle<OxClientHandler>,
         auth_summary_tx: watch::Sender<Option<AuthSummary>>,
+        store: &KnownHostsStore,
     ) -> mpsc::Sender<ClientCmd> {
         let (tx, rx) = mpsc::channel(128);
         let actor = Self {
             handle: HandleOwner::Unauthenticated(handle),
             cached_rsa_hash: None,
+            min_rsa_bits: store.required_rsa_size(),
+            auth_policy: ClientPolicy::new(store.ssh2_algorithms()),
             auth_summary_tx,
         };
         tokio::spawn(actor.run(rx));

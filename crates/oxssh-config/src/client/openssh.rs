@@ -1,8 +1,19 @@
 //! ssh_config argument and policy handling shared by file and CLI parsing.
 use super::{CLIENT_CONFIG_OPTIONS, OxError, ResolvedHostConfig, Result};
-use std::collections::BTreeMap;
 
-pub(super) const ALGORITHMS: [&str; 4] = ["ciphers", "kexalgorithms", "macs", "hostkeyalgorithms"];
+pub(super) const ALGORITHMS: [&str; 11] = [
+    "ciphers",
+    "kexalgorithms",
+    "macs",
+    "hostkeyalgorithms",
+    "knownhostscommand",
+    "revokedhostkeys",
+    "casignaturealgorithms",
+    "requiredrsasize",
+    "preferredauthentications",
+    "kbdinteractivedevices",
+    "pubkeyacceptedalgorithms",
+];
 
 /// Active compatibility directives for which OxSSH cannot provide OpenSSH's behavior.
 /// Report names only: values may contain commands, paths or private data.
@@ -13,37 +24,13 @@ pub fn unsupported_options(cfg: &ResolvedHostConfig) -> Vec<String> {
             let key = spec.name.to_ascii_lowercase();
             let value = cfg.compat_options.get(&key)?;
             if ALGORITHMS.contains(&key.as_str())
-                || matches!(key.as_str(), "knownhostscommand" | "revokedhostkeys")
-                    && value.eq_ignore_ascii_case("none")
+                || (key == "checkhostip" && value.eq_ignore_ascii_case("no"))
             {
                 return None;
             }
             Some(spec.name.to_owned())
         })
         .collect()
-}
-
-/// A missing revocation or CA policy must not silently turn a revoked key into a trusted one.
-pub(super) fn check_trust_options(options: &BTreeMap<String, String>) -> Result<()> {
-    for name in [
-        "RevokedHostKeys",
-        "KnownHostsCommand",
-        "CASignatureAlgorithms",
-        "RequiredRSASize",
-    ] {
-        let Some(value) = options.get(&name.to_ascii_lowercase()) else {
-            continue;
-        };
-        if matches!(name, "RevokedHostKeys" | "KnownHostsCommand")
-            && value.eq_ignore_ascii_case("none")
-        {
-            continue;
-        }
-        return Err(OxError::Config(format!(
-            "cannot enforce {name} with OxSSH, refusing connection"
-        )));
-    }
-    Ok(())
 }
 
 /// OpenSSH treats # as a comment only at a token boundary. Command options

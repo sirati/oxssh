@@ -9,19 +9,17 @@ impl ServerCertVerifier for OxsshServerCertVerifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        let binding = extract_and_verify_host_key_binding(end_entity.as_ref()).map_err(|e| {
+        let invalid = |e: OxError| {
             rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
                 HostKeyCertError(e.to_string()),
             ))))
-        })?;
-
-        let verify_result = verify_host_key_at(
-            &self.known_hosts,
-            &self.target_host,
-            self.target_port,
-            &binding.presented_key,
-            now.as_secs(),
-        );
+        };
+        let binding = extract_and_verify_host_key_binding(end_entity.as_ref()).map_err(invalid)?;
+        let store = &self.known_hosts;
+        let checked = &binding.presented_key;
+        let verify_result = store
+            .check_host_key_at(&self.target_host, self.target_port, checked, now.as_secs())
+            .map_err(invalid)?;
 
         let should_persist = match self.policy.evaluate(&verify_result) {
             HostPolicyDecision::Allow => false,

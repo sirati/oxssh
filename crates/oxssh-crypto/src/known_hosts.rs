@@ -109,6 +109,7 @@ pub struct KnownHostsStore {
     // Connection-local SSH negotiation constraints travel with the trust
     // policy through cloned dial attempts. Never written to known_hosts.
     ssh2_algorithms: std::collections::BTreeMap<String, String>,
+    trust: trust::HostTrust,
 }
 
 #[cfg(test)]
@@ -146,7 +147,9 @@ impl HostKeyPolicy {
     }
 }
 
+mod command;
 mod known_hosts_store;
+mod trust;
 pub use known_hosts_store::*;
 mod host;
 pub use host::*;

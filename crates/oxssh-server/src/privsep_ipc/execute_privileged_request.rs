@@ -61,6 +61,25 @@ pub(super) async fn execute_privileged_request(
                 effective: Box::new(eff),
             })
         }
+        PrivsepRequest::CheckResumeAccount { username, peer_ip } => {
+            let (effective, account) = resolve_effective_policy(
+                &server_cfg,
+                &username,
+                peer_ip,
+                cfg.single_user,
+                cfg.overrides.allow_virtual_users,
+            )?;
+            if !effective.login_allowed
+                || (effective.use_pam
+                    && !crate::backend::login_policy::permitted_account(username, peer_ip).await)
+                || !Arc::ptr_eq(&server_cfg, &cfg.config_rx.borrow())
+            {
+                return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
+            }
+            Ok(PrivsepResponse::EffectivePolicy(Box::new(
+                EffectivePolicyBundle { effective, account },
+            )))
+        }
         PrivsepRequest::GetEffectivePolicy { username, peer_ip } => {
             let (effective, account) = resolve_effective_policy(
                 &server_cfg,

@@ -101,6 +101,9 @@ impl SshdConfigParser {
                 continue;
             }
 
+            if self.parse_auth_policy(&lower, &rest)? {
+                continue;
+            }
             if openssh::is_algorithm(&lower) {
                 if self.current_match.is_some() {
                     return Err(OxError::Config(format!(

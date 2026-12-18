@@ -76,6 +76,9 @@ pub(super) async fn run_two_process_privsep_parent(
                 _ = sigint.recv() => break,
                 _ = sighup.recv() => {
                     match load_and_apply_config(cli) {
+                        Ok(new_cfg) if new_cfg.use_pam != cfg_tx.borrow().use_pam => {
+                            warn!("SIGHUP rejected: changing UsePAM requires a restart");
+                        }
                         Ok(new_cfg) if new_cfg.validate().is_ok() => {
                             cfg_tx.send_replace(Arc::new(new_cfg));
                             info!("privsep parent reloaded ServerConfig on SIGHUP");

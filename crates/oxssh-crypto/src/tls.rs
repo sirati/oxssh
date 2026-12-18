@@ -55,9 +55,7 @@ use crate::keys::{
     HostKeyPair, TLS_CERT_BINDING_DOMAIN, create_secret_atomic, parse_openssh_pubkey,
     sign_domain_message, ssh_fingerprint_sha256, verify_domain_message,
 };
-use crate::known_hosts::{
-    HostKeyPolicy, HostPolicyDecision, HostVerifyResult, KnownHostsStore, verify_host_key_at,
-};
+use crate::known_hosts::{HostKeyPolicy, HostPolicyDecision, HostVerifyResult, KnownHostsStore};
 
 /// RFC 8446 / RFC 5705 TLS 1.3 exporter label for OxSSH public key authentication binding.
 pub const OXSSH_TLS_EXPORTER_LABEL: &[u8] = b"EXPORTER-oxssh-v1-auth-binding";

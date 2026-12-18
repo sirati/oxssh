@@ -2,6 +2,7 @@ use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ephemeral_ox_piped_exec(
+    login: Option<crate::pam_exec::Login>,
     cmd: Option<&str>,
     env: &[(String, String)],
     cwd: Option<&Path>,
@@ -20,20 +21,20 @@ pub(super) async fn run_ephemeral_ox_piped_exec(
                 return;
             }
         };
-        match spawn_piped_command(cmd, &rich_env, cwd, user_drop) {
+        match crate::pam_exec::piped(login.as_ref(), cmd, &rich_env, cwd, user_drop).await {
             Ok(mut child) => {
                 if let Err(error) =
                     crate::rich::serve(endpoint, &mut child, send, recv, driver).await
                 {
                     debug!(%error, "rich command session failed");
-                    let _ = child.kill().await;
+                    crate::pam_exec::stop(&mut child, login.is_some()).await;
                 }
             }
             Err(error) => debug!(%error, "rich command spawn failed"),
         }
         return;
     }
-    let mut child = match spawn_piped_command(cmd, env, cwd, user_drop) {
+    let mut child = match crate::pam_exec::piped(login.as_ref(), cmd, env, cwd, user_drop).await {
         Ok(c) => c,
         Err(err) => {
             let _ = write_message(
@@ -114,7 +115,7 @@ pub(super) async fn run_ephemeral_ox_piped_exec(
                         offset += len;
                         let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
                         if write_message(&mut send, &msg).await.is_err() {
-                            let _ = child.kill().await;
+                            crate::pam_exec::stop(&mut child,login.is_some()).await;
                             break;
                         }
                     }
@@ -137,7 +138,7 @@ pub(super) async fn run_ephemeral_ox_piped_exec(
                         }
                     }
                     Some(OxMessage::SignalRequest { .. }) => {
-                        let _ = child.start_kill();
+                        crate::pam_exec::stop(&mut child,login.is_some()).await;
                     }
                     Some(_) => {}
                     None => {

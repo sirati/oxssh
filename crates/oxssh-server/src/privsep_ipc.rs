@@ -37,7 +37,7 @@ use oxssh_platform::{
 };
 use oxssh_proto::{ZeroRttEnvelope, ZeroRttPlaintext, open_zero_rtt};
 use oxssh_session::{
-    DirectSurvivalEndpoint, SessionCommand, SessionConfig, SessionHolder, SessionHolderHandle,
+    DirectSurvivalEndpoint, SessionCommand, SessionConfig, SessionHolderHandle,
     apply_linux_user_runtime_env, generate_resume_secret, generate_session_id,
 };
 use oxssh_transport::{GENERIC_AUTH_FAILED_MSG, GENERIC_ZERO_RTT_REJECTED_MSG, OxKbdStep};
@@ -254,5 +254,13 @@ fn effective_session_idle_timeout(secs: u64) -> Duration {
         Duration::ZERO
     } else {
         Duration::from_secs(secs.max(10))
+    }
+}
+
+impl PrivsepAuthHandle {
+    pub(crate) async fn resume_account_allowed(&self, user: &str, peer_ip: IpAddr) -> bool {
+        matches!(self.send_request(PrivsepRequest::CheckResumeAccount {
+            username: user.to_owned(),peer_ip
+        }).await,Ok(PrivsepResponse::EffectivePolicy(policy)) if policy.effective.login_allowed)
     }
 }

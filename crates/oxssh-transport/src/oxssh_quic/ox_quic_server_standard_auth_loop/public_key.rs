@@ -81,7 +81,7 @@ impl OxQuicServer {
         signature_blob: &[u8],
         exporter_secret: &[u8; 32],
         host_fp: &str,
-    ) -> Option<(AuthorizedPermissions, String)> {
+    ) -> Option<(AuthorizedPermissions, String, OxLoginMethod)> {
         let peer_ip = peer_addr.ip();
         // Always resolve verifier, parse presented key, check authorization, AND
         // execute signature verification without early returns.
@@ -122,7 +122,11 @@ impl OxQuicServer {
                 unreachable!("all_ok implies parsed_res and authz_res are Ok");
             };
             let pk_fp = ssh_fingerprint_sha256(&presented_key);
-            return Some((permissions, pk_fp));
+            return Some((
+                permissions,
+                pk_fp,
+                OxLoginMethod::from_envelope(&presented_key, signature_blob)?,
+            ));
         }
         debug!(
             %peer_addr,

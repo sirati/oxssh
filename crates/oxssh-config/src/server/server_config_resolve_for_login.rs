@@ -16,11 +16,19 @@ impl ServerConfig {
 
         // Track which fields were already set by an earlier matching Match block (first-match-wins).
         let mut set = MatchedFields::default();
+        let mut methods = None;
+        let mut refusal = None;
+        let mut key_policy = ServerKeyPolicy::default();
 
         for block in &self.match_blocks {
             if !block.matches(user, groups, addr) {
                 continue;
             }
+            if methods.is_none() {
+                methods = block.authentication_methods.as_ref();
+            }
+            refusal = refusal.or(block.refuse_connection);
+            key_policy.inherit(&block.key_policy);
             if !set.trusted_user_ca_keys
                 && let Some(ref v) = block.trusted_user_ca_keys
             {
@@ -263,6 +271,13 @@ impl ServerConfig {
             }
         }
 
+        if let Some(methods) = methods {
+            eff.authentication_methods.clone_from(methods);
+        }
+        eff.refuse_connection = refusal.unwrap_or(self.refuse_connection);
+        key_policy.inherit(&eff.key_policy);
+        eff.key_policy = key_policy;
+
         // `DisableForwarding yes` overrides all individual forwarding toggles.
         if eff.disable_forwarding {
             eff.allow_tcp_forwarding = AllowForwarding::No;
@@ -274,7 +289,7 @@ impl ServerConfig {
         }
 
         // Evaluate OpenSSH access control lists in strict order:
-        // DenyUsers -> AllowUsers -> DenyGroups -> AllowGroups -> PermitRootLogin.
+        // RefuseConnection -> user and group ACLs -> PermitRootLogin.
         let (allowed, reason) = evaluate_login_access(&eff, user, groups, addr);
         eff.login_allowed = allowed;
         eff.deny_reason = reason;

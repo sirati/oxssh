@@ -32,6 +32,7 @@ impl AuthorizedKeysVerifier {
             entries,
             trusted_user_cas: Vec::new(),
             revoked_keys: RevokedKeys::new(),
+            policy: None,
         }
     }
 
@@ -106,6 +107,10 @@ impl AuthorizedKeysVerifier {
             return self.authorize_certificate_at(username, cert, peer_ip, now_unix);
         }
 
+        if let Some(policy) = &self.policy {
+            policy.check(presented_key.key_data(), None)?;
+        }
+
         // Plain public key authorization against non-CA `authorized_keys` entries.
         // Scan all entries without early `return` using constant-time 32-byte digest comparison.
         let presented_digest = compute_key_data_digest(presented_key.key_data());
@@ -149,6 +154,10 @@ impl AuthorizedKeysVerifier {
             return Err(OxError::AuthFailed("user certificate is revoked".into()));
         }
 
+        if let Some(policy) = &self.policy {
+            policy.check(cert.public_key(), Some(cert))?;
+        }
+
         // 1. Check `cert-authority` lines in `authorized_keys` without early return.
         let ca_digest = compute_key_data_digest(cert.signature_key());
         let mut matched_perms: Option<AuthorizedPermissions> = None;
@@ -185,14 +194,17 @@ impl AuthorizedKeysVerifier {
 
         // 2. Check global `TrustedUserCAKeys`.
         if !self.trusted_user_cas.is_empty() {
+            let principal = self.global_principal(cert, username, peer_ip, now_unix)?;
             match validate_user_certificate(
                 cert,
                 username,
                 peer_ip,
                 now_unix,
                 &self.trusted_user_cas,
-                None,
-                None,
+                principal
+                    .as_ref()
+                    .map(|(name, _)| std::slice::from_ref(name)),
+                principal.as_ref().map(|(_, options)| options),
             ) {
                 Ok(perms) => return Ok(perms),
                 Err(e) => last_err = Some(e),

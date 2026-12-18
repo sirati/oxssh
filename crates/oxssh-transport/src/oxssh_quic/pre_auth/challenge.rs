@@ -92,7 +92,7 @@ impl OxQuicServer {
                 client_ssh_pubkey_openssh,
                 ssh_pubkey_fingerprint,
                 username,
-                ..
+                challenge_id,
             } => {
                 self.primary_challenge(
                     exchange,
@@ -101,6 +101,7 @@ impl OxQuicServer {
                     username,
                     client_ssh_pubkey_openssh,
                     ssh_pubkey_fingerprint,
+                    challenge_id,
                 )
                 .await
             }

@@ -1,3 +1,4 @@
+use oxssh_session::SessionHolder;
 use super::*;
 
 async fn holder() -> (SessionHolderHandle, SpawnedSessionInfo, PathBuf) {

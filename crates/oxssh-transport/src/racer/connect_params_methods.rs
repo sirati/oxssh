@@ -76,6 +76,11 @@ impl ConnectParams {
         params.tcp_companion = resolved.tcp_companion;
         params.transport_mode = resolved.transport_mode;
         store.set_ssh2_algorithms(&resolved.compat_options);
+        store.set_host_trust_options(
+            &resolved.compat_options,
+            resolved.known_hosts_command_args()?,
+        )?;
+        store.prepare_host_key_order(&params.host, params.port)?;
         params.known_hosts = store;
         params.host_key_policy = host_key_policy_from_config(resolved.strict_host_key_checking);
         params.known_hosts_write_path = write_path;
@@ -138,12 +143,9 @@ impl ConnectParams {
         let mut cfg = Ssh2ClientConfig::new(self.host.clone(), self.port);
         cfg.host_key_policy = self.host_key_policy;
         cfg.known_hosts = self.known_hosts.clone();
-        let has_ca = cfg
-            .known_hosts
-            .entries()
-            .iter()
-            .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority);
-        let base = oxssh_ssh2::preferred_algorithms(self.require_post_quantum, has_ca);
+        let has_ca = cfg.known_hosts.advertises_host_certificates();
+        let mut base = oxssh_ssh2::preferred_algorithms(self.require_post_quantum, has_ca);
+        cfg.known_hosts.order_host_keys(base.key.to_mut());
         cfg.preferred = Some(
             oxssh_ssh2::kex::resolve_compat_overrides(base, self.known_hosts.ssh2_algorithms()).0,
         );

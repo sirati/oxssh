@@ -99,7 +99,7 @@ impl Ssh2Client {
         let has_agent_session_binding = binding.is_some();
         let _ = router_tx.send(RouterCmd::SetSessionBinding(binding)).await;
 
-        let cmd_tx = ClientActor::spawn(handle, auth_summary_tx);
+        let cmd_tx = ClientActor::spawn(handle, auth_summary_tx, &config.known_hosts);
 
         Ok(Self {
             cmd_tx,

@@ -9,6 +9,21 @@ pub fn verify_host_key_at(
     presented_key: &PublicKey,
     now_unix: u64,
 ) -> HostVerifyResult {
+    store
+        .check_host_key_at(host, port, presented_key, now_unix)
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "rejecting host key before trust evaluation");
+            HostVerifyResult::Revoked
+        })
+}
+
+pub(super) fn verify_entries(
+    store: &KnownHostsStore,
+    host: &str,
+    port: u16,
+    presented_key: &PublicKey,
+    now_unix: u64,
+) -> HostVerifyResult {
     let actual_fp = ssh_fingerprint_sha256(presented_key);
 
     let subject_key_data: &KeyData = match presented_key.key_data().certificate() {

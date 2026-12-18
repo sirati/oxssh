@@ -2,6 +2,8 @@
 //! `[[match]]` block resolution, access control evaluation, validation (`oxsshd -t`),
 //! and effective configuration dumping (`oxsshd -T -C ...`).
 
+mod auth_policy;
+pub use auth_policy::ServerKeyPolicy;
 mod global;
 mod openssh;
 
@@ -127,6 +129,8 @@ enum ListenSpec {
 
 #[derive(Default)]
 struct GlobalSetFlags {
+    refuse_connection: bool,
+    authentication_methods: bool,
     udp_enabled: bool,
     tcp_enabled: bool,
     trusted_user_ca_keys: bool,

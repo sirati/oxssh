@@ -278,6 +278,9 @@ pub(super) async fn verify_auth_in_parent(
         PrivsepAuthMethod::Password { password } => {
             interactive::password(cfg, server_cfg, username, peer_ip, password).await
         }
+        PrivsepAuthMethod::InteractiveExchange { .. } => Err(OxError::Protocol(
+            "interactive continuation outside parent registry".into(),
+        )),
         PrivsepAuthMethod::KeyboardInteractive { responses } => {
             interactive::keyboard_interactive(cfg, server_cfg, username, peer_ip, responses).await
         }

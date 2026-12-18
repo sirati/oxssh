@@ -146,6 +146,7 @@ impl Ssh2AuthConfig {
         cfg.certificate_files = resolved.certificate_files.clone();
         cfg.password_auth = resolved.password_authentication && !resolved.batch_mode;
         cfg.kbd_interactive_auth = resolved.kbd_interactive_authentication && !resolved.batch_mode;
+        cfg.kbd_interactive_submethods = resolved.compat_options.get("kbdinteractivedevices").cloned();
         cfg.batch_mode = resolved.batch_mode;
         cfg
     }

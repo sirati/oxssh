@@ -143,6 +143,7 @@ pub struct AuthorizedKeysVerifier {
     entries: Vec<AuthorizedKeyEntry>,
     trusted_user_cas: Vec<PublicKey>,
     revoked_keys: RevokedKeys,
+    policy: Option<std::sync::Arc<dyn UserKeyPolicy>>,
 }
 
 #[cfg(test)]
@@ -171,6 +172,8 @@ mod authorized_permissions;
 mod source_address_list;
 use authorized_permissions::*;
 mod authorized_keys_verifier;
+mod user_key_policy;
+pub use user_key_policy::*;
 mod revoked_keys_new;
 mod revoked_keys_parse_binary_krl;
 mod validate_user_certificate;

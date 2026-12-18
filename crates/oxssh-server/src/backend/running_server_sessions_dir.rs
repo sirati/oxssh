@@ -10,6 +10,9 @@ impl RunningServer {
     /// with zero locks and without dropping active sessions.
     pub fn reload_config(&self, new_config: ServerConfig) -> Result<()> {
         new_config.validate()?;
+        if new_config.use_pam != self.config_tx.borrow().use_pam {
+            return Err(OxError::Config("changing UsePAM requires a restart".into()));
+        }
         self.config_tx.send_replace(Arc::new(new_config));
         info!("live-reloaded oxsshd ServerConfig without dropping active sessions");
         Ok(())

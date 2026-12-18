@@ -30,17 +30,43 @@ pub(in super::super) async fn dispatch(
                 _ => None,
             };
             let proof = Proof::from_method(&method);
+            let factor = match &method {
+                PrivsepAuthMethod::Password { .. } => "password",
+                PrivsepAuthMethod::KeyboardInteractive { .. }
+                | PrivsepAuthMethod::InteractiveExchange { .. } => "keyboard-interactive",
+                _ => "publickey",
+            };
+            let signature = signature_name(&method);
             let account = crate::auth::resolve_user_account(
                 &username,
                 cfg.single_user,
                 cfg.overrides.allow_virtual_users,
             );
             let probe = matches!(method, PrivsepAuthMethod::PublicKeyProbe { .. });
-            let mut out = auth.verify_auth(&username, peer_addr, method).await?;
+            let mut out = match method {
+                PrivsepAuthMethod::InteractiveExchange { id, responses } => {
+                    keyboard::respond(auth, grants, &username, peer_addr, id, responses).await?
+                }
+                // A custom callback must never bypass the configured PAM provider.
+                PrivsepAuthMethod::KeyboardInteractive { .. } if cfg.config_rx.borrow().use_pam => {
+                    return Err(denied());
+                }
+                _ => auth.verify_auth(&username, peer_addr, method).await?,
+            };
             if !probe && out.accepted && !out.probe_ok && out.challenge.is_none() {
                 let permissions = out.permissions.clone().ok_or_else(denied)?.into();
                 let eff = out.effective.as_deref().ok_or_else(denied)?;
-                if !eff.login_allowed {
+                if !eff.login_allowed
+                    || !eff.allows_single_auth_method(factor)
+                    || (factor == "publickey"
+                        && !signature.is_some_and(|s| eff.key_policy.permits_user_signature(&s)))
+                    || (eff.use_pam
+                        && !crate::backend::login_policy::permitted_account(
+                            username.clone(),
+                            peer_addr.ip(),
+                        )
+                        .await)
+                {
                     return Err(denied());
                 }
                 crate::backend::privsep_exec_policy(&username, eff, &permissions)?;
@@ -140,4 +166,30 @@ pub(in super::super) async fn dispatch(
         } if domain != TLS_CERT_BINDING_DOMAIN || bytes.len() != 32 => Err(denied()),
         other => auth.send_request(other).await,
     }
+}
+
+// The public key alone does not distinguish RSA-SHA2 signature variants.
+// The parent has already verified the full signature before using this name.
+fn signature_name(method: &PrivsepAuthMethod) -> Option<String> {
+    use ssh_key::{
+        SshSig,
+        encoding::{Decode, Decoder},
+    };
+    let (blob, cert) = match method {
+        PrivsepAuthMethod::PublicKey {
+            signature_blob,
+            certificate_openssh,
+            ..
+        } => (signature_blob, certificate_openssh.is_some()),
+        PrivsepAuthMethod::ZeroRttFresh { signature_blob, .. } => (signature_blob, false),
+        _ => return None,
+    };
+    let mut decoder = Decoder::new(blob.as_slice()).ok()?;
+    let signature = SshSig::decode(&mut decoder).ok()?;
+    let algorithm = decoder.finish(signature).ok()?.algorithm();
+    Some(if cert {
+        algorithm.to_certificate_type()
+    } else {
+        algorithm.as_str().to_owned()
+    })
 }

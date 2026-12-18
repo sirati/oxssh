@@ -38,7 +38,9 @@ impl Future for Ssh2ServerSession {
 pub struct Ssh2Server {
     russh_config: Arc<server::Config>,
     auth: Arc<Ssh2ServerAuth>,
+    auth_factory: Option<ConnectionAuthFactory>,
     policy: Option<Arc<ServerConfig>>,
+    live_server_policy: Option<watch::Receiver<Arc<ServerConfig>>>,
     user_groups_resolver: Option<UserGroupsResolver>,
     banner: Option<Arc<String>>,
     nologin_check: Option<Ssh2NologinCheck>,
@@ -77,7 +79,9 @@ impl Ssh2Server {
         Ok(Self {
             russh_config,
             auth: Arc::new(config.auth),
+            auth_factory: config.auth_factory,
             policy: config.server_policy,
+            live_server_policy: config.live_server_policy,
             user_groups_resolver: config.user_groups_resolver,
             banner: config.banner.map(Arc::new),
             nologin_check: config.nologin_check,
@@ -97,11 +101,29 @@ impl Ssh2Server {
 
     pub(super) fn make_handler(&self, peer_addr: Option<SocketAddr>) -> Ssh2ServerHandler {
         let conn_id = ConnectionId(self.next_conn_id.fetch_add(1, Ordering::Relaxed));
+        let policy = self
+            .live_server_policy
+            .as_ref()
+            .map(|rx| rx.borrow().clone())
+            .or_else(|| self.policy.clone());
+        let (auth, account) = if let Some(factory) = &self.auth_factory {
+            let callbacks = factory(conn_id, peer_addr);
+            let mut auth = (*self.auth).clone();
+            auth.password = callbacks.password;
+            auth.kbd_interactive = callbacks.kbd_interactive;
+            (Arc::new(auth), callbacks.account)
+        } else {
+            (Arc::clone(&self.auth), None)
+        };
         Ssh2ServerHandler {
             conn_id,
             peer_addr,
-            auth: Arc::clone(&self.auth),
-            policy: self.policy.clone(),
+            auth,
+            account,
+            factors: Default::default(),
+            offered_signature: None,
+            policy,
+            live_server_policy: self.live_server_policy.clone(),
             user_groups_resolver: self.user_groups_resolver.clone(),
             banner: self.banner.clone(),
             nologin_check: self.nologin_check.clone(),
@@ -109,6 +131,7 @@ impl Ssh2Server {
             auth_rejection_time: self.auth_rejection_time,
             auth_rejection_time_initial: self.auth_rejection_time_initial,
             failed_auth_attempts: 0,
+            rejected_offers: 0,
             ca_probe_cert: self.ca_probe_cert.clone(),
             event_tx: self.event_tx.clone(),
             authenticated_user: None,

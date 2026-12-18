@@ -3,6 +3,7 @@ use super::*;
 impl ServerConfig {
     /// Validates configuration invariants (used by `oxsshd -t`).
     pub fn validate(&self) -> Result<()> {
+        self.validate_auth_policy()?;
         if !(1..=4096).contains(&self.relay_custody_ram_mb)
             || self
                 .match_blocks
@@ -200,6 +201,9 @@ impl ServerConfig {
             pubkey_authentication: self.pubkey_authentication,
             kbd_interactive_authentication: self.kbd_interactive_authentication,
             use_pam: self.use_pam,
+            refuse_connection: self.refuse_connection,
+            authentication_methods: self.authentication_methods.clone(),
+            key_policy: self.key_policy.clone(),
             allow_tcp_forwarding: self.allow_tcp_forwarding,
             allow_udp_forwarding: self.allow_udp_forwarding,
             allow_stream_local_forwarding: self.allow_stream_local_forwarding,

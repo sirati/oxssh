@@ -239,3 +239,5 @@ mod session_wire_helpers_screen_diff_tests;
 #[path = "transport_e2e/zero_rtt_fresh_connect_and_tests.rs"]
 mod zero_rtt_fresh_connect_and_tests;
 use relay_fixture::*;
+#[path = "transport_e2e/login_policy.rs"]
+mod login_policy;

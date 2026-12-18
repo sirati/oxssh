@@ -55,6 +55,7 @@ mod auth;
 mod authorization;
 mod config;
 mod events;
+mod factors;
 mod handler;
 mod listener;
 mod policy;
@@ -139,7 +140,11 @@ pub struct Ssh2ServerHandler {
     conn_id: ConnectionId,
     peer_addr: Option<SocketAddr>,
     auth: Arc<Ssh2ServerAuth>,
+    account: Option<AccountVerifier>,
+    factors: factors::Factors,
+    offered_signature: Option<(KeyData, Algorithm)>,
     policy: Option<Arc<ServerConfig>>,
+    live_server_policy: Option<watch::Receiver<Arc<ServerConfig>>>,
     user_groups_resolver: Option<UserGroupsResolver>,
     banner: Option<Arc<String>>,
     nologin_check: Option<Ssh2NologinCheck>,
@@ -147,6 +152,7 @@ pub struct Ssh2ServerHandler {
     auth_rejection_time: Duration,
     auth_rejection_time_initial: Option<Duration>,
     failed_auth_attempts: usize,
+    rejected_offers: u32,
     ca_probe_cert: Option<Arc<Certificate>>,
     event_tx: mpsc::Sender<Ssh2ServerEvent>,
     authenticated_user: Option<String>,

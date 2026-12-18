@@ -32,6 +32,20 @@ pub(crate) struct SftpWorker {
     child: Child,
     policy: Policy,
     ready: bool,
+    login: Option<crate::pam_exec::Pending>,
+}
+
+impl Policy {
+    fn new(cmd: &str, eff: &EffectiveServerConfig, account: &UserAccountSummary) -> Self {
+        Self {
+            cmd: cmd.into(),
+            jail: eff.chroot_directory.clone(),
+            username: account.username.clone(),
+            home_dir: account.home_dir.clone(),
+            uid: account.uid,
+            gid: account.gid,
+        }
+    }
 }
 
 impl SftpWorker {
@@ -39,7 +53,26 @@ impl SftpWorker {
         cmd: &str,
         eff: &EffectiveServerConfig,
         account: &UserAccountSummary,
+        login: Option<crate::pam_exec::Login>,
     ) -> Result<Self> {
+        if eff.use_pam {
+            if account.uid == 0
+                && (!eff.login_allowed
+                    || account.username != "root"
+                    || eff.permit_root_login == oxssh_config::PermitRootLogin::No)
+            {
+                return Err(OxError::PermissionDenied("root SFTP disabled".into()));
+            }
+            let login =
+                login.ok_or_else(|| OxError::PermissionDenied("missing SFTP PAM launch".into()))?;
+            let (child, pending) = crate::pam_exec::spawn_sftp(login)?;
+            return Ok(Self {
+                child,
+                policy: Policy::new(cmd, eff, account),
+                ready: false,
+                login: Some(pending),
+            });
+        }
         Self::spawn_with_binary(std::env::current_exe()?, cmd, eff, account)
     }
 
@@ -70,20 +103,17 @@ impl SftpWorker {
         Ok(Self {
             child: command.spawn()?,
             ready: false,
-            policy: Policy {
-                cmd: cmd.into(),
-                jail: eff.chroot_directory.clone(),
-                username: account.username.clone(),
-                home_dir: account.home_dir.clone(),
-                uid: account.uid,
-                gid: account.gid,
-            },
+            login: None,
+            policy: Policy::new(cmd, eff, account),
         })
     }
 
     pub(crate) async fn prepare(&mut self) -> Result<()> {
         if self.ready {
             return Ok(());
+        }
+        if let Some(pending) = self.login.take() {
+            pending.finish().await?;
         }
         let input = self
             .child
@@ -199,12 +229,39 @@ pub async fn run() -> Result<()> {
 
 async fn run_stdio(
     mut input: impl AsyncRead + Unpin,
-    mut output: impl AsyncWrite + Unpin,
+    output: impl AsyncWrite + Unpin,
 ) -> Result<()> {
     let policy: Policy = read_framed(&mut input)
         .await?
         .ok_or_else(|| OxError::Protocol("missing SFTP worker policy".into()))?;
     verify_identity(policy.uid, policy.gid)?;
+    serve_policy(policy, input, output).await
+}
+
+// The standalone --sftp-worker path always refuses root. An already authorized
+// root login serves SFTP inside its isolated PAM supervisor, never the daemon.
+#[cfg(target_os = "linux")]
+pub(crate) async fn run_authorized_root(gid: u32) -> Result<()> {
+    let mut input = tokio::io::stdin();
+    let policy: Policy = read_framed(&mut input)
+        .await?
+        .ok_or_else(|| OxError::Protocol("missing root SFTP policy".into()))?;
+    if current_euid() != 0
+        || current_uid() != 0
+        || policy.username != "root"
+        || policy.uid != 0
+        || policy.gid != gid
+    {
+        return Err(OxError::PermissionDenied("invalid root SFTP policy".into()));
+    }
+    serve_policy(policy, input, tokio::io::stdout()).await
+}
+
+async fn serve_policy(
+    policy: Policy,
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> Result<()> {
     let account = UserAccountSummary {
         username: policy.username,
         uid: policy.uid,

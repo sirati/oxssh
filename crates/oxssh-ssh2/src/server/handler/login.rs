@@ -18,21 +18,21 @@ impl Ssh2ServerHandler {
         if self.is_auth_limit_reached(None) {
             return Err(russh::Error::Disconnect);
         }
-        if !self.auth.allow_none {
+        let eff = self.resolve_policy(user);
+        if !self.auth.allow_none || !self.can_attempt(user, eff.as_ref(), MethodKind::None) {
             if let Some(delay) = self.auth_rejection_time_initial
                 && !delay.is_zero()
             {
                 tokio::time::sleep_until(started + delay).await;
             }
             return Ok(Auth::Reject {
-                proceed_with_methods: Some(self.auth.advertised_methods()),
+                proceed_with_methods: Some(self.next_methods(eff.as_ref())),
                 partial_success: false,
             });
         }
         if self.check_nologin(user).is_some() {
             return Ok(Auth::reject());
         }
-        let eff = self.resolve_policy(user);
         if self.is_auth_limit_reached(eff.as_ref()) {
             return Err(russh::Error::Disconnect);
         }
@@ -41,10 +41,15 @@ impl Ssh2ServerHandler {
         {
             return self.record_auth_failure(started, eff.as_ref()).await;
         }
-        self.authenticated_user = Some(user.to_owned());
-        self.permissions = Some(default_authorized_permissions());
-        self.effective_policy = eff;
-        Ok(Auth::Accept)
+        self.complete_factor(
+            user,
+            eff,
+            MethodKind::None,
+            default_authorized_permissions(),
+            None,
+            started,
+        )
+        .await
     }
 
     pub(super) async fn handle_auth_password(
@@ -60,6 +65,9 @@ impl Ssh2ServerHandler {
         if self.check_nologin(user).is_some() {
             return self.record_auth_failure(started, eff.as_ref()).await;
         }
+        if !self.can_attempt(user, eff.as_ref(), MethodKind::Password) {
+            return self.record_auth_failure(started, eff.as_ref()).await;
+        }
         let Some(ref verifier) = self.auth.password else {
             return self.record_auth_failure(started, eff.as_ref()).await;
         };
@@ -72,10 +80,8 @@ impl Ssh2ServerHandler {
         let pw = Zeroizing::new(password.to_owned());
         match verifier(user.to_owned(), pw, self.peer_ip()).await {
             Ok(Some(perms)) => {
-                self.authenticated_user = Some(user.to_owned());
-                self.permissions = Some(perms);
-                self.effective_policy = eff;
-                Ok(Auth::Accept)
+                self.complete_factor(user, eff, MethodKind::Password, perms, None, started)
+                    .await
             }
             Ok(None) => self.record_auth_failure(started, eff.as_ref()).await,
             Err(_) => {
@@ -97,6 +103,13 @@ impl Ssh2ServerHandler {
             return Err(russh::Error::Disconnect);
         }
         if self.check_nologin(user).is_some() {
+            return self.record_auth_failure(started, eff.as_ref()).await;
+        }
+        if !self.can_attempt(user, eff.as_ref(), MethodKind::KeyboardInteractive)
+            || (eff.as_ref().is_some_and(|e| e.use_pam)
+                && !submethods.is_empty()
+                && !submethods.split(',').any(|s| s == "pam"))
+        {
             return self.record_auth_failure(started, eff.as_ref()).await;
         }
         let Some(ref verifier) = self.auth.kbd_interactive else {
@@ -131,10 +144,15 @@ impl Ssh2ServerHandler {
         .await
         {
             Ok(KbdInteractiveStep::Accept(perms)) => {
-                self.authenticated_user = Some(user.to_owned());
-                self.permissions = Some(perms);
-                self.effective_policy = eff;
-                Ok(Auth::Accept)
+                self.complete_factor(
+                    user,
+                    eff,
+                    MethodKind::KeyboardInteractive,
+                    perms,
+                    None,
+                    started,
+                )
+                .await
             }
             Ok(KbdInteractiveStep::Reject) => self.record_auth_failure(started, eff.as_ref()).await,
             Ok(KbdInteractiveStep::Prompt {

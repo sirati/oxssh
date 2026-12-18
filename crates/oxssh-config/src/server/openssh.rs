@@ -1,6 +1,6 @@
 //! Lexical and compatibility rules specific to OpenSSH server files.
 
-use oxssh_core::{OxError, Result};
+use oxssh_core::Result;
 
 /// Preserve quoted and escaped hashes, including literal hashes in paths.
 pub(super) fn without_comment(line: &str) -> &str {
@@ -30,33 +30,8 @@ pub(super) fn is_algorithm(key: &str) -> bool {
 }
 
 pub(super) fn unsupported(key: &str, rest: &str) -> Result<()> {
-    // These directives can constrain who may log in. Ignoring one could grant
-    // access with fewer factors or without checking a certificate principal.
-    let default = match key {
-        "authenticationmethods" => Some("any"),
-        "authorizedprincipalsfile" | "authorizedprincipalscommand" | "pubkeyauthoptions" => {
-            Some("none")
-        }
-        "refuseconnection" => Some("no"),
-        // StrictModes is always enabled by the daemon.
-        "strictmodes" if rest.eq_ignore_ascii_case("yes") => return Ok(()),
-        "pubkeyacceptedalgorithms"
-        | "pubkeyacceptedkeytypes"
-        | "casignaturealgorithms"
-        | "requiredrsasize" => {
-            return Err(OxError::Config(format!(
-                "cannot enforce sshd_config authentication restriction '{key}'"
-            )));
-        }
-        _ => None,
-    };
-    if let Some(default) = default {
-        if !crate::pattern::unquote_single_value(rest).eq_ignore_ascii_case(default) {
-            return Err(OxError::Config(format!(
-                "cannot enforce sshd_config restriction '{key}' (only '{default}' is supported)"
-            )));
-        }
-    } else {
+    // StrictModes is always enabled by the daemon.
+    if key != "strictmodes" || !rest.eq_ignore_ascii_case("yes") {
         // Do not log arguments, which may contain secrets or entire commands.
         tracing::warn!(directive = ?key, "unsupported sshd_config directive ignored");
     }
@@ -70,11 +45,11 @@ mod tests {
     #[test]
     fn openssh_login_restrictions_cannot_be_silently_removed() {
         for line in [
-            "AuthenticationMethods publickey,password",
-            "AuthorizedPrincipalsFile /etc/ssh/principals/%u",
-            "PubkeyAuthOptions verify-required",
+            "AuthenticationMethods publickey,unknown",
+            "AuthorizedPrincipalsFile file1 file2",
+            "PubkeyAuthOptions invalid",
             "Match User guest LocalPort 2222\n PermitRootLogin yes",
-            "Match User root\n RefuseConnection yes",
+            "Match User root\n RefuseConnection maybe",
             "Match Group ops\n Ciphers aes128-ctr",
             "Match All User guest",
             "Match User \"\"",

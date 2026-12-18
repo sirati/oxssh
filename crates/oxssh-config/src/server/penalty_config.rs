@@ -151,6 +151,9 @@ pub struct ServerMatchBlock {
     pub address: Option<Vec<String>>,
 
     // Per-login overrides
+    pub authentication_methods: Option<Vec<String>>,
+    pub refuse_connection: Option<bool>,
+    pub key_policy: ServerKeyPolicy,
     pub trusted_user_ca_keys: Option<PathBuf>,
     pub revoked_keys: Option<PathBuf>,
     pub authorized_keys_files: Option<Vec<String>>,

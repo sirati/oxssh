@@ -120,8 +120,11 @@ impl fmt::Debug for ServerAuthOverrides {
 
 mod resolve_user_account;
 pub use resolve_user_account::*;
+mod lookup_executable;
+use lookup_executable::lookup_executable;
 mod authorized_keys_command;
 pub use authorized_keys_command::*;
+mod key_policy;
 mod authorized;
 pub use authorized::*;
 mod verify;

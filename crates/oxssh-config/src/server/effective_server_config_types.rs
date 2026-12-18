@@ -23,6 +23,12 @@ pub struct EffectiveServerConfig {
     pub pubkey_authentication: bool,
     pub kbd_interactive_authentication: bool,
     pub use_pam: bool,
+    #[serde(default)]
+    pub refuse_connection: bool,
+    #[serde(default = "auth_policy::default_methods")]
+    pub authentication_methods: Vec<String>,
+    #[serde(default)]
+    pub key_policy: ServerKeyPolicy,
     pub allow_tcp_forwarding: AllowForwarding,
     pub allow_udp_forwarding: AllowForwarding,
     pub allow_stream_local_forwarding: AllowForwarding,

@@ -84,6 +84,8 @@ pub(super) async fn drive_ox_session_open(
     {
         return;
     }
+    let login =
+        crate::pam_exec::Login::for_user(&ctx.effective, &ctx.account, Some(ctx.conn.peer_addr));
     let forced =
         effective_force_command(&ctx.effective, &ctx.conn.permissions).map(ToOwned::to_owned);
     if ctx.conn.username == "root"
@@ -124,7 +126,7 @@ pub(super) async fn drive_ox_session_open(
 
             if is_internal_sftp_command(&sub_cmd) {
                 let _ = send.set_priority(StreamPriority::Bulk.as_i32());
-                match SftpEndpoint::new(&sub_cmd, &ctx.effective, &ctx.account) {
+                match SftpEndpoint::new(&sub_cmd, &ctx.effective, &ctx.account, login) {
                     Ok(sftp) => {
                         let result = sftp.serve_quic(recv, send, ctx.sftp_driver).await;
                         if let Err(err) = result {
@@ -161,7 +163,9 @@ pub(super) async fn drive_ox_session_open(
             let cwd = default_cwd(&ctx.account);
             let user_drop = piped_user_drop(&ctx.account);
             let stream = oxssh_transport::OxByteStream::new(send, recv);
-            let _ = run_external_subsystem_stream(&sub_cmd, env, cwd, user_drop, stream).await;
+            let _ =
+                run_external_subsystem_stream(login, &sub_cmd, env, cwd, user_drop, stream, None)
+                    .await;
             return;
         }
         _ => {
@@ -169,7 +173,7 @@ pub(super) async fn drive_ox_session_open(
                 && is_internal_sftp_command(fc)
             {
                 let _ = send.set_priority(StreamPriority::Bulk.as_i32());
-                if let Ok(sftp) = SftpEndpoint::new(fc, &ctx.effective, &ctx.account) {
+                if let Ok(sftp) = SftpEndpoint::new(fc, &ctx.effective, &ctx.account, login) {
                     let _ = sftp.serve_quic(recv, send, None).await;
                 }
                 return;
@@ -214,6 +218,7 @@ pub(super) async fn drive_ox_session_open(
         };
         let user_drop = piped_user_drop(&ctx.account);
         run_ephemeral_ox_piped_exec(
+            login,
             cmd_str,
             &env,
             cwd.as_deref(),

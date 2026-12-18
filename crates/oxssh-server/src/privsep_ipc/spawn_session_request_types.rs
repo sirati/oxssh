@@ -51,6 +51,11 @@ pub enum PrivsepAuthMethod {
     KeyboardInteractive {
         responses: Vec<String>,
     },
+    /// Private child connection identifier, never received from the remote peer.
+    InteractiveExchange {
+        id: ResumeSecret,
+        responses: Vec<String>,
+    },
 }
 
 /// Result of `PrivsepRequest::VerifyAuth`.
@@ -161,6 +166,11 @@ pub enum PrivsepRequest {
     ReserveExec(ResumeSecret),
     ReleaseExecGrant(ResumeSecret),
     ExecIo(ResumeSecret, broker::Input),
+    /// Recheck current account status after a session resume proof.
+    CheckResumeAccount {
+        username: String,
+        peer_ip: IpAddr,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

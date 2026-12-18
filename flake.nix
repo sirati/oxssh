@@ -65,6 +65,7 @@
         in
         {
           default = pkgs.mkShell {
+            OXSSH_LIBPAM_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.lib.getLib pkgs.pam}/lib/libpam.so.0";
             packages = with pkgs; [
               cargo
               cargo-audit
@@ -78,7 +79,7 @@
               perl
               openssh
               python3
-            ];
+            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap ];
           };
         }
       );

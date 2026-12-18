@@ -56,6 +56,9 @@ pub type OidcTokenVerifier =
 pub type AuthorizedKeysLookup =
     Arc<dyn Fn(&str, IpAddr) -> Option<AuthorizedKeysVerifier> + Send + Sync>;
 
+/// Final authorization hook. Runs on the blocking pool after proof verification.
+pub type LoginVerifier = Arc<dyn Fn(&str, IpAddr, &Ssh3AuthMethod) -> bool + Send + Sync>;
+
 /// Server configuration for [`Ssh3ServerHandler`].
 #[derive(Clone)]
 pub struct Ssh3ServerConfig {
@@ -68,6 +71,8 @@ pub struct Ssh3ServerConfig {
     pub authorized_keys_for_user: Option<AuthorizedKeysLookup>,
     /// Optional HTTP Basic password verifier (disabled by default).
     pub password_verifier: Option<PasswordVerifier>,
+    /// Required account checks for all HTTP authentication methods.
+    pub login_verifier: Option<LoginVerifier>,
     /// Optional OIDC / external Bearer token verifier (disabled by default).
     pub oidc_verifier: Option<OidcTokenVerifier>,
     /// Allowed JWT clock skew in seconds (default: 30s).

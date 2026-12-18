@@ -92,7 +92,16 @@ impl OxQuicServer {
             let (Ok(pubkey), Ok(perms)) = (parsed_res, authz_res) else {
                 unreachable!("all_ok implies parsed_res and authz_res are Ok");
             };
-            return Ok((pubkey, perms));
+            if let Some(method) = OxLoginMethod::from_envelope(&pubkey, signature_blob)
+                && self
+                    .config
+                    .auth
+                    .permits_login(username, peer_ip, method)
+                    .await
+            {
+                return Ok((pubkey, perms));
+            }
+            return Err(OxError::AuthFailed(GENERIC_AUTH_FAILED_MSG.into()));
         }
 
         Err(verifier_res

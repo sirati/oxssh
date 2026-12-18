@@ -12,7 +12,20 @@ impl OxClientHandler {
             }
         };
 
-        let verify_result = self.known_hosts.verify(&self.host, self.port, &presented);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let verify_result = match self
+            .known_hosts
+            .check_host_key_at(&self.host, self.port, &presented, now)
+        {
+            Ok(result) => result,
+            Err(error) => {
+                self.record_host_key_error(error);
+                return Ok(false);
+            }
+        };
         let decision = self.host_key_policy.evaluate(&verify_result);
         let alg = presented.algorithm().to_string();
         let fp = ssh_fingerprint_sha256(&presented);

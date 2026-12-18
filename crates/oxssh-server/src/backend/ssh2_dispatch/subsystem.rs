@@ -31,8 +31,10 @@ impl OxServerRuntime {
             return;
         };
 
+        let login =
+            crate::pam_exec::Login::for_user(&entry.effective, &entry.account, entry.peer_addr);
         if is_internal_sftp_command(&target_cmd) {
-            match SftpEndpoint::new(&target_cmd, &entry.effective, &entry.account) {
+            match SftpEndpoint::new(&target_cmd, &entry.effective, &entry.account, login) {
                 Ok(sftp) => sftp.start_ssh2(ch, reply),
                 Err(err) => {
                     warn!(error = %err, "failed initializing internal-sftp for SSH2");
@@ -58,11 +60,18 @@ impl OxServerRuntime {
             );
             let cwd = default_cwd(&entry.account);
             let user_drop = piped_user_drop(&entry.account);
-            let _ = reply.send(SessionRequestReply::AcceptStream);
             let stream = ch.into_stream();
             tokio::spawn(async move {
-                let _ =
-                    run_external_subsystem_stream(&target_cmd, env, cwd, user_drop, stream).await;
+                let _ = run_external_subsystem_stream(
+                    login,
+                    &target_cmd,
+                    env,
+                    cwd,
+                    user_drop,
+                    stream,
+                    Some(reply),
+                )
+                .await;
             });
         }
     }

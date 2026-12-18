@@ -1,6 +1,7 @@
 use super::*;
 
 impl OxQuicServer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn primary_challenge(
         &self,
         exchange: EarlyExchange<'_>,
@@ -9,6 +10,7 @@ impl OxQuicServer {
         username: String,
         client_ssh_pubkey_openssh: String,
         ssh_pubkey_fingerprint: String,
+        challenge_id: [u8; 16],
     ) -> Result<FsZeroRttStep> {
         let EarlyExchange {
             conn,
@@ -59,9 +61,15 @@ impl OxQuicServer {
             .authorize_presented_pubkey(&username, peer_ip, &client_ssh_pubkey_openssh, None)
             .await
         {
-            Ok(pair) => pair,
-            Err(e) => {
-                debug!(%peer_addr, user = %username, error = %e, "0-RTT public key no longer authorized");
+            Ok(pair)
+                if self
+                    .permits_challenge_key(&pair.0, &body, &challenge_id, peer_ip)
+                    .await =>
+            {
+                pair
+            }
+            _ => {
+                debug!(%peer_addr, user = %username, "0-RTT public key no longer authorized");
                 let _ = ddos.record_auth_fail(peer_ip).await;
                 tokio::time::sleep_until(auth_failure_deadline(
                     started,
@@ -142,7 +150,13 @@ impl OxQuicServer {
                         event_tx,
                     )
                     .await?;
-                if let Some(resume_perms) = maybe_perms {
+                if let Some(resume_perms) = maybe_perms
+                    && self
+                        .config
+                        .auth
+                        .permits_login(&username, peer_ip, OxLoginMethod::Resume(session_id))
+                        .await
+                {
                     write_message(
                         ctrl_send,
                         &OxMessage::ServerHello {
@@ -174,9 +188,10 @@ impl OxQuicServer {
                         permissions: resume_perms,
                         zero_rtt_fresh: None,
                         resumed_session: Some(session_id),
-                        scoped_session_id: None,
-                        authed_pubkey_openssh: Some(client_ssh_pubkey_openssh),
-                        authed_pubkey_fingerprint: Some(ssh_pubkey_fingerprint),
+                        // A resume cannot mint a general-purpose login challenge.
+                        scoped_session_id: Some(session_id),
+                        authed_pubkey_openssh: None,
+                        authed_pubkey_fingerprint: None,
                     })))
                 } else {
                     debug!(%peer_addr, user = %username, "forward-secret 0-RTT session resume rejected");

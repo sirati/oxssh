@@ -223,3 +223,20 @@ impl Ssh2ServerAuth {
         methods
     }
 }
+
+/// Invoked exactly at the account boundary, after every factor has succeeded
+/// and before sending SSH_MSG_USERAUTH_SUCCESS. Returning false denies access.
+pub type AccountVerifier =
+    Arc<dyn Fn(String, IpAddr) -> Pin<Box<dyn Future<Output = Result<bool>> + Send>> + Send + Sync>;
+
+/// Per-connection verifiers for stateful challenge conversations and account
+/// checks. Captured session leases live until this connection is dropped.
+#[derive(Default)]
+pub struct ConnectionAuth {
+    pub password: Option<PasswordVerifier>,
+    pub kbd_interactive: Option<KbdInteractiveVerifier>,
+    pub account: Option<AccountVerifier>,
+}
+
+pub type ConnectionAuthFactory =
+    Arc<dyn Fn(ConnectionId, Option<SocketAddr>) -> ConnectionAuth + Send + Sync>;

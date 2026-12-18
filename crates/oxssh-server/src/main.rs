@@ -30,6 +30,23 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|s| s.to_str())
+    {
+        Some("--pam-worker") => {
+            close_child_extra_fds();
+            return match oxssh_server::pam::run_worker() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        Some("--pam-exec") => {
+            return ExitCode::from(oxssh_server::pam_exec::run_worker().unwrap_or(126) as u8);
+        }
+        _ => {}
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--sftp-worker")) {
         close_child_extra_fds();
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()

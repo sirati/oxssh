@@ -23,6 +23,7 @@ impl OxQuicServer {
         let host_fp = self.config.host_key.fingerprint_sha256();
         let mut failed_tries = 0usize;
         let mut probe_count = 0usize;
+        let mut interactive = InteractiveLogin::default();
 
         loop {
             let req = match read_message(&mut ctrl_recv).await {
@@ -75,6 +76,12 @@ impl OxQuicServer {
             let mut authed_pubkey_fingerprint = None;
             let mut resumed_session = None;
             let mut pending = false;
+            if !matches!(
+                &method,
+                AuthMethodPayload::KeyboardInteractiveResponse { .. }
+            ) {
+                interactive = InteractiveLogin::default();
+            }
             let accepted = match method {
                 AuthMethodPayload::PublicKeyProbe {
                     public_key_openssh,
@@ -110,10 +117,10 @@ impl OxQuicServer {
                         host_fp,
                     )
                     .await
-                    .map(|(permissions, fingerprint)| {
+                    .map(|(permissions, fingerprint, method)| {
                         authed_pubkey_openssh = Some(presented);
                         authed_pubkey_fingerprint = Some(fingerprint);
-                        (permissions, "public key authenticated")
+                        (permissions, "public key authenticated", method)
                     })
                 }
                 AuthMethodPayload::Password { password } => {
@@ -125,18 +132,24 @@ impl OxQuicServer {
                     if verified.is_none() {
                         debug!(%peer_addr, user = %effective_user, "password auth rejected");
                     }
-                    verified.map(|permissions| (permissions, "password authenticated"))
+                    verified.map(|permissions| {
+                        (
+                            permissions,
+                            "password authenticated",
+                            OxLoginMethod::Password,
+                        )
+                    })
                 }
                 AuthMethodPayload::KeyboardInteractiveResponse { responses } => {
-                    let step = if let Some(ref verifier) = self.config.auth.kbd_interactive {
-                        verifier(effective_user.clone(), peer_ip, responses).await?
-                    } else {
-                        OxKbdStep::Reject
-                    };
+                    let step = interactive
+                        .step(&self.config.auth, &effective_user, peer_ip, responses)
+                        .await;
                     match step {
-                        OxKbdStep::Accept(permissions) => {
-                            Some((permissions, "keyboard-interactive authenticated"))
-                        }
+                        OxKbdStep::Accept(permissions) => Some((
+                            permissions,
+                            "keyboard-interactive authenticated",
+                            OxLoginMethod::KeyboardInteractive,
+                        )),
                         OxKbdStep::Challenge {
                             name,
                             instruction,
@@ -179,11 +192,21 @@ impl OxQuicServer {
                     }
                     verified.map(|permissions| {
                         resumed_session = Some(session_id);
-                        (permissions, "session resume authenticated")
+                        (
+                            permissions,
+                            "session resume authenticated",
+                            OxLoginMethod::Resume(session_id),
+                        )
                     })
                 }
             };
-            if let Some((permissions, message)) = accepted {
+            if let Some((permissions, message, method)) = accepted
+                && self
+                    .config
+                    .auth
+                    .permits_login(&effective_user, peer_ip, method)
+                    .await
+            {
                 write_message(
                     &mut ctrl_send,
                     &OxMessage::AuthResult {

@@ -9,7 +9,8 @@ impl OxConnEntry {
                 self.effective.permit_rich_transport && forced.is_none()
             }
             oxssh_core::EXT_SFTP_BULK_V1 | oxssh_core::EXT_SFTP_PIPELINE_V3 => {
-                can_access_user_files(self.account.uid)
+                !self.effective.use_pam
+                    && can_access_user_files(self.account.uid)
                     && forced
                         .or_else(|| self.effective.subsystems.get("sftp").map(String::as_str))
                         .is_some_and(is_internal_sftp_command)

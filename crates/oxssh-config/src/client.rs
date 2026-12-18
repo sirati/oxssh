@@ -5,12 +5,14 @@
 //! CLI flags > `-o` options > `-F <file>` (or `~/.config/oxssh/config` >
 //! `~/.ssh/config` > `/etc/ssh/ssh_config`) > defaults.
 
+mod authentication;
 mod directives;
 mod openssh;
+mod host_trust;
 #[cfg(test)]
 mod openssh_tests;
 pub use openssh::unsupported_options;
-use openssh::{ALGORITHMS, check_trust_options, split_config_tokens};
+use openssh::{ALGORITHMS, split_config_tokens};
 
 use crate::forward::parse_forward_spec_with_meta;
 pub use crate::forward::{

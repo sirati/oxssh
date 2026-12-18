@@ -159,3 +159,5 @@ mod ssh_agent_authentication_via_uds_tests;
 #[cfg(unix)]
 #[path = "integration/unsigned_pubkey_offers_do_not_tests.rs"]
 mod unsigned_pubkey_offers_do_not_tests;
+#[path = "integration/multifactor.rs"]
+mod multifactor;

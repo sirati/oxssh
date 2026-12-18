@@ -52,6 +52,29 @@ pub fn verify_zero_rtt_challenge_proof(
     intent: &ZeroRttIntent,
     sig_bytes: &[u8],
 ) -> Result<()> {
+    verified_challenge_algorithm(
+        pubkey,
+        challenge_id,
+        handshake_id,
+        server_host_key_fp,
+        username,
+        intent,
+        sig_bytes,
+    )
+    .map(|_| ())
+}
+
+/// Verify the compact proof and return the signature algorithm that actually
+/// matched. RSA public keys do not identify their signature hash.
+pub fn verified_challenge_algorithm(
+    pubkey: &PublicKey,
+    challenge_id: &[u8; 16],
+    handshake_id: &HandshakeId,
+    server_host_key_fp: &str,
+    username: &str,
+    intent: &ZeroRttIntent,
+    sig_bytes: &[u8],
+) -> Result<Algorithm> {
     validate_public_key(pubkey)?;
     if sig_bytes.is_empty() {
         return Err(OxError::AuthFailed(
@@ -78,7 +101,8 @@ pub fn verify_zero_rtt_challenge_proof(
                     .map_err(|e| OxError::AuthFailed(format!("SSHSIG envelope failed: {e}")))?;
             let sig = Signature::new(ecdsa_pub.algorithm(), sig_bytes.to_vec())
                 .map_err(|_| OxError::AuthFailed("malformed ECDSA 0-RTT signature".into()))?;
-            verify_ecdsa_aws_lc(ecdsa_pub, &signed_data, &sig)
+            verify_ecdsa_aws_lc(ecdsa_pub, &signed_data, &sig)?;
+            Ok(ecdsa_pub.algorithm())
         }
         KeyData::Rsa(_) => {
             // Try rsa-sha2-512 first (default), then rsa-sha2-256 (for agents preferring SHA-256).
@@ -99,7 +123,9 @@ pub fn verify_zero_rtt_challenge_proof(
                     .verify(ZERO_RTT_PROOF_DOMAIN, &transcript, &sshsig)
                     .is_ok()
                 {
-                    return Ok(());
+                    return Ok(Algorithm::Rsa {
+                        hash: Some(rsa_hash),
+                    });
                 }
             }
             Err(OxError::AuthFailed(
@@ -123,7 +149,10 @@ pub fn verify_zero_rtt_challenge_proof(
             let subject_pk = PublicKey::from(subject_key_data.clone());
             subject_pk
                 .verify(ZERO_RTT_PROOF_DOMAIN, &transcript, &sshsig)
-                .map_err(|_| OxError::AuthFailed("0-RTT SSH signature verification failed".into()))
+                .map_err(|_| {
+                    OxError::AuthFailed("0-RTT SSH signature verification failed".into())
+                })?;
+            Ok(sshsig.algorithm())
         }
     }
 }

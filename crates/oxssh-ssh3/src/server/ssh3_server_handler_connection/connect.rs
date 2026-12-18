@@ -76,7 +76,20 @@ impl Incoming<'_> {
 
         // 3. Authenticate request (conversation-bound JWT, Basic password, or OIDC).
         let auth_started = tokio::time::Instant::now();
-        let auth_result = handler.authenticate_request(&req, &conversation_id, peer_addr);
+        // Account lookup, authorized key commands and PAM can block. Do not
+        // stall the async runtime or acknowledge CONNECT before they finish.
+        let verifier = handler.clone();
+        let auth_result = tokio::task::spawn_blocking(move || {
+            let login = verifier.authenticate_request(&req, &conversation_id, peer_addr)?;
+            if let Some(check) = &verifier.config.login_verifier
+                && !check(&login.0, peer_addr.ip(), &login.1)
+            {
+                return Err(OxError::AuthFailed("account denied".into()));
+            }
+            Ok(login)
+        })
+        .await
+        .ok()?;
 
         let (username, auth_method, permissions) = match auth_result {
             Ok(ok) => ok,

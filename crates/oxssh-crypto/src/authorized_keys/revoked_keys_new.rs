@@ -120,6 +120,23 @@ impl RevokedKeys {
             } else {
                 let key_line = line.strip_prefix("key:").map(str::trim).unwrap_or(line);
                 // Parse with ssh_key::PublicKey::from_openssh directly so even legacy weak keys can be revoked.
+                if key_line
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|kind| Algorithm::new_certificate(kind).is_ok())
+                {
+                    let cert = Certificate::from_openssh(key_line).map_err(|e| {
+                        OxError::Config(format!("invalid revoked certificate: {e}"))
+                    })?;
+                    let wire = cert.to_bytes().map_err(|e| {
+                        OxError::Config(format!("invalid revoked certificate: {e}"))
+                    })?;
+                    list.revoke_fingerprint(format!(
+                        "SHA256:{}",
+                        BASE64_NO_PAD.encode(sha256_digest(&SHA256, &wire))
+                    ));
+                    continue;
+                }
                 let pk = PublicKey::from_openssh(key_line).map_err(|e| {
                     OxError::Config(format!("invalid public key in RevokedKeys: {e}"))
                 })?;

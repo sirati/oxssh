@@ -5,6 +5,7 @@ impl ClientActor {
         &mut self,
         cfg: &Ssh2AuthConfig,
         allowed_methods: &mut Option<Vec<MethodKind>>,
+        used: &mut Vec<String>,
         rejected_raw_keys: &mut Vec<KeyData>,
         rejected_certs: &mut Vec<Certificate>,
     ) -> Result<Option<AuthSummary>> {
@@ -18,11 +19,19 @@ impl ClientActor {
                         .iter()
                         .any(|rk| rk == ident.private_key.public_key().key_data()),
                 };
-                if already_rejected {
+                if already_rejected
+                    || !self.accepts_identity_size(ident.private_key.public_key())
+                    || !self
+                        .auth_policy
+                        .can_offer(ident.private_key.public_key(), ident.certificate.is_some())
+                {
                     continue;
                 }
                 let alg = ident.private_key.public_key().algorithm().to_string();
                 let fp = ssh_fingerprint_sha256(ident.private_key.public_key());
+                if used.contains(&fp) {
+                    continue;
+                }
                 debug!(
                     target: "oxssh_diag::d1",
                     "Offering public key: <in-memory> {} {}",
@@ -52,7 +61,8 @@ impl ClientActor {
                     }
                     AuthOutcome::PartialSuccess { remaining_methods } => {
                         *allowed_methods = Some(remaining_methods);
-                        break;
+                        used.push(fp);
+                        return Ok(None);
                     }
                     AuthOutcome::Rejected { remaining_methods } => {
                         debug!(
@@ -91,14 +101,21 @@ impl ClientActor {
                     continue;
                 }
                 if let Some(ref known_pub) = load_identity_public_key(key_path) {
-                    let raw_rejected = rejected_raw_keys
-                        .iter()
-                        .any(|rk| rk == known_pub.key_data());
+                    if !self.accepts_identity_size(known_pub)
+                        || used.contains(&ssh_fingerprint_sha256(known_pub))
+                    {
+                        continue;
+                    }
+                    let raw_rejected = !self.auth_policy.can_offer(known_pub, false)
+                        || rejected_raw_keys
+                            .iter()
+                            .any(|rk| rk == known_pub.key_data());
                     let cert_candidate =
                         find_matching_certificate(key_path, known_pub, &explicit_certs);
-                    let cert_still_needed = cert_candidate
-                        .as_ref()
-                        .is_some_and(|c| !rejected_certs.iter().any(|rc| rc == c));
+                    let cert_still_needed = self.auth_policy.can_offer(known_pub, true)
+                        && cert_candidate
+                            .as_ref()
+                            .is_some_and(|c| !rejected_certs.iter().any(|rc| rc == c));
                     if raw_rejected && !cert_still_needed {
                         debug!(
                             target: "oxssh_diag::d2",
@@ -127,13 +144,20 @@ impl ClientActor {
                         continue;
                     }
                 };
+                if !self.accepts_identity_size(private_key.public_key()) {
+                    continue;
+                }
                 let alg = private_key.public_key().algorithm().to_string();
                 let fp = ssh_fingerprint_sha256(private_key.public_key());
+                if used.contains(&fp) {
+                    continue;
+                }
                 let matching_cert =
                     find_matching_certificate(key_path, private_key.public_key(), &explicit_certs);
 
                 // If a matching user certificate exists (and wasn't already rejected), try it first.
                 if let Some(cert) = matching_cert
+                    && self.auth_policy.can_offer(private_key.public_key(), true)
                     && !rejected_certs.iter().any(|rc| rc == &cert)
                 {
                     debug!(
@@ -163,7 +187,8 @@ impl ClientActor {
                         }
                         AuthOutcome::PartialSuccess { remaining_methods } => {
                             *allowed_methods = Some(remaining_methods);
-                            break;
+                            used.push(fp);
+                            return Ok(None);
                         }
                         AuthOutcome::Rejected { remaining_methods } => {
                             debug!(
@@ -184,9 +209,10 @@ impl ClientActor {
                     }
                 }
 
-                if !rejected_raw_keys
-                    .iter()
-                    .any(|rk| rk == private_key.public_key().key_data())
+                if self.auth_policy.can_offer(private_key.public_key(), false)
+                    && !rejected_raw_keys
+                        .iter()
+                        .any(|rk| rk == private_key.public_key().key_data())
                 {
                     let raw_kd = private_key.public_key().key_data().clone();
                     debug!(
@@ -213,7 +239,8 @@ impl ClientActor {
                         }
                         AuthOutcome::PartialSuccess { remaining_methods } => {
                             *allowed_methods = Some(remaining_methods);
-                            break;
+                            used.push(fp);
+                            return Ok(None);
                         }
                         AuthOutcome::Rejected { remaining_methods } => {
                             debug!(

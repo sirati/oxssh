@@ -30,6 +30,8 @@ fn extract_server_o_arms() -> BTreeSet<String> {
             }
         }
     }
+    // These options are parsed in ServerConfig::apply_auth_directive.
+    keys.extend(["authenticationmethods", "authorizedprincipalsfile", "authorizedprincipalscommand", "authorizedprincipalscommanduser", "casignaturealgorithms", "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes", "pubkeyauthoptions", "requiredrsasize", "refuseconnection"].map(String::from));
     keys
 }
 
@@ -128,6 +130,10 @@ fn oxsshd_o_options_stay_in_lockstep_with_apply_cli_option() {
             }
             _ => {
                 let sample = match lc.as_str() {
+                    "authenticationmethods" => "publickey,password",
+                    "pubkeyauthoptions" => "verify-required",
+                    "requiredrsasize" => "3072",
+                    "authorizedprincipalscommand" => "/bin/true",
                     "port"
                     | "x11displayoffset"
                     | "persourcemaxstartups"

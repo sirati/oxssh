@@ -19,6 +19,8 @@ pub(super) async fn establish_primary_connection(
         });
 
     let initial_fs_batch = if resolved.zero_rtt
+        && resolved.transport_mode != TransportMode::Ssh2Tcp
+        && resolved.pubkey_authentication != oxssh_config::PubkeyAuthentication::No
         && let Some(ref saved) = saved_attach
         && let Some(ref fp) = saved.host_key_fingerprint
     {
@@ -33,6 +35,7 @@ pub(super) async fn establish_primary_connection(
     };
 
     let initial_zero_rtt = if resolved.zero_rtt
+        && resolved.transport_mode != TransportMode::Ssh2Tcp
         && initial_fs_batch.is_none()
         && let Some(ref saved) = saved_attach
         && let Some(pub_key) = saved.server_x25519_pub

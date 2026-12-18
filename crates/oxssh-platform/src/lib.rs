@@ -25,6 +25,8 @@
 pub mod agent;
 pub mod ipc;
 pub mod netmon;
+#[cfg(target_os = "linux")]
+pub mod pam;
 pub mod privsep;
 pub mod pty;
 pub mod sys_notices;

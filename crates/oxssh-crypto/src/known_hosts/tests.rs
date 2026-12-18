@@ -233,3 +233,4 @@ fn cert_authority_and_revoked_host_keys() {
     ));
     let _ = other_ca;
 }
+mod host_trust;

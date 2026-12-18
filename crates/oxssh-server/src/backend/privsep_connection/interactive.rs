@@ -21,6 +21,7 @@ impl AuthContext<'_> {
         let auth_failure_floor = DEFAULT_AUTH_FAILURE_FLOOR;
         let probe_reject_floor = auth_failure_floor.min(PUBKEY_PROBE_REJECT_FLOOR);
         let exporter_secret = export_oxssh_auth_secret(conn)?;
+        let interactive_id = generate_resume_secret()?;
         let mut failed = 0usize;
         let mut probe_count = 0usize;
         loop {
@@ -91,7 +92,10 @@ impl AuthContext<'_> {
                     PrivsepAuthMethod::Password { password }
                 }
                 AuthMethodPayload::KeyboardInteractiveResponse { responses } => {
-                    PrivsepAuthMethod::KeyboardInteractive { responses }
+                    PrivsepAuthMethod::InteractiveExchange {
+                        id: interactive_id.clone(),
+                        responses,
+                    }
                 }
                 AuthMethodPayload::SessionResume {
                     session_id,
@@ -114,7 +118,9 @@ impl AuthContext<'_> {
                     } else {
                         None
                     };
-                    if let Some(perms) = verified {
+                    if let Some(perms) = verified
+                        && privsep.resume_account_allowed(&user, peer_ip).await
+                    {
                         write_message(
                             ctrl_send,
                             &OxMessage::AuthResult {

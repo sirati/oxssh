@@ -13,14 +13,16 @@ use oxssh_session::sftp::bulk as sftp_bulk;
 mod algorithms;
 pub mod auth;
 pub mod backend;
-mod rich;
 pub mod cli;
 pub mod completions;
 pub mod forwarding;
 pub mod holder_direct;
+pub mod pam;
+pub mod pam_exec;
 pub mod privsep_ipc;
-pub mod shell_assist;
+mod rich;
 pub mod sftp_worker;
+pub mod shell_assist;
 
 pub use auth::{
     AsyncPasswordVerifier, AuthorizedKeysBundle, ServerAuthOverrides, SyncPasswordVerifier,

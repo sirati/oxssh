@@ -61,6 +61,21 @@ pub fn lookup_user_group_names(username: &str) -> Vec<String> {
     }
 }
 
+#[cfg(unix)]
+pub(super) fn reject_root_alias(
+    request: &str,
+    resolved: &str,
+    uid: u32,
+    virtual_accounts: bool,
+) -> Result<()> {
+    if !virtual_accounts && uid == 0 && (request != "root" || resolved != "root") {
+        return Err(OxError::PermissionDenied(
+            "UID zero aliases are not permitted".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve an OS user account for authentication and session launch.
 pub fn resolve_user_account(
     username: &str,
@@ -73,6 +88,13 @@ pub fn resolve_user_account(
 
     if single_user {
         let current = UserIdentity::current()?;
+        #[cfg(unix)]
+        reject_root_alias(
+            username,
+            &current.username,
+            current.uid,
+            allow_virtual_users,
+        )?;
         if !allow_virtual_users && current.username != username {
             return Err(OxError::AuthFailed(format!(
                 "single-user mode only permits user '{}', rejected '{username}'",
@@ -93,6 +115,8 @@ pub fn resolve_user_account(
 
     match UserIdentity::lookup(username) {
         Ok(id) => {
+            #[cfg(unix)]
+            reject_root_alias(username, &id.username, id.uid, allow_virtual_users)?;
             let euid = oxssh_platform::current_euid();
             if euid != 0 && euid != id.uid {
                 return Err(OxError::PermissionDenied(

@@ -37,6 +37,7 @@ pub use oxssh_quic::{
     OXSSH_APP_ERR_AUTH_FAILED, OXSSH_APP_ERR_DUPLICATE, OXSSH_APP_ERR_OK, OXSSH_APP_ERR_PROTOCOL,
     OXSSH_APP_ERR_REPLAY, OxAuthConfig, OxAuthorizedKeysResolver, OxByteStream,
     OxChannelResponder, OxConnectionId, OxControlReply, OxHandshakeOptions,
+    OxKbdInteractiveFactory, OxLoginMethod, OxLoginVerifier,
     OxKbdInteractiveVerifier, OxKbdStep, OxMultipathHub, OxNologinCheck, OxPasswordVerifier,
     OxProxyJumpUdpRelay, OxPubkeyAuthSource, OxQuicClient, OxQuicServer, OxQuicServerConfig,
     OxResumeVerifier, OxReverseStreamLocalListener, OxReverseTcpListener, OxReverseTcpStream,

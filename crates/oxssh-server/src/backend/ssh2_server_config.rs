@@ -56,6 +56,10 @@ pub(super) fn build_ox_quic_server_config(
         Arc::new(move |user, password, peer_ip| {
             let p = p_pass.clone();
             Box::pin(async move {
+                let policy = p.get_effective_policy(&user, peer_ip).await?;
+                if !policy.effective.allows_single_auth_method("password") {
+                    return Ok(None);
+                }
                 let out = p
                     .verify_auth(
                         user,
@@ -77,7 +81,7 @@ pub(super) fn build_ox_quic_server_config(
             })
         });
 
-    let p_kbd = privsep;
+    let p_kbd = privsep.clone();
     let kbd_verifier: oxssh_transport::OxKbdInteractiveVerifier =
         Arc::new(move |user, peer_ip, responses| {
             let p = p_kbd.clone();
@@ -109,7 +113,13 @@ pub(super) fn build_ox_quic_server_config(
 
     let auth = OxServerAuth::dynamic_authorized_keys(resolver)
         .with_password_verifier(pass_verifier)
-        .with_kbd_interactive_verifier(kbd_verifier);
+        .with_kbd_interactive_verifier(kbd_verifier)
+        .with_login_verifier(login_policy::quic_verifier(privsep.clone()));
+    let auth = if cfg.use_pam {
+        auth.with_kbd_interactive_factory(login_policy::quic_interactive(privsep))
+    } else {
+        auth
+    };
 
     let mut ox_cfg = OxQuicServerConfig::new(host_key, auth)
         .with_multipath_hub(multipath_hub)
@@ -149,7 +159,12 @@ pub(super) fn build_ssh2_server_config(
         allow_none: false,
     };
 
-    if cfg.password_authentication {
+    if cfg.password_authentication
+        || cfg
+            .match_blocks
+            .iter()
+            .any(|m| m.password_authentication == Some(true))
+    {
         let p_pass = privsep.clone();
         auth = auth.with_password_verifier(Arc::new(move |user, password, peer_ip| {
             let p = p_pass.clone();
@@ -176,8 +191,13 @@ pub(super) fn build_ssh2_server_config(
         }));
     }
 
-    if cfg.kbd_interactive_authentication {
-        let p_kbd = privsep;
+    if cfg.kbd_interactive_authentication
+        || cfg
+            .match_blocks
+            .iter()
+            .any(|m| m.kbd_interactive_authentication == Some(true))
+    {
+        let p_kbd = privsep.clone();
         auth = auth.with_kbd_interactive_verifier(Arc::new(
             move |user, _submethods, peer_ip, responses| {
                 let p = p_kbd.clone();
@@ -215,40 +235,17 @@ pub(super) fn build_ssh2_server_config(
     for extra in &host_keys[1..] {
         ssh2_cfg = ssh2_cfg.with_host_key_pair(extra);
     }
+    if cfg.use_pam {
+        ssh2_cfg.auth_factory = Some(login_policy::ssh2_factory(
+            privsep,
+            ssh2_cfg.auth.password.clone(),
+        ));
+    }
     ssh2_cfg.banner = banner;
     ssh2_cfg.nologin_check = nologin_check;
     ssh2_cfg = ssh2_cfg.with_server_policy(Arc::new(cfg.clone()));
     ssh2_cfg.user_groups_resolver = Some(Arc::new(lookup_user_group_names));
     ssh2_cfg
-}
-
-pub(super) fn build_ssh3_server_config(
-    config_rx: watch::Receiver<Arc<ServerConfig>>,
-    overrides: ServerAuthOverrides,
-    single_user: bool,
-    strict_modes: bool,
-) -> Ssh3ServerConfig {
-    let cur = config_rx.borrow().clone();
-    let mut ssh3_cfg = Ssh3ServerConfig::with_url_path(&cur.ssh3_url_path);
-
-    let cfg_rx_k = config_rx.clone();
-    let ov_k = overrides.clone();
-    ssh3_cfg.authorized_keys_for_user = Some(Arc::new(move |user: &str, peer_ip: IpAddr| {
-        let cfg = cfg_rx_k.borrow().clone();
-        resolve_authorized_keys_sync(&cfg, &ov_k, user, peer_ip, single_user, strict_modes)
-    }));
-
-    if cur.password_authentication || overrides.sync_password_verifier.is_some() {
-        let cfg_rx_p = config_rx;
-        let ov_p = overrides;
-        ssh3_cfg.password_verifier =
-            Some(Arc::new(move |user: &str, pass: &str, peer_ip: IpAddr| {
-                let cfg = cfg_rx_p.borrow().clone();
-                verify_password_sync(&cfg, &ov_p, user, pass, peer_ip, single_user)
-            }));
-    }
-
-    ssh3_cfg
 }
 
 pub(super) fn order_listen_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {

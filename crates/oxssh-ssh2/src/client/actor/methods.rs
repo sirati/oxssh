@@ -1,6 +1,12 @@
 use super::*;
 
 impl ClientActor {
+    pub(super) fn accepts_identity_size(&self, key: &PublicKey) -> bool {
+        let data = key.key_data();
+        let data = data.certificate().map_or(data, |cert| cert.public_key());
+        !matches!(data, KeyData::Rsa(rsa) if oxssh_crypto::rsa_modulus_bits(rsa) < self.min_rsa_bits)
+    }
+
     pub(super) async fn resolve_rsa_hash(&mut self) -> Result<Option<HashAlg>> {
         if let Some(cached) = self.cached_rsa_hash {
             return Ok(cached);
@@ -42,6 +48,11 @@ impl ClientActor {
         user: &str,
         password: &str,
     ) -> Result<AuthOutcome> {
+        if !self.auth_policy.order.contains(&MethodKind::Password) {
+            return Err(OxError::AuthFailed(
+                "Password excluded by PreferredAuthentications".into(),
+            ));
+        }
         let h = self.handle.as_unauthenticated_mut()?;
         let res = h
             .authenticate_password(user, password)
@@ -61,10 +72,18 @@ impl ClientActor {
         certificate: Option<Certificate>,
     ) -> Result<AuthOutcome> {
         validate_private_key(&private_key)?;
-        let hash_alg = if private_key.algorithm().is_rsa() {
-            self.resolve_rsa_hash().await?
-        } else {
-            None
+        if !self.accepts_identity_size(private_key.public_key()) {
+            return Err(OxError::AuthFailed(
+                "RSA identity below RequiredRSASize".into(),
+            ));
+        }
+        let Some(hash_alg) = self
+            .identity_hash(&private_key.algorithm(), certificate.is_some())
+            .await?
+        else {
+            return Ok(AuthOutcome::Rejected {
+                remaining_methods: Vec::new(),
+            });
         };
         let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(private_key), hash_alg);
         let h = self.handle.as_unauthenticated_mut()?;
@@ -93,6 +112,16 @@ impl ClientActor {
         submethods: Option<String>,
         callback: &KbdInteractiveCallback,
     ) -> Result<AuthOutcome> {
+        if !self
+            .auth_policy
+            .order
+            .contains(&MethodKind::KeyboardInteractive)
+        {
+            return Err(OxError::AuthFailed(
+                "Keyboard-interactive excluded by PreferredAuthentications".into(),
+            ));
+        }
+        let submethods = self.auth_policy.devices.clone().or(submethods);
         let h = self.handle.as_unauthenticated_mut()?;
         let mut resp = h
             .authenticate_keyboard_interactive_start(user, submethods)

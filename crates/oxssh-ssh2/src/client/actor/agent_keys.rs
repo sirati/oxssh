@@ -39,6 +39,9 @@ impl ClientActor {
 
         for identity in identities {
             let pubkey = identity.public_key();
+            if !self.accepts_identity_size(&pubkey) {
+                continue;
+            }
             let alg = pubkey.algorithm().to_string();
             let fp = ssh_fingerprint_sha256(&pubkey);
             let comment = pubkey.comment();
@@ -60,13 +63,9 @@ impl ClientActor {
                 continue;
             }
 
-            let hash_alg = if pubkey.algorithm().is_rsa() {
-                match self.resolve_rsa_hash().await {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                }
-            } else {
-                None
+            let is_cert = matches!(identity, AgentIdentity::Certificate { .. });
+            let Ok(Some(hash_alg)) = self.identity_hash(&pubkey.algorithm(), is_cert).await else {
+                continue;
             };
 
             let (raw_key_for_reject, cert_for_reject) = match &identity {

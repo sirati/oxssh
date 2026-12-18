@@ -83,3 +83,12 @@ async fn resolve_authorized_keys_does_not_early_error_for_unknown_user() {
     .expect("sync lookup must return empty fail-closed verifier for unknown user");
     assert!(sync_verifier.entries().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn rejects_aliases_that_would_skip_permit_root_login() {
+    assert!(reject_root_alias("root", "root", 0, false).is_ok());
+    assert!(reject_root_alias("alias", "alias", 0, false).is_err());
+    assert!(reject_root_alias("alias", "root", 0, false).is_err());
+    assert!(reject_root_alias("other", "other", 1000, false).is_ok());
+}

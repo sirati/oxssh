@@ -83,7 +83,7 @@ pub fn spawn_pty(
     #[cfg(not(unix))]
     let tty_name: Option<PathBuf> = None;
 
-    let mut child: Box<dyn Child + Send + Sync> = {
+    let child: Box<dyn Child + Send + Sync> = {
         #[cfg(unix)]
         {
             if let Some(identity) = user_drop {
@@ -128,9 +128,16 @@ pub fn spawn_pty(
         }
     };
 
+    drive_child(pair.master, child, tty_name)
+}
+
+pub(super) fn drive_child(
+    master: Box<dyn MasterPty + Send>,
+    mut child: Box<dyn Child + Send + Sync>,
+    tty_name: Option<PathBuf>,
+) -> Result<AsyncPty> {
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let master = pair.master;
 
     let mut reader = master.try_clone_reader().map_err(|err| {
         OxError::Io(std::io::Error::other(format!(

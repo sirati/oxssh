@@ -44,14 +44,15 @@ impl SftpEndpoint {
         cmd: &str,
         eff: &EffectiveServerConfig,
         account: &UserAccountSummary,
+        login: Option<crate::pam_exec::Login>,
     ) -> Result<Self> {
-        if can_access_user_files(account.uid) {
+        if !eff.use_pam && can_access_user_files(account.uid) {
             Ok(Self::Local(Box::new(build_internal_sftp_server(
                 cmd, eff, account,
             )?)))
         } else {
             Ok(Self::Worker(Box::new(
-                crate::sftp_worker::SftpWorker::spawn(cmd, eff, account)?,
+                crate::sftp_worker::SftpWorker::spawn(cmd, eff, account, login)?,
             )))
         }
     }
@@ -70,11 +71,24 @@ impl SftpEndpoint {
                 let _ = reply.send(SessionRequestReply::Reject);
                 return;
             }
-            if reply.send(SessionRequestReply::AcceptStream).is_ok()
-                && let Err(err) = self.serve(channel.into_stream()).await
-            {
+            if reply.send(SessionRequestReply::AcceptStream).is_err() {
+                return;
+            }
+            // ChannelStream closes its channel on drop. Retain the sending
+            // half until OpenSSH has received the worker's exit status.
+            let (mut input, output) = channel.split();
+            let reader = input.make_reader();
+            let writer = output.make_writer();
+            let result = match self {
+                Self::Local(server) => server.serve_split(reader, writer).await,
+                Self::Worker(worker) => worker.serve_split(reader, writer).await,
+            };
+            let status = u32::from(result.is_err());
+            if let Err(err) = result {
                 debug!(error = %err, "SSH2 internal-sftp ended");
             }
+            let _ = output.exit_status(status).await;
+            let _ = output.close().await;
         });
     }
 

@@ -76,6 +76,7 @@ impl ResumeAttempt {
             };
 
         if dial_jumps.is_empty()
+            && !dial_base_params.known_hosts.requires_server_identity()
             && let Some(handoff) = current_handoff
         {
             let holder_params = DirectHolderConnectParams::from_connect_params(

@@ -144,11 +144,13 @@ oxsshd -T -f /etc/ssh/sshd_config -C user=alice,addr=192.0.2.1
 oxssh -G -F ~/.ssh/config example.org
 ```
 
-OpenSSH syntax support is partial. Check stderr for ignored options. Unsupported
-Match criteria and authentication or trust restrictions such as multi-factor
-AuthenticationMethods and RevokedHostKeys can prevent startup or connection.
-OxSSH does not supply PAM session or account processing. A successful parse
-does not establish that PAM, forwarding, or account policy matches OpenSSH.
+Review stderr and the per-user dump before switching listeners. OxSSH accepts
+OpenSSH syntax for the directives described below. An accepted file can still
+contain ignored settings. For example, OxSSH has its own logging, key exchange
+groups, DNS handling and shell initialization. Unsupported Match criteria
+including LocalAddress, LocalPort and RDomain are rejected because removing
+a criterion could broaden a grant. User, Group and Address rules can apply
+RefuseConnection and authentication restrictions.
 
 For SSH2, Ciphers, MACs, KexAlgorithms and HostKeyAlgorithms support replacement,
 append (+), prepend (^) and removal (-) lists. Unsupported or unsafe entries
@@ -168,3 +170,83 @@ list cannot guarantee a common algorithm with every peer.
 
 Run `python3 scripts/check_openssh_config.py target/debug` after building both
 binaries to check loopback negotiation, diagnostics and login channel isolation.
+
+### Linux PAM
+
+`UsePAM yes` selects Linux-PAM and the local `/etc/pam.d/sshd` service.
+The daemon checks for the service and library at startup. Changing UsePAM
+requires a restart. Stock Cargo builds load the system libpam.so.0. The Nix
+package pins the Linux-PAM library in its closure. On NixOS enable
+`services.oxsshd.usePAM` to share the sshd service. This does not enable
+password or keyboard-interactive methods. Other platforms reject UsePAM
+instead of bypassing account checks.
+
+Password login can answer one hidden prompt. For other conversations use
+keyboard-interactive. Denials never fall back to a shadow hash. Public-key
+logins also require account approval. Expired credentials requiring a password
+change and account remapping are rejected. The verification and session
+workers use separate PAM transactions. Modules requiring authentication-only
+state in the session transaction, such as a cached login token, need specific
+testing. The session supervisor establishes credentials, opens the session,
+launches the command with the selected identity, and closes PAM on exit.
+The child inherits limits, namespace state and selected PAM environment values.
+As with other supervisors, SIGKILL or a crash can prevent cleanup.
+
+With PAM enabled, internal SFTP uses an isolated ordered worker even for a
+matching UID. Bulk SFTP acceleration is disabled for these sessions. Embedders
+must dispatch the internal worker roles before starting their async runtime,
+as the oxsshd executable does.
+
+### Login methods and key restrictions
+
+To require both a public key and a PAM challenge on SSH2, configure the
+following and test with a spare administrative connection. The PAM service
+must actually require the additional proof.
+
+```text
+UsePAM yes
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication yes
+AuthenticationMethods publickey,keyboard-interactive:pam
+```
+
+Commas require ordered factors. Spaces separate complete alternatives.
+Repeated publickey factors need distinct underlying keys. Restrictions from
+successful factors are intersected. The daemon checks that at least one
+configured sequence has its methods enabled. QUIC and SSH3 accept only a
+complete single-method alternative. They refuse a multi-factor-only policy.
+Use `oxssh --transport ssh2` for these servers. An existing session secret
+still permits only its scoped reattachment. Host-based and GSSAPI login are
+not implemented.
+
+User certificate authorization supports AuthorizedPrincipalsFile and
+AuthorizedPrincipalsCommand with AuthorizedPrincipalsCommandUser. Principal
+commands require an absolute executable and run as the configured user.
+The endpoint and routing tokens %C and %D are unavailable. Signature and
+key policy supports PubkeyAcceptedAlgorithms, CASignatureAlgorithms,
+RequiredRSASize and PubkeyAuthOptions including max-pk-ok. The minimum RSA
+floor is 2048 bits. Authentication allowlists do not share the transport
+algorithm recovery rule. Security-key logins requiring unavailable user
+presence or verification evidence are denied.
+
+The client checks RevokedHostKeys (plain keys or supported OpenSSH KRL
+records), CA signatures and RSA sizes. KnownHostsCommand is invoked as argv
+without a shell for ORDER and HOSTNAME, with a five-second timeout and 1 MiB
+output limit. Combining it with CheckHostIP=yes is rejected. Reconnects
+requiring host policy verification go through the daemon. Explicit client
+method order, device or signature policies that require SSH2 select it in
+automatic mode and produce an error on incompatible forced transports.
+
+### Isolated regression checks
+
+The Linux checks use synthetic credentials, private PAM services and loopback.
+Run as an ordinary user with unprivileged user namespaces and subordinate
+UID/GID ranges available.
+
+```sh
+nix develop -c cargo build --locked -p oxsshd -p oxssh
+nix develop -c python3 scripts/check_pam_login.py target/debug
+nix develop -c python3 scripts/check_pam_exec.py target/debug
+nix develop -c python3 scripts/check_client_host_trust.py target/debug
+```

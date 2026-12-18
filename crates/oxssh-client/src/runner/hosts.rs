@@ -74,13 +74,9 @@ pub(super) async fn connect_with_config(
             resolved,
             &paths::oxssh_known_hosts(),
         )?;
-        if ssh2_cfg
-            .known_hosts
-            .entries()
-            .iter()
-            .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority)
-        {
-            let base_pref = oxssh_ssh2::preferred_algorithms(resolved.require_post_quantum, true);
+        if ssh2_cfg.known_hosts.advertises_host_certificates() {
+            let mut base_pref = oxssh_ssh2::preferred_algorithms(resolved.require_post_quantum, true);
+            ssh2_cfg.known_hosts.order_host_keys(base_pref.key.to_mut());
             ssh2_cfg.preferred = Some(
                 oxssh_ssh2::kex::resolve_compat_overrides(base_pref, &resolved.compat_options).0,
             );
@@ -267,6 +263,10 @@ pub fn load_known_hosts_store_with_oxssh_path(
             store.load_file(p)?;
         }
     }
+    store.set_host_trust_options(
+        &resolved.compat_options,
+        resolved.known_hosts_command_args()?,
+    )?;
     load_oxssh_known_hosts_from(&mut store, resolved, oxssh_known_hosts_path)?;
     Ok(store)
 }

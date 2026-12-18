@@ -5,8 +5,8 @@ pub const DEFAULT_SERVER_ID: &str = concat!("SSH-2.0-OxSSH_", env!("CARGO_PKG_VE
 
 /// Additional rejection headroom granted to `russh`'s internal `max_auth_attempts` counter so
 /// unsigned `PublicKeyOffer` probes (e.g. multi-key agents like 1Password with 15+ keys) and the
-/// initial `"none"` method-discovery probe are never counted against the connection's
-/// `max_auth_attempts` budget. Actual failed authentication attempts (`auth_publickey`,
+/// initial `"none"` method-discovery probe have separate headroom. The handler
+/// applies an explicit max-pk-ok limit. Failed authentication attempts (`auth_publickey`,
 /// `auth_openssh_certificate`, `auth_password`, `auth_keyboard_interactive`) are strictly enforced
 /// by [`Ssh2ServerHandler`] against [`Ssh2ServerConfig::max_auth_attempts`] (and any per-user
 /// `EffectiveServerConfig::max_auth_tries`).
@@ -57,8 +57,14 @@ pub struct Ssh2ServerConfig {
     pub backend_queue_depth: usize,
     /// Authentication backend configuration.
     pub auth: Ssh2ServerAuth,
+    /// Optional per-connection authentication state. The factory supplies
+    /// password and keyboard verifiers and owns any account/session guards.
+    pub auth_factory: Option<ConnectionAuthFactory>,
     /// Optional `oxssh_config::ServerConfig` policy evaluated per login.
     pub server_policy: Option<Arc<ServerConfig>>,
+    /// Capture per-connection policy from this watcher, and reject a login
+    /// that straddles a reload. Overrides the static policy when supplied.
+    pub live_server_policy: Option<watch::Receiver<Arc<ServerConfig>>>,
     /// Optional `/run/nologin` check returning a denial message for non-root users.
     pub nologin_check: Option<Ssh2NologinCheck>,
     /// Optional resolver returning Unix group names for a username (defaults to OS lookup).
@@ -102,7 +108,9 @@ impl Ssh2ServerConfig {
             event_buffer_size: 256,
             backend_queue_depth: 512,
             auth,
+            auth_factory: None,
             server_policy: None,
+            live_server_policy: None,
             nologin_check: None,
             user_groups_resolver: None,
         }
@@ -167,10 +175,8 @@ impl Ssh2ServerConfig {
         Ok(Arc::new(server::Config {
             server_id: SshId::Standard(Cow::Owned(self.server_id.clone())),
             methods: self.auth.advertised_methods(),
-            // Constant-time `auth_rejection_time` and `max_auth_attempts` are enforced by
-            // `Ssh2ServerHandler` ONLY on actual failed auth attempts (never on unsigned
-            // `PublicKeyOffer` probes or the initial `"none"` probe), matching OpenSSH `sshd`
-            // and allowing multi-key agents (e.g. 1Password with 15+ keys) to probe smoothly.
+            // The handler enforces timing and failure accounting, including
+            // rejected probes beyond an explicit PubkeyAuthOptions max-pk-ok limit.
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             keys: self.host_keys.clone(),

@@ -76,15 +76,50 @@ pub(super) async fn spawn_session_in_parent(
     req: SpawnSessionRequest,
     login: Option<&exec_grants::Login>,
 ) -> Result<SpawnedSessionInfo> {
+    spawn_with_peer(cfg, req, login, login.map(|l| l.peer.ip()), None).await
+}
+
+impl PrivsepAuthHandle {
+    pub(crate) async fn spawn_user_session(
+        &self,
+        req: SpawnSessionRequest,
+        peer: IpAddr,
+        expected: &UserAccountSummary,
+    ) -> Result<SpawnedSessionInfo> {
+        // Only the in-process runtime calls this. Remote IPC callers obtain
+        // their peer from a checked, parent-owned login grant.
+        let cfg = self
+            .authority
+            .as_ref()
+            .ok_or_else(|| OxError::PermissionDenied("missing launch authority".into()))?;
+        spawn_with_peer(cfg, req, None, Some(peer), Some(expected)).await
+    }
+}
+
+async fn spawn_with_peer(
+    cfg: &InProcessPrivsepConfig,
+    req: SpawnSessionRequest,
+    login: Option<&exec_grants::Login>,
+    peer: Option<IpAddr>,
+    expected: Option<&UserAccountSummary>,
+) -> Result<SpawnedSessionInfo> {
     let account = crate::auth::resolve_user_account(
         &req.username,
         cfg.single_user,
         cfg.overrides.allow_virtual_users,
     )?;
 
+    if expected.is_some_and(|expected| expected != &account) {
+        return Err(OxError::PermissionDenied("session account changed".into()));
+    }
     if let Some(login) = login {
         login.check_binding(cfg, &account)?;
     }
+    let pam_peer = if cfg.config_rx.borrow().use_pam {
+        Some(peer.ok_or_else(|| OxError::PermissionDenied("missing PAM peer".into()))?)
+    } else {
+        None
+    };
     let session_id = match req.session_id {
         Some(id) => id,
         None => generate_session_id()?,
@@ -143,7 +178,7 @@ pub(super) async fn spawn_session_in_parent(
             require_post_quantum: req.require_post_quantum,
         };
 
-        return spawn_detached_holder_subprocess(&exe, &cfg.sessions_dir, launch_spec).await;
+        return launch_holder(&exe, &cfg.sessions_dir, launch_spec, pam_peer).await;
     }
 
     // In-process `SessionHolder` mode (still binds IPC socket in `sessions_dir` when `use_ipc == true`
@@ -156,6 +191,7 @@ pub(super) async fn spawn_session_in_parent(
 
     let cmd = build_session_command(&req.command, req.pty.as_ref(), session_env, cwd, user_drop);
     let label = cmd.display_label();
+    let pam = pam_peer.map(|ip| crate::pam_exec::Login::new(&account, ip));
     let sess_cfg = SessionConfig {
         owner: req.persist.then_some(account.username),
         session_id,
@@ -172,7 +208,7 @@ pub(super) async fn spawn_session_in_parent(
         expected_peer_uid: Some(current_euid()),
     };
 
-    let handle = SessionHolder::spawn(sess_cfg, cmd)?;
+    let handle = crate::pam_exec::holder(sess_cfg, cmd, pam).await?;
     let ipc_path = handle.ipc_path().map(Path::to_path_buf);
 
     Ok(SpawnedSessionInfo {
@@ -185,76 +221,22 @@ pub(super) async fn spawn_session_in_parent(
     })
 }
 
-/// Spawn a detached `oxsshd --session-holder` OS child process that survives daemon restarts.
-pub async fn spawn_detached_holder_subprocess(
-    oxsshd_exe: &Path,
-    sessions_dir: &Path,
-    spec: SessionHolderLaunchSpec,
-) -> Result<SpawnedSessionInfo> {
-    oxssh_platform::create_private_dir(sessions_dir)?;
-
-    let mut holder = Command::new(oxsshd_exe);
-    #[cfg(unix)]
-    holder
-        .env_clear()
-        .env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin");
-    let mut child = holder
-        .arg("--session-holder")
-        .arg("--sessions-dir")
-        .arg(sessions_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            OxError::Io(std::io::Error::other(format!(
-                "failed to spawn --session-holder '{}': {e}",
-                oxsshd_exe.display()
-            )))
-        })?;
-
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| OxError::Io(std::io::Error::other("session-holder stdin missing")))?;
-    let mut child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| OxError::Io(std::io::Error::other("session-holder stdout missing")))?;
-
-    let resume_secret = spec.resume_secret.clone();
-    write_framed(&mut child_stdin, &spec).await?;
-    drop(child_stdin);
-
-    let ready: SessionHolderReady =
-        tokio::time::timeout(SESSION_HOLDER_READY_TIMEOUT, read_framed(&mut child_stdout))
-            .await
-            .map_err(|_| OxError::Timeout("timed out waiting for --session-holder ready".into()))??
-            .ok_or_else(|| {
-                OxError::Protocol("--session-holder exited before signaling ready".into())
-            })?;
-
-    drop(child_stdout);
-
-    if !ready.ok {
-        return Err(OxError::Protocol(
-            ready
-                .error
-                .unwrap_or_else(|| "--session-holder failed to initialize".into()),
-        ));
-    }
-
-    // Reap child in background only when it eventually exits (do NOT kill on drop!).
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
-
-    Ok(SpawnedSessionInfo {
-        session_id: ready.session_id,
-        resume_secret,
-        ipc_path: ready.ipc_path,
-        direct_endpoint: ready.direct_endpoint,
-        relay: None,
-        local_handle: None,
-    })
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum HolderInput {
+    Pam(SessionHolderLaunchSpec, IpAddr),
+    Plain(SessionHolderLaunchSpec),
 }
+
+impl HolderInput {
+    pub(super) fn split(self) -> (SessionHolderLaunchSpec, Option<IpAddr>) {
+        match self {
+            Self::Pam(spec, peer) => (spec, Some(peer)),
+            Self::Plain(spec) => (spec, None),
+        }
+    }
+}
+
+mod launch;
+use launch::launch_holder;
+pub use launch::spawn_detached_holder_subprocess;

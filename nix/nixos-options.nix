@@ -85,6 +85,23 @@
       description = "Whether root login is permitted.";
     };
 
+    usePAM = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Apply the system sshd PAM stack to authentication, accounts and sessions.
+        Public keys still require account approval. Enabling this does not
+        enable password or keyboard-interactive logins.
+      '';
+    };
+
+    authenticationMethods = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "any" ];
+      example = [ "publickey,keyboard-interactive:pam" ];
+      description = "Alternative ordered SSH authentication sequences. Multi-factor chains require SSH2.";
+    };
+
     passwordAuthentication = lib.mkOption {
       type = lib.types.bool;
       default = false;

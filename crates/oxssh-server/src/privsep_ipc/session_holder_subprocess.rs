@@ -1,23 +1,17 @@
 use super::*;
 
 /// Entry point for `oxsshd --session-holder --sessions-dir <DIR>`.
-///
-/// Detaches into its own OS session (`setsid()`), drops privileges to the authenticated
-/// user when started as root, binds `<sessions_dir>/<session_id>.sock`, signals readiness
-/// on stdout, and stays alive until the session terminates or idles out.
+/// Holds daemon-owned IPC while the command adopts the authenticated user.
 pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
 
-    let Some(spec): Option<SessionHolderLaunchSpec> = read_framed(&mut stdin).await? else {
-        return Err(OxError::Protocol(
-            "missing SessionHolderLaunchSpec on --session-holder stdin".into(),
-        ));
-    };
+    let input: HolderInput = read_framed(&mut stdin)
+        .await?
+        .ok_or_else(|| OxError::Protocol("missing session-holder launch request".into()))?;
+    let (spec, pam_peer) = input.split();
 
-    // Detach into a new session so SIGTERM/SIGHUP to oxsshd never kills this session holder!
-    // Note: inherited extra FDs are closed in `main.rs` via `close_child_extra_fds()` BEFORE
-    // constructing the Tokio runtime so we never close Tokio's own epoll/kqueue reactor FDs.
+    // Extra descriptors were closed before Tokio started. Survive daemon restart.
     let _ = detach_daemon_session();
 
     // Keep the IPC holder under the daemon UID. Only the command adopts
@@ -28,7 +22,9 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     let user_drop = if spec.account.uid == current_euid() {
         None
     } else {
-        if current_euid() != 0 || UserIdentity::lookup(&spec.username)? != spec.account.to_user_identity() {
+        if current_euid() != 0
+            || UserIdentity::lookup(&spec.username)? != spec.account.to_user_identity()
+        {
             return Err(OxError::PermissionDenied("holder account changed".into()));
         }
         Some(spec.account.to_user_identity())
@@ -42,10 +38,19 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     let require_post_quantum = spec.require_post_quantum;
 
     let mut spec_env = spec.env;
-    let target_uid = user_drop.as_ref().map(|id| id.uid).unwrap_or_else(current_euid);
+    let target_uid = user_drop
+        .as_ref()
+        .map(|id| id.uid)
+        .unwrap_or_else(current_euid);
     apply_linux_user_runtime_env(&mut spec_env, target_uid);
 
-    let cmd = build_session_command(&spec.command, spec.pty.as_ref(), spec_env, spec.cwd, user_drop);
+    let cmd = build_session_command(
+        &spec.command,
+        spec.pty.as_ref(),
+        spec_env,
+        spec.cwd,
+        user_drop,
+    );
     let label = cmd.display_label();
     let session_cfg = SessionConfig {
         owner: spec.enable_direct_survival.then_some(spec.username),
@@ -59,7 +64,8 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
         expected_peer_uid: spec.expected_peer_uid,
     };
 
-    let handle = match SessionHolder::spawn(session_cfg, cmd) {
+    let pam = pam_peer.map(|ip| crate::pam_exec::Login::new(&spec.account, ip));
+    let handle = match crate::pam_exec::holder(session_cfg, cmd, pam).await {
         Ok(h) => h,
         Err(err) => {
             let _ = write_framed(
@@ -78,15 +84,17 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     };
 
     let (survival_server, direct_endpoint) = if enable_direct_survival {
-        match crate::holder_direct::DirectSurvivalServer::start(crate::holder_direct::DirectSurvivalConfig {
-            session_id: spec.session_id,
-            resume_secret: direct_resume_secret,
-            username: direct_username,
-            bind_ip: survival_bind_ip,
-            require_post_quantum,
-            default_cwd: direct_cwd,
-            handle: handle.clone(),
-        })
+        match crate::holder_direct::DirectSurvivalServer::start(
+            crate::holder_direct::DirectSurvivalConfig {
+                session_id: spec.session_id,
+                resume_secret: direct_resume_secret,
+                username: direct_username,
+                bind_ip: survival_bind_ip,
+                require_post_quantum,
+                default_cwd: direct_cwd,
+                handle: handle.clone(),
+            },
+        )
         .await
         {
             Ok(srv) => {
@@ -209,8 +217,8 @@ pub async fn build_privsep_host_bound_tls_cert(
         server_names.to_vec()
     };
 
-    let mut params =
-        CertificateParams::new(sans).map_err(|e| OxError::Crypto(format!("invalid TLS SANs: {e}")))?;
+    let mut params = CertificateParams::new(sans)
+        .map_err(|e| OxError::Crypto(format!("invalid TLS SANs: {e}")))?;
     let mut dn = DistinguishedName::new();
     dn.push(
         DnType::CommonName,
@@ -241,7 +249,8 @@ pub async fn build_privsep_server_tls_config(
     options: &ServerTlsOptions,
     require_post_quantum: bool,
 ) -> Result<rustls::ServerConfig> {
-    let (cert_der, key_der) = build_privsep_host_bound_tls_cert(privsep, &options.server_names).await?;
+    let (cert_der, key_der) =
+        build_privsep_host_bound_tls_cert(privsep, &options.server_names).await?;
     let provider = if require_post_quantum {
         pq_only_crypto_provider()
     } else {
@@ -266,10 +275,18 @@ pub(super) fn encode_host_binding_payload(
     binding_sig: &[u8],
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(
-        HOST_BINDING_MAGIC.len() + 12 + host_key_openssh.len() + host_key_fp.len() + binding_sig.len(),
+        HOST_BINDING_MAGIC.len()
+            + 12
+            + host_key_openssh.len()
+            + host_key_fp.len()
+            + binding_sig.len(),
     );
     buf.extend_from_slice(HOST_BINDING_MAGIC);
-    for field in [host_key_openssh.as_bytes(), host_key_fp.as_bytes(), binding_sig] {
+    for field in [
+        host_key_openssh.as_bytes(),
+        host_key_fp.as_bytes(),
+        binding_sig,
+    ] {
         let len = u32::try_from(field.len())
             .map_err(|_| OxError::Crypto("host binding field exceeds u32::MAX".into()))?;
         buf.extend_from_slice(&len.to_be_bytes());

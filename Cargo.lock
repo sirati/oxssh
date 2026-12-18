@@ -2173,6 +2173,7 @@ dependencies = [
  "dirs",
  "hex",
  "libc",
+ "libloading",
  "oxssh-core",
  "oxssh-proto",
  "portable-pty",
@@ -2182,6 +2183,7 @@ dependencies = [
  "tracing",
  "tun-rs",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

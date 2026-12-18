@@ -53,7 +53,7 @@ pub async fn resolve_authorized_keys_verifier(
 
     if let Some(ref static_verifier) = overrides.static_authorized_keys {
         let (ca_lines, revoked_bytes) = load_ca_and_revoked(&eff)?;
-        if ca_lines.is_empty() && revoked_bytes.is_none() {
+        if ca_lines.is_empty() && revoked_bytes.is_none() && eff.key_policy == Default::default() {
             return Ok((Arc::clone(static_verifier), eff));
         }
         let mut cloned = (**static_verifier).clone();
@@ -67,7 +67,10 @@ pub async fn resolve_authorized_keys_verifier(
         if let Some(ref bytes) = revoked_bytes {
             cloned = cloned.with_revoked_keys(RevokedKeys::parse_bytes(bytes)?);
         }
-        return Ok((Arc::new(cloned), eff));
+        return Ok((
+            Arc::new(key_policy::attach(cloned, &eff, account, strict_modes)?),
+            eff,
+        ));
     }
 
     let mut raw_lines = read_authorized_keys_files(&eff, &account, strict_modes);
@@ -84,7 +87,7 @@ pub async fn resolve_authorized_keys_verifier(
         trusted_ca_lines,
         revoked_bytes,
     };
-    let verifier = bundle.into_verifier()?;
+    let verifier = key_policy::attach(bundle.into_verifier()?, &eff, account, strict_modes)?;
     Ok((Arc::new(verifier), eff))
 }
 
@@ -150,6 +153,11 @@ pub async fn resolve_authorized_keys_bundle(
 
     let account = account.expect("account is Some when policy resolution succeeded");
 
+    if eff.key_policy != Default::default() {
+        return Err(OxError::Config(
+            "key policy cannot be exported as a raw authorized_keys bundle".into(),
+        ));
+    }
     let mut raw_lines = if let Some(ref static_v) = overrides.static_authorized_keys {
         // A static verifier has no lossless text export. Never turn restricted
         // entries into bare keys or discard a revocation attached to the verifier.
@@ -232,7 +240,7 @@ pub fn resolve_authorized_keys_sync(
         if let Some(ref bytes) = revoked_bytes {
             v = v.with_revoked_keys(RevokedKeys::parse_bytes(bytes).ok()?);
         }
-        return Some(v);
+        return key_policy::attach(v, &eff, account, strict_modes).ok();
     }
 
     let raw_lines = read_authorized_keys_files(&eff, &account, strict_modes);
@@ -241,7 +249,7 @@ pub fn resolve_authorized_keys_sync(
         trusted_ca_lines: ca_lines,
         revoked_bytes,
     };
-    bundle.into_verifier().ok()
+    key_policy::attach(bundle.into_verifier().ok()?, &eff, account, strict_modes).ok()
 }
 
 pub(super) fn password_auth_enabled_in_config(config: &ServerConfig) -> bool {

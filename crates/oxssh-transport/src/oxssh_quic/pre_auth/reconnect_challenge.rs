@@ -110,7 +110,13 @@ impl OxQuicServer {
             )
             .await?;
 
-        if let Some(resume_perms) = maybe_perms {
+        if let Some(resume_perms) = maybe_perms
+            && self
+                .config
+                .auth
+                .permits_login(&username, peer_ip, OxLoginMethod::Resume(session_id))
+                .await
+        {
             write_message(
                 ctrl_send,
                 &OxMessage::ServerHello {

@@ -14,11 +14,7 @@ pub(super) fn build_connect_params(
         "Loaded {} known_hosts entry(ies) for host key verification.",
         params.known_hosts.entries().len()
     );
-    let has_ca = params
-        .known_hosts
-        .entries()
-        .iter()
-        .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority);
+    let has_ca = params.known_hosts.advertises_host_certificates();
     let base = oxssh_ssh2::preferred_algorithms(resolved.require_post_quantum, has_ca);
     let (_, warnings, errors) =
         oxssh_ssh2::kex::resolve_compat_overrides(base, &resolved.compat_options);

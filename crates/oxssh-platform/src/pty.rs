@@ -144,6 +144,8 @@ impl From<Option<String>> for PtyCommand {
 
 mod process;
 mod pty_control;
+#[cfg(target_os = "linux")]
+pub mod session_helper;
 pub use process::*;
 mod control;
 pub use control::*;

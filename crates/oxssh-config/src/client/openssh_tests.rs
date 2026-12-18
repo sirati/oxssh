@@ -83,18 +83,11 @@ fn unsupported_options_are_reported_by_name_only() {
     .unwrap();
     let mut names = unsupported_options(&cfg);
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "EnableEscapeCommandline",
-            "KbdInteractiveDevices",
-            "LogVerbose"
-        ]
-    );
+    assert_eq!(names, ["EnableEscapeCommandline", "LogVerbose"]);
 }
 
 #[test]
-fn unenforceable_host_trust_options_are_never_silently_discarded() {
+fn host_trust_options_are_resolved_without_running_the_command() {
     for line in [
         "RevokedHostKeys /etc/ssh/revoked",
         "KnownHostsCommand /usr/bin/known-hosts %h",
@@ -102,7 +95,14 @@ fn unenforceable_host_trust_options_are_never_silently_discarded() {
         "RequiredRSASize 4096",
     ] {
         let config = format!("Host protected\n {line}");
-        assert!(resolve_from_str(&config, "protected").is_err(), "{line}");
+        let cfg = resolve_from_str(&config, "protected").unwrap();
+        assert!(unsupported_options(&cfg).is_empty());
+        if line.starts_with("KnownHostsCommand") {
+            assert_eq!(
+                cfg.known_hosts_command_args().unwrap().unwrap(),
+                ["/usr/bin/known-hosts", "protected"]
+            );
+        }
         assert!(resolve_from_str(&config, "other").is_ok(), "{line}");
     }
 }

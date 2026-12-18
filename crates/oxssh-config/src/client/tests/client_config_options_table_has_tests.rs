@@ -94,7 +94,10 @@ fn screen_diff_predict_shell_assist_and_multipath_defaults_and_opt_in() {
     assert_eq!(default_cfg.screen_diff, ScreenDiffMode::No);
     assert_eq!(default_cfg.predictive_echo, PredictiveEchoConfigMode::No);
     assert!(default_cfg.predict_underline);
-    assert_eq!(default_cfg.predict_threshold_ms, DEFAULT_PREDICT_THRESHOLD_MS);
+    assert_eq!(
+        default_cfg.predict_threshold_ms,
+        DEFAULT_PREDICT_THRESHOLD_MS
+    );
     assert!(!default_cfg.shell_assist);
     assert_eq!(
         default_cfg.shell_assist_max_history,
@@ -230,9 +233,11 @@ fn client_config_options_table_has_no_duplicates_and_all_parse() {
                     | "predictthresholdms"
                     | "shellassistmaxhistory"
                     | "numberofpasswordprompts"
-                    | "requiredrsasize"
                     | "bulkrammb"
                     | "richtransportfd" => "10",
+                    "preferredauthentications" => "publickey,password",
+                    "requiredrsasize" => "3072",
+                    "casignaturealgorithms" => "ssh-ed25519",
                     "trustedproxyjump" => "bastion.example.com yes",
                     "streamlocalbindmask" => "0177",
                     "localforward" | "remoteforward" | "udplocalforward" | "udpremoteforward" => {
@@ -245,18 +250,6 @@ fn client_config_options_table_has_no_duplicates_and_all_parse() {
                     _ => "example",
                 };
                 let line = format!("{}={sample}", spec.name);
-                if matches!(
-                    lower.as_str(),
-                    "knownhostscommand" | "revokedhostkeys" | "casignaturealgorithms" | "requiredrsasize"
-                ) {
-                    assert!(
-                        ClientConfigLoader::empty()
-                            .with_cli_options([line.as_str()])
-                            .resolve("example")
-                            .is_err()
-                    );
-                    continue;
-                }
                 ClientConfigLoader::empty()
                     .with_local_user("tester")
                     .with_home_dir("/tmp")
@@ -281,7 +274,11 @@ fn bulk_options_are_bounded_and_trust_is_first_match() {
     );
     let off = resolve_from_str("SftpBulk no", "target").unwrap();
     assert!(!off.sftp_bulk && !off.sftp_bulk_auto);
-    assert!(resolve_from_str("SftpBulk yes", "target").unwrap().sftp_bulk);
+    assert!(
+        resolve_from_str("SftpBulk yes", "target")
+            .unwrap()
+            .sftp_bulk
+    );
     let cfg = resolve_from_str(
             "Host target\n TrustedProxyJump excluded no\n TrustedProxyJump * yes\n RichTransportFd 3\n BulkRamMb 4\n",
             "target",

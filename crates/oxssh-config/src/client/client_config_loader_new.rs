@@ -257,7 +257,6 @@ impl ClientConfigLoader {
                 &mut PassFlags::default(),
             )?;
         }
-        check_trust_options(&current.compat_options)?;
         current.finalize(target_host, &match_host, &env)
     }
 }

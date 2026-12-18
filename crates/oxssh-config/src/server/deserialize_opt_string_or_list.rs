@@ -54,6 +54,9 @@ pub(super) fn evaluate_login_access(
     groups: &[&str],
     addr: IpAddr,
 ) -> (bool, Option<String>) {
+    if eff.refuse_connection {
+        return (false, Some("RefuseConnection yes".into()));
+    }
     if eff
         .deny_users
         .iter()

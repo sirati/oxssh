@@ -53,6 +53,18 @@ pub async fn verify_password(
         return Ok(None);
     }
 
+    // Never fall through to a shadow hash or another verifier after a PAM
+    // denial. PAM may require additional authentication or reject an account.
+    if eff.use_pam {
+        let user = username.to_owned();
+        let accepted = tokio::task::spawn_blocking(move || {
+            crate::pam::authenticate(&user, peer_ip, &password).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        return Ok(accepted.then(|| (default_authorized_permissions(), eff)));
+    }
+
     if let Some(ref verifier) = overrides.password_verifier {
         return match verifier(username.to_owned(), password, peer_ip).await? {
             Some(perms) => Ok(Some((perms, eff))),
@@ -111,6 +123,12 @@ pub fn verify_password_sync(
             ));
         }
         return false;
+    }
+    if !eff.allows_single_auth_method("password") {
+        return false;
+    }
+    if eff.use_pam {
+        return crate::pam::authenticate(username, peer_ip, password).is_ok();
     }
     if let Some(ref sync_v) = overrides.sync_password_verifier {
         return sync_v(username, password);

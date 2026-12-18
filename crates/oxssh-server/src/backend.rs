@@ -5,6 +5,7 @@
 //!
 //! Zero locks (`Mutex`/`RwLock`), zero `unsafe` code.
 
+pub(crate) mod login_policy;
 mod login_warning;
 
 mod quic_dispatch;
@@ -37,7 +38,7 @@ use oxssh_crypto::{
 };
 use oxssh_platform::{
     PtyCommand, SystemNoticeEvent, SystemNoticeKind, SystemNoticeMonitorConfig,
-    check_nologin_in_paths, spawn_pty, spawn_system_notice_monitor,
+    check_nologin_in_paths, spawn_system_notice_monitor,
 };
 use oxssh_proto::{
     AuthMethodPayload, Capabilities, DedupOutcome, OXSSH_PROTO_VERSION, OxMessage, SessionSummary,
@@ -274,6 +275,8 @@ mod drive_ssh3_session;
 use drive_ssh3_session::*;
 mod privsep_net_child;
 pub use privsep_net_child::*;
+mod ssh3_server_config;
+use ssh3_server_config::build_ssh3_server_config;
 mod ssh2_server_config;
 use ssh2_server_config::*;
 mod sftp_endpoint;

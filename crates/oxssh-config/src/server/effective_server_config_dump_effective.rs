@@ -4,8 +4,10 @@ impl EffectiveServerConfig {
     /// Dumps effective settings in OpenSSH `sshd -T` lowercase `key value\n` format.
     pub fn dump_effective(&self) -> String {
         let mut out = String::with_capacity(2048);
+        self.dump_auth_policy(&mut out);
         let yn = |b: bool| if b { "yes" } else { "no" };
 
+        out.push_str(&format!("refuseconnection {}\n", yn(self.refuse_connection)));
         for addr in &self.listen_addrs {
             out.push_str(&format!("listenaddress {addr}\n"));
         }

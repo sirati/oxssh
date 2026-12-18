@@ -52,6 +52,7 @@ pub(super) fn spawn_udp_upgrade_prober(
                 });
                 let mut holder_udp = Box::pin(async {
                     if let Some(h) = handoff
+                        && !base_params.known_hosts.requires_server_identity()
                         && h.direct_udp_port != 0
                     {
                         let mut hp = DirectHolderConnectParams::from_connect_params(

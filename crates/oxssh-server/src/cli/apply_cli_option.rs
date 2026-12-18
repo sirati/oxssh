@@ -13,6 +13,9 @@ pub fn apply_cli_option(cfg: &mut ServerConfig, spec: &str) -> Result<()> {
         ))
     })?;
     let key = raw_key.trim().to_ascii_lowercase();
+    if cfg.apply_auth_directive(&key, raw_val.trim())? {
+        return Ok(());
+    }
     let val = unquote(raw_val.trim());
     let tokens: Vec<String> = split_tokens(&val);
     let first = || -> Result<&str> {

@@ -135,47 +135,64 @@ pub(super) async fn run_authorized_keys_command(
         return Ok(None);
     }
 
-    let mut parts = trimmed.split_whitespace();
-    let Some(program) = parts.next() else {
+    let parts = oxssh_config::pattern::split_config_tokens(trimmed)?;
+    let Some((program, args)) = parts.split_first() else {
         return Ok(None);
     };
-    let prog_path = Path::new(program);
-    if !prog_path.is_absolute() {
-        return Err(OxError::Config(format!(
-            "AuthorizedKeysCommand '{program}' must be an absolute path"
-        )));
-    }
-    if strict_modes {
-        check_strict_modes(prog_path, 0).or_else(|_| {
-            // In unprivileged/single-user test setups, allow command owned by current EUID.
-            let euid = oxssh_platform::current_euid();
-            if euid != 0 {
-                check_strict_modes(prog_path, euid)
-            } else {
-                Err(OxError::PermissionDenied(format!(
-                    "AuthorizedKeysCommand '{}' failed StrictModes (must be root-owned and not group/world writable)",
-                    prog_path.display()
-                )))
-            }
-        })?;
-    }
-
-    let mut args = Vec::new();
-    for raw_arg in parts {
-        let replaced = raw_arg
-            .replace("%%", "\x00PCT\x00")
-            .replace("%u", &account.username)
-            .replace("%h", &account.home_dir.to_string_lossy())
-            .replace("%U", &account.uid.to_string())
-            .replace("\x00PCT\x00", "%");
-        args.push(replaced);
-    }
+    let mut args: Vec<_> = args
+        .iter()
+        .map(|arg| key_policy::expand_argument(arg, account, None))
+        .collect::<Result<_>>()?;
     if args.is_empty() {
-        // Default OpenSSH behavior: pass username as first arg if no tokens specified.
         args.push(account.username.clone());
     }
+    let user = eff
+        .authorized_keys_command_user
+        .as_deref()
+        .ok_or_else(|| OxError::Config("missing AuthorizedKeysCommandUser".into()))?;
+    let user = key_policy::expand_argument(user, account, None)?;
+    run_account_command(program, args, &user, strict_modes)
+        .await
+        .map(Some)
+}
 
-    let mut cmd = Command::new(prog_path);
+/// Execute a configured key or principal lookup without a shell or inherited
+/// daemon environment. Resolve the requested account before spawning.
+pub(super) async fn run_account_command(
+    program: &str,
+    args: Vec<String>,
+    user: &str,
+    strict_modes: bool,
+) -> Result<String> {
+    if !cfg!(unix) {
+        return Err(OxError::Unsupported(
+            "account lookup commands require Unix credentials".into(),
+        ));
+    }
+    let identity = UserIdentity::lookup(user)?;
+    let current = oxssh_platform::current_euid();
+    if current != 0 && identity.uid != current {
+        return Err(OxError::PermissionDenied(
+            "cannot assume configured lookup account".into(),
+        ));
+    }
+    let executable = lookup_executable(program, strict_modes)?;
+    let mut cmd = Command::new(executable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Keep argv[0] for multicall binaries and shells selected by symlink.
+        cmd.as_std_mut().arg0(program);
+    }
+    if identity.uid != current {
+        oxssh_platform::configure_command_user_drop(cmd.as_std_mut(), &identity);
+    }
+    cmd.env_clear()
+        .env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")
+        .env("USER", &identity.username)
+        .env("HOME", &identity.home_dir)
+        .env("LOGNAME", &identity.username)
+        .current_dir("/");
     cmd.args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -184,14 +201,14 @@ pub(super) async fn run_authorized_keys_command(
 
     let mut child = cmd.spawn().map_err(|e| {
         OxError::AuthFailed(format!(
-            "failed to spawn AuthorizedKeysCommand '{program}': {e}"
+            "failed to spawn SSH account lookup command '{program}': {e}"
         ))
     })?;
 
     let stdout_pipe = child
         .stdout
         .take()
-        .ok_or_else(|| OxError::AuthFailed("AuthorizedKeysCommand stdout missing".into()))?;
+        .ok_or_else(|| OxError::AuthFailed("SSH account lookup command stdout missing".into()))?;
 
     let read_fut = async move {
         let mut buf = Vec::with_capacity(4096);
@@ -206,19 +223,22 @@ pub(super) async fn run_authorized_keys_command(
         let status = child.wait().await?;
         if !status.success() {
             return Err(OxError::AuthFailed(format!(
-                "AuthorizedKeysCommand exited with status {status}"
+                "SSH account lookup command exited with status {status}"
             )));
         }
-        String::from_utf8(buf)
-            .map_err(|e| OxError::AuthFailed(format!("AuthorizedKeysCommand non-UTF8 output: {e}")))
+        String::from_utf8(buf).map_err(|e| {
+            OxError::AuthFailed(format!("SSH account lookup command non-UTF8 output: {e}"))
+        })
     };
 
     match tokio::time::timeout(AUTH_KEYS_CMD_TIMEOUT, read_fut).await {
-        Ok(Ok(text)) => Ok(Some(text)),
+        Ok(Ok(text)) => Ok(text),
         Ok(Err(err)) => {
-            tracing::warn!(user = %account.username, error = %err, "AuthorizedKeysCommand failed");
+            tracing::warn!(error = %err, "SSH account lookup command failed");
             Err(err)
         }
-        Err(_) => Err(OxError::Timeout("AuthorizedKeysCommand timed out".into())),
+        Err(_) => Err(OxError::Timeout(
+            "SSH account lookup command timed out".into(),
+        )),
     }
 }

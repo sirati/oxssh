@@ -143,7 +143,9 @@ impl PartialClientConfig {
             ],
         };
 
-        Ok(ResolvedHostConfig {
+        let mut compat_options = self.compat_options;
+        host_trust::resolve(&mut compat_options, &token_ctx)?;
+        let mut cfg = ResolvedHostConfig {
             original_host: original_host.to_string(),
             hostname,
             user,
@@ -244,7 +246,9 @@ impl PartialClientConfig {
             bulk_ram_mb: self.bulk_ram_mb.unwrap_or(DEFAULT_BULK_RAM_MB),
             sftp_bulk: self.sftp_bulk.flatten().unwrap_or(false),
             sftp_bulk_auto: self.sftp_bulk.flatten().is_none(),
-            compat_options: self.compat_options,
-        })
+            compat_options,
+        };
+        authentication::apply(&mut cfg)?;
+        Ok(cfg)
     }
 }
