@@ -23,7 +23,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../README.md
-      (lib.fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ../crates)
+      (lib.fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs" || file.hasExt "tmpl") ../crates)
     ];
   };
 

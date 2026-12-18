@@ -1,0 +1,273 @@
+_oxssh_complete() {{
+    COMPREPLY=()
+    local cword="$COMP_CWORD"
+    local cur="${{COMP_WORDS[cword]:-}}"
+    local prev="" prev2="" prev3=""
+    [ "$cword" -ge 1 ] && prev="${{COMP_WORDS[cword - 1]:-}}"
+    [ "$cword" -ge 2 ] && prev2="${{COMP_WORDS[cword - 2]:-}}"
+    [ "$cword" -ge 3 ] && prev3="${{COMP_WORDS[cword - 3]:-}}"
+
+    # Top-level subcommand: `oxssh shell-init <bash|zsh>`
+    if [ "$cword" -ge 2 ] && [ "${{COMP_WORDS[1]:-}}" = "shell-init" ]; then
+        if [ "$cword" -eq 2 ]; then
+            _oxssh_reply_words "$cur" "" {shell_init_targets}
+        fi
+        return 0
+    fi
+
+    # Scan prior words to track `-F`, `--`, destination host, and remote command.
+    local cfg_file="" seen_dd=0 seen_host=0 in_remote_cmd=0
+    local i=1 w next_w short_arg
+    while [ "$i" -lt "$cword" ]; do
+        w="${{COMP_WORDS[i]}}"
+        if [ "$seen_dd" -eq 1 ]; then
+            if [ "$seen_host" -eq 0 ]; then
+                seen_host=1
+                while [ $((i + 1)) -lt "$cword" ] && {{ [ "${{COMP_WORDS[i + 1]}}" = "@" ] || [ "${{COMP_WORDS[i + 1]}}" = ":" ]; }}; do
+                    i=$((i + 2))
+                done
+                [ "$i" -ge "$cword" ] && seen_host=0
+            else
+                in_remote_cmd=1
+                break
+            fi
+            i=$((i + 1))
+            continue
+        fi
+        if [ "$w" = "--" ]; then
+            seen_dd=1
+            i=$((i + 1))
+            continue
+        fi
+        case "$w" in
+            {req_long_opts})
+                if [ $((i + 1)) -lt "$cword" ] && [ "${{COMP_WORDS[i + 1]}}" = "=" ]; then
+                    i=$((i + 3))
+                else
+                    i=$((i + 2))
+                fi
+                while [ "$i" -lt "$cword" ] && {{ [ "${{COMP_WORDS[i]}}" = "@" ] || [ "${{COMP_WORDS[i]}}" = ":" ]; }}; do
+                    i=$((i + 2))
+                done
+                continue
+                ;;
+            {opt_arg_long_opts})
+                if [ $((i + 1)) -lt "$cword" ] && [ "${{COMP_WORDS[i + 1]}}" = "=" ]; then
+                    i=$((i + 3))
+                elif [ $((i + 1)) -lt "$cword" ]; then
+                    next_w="${{COMP_WORDS[i + 1]}}"
+                    case "$next_w" in
+                        no|off|false|auto|yes|on|true|always) i=$((i + 2)) ;;
+                        *) i=$((i + 1)) ;;
+                    esac
+                else
+                    i=$((i + 1))
+                fi
+                continue
+                ;;
+            --*)
+                i=$((i + 1))
+                continue
+                ;;
+            -F)
+                if [ $((i + 1)) -lt "$cword" ]; then
+                    cfg_file="${{COMP_WORDS[i + 1]}}"
+                fi
+                i=$((i + 2))
+                continue
+                ;;
+            -F?*)
+                cfg_file="${{w#-F}}"
+                i=$((i + 1))
+                continue
+                ;;
+            -o)
+                if [ $((i + 2)) -lt "$cword" ] && [ "${{COMP_WORDS[i + 2]}}" = "=" ]; then
+                    i=$((i + 4))
+                else
+                    i=$((i + 2))
+                fi
+                while [ "$i" -lt "$cword" ] && {{ [ "${{COMP_WORDS[i]}}" = "@" ] || [ "${{COMP_WORDS[i]}}" = ":" ]; }}; do
+                    i=$((i + 2))
+                done
+                continue
+                ;;
+            -o?*)
+                if [ $((i + 1)) -lt "$cword" ] && [ "${{COMP_WORDS[i + 1]}}" = "=" ]; then
+                    i=$((i + 3))
+                else
+                    i=$((i + 1))
+                fi
+                continue
+                ;;
+            -*)
+                if short_arg="$(_oxssh_short_takes_arg "$w")"; then
+                    i=$((i + 2))
+                    while [ "$i" -lt "$cword" ] && {{ [ "${{COMP_WORDS[i]}}" = "@" ] || [ "${{COMP_WORDS[i]}}" = ":" ]; }}; do
+                        i=$((i + 2))
+                    done
+                else
+                    i=$((i + 1))
+                fi
+                continue
+                ;;
+        esac
+
+        if [ "$seen_host" -eq 0 ]; then
+            seen_host=1
+            while [ $((i + 1)) -lt "$cword" ] && {{ [ "${{COMP_WORDS[i + 1]}}" = "@" ] || [ "${{COMP_WORDS[i + 1]}}" = ":" ]; }}; do
+                i=$((i + 2))
+            done
+            [ "$i" -ge "$cword" ] && seen_host=0
+        else
+            in_remote_cmd=1
+            break
+        fi
+        i=$((i + 1))
+    done
+
+    [ "$in_remote_cmd" -eq 1 ] && return 0
+
+    if [ "$seen_dd" -eq 1 ]; then
+        if [ "$seen_host" -eq 0 ]; then
+            if [ "$prev" = "@" ]; then
+                _oxssh_complete_hosts "$cur" "" "$cfg_file"
+            else
+                _oxssh_complete_user_host "$cur" "" "$cfg_file"
+            fi
+        fi
+        return 0
+    fi
+
+    # 1. Handle Bash splitting on '=' (`--opt = val`, `-o Key = val`, `-oKey = val`)
+    if [ "$prev" = "=" ]; then
+        case "$prev2" in
+            --*)
+                _oxssh_complete_long_val "$prev2" "$cur" "" "$cfg_file"
+                return 0
+                ;;
+            -o?*)
+                _oxssh_complete_opt_val "${{prev2#-o}}" "$cur" "" "$cfg_file"
+                return 0
+                ;;
+        esac
+        if [ "$prev3" = "-o" ]; then
+            _oxssh_complete_opt_val "$prev2" "$cur" "" "$cfg_file"
+            return 0
+        fi
+    fi
+
+    # 2. Handle unsplit `=` in current word (`--opt=val`, `-o Key=val`, `-oKey=val`)
+    case "$cur" in
+        --*=*)
+            local eq_prefix=""
+            case "${{COMP_WORDBREAKS:-=}}" in
+                *=*) eq_prefix="" ;;
+                *) eq_prefix="${{cur%%=*}}=" ;;
+            esac
+            _oxssh_complete_long_val "${{cur%%=*}}" "${{cur#*=}}" "$eq_prefix" "$cfg_file"
+            return 0
+            ;;
+        -o?*=*)
+            local body="${{cur#-o}}" eq_prefix=""
+            case "${{COMP_WORDBREAKS:-=}}" in
+                *=*) eq_prefix="" ;;
+                *) eq_prefix="${{cur%%=*}}=" ;;
+            esac
+            _oxssh_complete_opt_val "${{body%%=*}}" "${{body#*=}}" "$eq_prefix" "$cfg_file"
+            return 0
+            ;;
+        *=*)
+            if [ "$prev" = "-o" ]; then
+                local eq_prefix=""
+                case "${{COMP_WORDBREAKS:-=}}" in
+                    *=*) eq_prefix="" ;;
+                    *) eq_prefix="${{cur%%=*}}=" ;;
+                esac
+                _oxssh_complete_opt_val "${{cur%%=*}}" "${{cur#*=}}" "$eq_prefix" "$cfg_file"
+                return 0
+            fi
+            ;;
+    esac
+
+    # 3. Handle Bash splitting on '@' (`user @ host`)
+    if [ "$prev" = "@" ]; then
+        _oxssh_complete_hosts "$cur" "" "$cfg_file"
+        return 0
+    fi
+
+    # 4. Handle previous word expecting an option argument
+    case "$prev" in
+        {req_long_opts})
+            _oxssh_complete_long_val "$prev" "$cur" "" "$cfg_file"
+            return 0
+            ;;
+        {opt_arg_long_opts})
+            case "$cur" in
+                -*) ;;
+                *)
+                    _oxssh_complete_long_val "$prev" "$cur" "" "$cfg_file"
+                    [ "${{#COMPREPLY[@]}}" -gt 0 ] && return 0
+                    ;;
+            esac
+            ;;
+    esac
+
+    if short_arg="$(_oxssh_short_takes_arg "$prev")"; then
+        case "$short_arg" in
+            o) _oxssh_complete_opt_key "$cur" ""; return 0 ;;
+            O) _oxssh_reply_words "$cur" "" {ctl_cmds}; return 0 ;;
+            Q) _oxssh_reply_words "$cur" "" {query_opts}; return 0 ;;
+            c) _oxssh_reply_words "$cur" "" {ciphers}; return 0 ;;
+            m) _oxssh_reply_words "$cur" "" {macs}; return 0 ;;
+            e) _oxssh_reply_words "$cur" "" "~" none; return 0 ;;
+            i|F|E|I) _oxssh_complete_files "$cur" ""; return 0 ;;
+            S) _oxssh_reply_words "$cur" "" none; _oxssh_complete_files "$cur" ""; return 0 ;;
+            J) _oxssh_complete_jump_hosts "$cur" "" "$cfg_file"; return 0 ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    # 5. Attached short option values (`-oTrans`, `-Oche`, `-Qk`, `-i~/.ssh/`, `-Jhost`)
+    case "$cur" in
+        -o?*) _oxssh_complete_opt_key "${{cur#-o}}" "-o"; return 0 ;;
+        -O?*) _oxssh_reply_words "${{cur#-O}}" "-O" {ctl_cmds}; return 0 ;;
+        -Q?*) _oxssh_reply_words "${{cur#-Q}}" "-Q" {query_opts}; return 0 ;;
+        -c?*) _oxssh_reply_words "${{cur#-c}}" "-c" {ciphers}; return 0 ;;
+        -m?*) _oxssh_reply_words "${{cur#-m}}" "-m" {macs}; return 0 ;;
+        -i?*) _oxssh_complete_files "${{cur#-i}}" "-i"; return 0 ;;
+        -F?*) _oxssh_complete_files "${{cur#-F}}" "-F"; return 0 ;;
+        -E?*) _oxssh_complete_files "${{cur#-E}}" "-E"; return 0 ;;
+        -I?*) _oxssh_complete_files "${{cur#-I}}" "-I"; return 0 ;;
+        -S?*) _oxssh_reply_words "${{cur#-S}}" "-S" none; _oxssh_complete_files "${{cur#-S}}" "-S"; return 0 ;;
+        -J?*) _oxssh_complete_jump_hosts "${{cur#-J}}" "-J" "$cfg_file"; return 0 ;;
+    esac
+
+    # 6. Flag completion (`--...` or `-...`)
+    case "$cur" in
+        --*)
+            _oxssh_reply_words "$cur" "" {long_flags}
+            return 0
+            ;;
+        -*)
+            _oxssh_reply_words "$cur" "" {short_flags} {long_flags}
+            return 0
+            ;;
+    esac
+
+    # 7. Positional destination `[user@]hostname`
+    if [ "$seen_host" -eq 0 ]; then
+        _oxssh_complete_user_host "$cur" "" "$cfg_file"
+    fi
+    return 0
+}}
+
+if type complete >/dev/null 2>&1; then
+    complete -F _oxssh_complete oxssh
+    if _oxssh_ssh_bin="$(command -v ssh 2>/dev/null)"; then
+        case "$_oxssh_ssh_bin:$(readlink "$_oxssh_ssh_bin" 2>/dev/null || true)" in
+            *oxssh*) complete -F _oxssh_complete ssh ;;
+        esac
+    fi
+    unset _oxssh_ssh_bin
+fi

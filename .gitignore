@@ -8,3 +8,5 @@
 *.swp
 .DS_Store
 .envrc.local
+
+__pycache__/

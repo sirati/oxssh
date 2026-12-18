@@ -1,0 +1,230 @@
+use super::*;
+
+impl ConnectParams {
+    /// Construct default [`ConnectParams`] targeting `(host, port)` with `auth`.
+    pub fn new(host: impl Into<String>, port: u16, auth: UnifiedAuthConfig) -> Self {
+        Self {
+            host: host.into(),
+            connect_host: None,
+            alt_targets: Vec::new(),
+            port,
+            quic_port: None,
+            address_family: AddressFamily::Any,
+            multipath_mode: MultipathMode::Auto,
+            tcp_companion: TcpCompanionMode::Auto,
+            tcp_companion_links: DEFAULT_TCP_COMPANION_LINKS,
+            transport_mode: TransportMode::Auto,
+            known_hosts: KnownHostsStore::new(),
+            host_key_policy: HostKeyPolicy::Ask,
+            known_hosts_write_path: None,
+            hash_known_hosts: true,
+            quic_host_key_prompt: None,
+            ssh2_host_key_prompt: None,
+            auth,
+            zero_rtt: None,
+            handshake_id: None,
+            prebuilt_zero_rtt_envelope: None,
+            forward_secret_zero_rtt_envelopes: None,
+            redundancy_mode: RedundancyMode::Auto,
+            udpmux_links: DEFAULT_UDPMUX_LINKS,
+            ssh3_url_path: DEFAULT_SSH3_URL_PATH.to_owned(),
+            connect_timeout: Duration::from_secs(15),
+            udp_preference_grace: DEFAULT_UDP_PREFERENCE_GRACE,
+            enable_bbr: true,
+            idle_timeout_secs: 300,
+            keepalive_secs: 15,
+            capabilities: Capabilities::client_default(),
+            require_post_quantum: false,
+            local_bind_addr: None,
+        }
+    }
+
+    /// Construct [`ConnectParams`] from a resolved OpenSSH / OxSSH client host config.
+    pub fn from_resolved(resolved: &ResolvedHostConfig) -> Result<Self> {
+        let mut store = KnownHostsStore::new();
+        for p in &resolved.user_known_hosts_files {
+            if p != Path::new("/dev/null") && p != Path::new("none") {
+                store.load_file(p)?;
+            }
+        }
+        for p in &resolved.global_known_hosts_files {
+            if p != Path::new("/dev/null") && p != Path::new("none") {
+                store.load_file(p)?;
+            }
+        }
+        let write_path = resolved
+            .user_known_hosts_files
+            .first()
+            .filter(|p| *p != Path::new("/dev/null") && *p != Path::new("none"))
+            .cloned();
+
+        let host_key_name = resolved
+            .host_key_alias
+            .clone()
+            .unwrap_or_else(|| resolved.hostname.clone());
+
+        let mut params = Self::new(
+            host_key_name,
+            resolved.port,
+            UnifiedAuthConfig::from_resolved(resolved),
+        );
+        params.connect_host = Some(resolved.hostname.clone());
+        params.alt_targets = resolved.alt_hostnames.clone();
+        params.quic_port = resolved.quic_port;
+        params.address_family = resolved.address_family;
+        params.multipath_mode = resolved.multipath;
+        params.tcp_companion = resolved.tcp_companion;
+        params.transport_mode = resolved.transport_mode;
+        store.set_ssh2_algorithms(&resolved.compat_options);
+        params.known_hosts = store;
+        params.host_key_policy = host_key_policy_from_config(resolved.strict_host_key_checking);
+        params.known_hosts_write_path = write_path;
+        params.hash_known_hosts = resolved.hash_known_hosts;
+        params.redundancy_mode = resolved.redundancy_mode;
+        params.udpmux_links = resolved.udpmux_links.max(1);
+        params.ssh3_url_path = resolved.url_path.clone();
+        params.connect_timeout = Duration::from_secs(resolved.connect_timeout_secs.unwrap_or(15));
+        params.keepalive_secs = if resolved.server_alive_interval_secs > 0 {
+            resolved.server_alive_interval_secs
+        } else {
+            15
+        };
+        if resolved.server_alive_interval_secs > 0 {
+            let alive_window = resolved
+                .server_alive_interval_secs
+                .saturating_mul(u64::from(resolved.server_alive_count_max.max(1)))
+                .saturating_mul(2);
+            params.idle_timeout_secs = params.idle_timeout_secs.max(alive_window);
+        }
+        params.capabilities.screen_diff = resolved.screen_diff != ScreenDiffMode::No;
+        params.capabilities.shell_assist = resolved.shell_assist;
+        params.capabilities.nested_passthrough = resolved.nested_terminal_passthrough;
+        params.capabilities.multipath = resolved.multipath != MultipathMode::Off;
+        params.require_post_quantum = resolved.require_post_quantum;
+        if let Some(ref bind) = resolved.bind_address
+            && let Ok(ip) = bind.parse::<IpAddr>()
+        {
+            params.local_bind_addr = Some(SocketAddr::new(ip, 0));
+        }
+        Ok(params)
+    }
+
+    pub fn effective_dial_host(&self) -> &str {
+        self.connect_host.as_deref().unwrap_or(&self.host)
+    }
+
+    pub fn effective_quic_port(&self) -> u16 {
+        self.quic_port.unwrap_or(self.port)
+    }
+
+    /// Capabilities advertised in `ClientHello`, ensuring `multipath` is disabled when
+    /// `multipath_mode == MultipathMode::Off`.
+    pub fn effective_capabilities(&self) -> Capabilities {
+        let mut caps = self.capabilities;
+        if self.multipath_mode == MultipathMode::Off {
+            caps.multipath = false;
+        }
+        caps
+    }
+
+    /// Attach a [`SealedSpearheadBatch`] produced by [`oxssh_crypto::ClientChallengeVault`],
+    /// binding both `handshake_id` and all distinct per-route forward-secret 0-RTT envelopes.
+    pub fn set_forward_secret_zero_rtt(&mut self, batch: &SealedSpearheadBatch) {
+        self.handshake_id = Some(batch.handshake_id);
+        self.forward_secret_zero_rtt_envelopes = Some(batch.envelopes.clone());
+    }
+
+    pub(super) fn build_ssh2_client_config(&self) -> Ssh2ClientConfig {
+        let mut cfg = Ssh2ClientConfig::new(self.host.clone(), self.port);
+        cfg.host_key_policy = self.host_key_policy;
+        cfg.known_hosts = self.known_hosts.clone();
+        let has_ca = cfg
+            .known_hosts
+            .entries()
+            .iter()
+            .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority);
+        let base = oxssh_ssh2::preferred_algorithms(self.require_post_quantum, has_ca);
+        cfg.preferred = Some(
+            oxssh_ssh2::kex::resolve_compat_overrides(base, self.known_hosts.ssh2_algorithms()).0,
+        );
+        cfg.known_hosts_write_path = self.known_hosts_write_path.clone();
+        cfg.hash_known_hosts = self.hash_known_hosts;
+        cfg.host_key_prompt = self.ssh2_host_key_prompt.clone();
+        cfg.require_post_quantum = self.require_post_quantum;
+        cfg.connect_timeout = self.connect_timeout;
+        cfg.nodelay = true;
+        cfg
+    }
+
+    pub(super) fn build_ssh3_client_config(&self) -> Result<Ssh3ClientConfig> {
+        let auth = self.auth.to_ssh3_client_auth()?;
+        let authority = format!("{}:{}", self.host, self.effective_quic_port());
+        let mut cfg = Ssh3ClientConfig::new(
+            authority,
+            self.ssh3_url_path.clone(),
+            self.auth.username.clone(),
+            auth,
+        );
+        cfg.connect_timeout = self.connect_timeout;
+        Ok(cfg)
+    }
+}
+
+pub(super) async fn connect_ssh3_with_fallback(
+    conn: quinn::Connection,
+    params: &ConnectParams,
+) -> Result<Ssh3Client> {
+    if let Ok(cfg) = params.build_ssh3_client_config() {
+        return Ssh3Client::connect_on_connection(conn, cfg).await;
+    }
+    // Fall back to ssh-agent JWT signing when no local private key / password / bearer token is set.
+    if params.auth.pubkey_auth && params.auth.try_agent {
+        let conv_id = oxssh_ssh3::export_ssh3_conversation_id(&conn)?;
+        let mut agent = oxssh_ssh2::connect_agent_client(&params.auth.agent).await?;
+        let identities = agent
+            .request_identities()
+            .await
+            .map_err(|e| OxError::AuthFailed(format!("ssh-agent list identities failed: {e}")))?;
+        let authority = format!("{}:{}", params.host, params.effective_quic_port());
+        let mut last_err = OxError::AuthFailed("no ssh-agent keys accepted by SSH3 server".into());
+        for identity in identities {
+            let pk = identity.public_key();
+            let Ok((signing_input, alg, ssh_hash)) =
+                oxssh_ssh3::wire::build_ssh3_jwt_signing_input_for_pubkey(
+                    &pk,
+                    &params.auth.username,
+                    &conv_id,
+                    oxssh_ssh3::wire::DEFAULT_JWT_TTL_SECS,
+                )
+            else {
+                continue;
+            };
+            let Ok(sig) = agent
+                .sign_request_signature(&pk, ssh_hash, signing_input.as_bytes())
+                .await
+            else {
+                continue;
+            };
+            let Ok(jwt) =
+                oxssh_ssh3::wire::finish_ssh3_jwt_with_ssh_signature(&signing_input, alg, &sig)
+            else {
+                continue;
+            };
+            let mut cfg = Ssh3ClientConfig::new(
+                authority.clone(),
+                params.ssh3_url_path.clone(),
+                params.auth.username.clone(),
+                Ssh3ClientAuth::BearerToken(jwt),
+            );
+            cfg.connect_timeout = params.connect_timeout;
+            match Ssh3Client::connect_on_connection(conn.clone(), cfg).await {
+                Ok(client) => return Ok(client),
+                Err(e) => last_err = e,
+            }
+        }
+        return Err(last_err);
+    }
+    params
+        .build_ssh3_client_config()
+        .and_then(|_| unreachable!())
+}

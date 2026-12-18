@@ -1,0 +1,95 @@
+use super::*;
+use crate::wire::{OXSSH_PROTO_VERSION, decode_payload, encode_payload};
+
+#[test]
+fn diagnostics_only_identify_the_message_kind() {
+    let auth = AuthMethodPayload::Password {
+        password: "sensitive".into(),
+    };
+    assert_eq!(format!("{auth:?}"), "Password");
+    let msg = OxMessage::AuthRequest {
+        username: "alice".into(),
+        method: auth,
+    };
+    assert_eq!(format!("{msg:?}"), "AuthRequest");
+    let grant = BulkSidecarGrantWire {
+        handshake_id: [0; 16],
+        grant_token: [99; 32],
+        max_rx_ram_bytes: 4096,
+        max_datagram_bytes: 1200,
+    };
+    assert!(!format!("{grant:?}").contains("99"));
+}
+
+#[test]
+fn append_only_extension_variants_roundtrip_and_preserve_existing_tags() {
+    let hello = OxMessage::ClientHello {
+        version: OXSSH_PROTO_VERSION,
+        handshake_id: HandshakeId([0xAB; 16]),
+        attempt_idx: 0,
+        username: "alice".into(),
+        capabilities: Capabilities::client_default(),
+        zero_rtt: None,
+    };
+    let hello_bytes = encode_payload(&hello).expect("encode client hello");
+    // Tag 0 must remain ClientHello for strict wire backwards compatibility.
+    assert_eq!(hello_bytes[0], 0);
+    assert_eq!(
+        decode_payload::<OxMessage>(&hello_bytes).expect("decode client hello"),
+        hello
+    );
+
+    let msgs = vec![
+        OxMessage::ExtensionNegotiate {
+            extensions: vec![
+                oxssh_core::EXT_BULK_TRANSPORT_V1.to_string(),
+                oxssh_core::EXT_APP_TRANSPORT_V1.to_string(),
+            ],
+        },
+        OxMessage::ExtensionNegotiateReply {
+            supported: vec![oxssh_core::EXT_BULK_TRANSPORT_V1.to_string()],
+            bulk_grant: Some(BulkSidecarGrantWire {
+                handshake_id: [0x11; 16],
+                grant_token: [0x22; 32],
+                max_rx_ram_bytes: 16 * 1024 * 1024,
+                max_datagram_bytes: 1200,
+            }),
+        },
+        OxMessage::BulkSidecarAuth {
+            is_qmux: true,
+            group_id: [0x22; 16],
+            max_rx_ram_bytes: 16 * 1024 * 1024,
+            relay_secret: None,
+            handshake_id: [0x11; 16],
+            grant_token: [0x22; 32],
+            binding_mac: [0x33; 32],
+        },
+        OxMessage::TrustedRelayOpen {
+            transfer_id: 42,
+            target_host: "target.internal".into(),
+            target_port: 2222,
+            ticket: vec![1, 2, 3, 4],
+            custody_ram_bytes: 16 * 1024 * 1024,
+        },
+        OxMessage::TrustedRelayAck {
+            accepted: true,
+            custody_ram_bytes: 8 * 1024 * 1024,
+            message: "ok".into(),
+        },
+        OxMessage::RichTransportOpen {
+            mode: 1,
+            max_rx_ram: 16 * 1024 * 1024,
+        },
+        OxMessage::RichTransportAck {
+            accepted: true,
+            max_rx_ram: 16 * 1024 * 1024,
+            message: String::new(),
+        },
+    ];
+
+    for msg in msgs {
+        let encoded = encode_payload(&msg).expect("encode extension msg");
+        let decoded: OxMessage = decode_payload(&encoded).expect("decode extension msg");
+        assert_eq!(decoded, msg);
+    }
+}

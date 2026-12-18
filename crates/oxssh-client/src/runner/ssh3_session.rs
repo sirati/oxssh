@@ -1,0 +1,227 @@
+use super::legacy_input::{Channel, InputOutcome, Keyboard};
+use super::*;
+
+pub(super) async fn run_ssh3_session(
+    client: std::sync::Arc<Ssh3Client>,
+    jump_specs: &[JumpConnectSpec],
+    opts: PrimarySessionOptions,
+    forward_registry: ForwardRegistryHandle,
+) -> Result<i32> {
+    let session_started = Instant::now();
+    diag_debug2!(
+        "Opening SSH3 session stream (pty={}).",
+        if opts.allocate_pty { "yes" } else { "no" }
+    );
+    let session = client.open_session().await?;
+    diag_debug1!("Opened SSH3 session stream.");
+
+    for (k, v) in &opts.env_vars {
+        diag_debug2!("Sending env {}", diag::format_env_for_diag(k, v));
+        let _ = session.set_env(k, v).await;
+    }
+    if opts.forward_agent {
+        let _ = session.request_agent_forwarding().await;
+    }
+    if opts.allocate_pty {
+        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
+        let size = local_window_size().unwrap_or_default();
+        diag_debug1!("Requesting pty ({}, {}x{}).", term, size.cols, size.rows);
+        session.request_pty(&term, size, Bytes::new()).await?;
+    }
+    if opts.is_subsystem {
+        let sub = opts
+            .command
+            .as_deref()
+            .ok_or_else(|| OxError::Config("subsystem (-s) requires a subsystem name".into()))?;
+        diag_debug1!("Sending subsystem: {}", sub);
+        session.request_subsystem(sub).await?;
+    } else if let Some(ref cmd) = opts.command {
+        diag_debug1!("Sending command: {}", diag::command_label(cmd));
+        session.request_exec(cmd).await?;
+    } else {
+        diag_debug1!("Entering interactive session.");
+        session.request_shell().await?;
+    }
+
+    let established_guard = diag::SessionEstablishedGuard::enter();
+    let raw_guard = if opts.allocate_pty {
+        diag::RawModeDiagGuard::enter()
+    } else {
+        None
+    };
+
+    let (writer, mut reader) = session.split();
+    let (mut stdin_rx, user_disconnect_rx, escape_ctrl) = if opts.stdin_null {
+        let (_never_tx, rx) = watch::channel(false);
+        (None, rx, None)
+    } else {
+        let effective_esc = if opts.allocate_pty {
+            opts.escape_char
+        } else {
+            EscapeChar::None
+        };
+        let handle = spawn_stdin_reader(effective_esc);
+        (
+            Some(handle.rx),
+            handle.user_disconnect_rx,
+            Some(handle.escape_ctrl),
+        )
+    };
+    let mut resize_rx = if opts.allocate_pty {
+        Some(spawn_resize_watcher())
+    } else {
+        None
+    };
+
+    let close_client = Arc::clone(&client);
+    let race_outcome = race_with_user_disconnect(user_disconnect_rx, async {
+        if opts.stdin_null {
+            let _ = writer.send_eof().await;
+        }
+        let (chaff_tx, mut chaff_rx) = if opts.allocate_pty
+            && let Some(cfg) = build_chaff_config(opts.obscure_keystroke_timing)
+        {
+            let (tx, rx) = KeystrokeChaffScheduler::spawn(cfg, 128);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let mut keyboard = Keyboard::new(
+            Channel::Ssh3(&client, &writer),
+            &opts, jump_specs, &forward_registry, escape_ctrl.as_ref(), chaff_tx,
+        );
+        let mut exit_code: Option<i32> = None;
+        let mut stdin_eof_sent = opts.stdin_null;
+        let mut bytes_sent: u64 = 0;
+        let mut bytes_received: u64 = 0;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
+                    match maybe_in {
+                        Some(StdinChunk::Data(bytes)) => {
+                            match keyboard.handle(bytes, &mut stdin_rx, &mut bytes_sent).await? {
+                                InputOutcome::Continue => {}
+                                InputOutcome::WriteFailed => return Ok(SessionExitOutcome::Exited {
+                                    code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                    tx_total: bytes_sent,
+                                    rx_total: bytes_received,
+                                }),
+                                InputOutcome::Disconnect => return Ok(SessionExitOutcome::UserDisconnect {
+                                    already_printed: true,
+                                }),
+                            }
+                        }
+                        Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
+                            stdin_eof_sent = true;
+                            let _ = writer.send_eof().await;
+                        }
+                    }
+                }
+
+                maybe_ev = reader.recv_event() => {
+                    match maybe_ev {
+                        Some(Ssh3SessionEvent::Stdout(data)) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            keyboard.on_stdout(&data)?;
+                        }
+                        Some(Ssh3SessionEvent::Stderr(data)) => {
+                            bytes_received = bytes_received.saturating_add(data.len() as u64);
+                            write_local_stderr(&data)?;
+                        }
+                        Some(Ssh3SessionEvent::ExitStatus(code)) => {
+                            exit_code = Some(code as i32);
+                        }
+                        Some(Ssh3SessionEvent::ExitSignal { signal_name, .. }) => {
+                            exit_code = Some(signal_exit_code(&signal_name));
+                        }
+                        Some(Ssh3SessionEvent::Eof) | None => {
+                            return Ok::<SessionExitOutcome, OxError>(SessionExitOutcome::Exited {
+                                code: exit_code.unwrap_or(0),
+                                tx_total: bytes_sent,
+                                rx_total: bytes_received,
+                            });
+                        }
+                    }
+                }
+
+                maybe_frame = recv_opt(&mut chaff_rx), if chaff_rx.is_some() => {
+                    let Some(frame) = maybe_frame else {
+                        chaff_rx = None;
+                        continue;
+                    };
+                    if let ChaffFrame::Data { payload, .. } = frame {
+                        bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
+                        if writer.send_stdin(Bytes::from(payload)).await.is_err() {
+                            return Ok(SessionExitOutcome::Exited {
+                                code: exit_code.unwrap_or(EXIT_CODE_ERROR),
+                                tx_total: bytes_sent,
+                                rx_total: bytes_received,
+                            });
+                        }
+                    }
+                }
+
+                maybe_size = recv_opt(&mut resize_rx), if resize_rx.is_some() => {
+                    if let Some(size) = maybe_size {
+                        keyboard.on_resize(size);
+                        let _ = writer.window_change(size).await;
+                    } else {
+                        resize_rx = None;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    match race_outcome {
+        DisconnectRace::UserDisconnect => {
+            let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            close_client.close();
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::Exited {
+            code,
+            tx_total,
+            rx_total,
+        })) => {
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Exit status {}", code);
+            diag_debug1!(
+                "Transferred: sent {}, received {} bytes, in {:.1} seconds",
+                tx_total,
+                rx_total,
+                session_started.elapsed().as_secs_f64()
+            );
+            Ok(code)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::UserDisconnect { already_printed })) => {
+            if !already_printed {
+                let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
+            }
+            close_client.close();
+            drop(raw_guard);
+            drop(established_guard);
+            diag_debug1!("Session closed by user escape sequence.");
+            Ok(EXIT_CODE_ERROR)
+        }
+        DisconnectRace::Completed(Ok(SessionExitOutcome::LocalDetached)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Ok(0)
+        }
+        DisconnectRace::Completed(Err(err)) => {
+            drop(raw_guard);
+            drop(established_guard);
+            Err(err)
+        }
+    }
+}
