@@ -39,6 +39,7 @@ pub(super) async fn handle_session_escape(
             if state.enhance.active_overlay_kind() == Some(OverlayKind::StatsHud) {
                 let _ = state.enhance.dismiss_floating_overlay();
             } else if state.enhance.can_render_floating_overlay() {
+                state.enhance.stats_hud_mouse_capture = !state.enhance.remote_mouse_active();
                 let overlay = build_stats_hud_overlay(
                     state.client,
                     state.session_id,
@@ -150,6 +151,8 @@ pub(super) async fn handle_session_escape(
                     );
                     if want_on {
                         if state.enhance.can_render_floating_overlay() {
+                            state.enhance.stats_hud_mouse_capture =
+                                !state.enhance.remote_mouse_active();
                             let overlay = build_stats_hud_overlay(
                                 state.client,
                                 state.session_id,

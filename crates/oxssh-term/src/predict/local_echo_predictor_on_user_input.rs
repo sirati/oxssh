@@ -35,7 +35,7 @@ impl LocalEchoPredictor {
 
         if self.confirmed.is_alt_screen()
             || !self.confirmed.cursor().visible
-            || self.confirmed.terminal_modes().any_mouse()
+            || (self.confirmed.terminal_modes().any_mouse() && !self.overlay_mouse_only)
         {
             self.bump_epoch_unconfirmed();
             return Vec::new();
@@ -205,7 +205,7 @@ impl LocalEchoPredictor {
             && self.last_active
             && !self.pending.is_empty()
             && !post_snap.alt_screen
-            && !post_snap.modes.any_mouse()
+            && (!post_snap.modes.any_mouse() || self.overlay_mouse_only)
             && post_snap.cursor.visible
         {
             let mut sim = SimState::from_snapshot(&post_snap);

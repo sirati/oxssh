@@ -41,6 +41,7 @@ impl InteractiveEnhanceState {
                 pending_cpr_overlay: None,
                 overlay_cpr_gen: 0,
                 overlay_refresh_ticks: 0,
+                stats_hud_mouse_capture: false,
             };
         }
 
@@ -111,6 +112,7 @@ impl InteractiveEnhanceState {
             pending_cpr_overlay: None,
             overlay_cpr_gen: 0,
             overlay_refresh_ticks: 0,
+            stats_hud_mouse_capture: false,
         }
     }
 
@@ -119,22 +121,46 @@ impl InteractiveEnhanceState {
         self
     }
 
-    pub(super) fn sync_overlay_cleanup_flags(&self) {
-        let Some(ref dec) = self.screen_decoder else {
+    pub(super) fn sync_overlay_cleanup_flags(&mut self) {
+        let Some(dec) = self.screen_decoder.as_ref().filter(|d| d.has_active_overlay()) else {
             self.overlay_cleanup.clear();
+            if let Some(ref mut pred) = self.predictor {
+                pred.set_overlay_mouse_only(false);
+            }
             return;
         };
-        if !dec.has_active_overlay() {
-            self.overlay_cleanup.clear();
-            return;
-        }
-        let remote_modes = dec.snapshot().modes;
         let leave_alt = dec.overlay_uses_alt_screen_modal();
-        let disable_drag = leave_alt || (!remote_modes.mouse_drag && !remote_modes.mouse_motion);
-        let disable_sgr = leave_alt || !remote_modes.any_mouse();
+        let disable_drag = dec.overlay_enabled_mouse_drag();
+        let disable_sgr = dec.overlay_enabled_sgr_mouse();
         let show_cursor = dec.active_overlay_kind() == Some(OverlayKind::HelpModal);
         self.overlay_cleanup
             .update(disable_drag, disable_sgr, leave_alt, show_cursor);
+        if let Some(ref mut pred) = self.predictor {
+            pred.set_overlay_mouse_only(
+                (disable_drag || disable_sgr) && !dec.snapshot().modes.any_mouse(),
+            );
+        }
+    }
+
+    pub(super) fn remote_mouse_active(&self) -> bool {
+        self.screen_decoder
+            .as_ref()
+            .is_some_and(|d| d.snapshot().modes.any_mouse())
+    }
+
+    fn write_overlay_ansi(&mut self, ansi: &[u8]) -> Result<()> {
+        if ansi.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut pred) = self.predictor {
+            let wrapped = pred.wrap_local_overlay_output(ansi);
+            if !wrapped.is_empty() {
+                write_local_stdout(&wrapped)?;
+            }
+        } else {
+            write_local_stdout(ansi)?;
+        }
+        Ok(())
     }
 
     pub(super) fn can_render_floating_overlay(&self) -> bool {
@@ -165,19 +191,6 @@ impl InteractiveEnhanceState {
                 .is_some_and(ClientScreenDecoder::needs_cpr_for_overlay)
     }
 
-    fn clear_active_predictions(&mut self) -> Result<()> {
-        if let Some(ref mut pred) = self.predictor {
-            let clear = pred.clear_predictions();
-            if !clear.is_empty() {
-                if let Some(ref mut dec) = self.screen_decoder {
-                    dec.note_local_output(&clear);
-                }
-                write_local_stdout(&clear)?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn open_floating_overlay(
         &mut self,
         mut overlay: FloatingOverlay,
@@ -186,18 +199,20 @@ impl InteractiveEnhanceState {
         if !self.can_render_floating_overlay() {
             return Ok(false);
         }
-        self.clear_active_predictions()?;
-        if overlay.kind == OverlayKind::StatsHud && overlay.anchor.is_none() {
-            overlay.anchor = self.stats_hud_anchor;
+        if overlay.kind == OverlayKind::StatsHud {
+            self.stats_hud_mouse_capture = overlay.capture_mouse;
+            if overlay.anchor.is_none() {
+                overlay.anchor = self.stats_hud_anchor;
+            }
         }
         self.overlay_drag.reset();
         self.overlay_refresh_ticks = 0;
-        if let Some(ref mut dec) = self.screen_decoder {
-            let ansi = dec.show_overlay(overlay, cpr_cursor_row_0based);
-            if !ansi.is_empty() {
-                write_local_stdout(&ansi)?;
-            }
-        }
+        let ansi = self
+            .screen_decoder
+            .as_mut()
+            .map(|dec| dec.show_overlay(overlay, cpr_cursor_row_0based))
+            .unwrap_or_default();
+        self.write_overlay_ansi(&ansi)?;
         self.sync_overlay_cleanup_flags();
         Ok(true)
     }
@@ -206,13 +221,12 @@ impl InteractiveEnhanceState {
         if !self.has_active_overlay() {
             return Ok(());
         }
-        self.clear_active_predictions()?;
-        if let Some(ref mut dec) = self.screen_decoder {
-            let ansi = dec.update_overlay(overlay);
-            if !ansi.is_empty() {
-                write_local_stdout(&ansi)?;
-            }
-        }
+        let ansi = self
+            .screen_decoder
+            .as_mut()
+            .map(|dec| dec.update_overlay(overlay))
+            .unwrap_or_default();
+        self.write_overlay_ansi(&ansi)?;
         self.sync_overlay_cleanup_flags();
         Ok(())
     }
@@ -221,17 +235,18 @@ impl InteractiveEnhanceState {
         if !self.has_active_overlay() {
             return Ok(());
         }
-        if let Some(ref mut dec) = self.screen_decoder {
+        let ansi = if let Some(ref mut dec) = self.screen_decoder {
             let ansi = dec.move_overlay_to(screen_col, screen_row);
-            if !ansi.is_empty() {
-                write_local_stdout(&ansi)?;
-            }
             if dec.active_overlay_kind() == Some(OverlayKind::StatsHud)
                 && let Some(rect) = dec.active_overlay_rect_screen()
             {
                 self.stats_hud_anchor = Some((rect.col, rect.row));
             }
-        }
+            ansi
+        } else {
+            Vec::new()
+        };
+        self.write_overlay_ansi(&ansi)?;
         Ok(())
     }
 
@@ -240,12 +255,19 @@ impl InteractiveEnhanceState {
         self.overlay_drag.reset();
         self.overlay_input.clear();
         self.overlay_refresh_ticks = 0;
-        if let Some(ref mut dec) = self.screen_decoder
+        self.stats_hud_mouse_capture = false;
+        let ansi = if let Some(ref mut dec) = self.screen_decoder
             && dec.has_active_overlay()
         {
-            let ansi = dec.dismiss_overlay();
-            if !ansi.is_empty() {
-                write_local_stdout(&ansi)?;
+            dec.dismiss_overlay()
+        } else {
+            Vec::new()
+        };
+        self.write_overlay_ansi(&ansi)?;
+        if let Some(ref mut rl) = self.local_readline {
+            let re_overlay = rl.render_overlay_after_remote_diff();
+            if !re_overlay.is_empty() {
+                self.write_local_readline_render(&re_overlay)?;
             }
         }
         self.sync_overlay_cleanup_flags();

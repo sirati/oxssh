@@ -22,6 +22,7 @@ fn compose_preserves_background_and_repairs_split_wide_chars() {
         footer: Some("Press any key to close".into()),
         compact_line: None,
         anchor: None,
+        capture_mouse: true,
     };
 
     // Place a double-width CJK char straddling the left edge of the computed popup rect.
@@ -94,6 +95,7 @@ fn compact_single_line_badge_used_when_height_lt_3() {
         footer: None,
         compact_line: Some("QuicOxSSH UDP 18ms drop:0".into()),
         anchor: None,
+        capture_mouse: true,
     };
     let base = ScreenSnapshot::blank(80, 24);
     let (composed, rect) =
@@ -108,4 +110,33 @@ fn compact_single_line_badge_used_when_height_lt_3() {
     assert_eq!(composed.cell(rect.close_col_start + 1, 0).unwrap().ch, 'x');
     // StatsHud preserves cursor visibility so typing continues uninterrupted.
     assert!(composed.cursor.visible);
+}
+
+#[test]
+fn non_capturing_overlay_hides_close_on_plain_shell_and_shows_on_mouse_app() {
+    let overlay = FloatingOverlay {
+        kind: OverlayKind::StatsHud,
+        title: "OxSSH Stats".into(),
+        lines: vec!["Proto: QuicOxSSH".into()],
+        footer: Some("~S to close".into()),
+        compact_line: Some("UDP 12ms".into()),
+        anchor: None,
+        capture_mouse: false,
+    };
+    let plain_base = ScreenSnapshot::blank(60, 20);
+    let (plain_composed, plain_rect) =
+        compose_snapshot_with_overlay(&plain_base, &overlay, 0, 20).expect("plain compose");
+    assert!(!plain_composed.modes.any_mouse());
+    assert_eq!(plain_rect.close_col_start, plain_rect.close_col_end);
+    assert!(!plain_composed.row_text(plain_rect.row).contains("[x]"));
+
+    let mut mouse_base = ScreenSnapshot::blank(60, 20);
+    mouse_base.modes.mouse_click = true;
+    mouse_base.modes.sgr_mouse = true;
+    let (mouse_composed, mouse_rect) =
+        compose_snapshot_with_overlay(&mouse_base, &overlay, 0, 20).expect("mouse compose");
+    assert!(mouse_composed.modes.mouse_click);
+    assert!(!mouse_composed.modes.mouse_drag);
+    assert!(mouse_rect.close_col_start < mouse_rect.close_col_end);
+    assert!(mouse_composed.row_text(mouse_rect.row).contains("[x]"));
 }

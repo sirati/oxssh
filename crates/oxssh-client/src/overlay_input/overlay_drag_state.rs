@@ -54,18 +54,32 @@ impl OverlayDragState {
                 }
                 HudMouseAction::Consume
             }
-            OverlayHit::TitleBar | OverlayHit::Body => {
+            OverlayHit::TitleBar => {
                 if ev.is_left_press() {
                     self.dragging_offset = Some((
                         ev.col.saturating_sub(rect.col),
                         ev.row.saturating_sub(rect.row),
                     ));
+                    return HudMouseAction::Consume;
+                }
+                if !remote_modes.any_mouse() && ev.is_wheel() {
+                    return HudMouseAction::ReleaseCapture;
+                }
+                HudMouseAction::Consume
+            }
+            OverlayHit::Body => {
+                if !remote_modes.any_mouse() && (ev.is_any_button_click() || ev.is_wheel()) {
+                    return HudMouseAction::ReleaseCapture;
                 }
                 HudMouseAction::Consume
             }
             OverlayHit::Outside => {
                 if !remote_modes.any_mouse() {
-                    // Remote shell (`bash`/`zsh`) did not ask for mouse reporting: swallow!
+                    // On a plain shell (`bash`/`zsh`), clicking outside the title bar or
+                    // scrolling releases temporary HUD mouse capture so native scrollback works.
+                    if ev.is_any_button_click() || ev.is_wheel() {
+                        return HudMouseAction::ReleaseCapture;
+                    }
                     return HudMouseAction::Consume;
                 }
                 // If remote only asked for `?1000h` click/wheel (not `?1002h`/`?1003h`),

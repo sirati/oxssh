@@ -77,6 +77,20 @@ pub(super) async fn filter_overlay_input(state: &mut LiveSessionIo<'_>, bytes: V
                                         let _ = state.enhance.move_floating_overlay(col, row);
                                     }
                                     HudMouseAction::Consume => {}
+                                    HudMouseAction::ReleaseCapture => {
+                                        if state.enhance.stats_hud_mouse_capture {
+                                            state.enhance.stats_hud_mouse_capture = false;
+                                            let updated = build_stats_hud_overlay(
+                                                state.client,
+                                                state.session_id,
+                                                state.opts,
+                                                state.jump_specs,
+                                                *state.current_handoff,
+                                                state.enhance,
+                                            );
+                                            let _ = state.enhance.update_floating_overlay(updated);
+                                        }
+                                    }
                                     HudMouseAction::ForwardToRemote(raw) => {
                                         remaining.extend_from_slice(&raw);
                                     }

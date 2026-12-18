@@ -178,6 +178,9 @@ impl InteractiveEnhanceState {
                 write_local_stdout(&rendered)?;
             }
         }
+        if self.has_active_overlay() {
+            self.sync_overlay_cleanup_flags();
+        }
         if !re_overlay.is_empty() {
             self.write_local_readline_render(&re_overlay)?;
         }

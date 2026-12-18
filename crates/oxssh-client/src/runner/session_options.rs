@@ -81,4 +81,8 @@ pub(super) struct InteractiveEnhanceState {
     pub(super) pending_cpr_overlay: Option<FloatingOverlay>,
     pub(super) overlay_cpr_gen: u64,
     pub(super) overlay_refresh_ticks: u8,
+    /// Temporary client-side mouse capture for a freshly opened `StatsHud` on a non-mouse shell.
+    /// Released immediately when the user clicks outside the title bar or scrolls, restoring
+    /// native terminal scrollback (e.g. macOS Terminal.app).
+    pub(super) stats_hud_mouse_capture: bool,
 }

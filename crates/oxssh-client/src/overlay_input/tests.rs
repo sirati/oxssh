@@ -96,7 +96,7 @@ fn stats_hud_drag_close_and_click_through_routing() {
         ..TerminalModes::default()
     };
 
-    // Click outside on plain bash is silently consumed (no garbage leaked).
+    // Click outside on plain bash releases temporary HUD mouse capture so native scrollback works.
     let outside_click = ParsedMouseEvent {
         btn: 0,
         col: 5,
@@ -106,7 +106,31 @@ fn stats_hud_drag_close_and_click_through_routing() {
     };
     assert_eq!(
         drag.route_mouse(outside_click.clone(), rect, bash_modes),
-        HudMouseAction::Consume
+        HudMouseAction::ReleaseCapture
+    );
+
+    // Clicking the HUD body or scrolling the wheel on plain bash also releases capture.
+    let body_click = ParsedMouseEvent {
+        btn: 0,
+        col: 45,
+        row: 4,
+        is_release: false,
+        raw: b"\x1b[<0;46;5M".to_vec(),
+    };
+    assert_eq!(
+        drag.route_mouse(body_click, rect, bash_modes),
+        HudMouseAction::ReleaseCapture
+    );
+    let wheel_up = ParsedMouseEvent {
+        btn: 64,
+        col: 45,
+        row: 2,
+        is_release: false,
+        raw: b"\x1b[<64;46;3M".to_vec(),
+    };
+    assert_eq!(
+        drag.route_mouse(wheel_up, rect, bash_modes),
+        HudMouseAction::ReleaseCapture
     );
 
     // Same click outside on mouse-aware btop forwards verbatim!

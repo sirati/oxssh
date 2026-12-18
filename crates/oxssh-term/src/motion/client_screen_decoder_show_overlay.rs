@@ -99,8 +99,8 @@ impl ClientScreenDecoder {
                 min_row,
                 mut max_row_excl,
                 screen_row_offset,
+                rect: prev_rect,
                 prev_displayed,
-                ..
             } => {
                 // Allow a compact badge on a fresh primary shell to auto-expand smoothly once
                 // enough SSH-owned rows have accumulated!
@@ -111,16 +111,22 @@ impl ClientScreenDecoder {
                 } else {
                     max_row_excl = max_row_excl.max(owned_rows).min(self.shadow.rows);
                 }
+                // Preserve any local-only cells/cursor outside `prev_rect` (e.g. live
+                // `LocalReadline` typing) while restoring `prev_rect` from `self.shadow` so
+                // 600 ms stats refreshes or HUD drags never erase what the user is typing!
+                let mut base = prev_displayed.clone();
+                restore_rect_from_shadow(&mut base, &self.shadow, prev_rect);
+                base.modes = self.shadow.modes;
+                base.cursor.visible = self.shadow.cursor.visible;
                 let Some((composed, rect)) = compose_snapshot_with_overlay(
-                    &self.shadow,
+                    &base,
                     &next_overlay,
                     min_row,
                     max_row_excl,
                 ) else {
-                    let target = self.shadow.clone();
                     let restore = self.render_inplace_snapshot_diff(
                         &prev_displayed,
-                        &target,
+                        &base,
                         self.synchronized_output,
                         false,
                     );
@@ -208,5 +214,20 @@ impl ClientScreenDecoder {
         let mut next = state.overlay.clone();
         next.anchor = Some((screen_col, local_row));
         self.update_overlay(next)
+    }
+}
+
+/// Restore cells covered by `rect` (plus 1-col horizontal wide-glyph edge neighbors) in `dst`
+/// from the server-authoritative `shadow` snapshot, leaving all other cells untouched.
+fn restore_rect_from_shadow(dst: &mut ScreenSnapshot, shadow: &ScreenSnapshot, rect: OverlayRect) {
+    let col_start = rect.col.saturating_sub(1);
+    let col_end = rect.col.saturating_add(rect.width).saturating_add(1).min(dst.cols).min(shadow.cols);
+    let row_end = rect.row.saturating_add(rect.height).min(dst.rows).min(shadow.rows);
+    for r in rect.row..row_end {
+        for c in col_start..col_end {
+            if let (Some(src_cell), Some(dst_cell)) = (shadow.cell(c, r), dst.cell_mut(c, r)) {
+                *dst_cell = *src_cell;
+            }
+        }
     }
 }

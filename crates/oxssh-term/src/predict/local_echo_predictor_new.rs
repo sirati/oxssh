@@ -19,6 +19,7 @@ impl LocalEchoPredictor {
             rendered_cells: BTreeMap::new(),
             predicted_cursor: None,
             last_active: false,
+            overlay_mouse_only: false,
             activation: activation::ActivationState::new(),
             input_decoder: input_parser::InputDecoder::new(),
             clock_origin: Instant::now(),
@@ -134,6 +135,55 @@ impl LocalEchoPredictor {
             self.auto_rtt_threshold_ms,
             self.auto_loss_threshold,
         )
+    }
+
+    /// Inform the predictor whether mouse tracking is currently enabled solely by a client-side
+    /// floating overlay (not by the remote app), so predictive echo is not falsely suspended.
+    pub fn set_overlay_mouse_only(&mut self, active: bool) {
+        self.overlay_mouse_only = active;
+    }
+
+    /// Wrap client-only floating overlay ANSI output so any currently rendered predictive echo
+    /// is temporarily restored before the overlay paint and re-applied afterward without clearing
+    /// pending predictions, resetting epoch confirmation, or polluting `self.confirmed`.
+    #[must_use]
+    pub fn wrap_local_overlay_output(&mut self, overlay_ansi: &[u8]) -> Vec<u8> {
+        if overlay_ansi.is_empty() {
+            return Vec::new();
+        }
+        if self.rendered_cells.is_empty() && self.predicted_cursor.is_none() {
+            return overlay_ansi.to_vec();
+        }
+        let snap = self.confirmed.snapshot();
+        let active_style = self.confirmed.active_style();
+        let mut out = Vec::with_capacity(overlay_ansi.len() + self.rendered_cells.len() * 16 + 32);
+        self.emit_restore_to_confirmed(&mut out, &snap, active_style);
+        out.extend_from_slice(overlay_ansi);
+
+        if self.epoch_confirmed && self.last_active && !self.pending.is_empty() {
+            let mut sim = SimState::from_snapshot(&snap);
+            let mut valid_len = 0;
+            for &op in &self.pending {
+                if sim.apply(&snap, op) {
+                    valid_len += 1;
+                } else {
+                    break;
+                }
+            }
+            self.pending.truncate(valid_len);
+            if !self.pending.is_empty() {
+                let now_ms = self.elapsed_ms();
+                let underline = self.activation.should_underline(
+                    self.mode,
+                    self.underline_predictions,
+                    self.pending.front().map(|op| op.sent_ms()),
+                    now_ms,
+                );
+                let re_pred = self.render_overlay_delta(&snap, active_style, &sim, underline);
+                out.extend_from_slice(&re_pred);
+            }
+        }
+        out
     }
 
     /// Advance glitch detection timers using an explicit millisecond timestamp.

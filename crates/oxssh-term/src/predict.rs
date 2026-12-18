@@ -160,6 +160,9 @@ pub struct LocalEchoPredictor {
     predicted_cursor: Option<(u16, u16)>,
     /// Whether prediction was active on the most recent user input call.
     last_active: bool,
+    /// `true` when mouse tracking on the local terminal was enabled solely by a client-side
+    /// floating overlay (not by the remote application), so predictive echo stays active.
+    overlay_mouse_only: bool,
     activation: activation::ActivationState,
     input_decoder: input_parser::InputDecoder,
     clock_origin: Instant,

@@ -9,7 +9,8 @@ pub fn compose_snapshot_with_overlay(
     min_row: u16,
     max_row_excl: u16,
 ) -> Option<(ScreenSnapshot, OverlayRect)> {
-    let rect = overlay.compute_rect(base.cols, min_row, max_row_excl)?;
+    let show_close = base.modes.any_mouse() || overlay.capture_mouse;
+    let rect = overlay.compute_rect_with_close(base.cols, min_row, max_row_excl, show_close)?;
     let mut out = base.clone();
     repair_split_wide_edges(&mut out, rect);
 
@@ -25,16 +26,18 @@ pub fn compose_snapshot_with_overlay(
         for c in rect.col..rect.col.saturating_add(rect.width) {
             put_cell(&mut out, c, r, ' ', body_st);
         }
-        let max_text = usize::from(rect.width.saturating_sub(6));
+        let max_text = usize::from(rect.width.saturating_sub(if show_close { 6 } else { 2 }));
         let compact = overlay.compact_line.as_deref().unwrap_or(&overlay.title);
         let chars = sanitize_overlay_chars(compact, max_text);
         for (i, ch) in chars.into_iter().enumerate() {
             put_cell(&mut out, rect.col + 1 + i as u16, r, ch, title_st);
         }
-        for (i, ch) in ['[', 'x', ']'].into_iter().enumerate() {
-            let c = rect.close_col_start.saturating_add(i as u16);
-            if c < rect.col.saturating_add(rect.width) {
-                put_cell(&mut out, c, r, ch, close_st);
+        if show_close && rect.close_col_start < rect.close_col_end {
+            for (i, ch) in ['[', 'x', ']'].into_iter().enumerate() {
+                let c = rect.close_col_start.saturating_add(i as u16);
+                if c < rect.col.saturating_add(rect.width) {
+                    put_cell(&mut out, c, r, ch, close_st);
+                }
             }
         }
     } else {
@@ -52,8 +55,12 @@ pub fn compose_snapshot_with_overlay(
         }
         put_cell(&mut out, right, top, '╮', border_st);
 
-        // Close button `[x]` on top border.
-        if rect.close_col_end <= right && rect.close_col_start > left {
+        // Close button `[x]` on top border when mouse interaction is active.
+        if show_close
+            && rect.close_col_start < rect.close_col_end
+            && rect.close_col_end <= right
+            && rect.close_col_start > left
+        {
             if rect.close_col_start > left + 1 {
                 put_cell(&mut out, rect.close_col_start - 1, top, ' ', border_st);
             }
@@ -65,8 +72,13 @@ pub fn compose_snapshot_with_overlay(
             }
         }
 
-        // Title starting at `left + 2` up to `close_col_start - 2`.
-        let max_title = usize::from(rect.close_col_start.saturating_sub(left.saturating_add(4)));
+        // Title starting at `left + 2` up to `close_col_start - 2` (or `right - 1` when no `[x]`).
+        let title_limit = if show_close && rect.close_col_start > left {
+            rect.close_col_start.saturating_sub(1)
+        } else {
+            right
+        };
+        let max_title = usize::from(title_limit.saturating_sub(left.saturating_add(3)));
         if max_title > 0 {
             let title_chars = sanitize_overlay_chars(overlay.title.trim(), max_title);
             if !title_chars.is_empty() {
@@ -75,7 +87,7 @@ pub fn compose_snapshot_with_overlay(
                     put_cell(&mut out, left + 3 + i as u16, top, *ch, title_st);
                 }
                 let after = left + 3 + title_chars.len() as u16;
-                if after < rect.close_col_start.saturating_sub(1) {
+                if after < title_limit {
                     put_cell(&mut out, after, top, ' ', title_st);
                 }
             }
@@ -139,14 +151,16 @@ pub fn compose_snapshot_with_overlay(
         }
     }
 
-    // Enable button-event drag mouse tracking so `[x]` clicks and HUD dragging work even on
-    // plain shells (`bash`/`zsh`). Preserve legacy non-SGR mouse encoding if the remote app
-    // explicitly requested X10 mouse without SGR.
-    if !out.modes.mouse_drag && !out.modes.mouse_motion {
-        out.modes.mouse_drag = true;
-    }
-    if !base.modes.any_mouse() {
-        out.modes.sgr_mouse = true;
+    // Only enable button-event drag / SGR mouse tracking when the overlay explicitly requests
+    // temporary mouse capture. Otherwise leave `out.modes` identical to `base.modes` so native
+    // terminal scrollback (e.g. macOS Terminal.app) is never locked out on plain shells.
+    if overlay.capture_mouse {
+        if !out.modes.mouse_drag && !out.modes.mouse_motion {
+            out.modes.mouse_drag = true;
+        }
+        if !base.modes.any_mouse() {
+            out.modes.sgr_mouse = true;
+        }
     }
 
     if overlay.kind == OverlayKind::HelpModal {

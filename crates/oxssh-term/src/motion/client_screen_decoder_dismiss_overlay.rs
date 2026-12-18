@@ -152,6 +152,12 @@ impl ClientScreenDecoder {
             let mut parser: Processor = Processor::new();
             parser.advance(&mut applier, ansi_bytes);
             applier.finish();
+            let saw_clear = applier.saw_explicit_clear;
+            let scrolled_len = applier.scrolled_out.len();
+            if !prev_displayed.alt_screen && !saw_clear {
+                let cur_logical = scrolled_len + usize::from(prev_displayed.cursor.row);
+                self.primary_local_max_line = self.primary_local_max_line.max(cur_logical);
+            }
             self.local_style_dirty = true;
             return;
         }

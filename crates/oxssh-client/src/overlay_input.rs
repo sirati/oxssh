@@ -65,6 +65,9 @@ pub enum HudMouseAction {
     MoveTo { col: u16, row: u16 },
     /// Consumed by the HUD (body click, drag release, or mouse event over non-mouse shell).
     Consume,
+    /// User clicked outside the title bar or scrolled on a non-mouse shell: disable temporary
+    /// HUD mouse capture so native terminal scrollback (e.g. macOS Terminal.app) resumes.
+    ReleaseCapture,
     /// Outside the HUD on a mouse-aware remote app (`btop`/`htop`/`vim`) — forward verbatim.
     ForwardToRemote(Vec<u8>),
 }

@@ -51,6 +51,11 @@ pub struct FloatingOverlay {
     pub compact_line: Option<String>,
     /// Optional explicit top-left anchor `(col, row)` in 0-based shadow coordinates.
     pub anchor: Option<(u16, u16)>,
+    /// When `true`, temporarily enables client-side drag/SGR mouse tracking (`?1002h`/`?1006h`)
+    /// even if the remote shell does not request mouse reporting. When `false`, the overlay never
+    /// turns on mouse reporting (preserving native terminal scrollback on macOS Terminal.app) and
+    /// only shows `[x]` / accepts mouse clicks when the remote app already has mouse enabled.
+    pub capture_mouse: bool,
 }
 
 #[cfg(test)]

@@ -11,6 +11,18 @@ impl FloatingOverlay {
     /// Compute the clamped [`OverlayRect`] within `cols` and vertical band `[min_row..max_row_excl)`.
     #[must_use]
     pub fn compute_rect(&self, cols: u16, min_row: u16, max_row_excl: u16) -> Option<OverlayRect> {
+        self.compute_rect_with_close(cols, min_row, max_row_excl, self.capture_mouse)
+    }
+
+    /// Compute the clamped [`OverlayRect`], reserving `[x]` close-button columns only when `show_close` is `true`.
+    #[must_use]
+    pub fn compute_rect_with_close(
+        &self,
+        cols: u16,
+        min_row: u16,
+        max_row_excl: u16,
+        show_close: bool,
+    ) -> Option<OverlayRect> {
         let avail_h = max_row_excl.saturating_sub(min_row);
         if cols < 12 || avail_h == 0 {
             return None;
@@ -19,7 +31,8 @@ impl FloatingOverlay {
         // Compact single-line badge fallback when safe vertical space is < 3 rows.
         if avail_h < 3 {
             let compact = self.compact_line.as_deref().unwrap_or(&self.title);
-            let desired_w = display_len(compact).saturating_add(6); // " " + text + " [x] "
+            let pad = if show_close { 6 } else { 2 }; // " " + text + (" [x] " | " ")
+            let desired_w = display_len(compact).saturating_add(pad);
             let width = desired_w.clamp(8, usize::from(cols)) as u16;
             let default_col = cols.saturating_sub(width);
             let default_row = min_row;
@@ -30,8 +43,12 @@ impl FloatingOverlay {
                 ),
                 None => (default_col, default_row),
             };
-            let close_end = col.saturating_add(width).saturating_sub(1);
-            let close_start = close_end.saturating_sub(3).max(col);
+            let (close_start, close_end) = if show_close {
+                let end = col.saturating_add(width).saturating_sub(1);
+                (end.saturating_sub(3).max(col), end)
+            } else {
+                (0, 0)
+            };
             return Some(OverlayRect {
                 col,
                 row,
@@ -43,7 +60,8 @@ impl FloatingOverlay {
             });
         }
 
-        let title_w = display_len(&self.title).saturating_add(11); // "╭─ " + title + "  [x] ─╮"
+        let title_pad = if show_close { 11 } else { 6 }; // "╭─ " + title + ("  [x] ─╮" | " ─╮")
+        let title_w = display_len(&self.title).saturating_add(title_pad);
         let body_max_w = self
             .lines
             .iter()
@@ -93,9 +111,13 @@ impl FloatingOverlay {
             None => (default_col, default_row),
         };
 
-        // Top border places `[x]` right before `─╮`: cols `[col + width - 5 .. col + width - 2)`.
-        let close_end = col.saturating_add(width).saturating_sub(2);
-        let close_start = close_end.saturating_sub(3).max(col.saturating_add(1));
+        // Top border places `[x]` right before `─╮` only when `show_close` is enabled.
+        let (close_start, close_end) = if show_close {
+            let end = col.saturating_add(width).saturating_sub(2);
+            (end.saturating_sub(3).max(col.saturating_add(1)), end)
+        } else {
+            (0, 0)
+        };
 
         Some(OverlayRect {
             col,
@@ -135,112 +157,57 @@ pub(super) const fn style_overlay_bg() -> TermColor {
     TermColor::Rgb(22, 27, 36)
 }
 
-pub(super) const fn style_border(kind: OverlayKind) -> CellStyle {
+pub(super) const fn base_style(fg: TermColor, bold: bool) -> CellStyle {
     CellStyle {
-        fg: match kind {
+        fg,
+        bg: style_overlay_bg(),
+        bold,
+        dim: false,
+        italic: false,
+        underline: false,
+        double_underline: false,
+        curly_underline: false,
+        blink: false,
+        inverse: false,
+        hidden: false,
+        strikeout: false,
+    }
+}
+
+pub(super) const fn style_border(kind: OverlayKind) -> CellStyle {
+    base_style(
+        match kind {
             OverlayKind::HelpModal => TermColor::Rgb(110, 195, 240),
             OverlayKind::StatsHud => TermColor::Rgb(105, 215, 175),
         },
-        bg: style_overlay_bg(),
-        bold: false,
-        dim: false,
-        italic: false,
-        underline: false,
-        double_underline: false,
-        curly_underline: false,
-        blink: false,
-        inverse: false,
-        hidden: false,
-        strikeout: false,
-    }
+        false,
+    )
 }
 
 pub(super) const fn style_title(kind: OverlayKind) -> CellStyle {
-    CellStyle {
-        fg: match kind {
+    base_style(
+        match kind {
             OverlayKind::HelpModal => TermColor::Rgb(145, 220, 255),
             OverlayKind::StatsHud => TermColor::Rgb(140, 240, 200),
         },
-        bg: style_overlay_bg(),
-        bold: true,
-        dim: false,
-        italic: false,
-        underline: false,
-        double_underline: false,
-        curly_underline: false,
-        blink: false,
-        inverse: false,
-        hidden: false,
-        strikeout: false,
-    }
+        true,
+    )
 }
 
 pub(super) const fn style_close_btn() -> CellStyle {
-    CellStyle {
-        fg: TermColor::Rgb(250, 120, 130),
-        bg: style_overlay_bg(),
-        bold: true,
-        dim: false,
-        italic: false,
-        underline: false,
-        double_underline: false,
-        curly_underline: false,
-        blink: false,
-        inverse: false,
-        hidden: false,
-        strikeout: false,
-    }
+    base_style(TermColor::Rgb(250, 120, 130), true)
 }
 
 pub(super) const fn style_body() -> CellStyle {
-    CellStyle {
-        fg: TermColor::Rgb(232, 238, 246),
-        bg: style_overlay_bg(),
-        bold: false,
-        dim: false,
-        italic: false,
-        underline: false,
-        double_underline: false,
-        curly_underline: false,
-        blink: false,
-        inverse: false,
-        hidden: false,
-        strikeout: false,
-    }
+    base_style(TermColor::Rgb(232, 238, 246), false)
 }
 
 pub(super) const fn style_section_header() -> CellStyle {
-    CellStyle {
-        fg: TermColor::Rgb(250, 215, 130),
-        bg: style_overlay_bg(),
-        bold: true,
-        dim: false,
-        italic: false,
-        underline: false,
-        double_underline: false,
-        curly_underline: false,
-        blink: false,
-        inverse: false,
-        hidden: false,
-        strikeout: false,
-    }
+    base_style(TermColor::Rgb(250, 215, 130), true)
 }
 
 pub(super) const fn style_footer() -> CellStyle {
-    CellStyle {
-        fg: TermColor::Rgb(155, 168, 188),
-        bg: style_overlay_bg(),
-        bold: false,
-        dim: false,
-        italic: false,
-        underline: false,
-        double_underline: false,
-        curly_underline: false,
-        blink: false,
-        inverse: false,
-        hidden: false,
-        strikeout: false,
-    }
+    base_style(TermColor::Rgb(155, 168, 188), false)
 }
 
 pub(super) fn put_cell(snap: &mut ScreenSnapshot, col: u16, row: u16, ch: char, style: CellStyle) {

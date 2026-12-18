@@ -40,6 +40,7 @@ fn overlay_over_fast_scrolling_primary_tree_leaves_zero_scrollback_corruption_an
         footer: Some("Drag | [x] or ~S".into()),
         compact_line: Some("QuicOxSSH UDP 18ms".into()),
         anchor: None,
+        capture_mouse: true,
     };
     let open_ansi = decoder.show_overlay(hud.clone(), None);
     assert!(
@@ -169,6 +170,7 @@ fn overlay_over_live_alt_screen_renders_background_through_and_restores_lossless
         footer: Some("Press any key".into()),
         compact_line: None,
         anchor: None,
+        capture_mouse: false,
     };
     client_term.feed(&decoder.show_overlay(modal, None));
     let rect = decoder.active_overlay_rect_screen().expect("modal rect");
@@ -244,6 +246,7 @@ fn overlay_on_partially_filled_primary_screen_scrolls_up_preserving_pre_ssh_and_
         footer: Some("[x]".into()),
         compact_line: Some("UDP 12ms".into()),
         anchor: None,
+        capture_mouse: true,
     };
     client_term.feed(&decoder.show_overlay(hud, Some(20)));
     // Pre-SSH lines above row 10 MUST be completely untouched!

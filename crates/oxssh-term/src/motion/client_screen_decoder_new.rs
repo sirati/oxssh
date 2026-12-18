@@ -91,6 +91,34 @@ impl ClientScreenDecoder {
         )
     }
 
+    /// Returns `true` when the active overlay itself enabled `?1002h` drag tracking on top of
+    /// a remote screen that did not request `?1002h`/`?1003h`.
+    #[must_use]
+    pub fn overlay_enabled_mouse_drag(&self) -> bool {
+        let Some(ref st) = self.active_overlay else {
+            return false;
+        };
+        let disp_modes = match &st.mode {
+            OverlayRenderMode::InPlace { prev_displayed, .. } => prev_displayed.modes,
+            OverlayRenderMode::AltScreenModal { displayed, .. } => displayed.modes,
+        };
+        disp_modes.mouse_drag && !self.shadow.modes.mouse_drag
+    }
+
+    /// Returns `true` when the active overlay itself enabled `?1006h` SGR mouse tracking on top of
+    /// a remote screen that did not request `?1006h`.
+    #[must_use]
+    pub fn overlay_enabled_sgr_mouse(&self) -> bool {
+        let Some(ref st) = self.active_overlay else {
+            return false;
+        };
+        let disp_modes = match &st.mode {
+            OverlayRenderMode::InPlace { prev_displayed, .. } => prev_displayed.modes,
+            OverlayRenderMode::AltScreenModal { displayed, .. } => displayed.modes,
+        };
+        disp_modes.sgr_mouse && !self.shadow.modes.sgr_mouse
+    }
+
     /// Returns `true` when a one-shot local CPR (`\x1b[6n`) cursor-row probe is helpful to
     /// calibrate mouse coordinates on a partially filled relative primary screen.
     #[must_use]

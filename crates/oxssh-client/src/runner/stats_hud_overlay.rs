@@ -119,13 +119,19 @@ pub(super) fn build_help_modal_overlay(
             lines.push(trimmed.to_owned());
         }
     }
+    let footer = if enhance.remote_mouse_active() {
+        "Press any key or click [x] to close"
+    } else {
+        "Press any key to close"
+    };
     FloatingOverlay {
         kind: OverlayKind::HelpModal,
         title: "OxSSH Help & Connection".to_owned(),
         lines,
-        footer: Some("Press any key or click [x] to close".to_owned()),
+        footer: Some(footer.to_owned()),
         compact_line: None,
         anchor: None,
+        capture_mouse: false,
     }
 }
 
@@ -208,13 +214,23 @@ pub(super) fn build_stats_hud_overlay(
         stats.path.lost_packets,
     );
 
+    let remote_mouse = enhance.remote_mouse_active();
+    let capture_mouse = !remote_mouse && enhance.stats_hud_mouse_capture;
+    let footer = if remote_mouse {
+        "Drag title to move | [x] or ~S to close"
+    } else if capture_mouse {
+        "Drag title | click outside: scroll | [x]/~S"
+    } else {
+        "~S to close (scrollback active)"
+    };
     FloatingOverlay {
         kind: OverlayKind::StatsHud,
         title: "OxSSH Stats".to_owned(),
         lines,
-        footer: Some("Drag to move | [x] or ~S to close".to_owned()),
+        footer: Some(footer.to_owned()),
         compact_line: Some(compact_line),
         anchor: None,
+        capture_mouse,
     }
 }
 
