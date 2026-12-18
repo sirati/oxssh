@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "dirs",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs",
  "hex",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-multipath"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-mux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "oxssh-core",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "crossterm",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-rich"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-session"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-shell"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "oxssh-core",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-ssh2"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-ssh3"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-term"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alacritty_terminal",
  "oxssh-core",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-transport"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-udpmux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "oxssh-core",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "oxsshd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
