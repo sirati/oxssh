@@ -73,8 +73,9 @@ impl OxServerRuntime {
         );
         let cwd = default_cwd(&entry.account);
         let effective_cmd = forced.or(requested_exec);
-        let warn_login = login_warning::should_warn(
+        let login_warnings = login_warning::warnings_for(
             self.degraded_config,
+            entry.auth_key_algorithm.as_deref(),
             is_shell,
             pty_spec.is_some(),
             &entry.account.shell,
@@ -129,9 +130,9 @@ impl OxServerRuntime {
                 }
                 return;
             }
-            if warn_login {
+            for warning in login_warnings {
                 let _ = session_handle
-                    .extended_data(channel_id, 1, login_warning::stderr())
+                    .extended_data(channel_id, 1, login_warning::stderr(&warning))
                     .await;
             }
             if print_motd && let Some(motd) = read_motd_bytes() {

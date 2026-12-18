@@ -150,6 +150,7 @@ pub struct OxServerConnectionHandle {
     /// (`SessionReconnect` 0-RTT or `SessionResume` 1-RTT/0-RTT) and is strictly restricted
     /// to resuming/managing ONLY `sid` (never opening new sessions or touching other sessions).
     pub scoped_session_id: Option<SessionId>,
+    pub(super) auth_key_algorithm: Option<String>,
     pub(super) conn: quinn::Connection,
     pub(super) ctrl_out_tx: mpsc::Sender<OxMessage>,
     pub(super) multipath_hub: OxMultipathHub,

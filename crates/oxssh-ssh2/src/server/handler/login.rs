@@ -199,6 +199,7 @@ impl Ssh2ServerHandler {
             remote_sshid,
             permissions,
             effective_policy: self.effective_policy.clone().map(Box::new),
+            auth_key_algorithm: self.factors.key_algorithm.clone(),
             session_handle: session.handle(),
         };
         if self.event_tx.send(ev).await.is_err() {

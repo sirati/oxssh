@@ -1,6 +1,7 @@
 use super::*;
 
 impl OxServerRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn ssh2_authenticated(
         &mut self,
         conn_id: ConnectionId,
@@ -8,6 +9,7 @@ impl OxServerRuntime {
         peer_addr: Option<SocketAddr>,
         permissions: AuthorizedPermissions,
         effective_policy: Option<Box<EffectiveServerConfig>>,
+        auth_key_algorithm: Option<String>,
         session_handle: oxssh_ssh2::russh::server::Handle,
     ) {
         let peer_ip = peer_addr
@@ -47,6 +49,7 @@ impl OxServerRuntime {
                 permissions,
                 effective,
                 account: bundle.account,
+                auth_key_algorithm,
                 session_handle,
                 forwards: ConnectionForwardState::default(),
                 channels: HashMap::new(),

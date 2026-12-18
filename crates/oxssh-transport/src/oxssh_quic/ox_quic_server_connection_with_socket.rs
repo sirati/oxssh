@@ -13,6 +13,21 @@ impl OxQuicServer {
         event_tx: mpsc::Sender<OxServerEvent>,
         adaptive_socket: Option<Arc<AdaptiveRedundancySocket>>,
     ) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        self.handle_connection_with_socket_since(conn, ddos, permit, event_tx, adaptive_socket, now)
+            .await
+    }
+
+    /// Drive a single accepted `quinn::Connection`, charging `login_grace_time` from `accepted_at`.
+    pub async fn handle_connection_with_socket_since(
+        &self,
+        conn: quinn::Connection,
+        ddos: DdosHandle,
+        permit: Option<StartupPermit>,
+        event_tx: mpsc::Sender<OxServerEvent>,
+        adaptive_socket: Option<Arc<AdaptiveRedundancySocket>>,
+        accepted_at: tokio::time::Instant,
+    ) -> Result<()> {
         require_primary_alpn(&conn)?;
         let (_sock_tx, sock_rx) = watch::channel(adaptive_socket);
         let sock_rx_opt = Some(sock_rx);
@@ -20,11 +35,19 @@ impl OxQuicServer {
         let peer_ip = peer_addr.ip();
         let conn_id = OxConnectionId(self.next_conn_id.fetch_add(1, Ordering::Relaxed));
 
-        let pre_auth = tokio::time::timeout(
-            self.config.login_grace_time,
-            self.run_pre_auth(&conn, peer_addr, &ddos, &event_tx),
-        )
-        .await;
+        let pre_auth = if self.config.login_grace_time == Duration::MAX {
+            Ok(self.run_pre_auth(&conn, peer_addr, &ddos, &event_tx).await)
+        } else {
+            let remaining = self
+                .config
+                .login_grace_time
+                .checked_sub(accepted_at.elapsed())
+                .filter(|d| !d.is_zero());
+            match remaining {
+                Some(rem) => tokio::time::timeout(rem, self.run_pre_auth(&conn, peer_addr, &ddos, &event_tx)).await.map_err(|_| ()),
+                None => Err(()),
+            }
+        };
 
         let auth_ok = match pre_auth {
             Ok(Ok(PreAuthOutcome::Primary(ok))) => *ok,
@@ -74,6 +97,11 @@ impl OxQuicServer {
         let (shutdown_tx, mut shutdown_rx_w) = watch::channel(false);
         let demux = DatagramDemuxHandle::spawn(conn.clone(), shutdown_tx.subscribe());
 
+        let auth_key_algorithm = auth_ok
+            .authed_pubkey_openssh
+            .as_deref()
+            .and_then(|s| s.split_whitespace().next())
+            .map(str::to_owned);
         let conn_handle = OxServerConnectionHandle {
             relay_bytes: Arc::new(AtomicU64::new(0)),
             relay_registry: self.relay_registry.clone(),
@@ -83,6 +111,7 @@ impl OxQuicServer {
             capabilities: auth_ok.capabilities,
             permissions: auth_ok.permissions,
             scoped_session_id: auth_ok.scoped_session_id,
+            auth_key_algorithm,
             conn: conn.clone(),
             ctrl_out_tx: ctrl_out_tx.clone(),
             multipath_hub: self.multipath_hub.clone(),

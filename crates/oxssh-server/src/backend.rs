@@ -179,6 +179,7 @@ struct Ssh2ConnEntry {
     permissions: AuthorizedPermissions,
     effective: EffectiveServerConfig,
     account: UserAccountSummary,
+    auth_key_algorithm: Option<String>,
     session_handle: oxssh_ssh2::russh::server::Handle,
     forwards: ConnectionForwardState,
     channels: HashMap<oxssh_ssh2::russh::ChannelId, Ssh2ChannelState>,

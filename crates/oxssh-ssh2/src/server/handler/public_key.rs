@@ -142,7 +142,7 @@ impl Ssh2ServerHandler {
                     eff,
                     MethodKind::PublicKey,
                     perms,
-                    Some(key.public_key.key_data()),
+                    Some((key.public_key.key_data(), key.algorithm.as_str().to_owned())),
                     started,
                 )
                 .await
@@ -212,7 +212,7 @@ impl Ssh2ServerHandler {
                     eff,
                     MethodKind::PublicKey,
                     perms,
-                    Some(certificate.public_key()),
+                    Some((certificate.public_key(), signature.to_certificate_type())),
                     started,
                 )
                 .await

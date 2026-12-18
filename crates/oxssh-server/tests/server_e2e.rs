@@ -220,6 +220,9 @@ mod exec_pty_shell_accept_env_tests;
 #[path = "server_e2e/internal_sftp_read_write_jail_tests.rs"]
 mod internal_sftp_read_write_jail_tests;
 #[cfg(unix)]
+#[path = "server_e2e/legacy_key_login_warning_tests.rs"]
+mod legacy_key_login_warning_tests;
+#[cfg(unix)]
 #[path = "server_e2e/live_config_reload_and_privsep_tests.rs"]
 mod live_config_reload_and_privsep_tests;
 #[cfg(unix)]

@@ -6,6 +6,7 @@ use oxssh_crypto::authorized_keys::PermitTarget;
 #[derive(Default)]
 pub(super) struct Factors {
     pub(super) verified_flags: Option<u8>,
+    pub(super) key_algorithm: Option<String>,
     completed: Vec<MethodKind>,
     keys: Vec<KeyData>,
     permissions: Option<AuthorizedPermissions>,
@@ -103,12 +104,12 @@ impl Ssh2ServerHandler {
         eff: Option<EffectiveServerConfig>,
         kind: MethodKind,
         permissions: AuthorizedPermissions,
-        key: Option<&KeyData>,
+        key: Option<(&KeyData, String)>,
         started: tokio::time::Instant,
     ) -> std::result::Result<Auth, russh::Error> {
         let flags = self.factors.verified_flags.take();
         if !self.can_attempt(user, eff.as_ref(), kind)
-            || key.is_some_and(|k| {
+            || key.as_ref().is_some_and(|(k, _)| {
                 self.factors.used_key(k) || !security_key_allowed(k, &permissions, eff.as_ref(), flags)
             })
         {
@@ -128,8 +129,9 @@ impl Ssh2ServerHandler {
             }
             self.factors.bound = Some((user.to_owned(), policy.clone()));
             self.factors.permissions = Some(permissions);
-            if let Some(key) = key {
+            if let Some((key, alg)) = key {
                 self.factors.keys.push(key.clone());
+                self.factors.key_algorithm = Some(alg);
             }
             return Ok(Auth::Reject {
                 proceed_with_methods: Some(next),
@@ -162,6 +164,9 @@ impl Ssh2ServerHandler {
         // Partial success and unsigned public-key probes never disarm it.
         if self.login_grace.as_ref().is_some_and(|g| !g.finish()) {
             return Err(russh::Error::Disconnect);
+        }
+        if let Some((_, alg)) = key {
+            self.factors.key_algorithm = Some(alg);
         }
         self.authenticated_user = Some(user.to_owned());
         self.permissions = Some(permissions);

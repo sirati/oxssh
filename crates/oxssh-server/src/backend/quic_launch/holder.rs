@@ -164,15 +164,17 @@ pub(super) async fn start(
     // Emit `/etc/motd` on non-persistent interactive shells without disturbing persistent ring
     // offsets or opt-in `screen_diff` streams.
     let mut offset_shift = 0u64;
-    if login_warning::should_warn(
+    for warning in login_warning::warnings_for(
         ctx.degraded_config,
+        ctx.conn.auth_key_algorithm(),
         is_interactive_shell,
         is_pty,
         &ctx.account.shell,
     ) {
-        let (notice, shift) = login_warning::quic_message(ctx.persist, screen_diff_enabled);
+        let (notice, shift) =
+            login_warning::quic_message(&warning, offset_shift, ctx.persist, screen_diff_enabled);
         let _ = write_message(&mut send, &notice).await;
-        offset_shift = shift;
+        offset_shift += shift;
     }
     if is_interactive_shell
         && !ctx.persist

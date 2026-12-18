@@ -16,6 +16,11 @@ impl OxServerConnectionHandle {
         &self.conn
     }
 
+    /// Public key algorithm used to authenticate this connection, if any.
+    pub fn auth_key_algorithm(&self) -> Option<&str> {
+        self.auth_key_algorithm.as_deref()
+    }
+
     /// Open a server-initiated reverse-TCP forwarded stream to the client (`StreamPriority::Forward`).
     pub async fn open_reverse_tcp_channel(
         &self,

@@ -98,14 +98,21 @@ pub(super) async fn drive_ssh3_session(
         (None, Ssh3Launch::Shell) => None,
     };
 
+    let auth_key_alg = match &conv.auth_method {
+        oxssh_ssh3::Ssh3AuthMethod::PublicKeyJwt { public_key } => {
+            Some(public_key.algorithm().as_str().to_owned())
+        }
+        _ => None,
+    };
     let (mut writer, reader) = session.split();
-    if login_warning::should_warn(
+    for warning in login_warning::warnings_for(
         degraded_config,
+        auth_key_alg.as_deref(),
         is_shell,
         pty_spec.is_some(),
         &account.shell,
     ) {
-        let _ = writer.send_stderr(login_warning::stderr()).await;
+        let _ = writer.send_stderr(login_warning::stderr(&warning)).await;
     }
     if is_shell
         && effective.print_motd

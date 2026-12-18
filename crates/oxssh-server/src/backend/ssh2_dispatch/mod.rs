@@ -15,6 +15,7 @@ impl OxServerRuntime {
                 peer_addr,
                 permissions,
                 effective_policy,
+                auth_key_algorithm,
                 session_handle,
                 ..
             } => {
@@ -24,6 +25,7 @@ impl OxServerRuntime {
                     peer_addr,
                     permissions,
                     effective_policy,
+                    auth_key_algorithm,
                     session_handle,
                 )
                 .await

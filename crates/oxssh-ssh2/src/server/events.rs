@@ -66,6 +66,7 @@ pub enum Ssh2ServerEvent {
         remote_sshid: String,
         permissions: AuthorizedPermissions,
         effective_policy: Option<Box<EffectiveServerConfig>>,
+        auth_key_algorithm: Option<String>,
         session_handle: RusshServerHandle,
     },
     /// Client requested to open a `"session"` channel.
