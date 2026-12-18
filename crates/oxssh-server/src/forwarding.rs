@@ -114,6 +114,8 @@ mod ox_reverse_udp_listen;
 pub use ox_reverse_udp_listen::*;
 mod streamlocal;
 pub use streamlocal::*;
+mod streamlocal_access;
+pub use streamlocal_access::*;
 mod ox_x11_forward;
 pub use ox_x11_forward::*;
 mod ssh2;

@@ -96,6 +96,8 @@ pub fn handle_ssh2_streamlocal_listen(
     policy: ForwardingPolicy<'_>,
     state: &mut ConnectionForwardState,
     socket_path: String,
+    uid: u32,
+    gid: u32,
     session_handle: oxssh_ssh2::russh::server::Handle,
 ) -> bool {
     if policy.check_remote_streamlocal().is_err() {
@@ -106,6 +108,9 @@ pub fn handle_ssh2_streamlocal_listen(
     {
         use std::os::unix::fs::FileTypeExt;
         let path = PathBuf::from(&socket_path);
+        if verify_streamlocal_bind(&path, uid, gid, true).is_err() {
+            return false;
+        }
         if path.exists() {
             let is_sock = std::fs::symlink_metadata(&path)
                 .map(|m| m.file_type().is_socket())
@@ -120,6 +125,12 @@ pub fn handle_ssh2_streamlocal_listen(
         let Some(identity) = socket_identity(&path) else {
             return false;
         };
+        if chown_bound_socket(&path, uid, gid).is_err() {
+            if socket_identity(&path) == Some(identity) {
+                let _ = std::fs::remove_file(&path);
+            }
+            return false;
+        }
         let (stop_tx, mut stop_rx) = watch::channel(false);
         state.streamlocal.insert(
             socket_path.clone(),

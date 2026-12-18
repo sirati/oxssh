@@ -79,7 +79,7 @@ use crate::auth::{
     verify_password_sync,
 };
 use crate::forwarding::{
-    ConnectionForwardState, ForwardingPolicy, handle_ox_agent_forward,
+    ConnectionForwardState, ForwardingPolicy, can_serve_user_streamlocal, handle_ox_agent_forward,
     handle_ox_reverse_tcp_cancel, handle_ox_reverse_tcp_listen, handle_ox_reverse_udp_cancel,
     handle_ox_reverse_udp_listen, handle_ox_streamlocal_cancel, handle_ox_streamlocal_listen,
     handle_ox_x11_forward, handle_ssh2_agent_forward, handle_ssh2_reverse_tcp_cancel,

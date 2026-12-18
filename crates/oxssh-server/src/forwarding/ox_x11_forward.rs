@@ -197,6 +197,8 @@ pub fn spawn_ssh2_direct_tcp(
 pub fn spawn_ssh2_direct_streamlocal(
     policy: ForwardingPolicy<'_>,
     socket_path: String,
+    uid: u32,
+    gid: u32,
     channel: oxssh_ssh2::russh::Channel<oxssh_ssh2::russh::server::Msg>,
     acceptor: ChannelOpenAcceptor,
 ) {
@@ -212,6 +214,15 @@ pub fn spawn_ssh2_direct_streamlocal(
 
     #[cfg(unix)]
     {
+        if let Err(err) = verify_streamlocal_connect(std::path::Path::new(&socket_path), uid, gid) {
+            debug!(error = %err, "SSH2 direct-streamlocal denied by Unix DAC");
+            tokio::spawn(async move {
+                acceptor
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+            });
+            return;
+        }
         tokio::spawn(async move {
             match tokio::net::UnixStream::connect(&socket_path).await {
                 Ok(mut uds) => {

@@ -73,10 +73,17 @@ impl OxServerRuntime {
         acceptor: oxssh_ssh2::ChannelOpenAcceptor,
     ) {
         if let Some(entry) = self.ssh2_conns.get(&conn_id)
-            && can_access_user_files(entry.account.uid)
+            && can_serve_user_streamlocal(entry.account.uid)
         {
             let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
-            spawn_ssh2_direct_streamlocal(pol, socket_path, channel, acceptor);
+            spawn_ssh2_direct_streamlocal(
+                pol,
+                socket_path,
+                entry.account.uid,
+                entry.account.gid,
+                channel,
+                acceptor,
+            );
         } else {
             tokio::spawn(async move {
                 acceptor
@@ -127,10 +134,18 @@ impl OxServerRuntime {
         reply: oneshot::Sender<bool>,
     ) {
         let ok = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id)
-            && can_access_user_files(entry.account.uid)
+            && can_serve_user_streamlocal(entry.account.uid)
         {
             let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
-            handle_ssh2_streamlocal_listen(pol, &mut entry.forwards, socket_path, session_handle)
+            let (uid, gid) = (entry.account.uid, entry.account.gid);
+            handle_ssh2_streamlocal_listen(
+                pol,
+                &mut entry.forwards,
+                socket_path,
+                uid,
+                gid,
+                session_handle,
+            )
         } else {
             false
         };

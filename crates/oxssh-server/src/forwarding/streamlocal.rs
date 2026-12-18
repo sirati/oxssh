@@ -4,6 +4,8 @@ use super::*;
 pub fn spawn_ox_streamlocal_open(
     policy: ForwardingPolicy<'_>,
     socket_path: String,
+    uid: u32,
+    gid: u32,
     recv: quinn::RecvStream,
     responder: OxChannelResponder,
 ) {
@@ -17,6 +19,13 @@ pub fn spawn_ox_streamlocal_open(
 
     #[cfg(unix)]
     {
+        if let Err(err) = verify_streamlocal_connect(std::path::Path::new(&socket_path), uid, gid) {
+            let msg = err.to_string();
+            tokio::spawn(async move {
+                responder.reject(msg).await;
+            });
+            return;
+        }
         tokio::spawn(async move {
             match tokio::net::UnixStream::connect(&socket_path).await {
                 Ok(mut uds) => {
@@ -53,11 +62,14 @@ pub fn spawn_ox_streamlocal_open(
 
 /// Handle `OxServerEvent::StreamLocalListen` (remote Unix domain socket bind with
 /// `StreamLocalBindMask` + `StreamLocalBindUnlink`).
+#[allow(clippy::too_many_arguments)]
 pub fn handle_ox_streamlocal_listen(
     policy: ForwardingPolicy<'_>,
     state: &mut ConnectionForwardState,
     conn: OxServerConnectionHandle,
     socket_path: String,
+    uid: u32,
+    gid: u32,
     bind_mask: u32,
     unlink: bool,
 ) -> OxControlReply {
@@ -70,6 +82,9 @@ pub fn handle_ox_streamlocal_listen(
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
         let path = PathBuf::from(&socket_path);
+        if let Err(err) = verify_streamlocal_bind(&path, uid, gid, unlink) {
+            return OxControlReply::reject(err.to_string());
+        }
         if path.exists() {
             if !unlink {
                 return OxControlReply::reject(format!(
@@ -116,7 +131,9 @@ pub fn handle_ox_streamlocal_listen(
         let Some(identity) = socket_identity(&path) else {
             return OxControlReply::reject("failed to identify bound Unix socket");
         };
-        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(perm_mode)).is_err() {
+        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(perm_mode)).is_err()
+            || chown_bound_socket(&path, uid, gid).is_err()
+        {
             if socket_identity(&path) == Some(identity) {
                 let _ = std::fs::remove_file(&path);
             }

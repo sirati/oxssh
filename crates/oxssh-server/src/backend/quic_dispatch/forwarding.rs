@@ -9,10 +9,17 @@ impl OxServerRuntime {
         responder: oxssh_transport::OxChannelResponder,
     ) {
         if let Some(entry) = self.ox_conns.get(&conn.conn_id)
-            && can_access_user_files(entry.account.uid)
+            && can_serve_user_streamlocal(entry.account.uid)
         {
             let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
-            spawn_ox_streamlocal_open(pol, socket_path, recv, responder);
+            spawn_ox_streamlocal_open(
+                pol,
+                socket_path,
+                entry.account.uid,
+                entry.account.gid,
+                recv,
+                responder,
+            );
         } else {
             tokio::spawn(async move {
                 responder.reject("not authenticated").await;
@@ -29,15 +36,18 @@ impl OxServerRuntime {
         reply: oneshot::Sender<oxssh_transport::OxControlReply>,
     ) {
         let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id)
-            && can_access_user_files(entry.account.uid)
+            && can_serve_user_streamlocal(entry.account.uid)
         {
             let perms = conn.permissions.clone();
             let pol = ForwardingPolicy::new(&entry.effective, &perms);
+            let (uid, gid) = (entry.account.uid, entry.account.gid);
             handle_ox_streamlocal_listen(
                 pol,
                 &mut entry.forwards,
                 conn,
                 socket_path,
+                uid,
+                gid,
                 bind_mask,
                 unlink,
             )
