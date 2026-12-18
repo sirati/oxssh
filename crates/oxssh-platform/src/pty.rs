@@ -109,7 +109,7 @@ pub struct RawModeGuard {
     active: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 impl From<&str> for PtyCommand {

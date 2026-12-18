@@ -295,5 +295,5 @@ impl AgentForwardListener {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

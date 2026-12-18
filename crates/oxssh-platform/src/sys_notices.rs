@@ -44,6 +44,7 @@ pub const CANCELLED_SHUTDOWN_MESSAGE: &str = "Scheduled shutdown has been cancel
 /// Default polling interval for scheduled shutdown, nologin, and clock-jump checks.
 pub const DEFAULT_SYS_NOTICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+#[cfg(unix)]
 const DBUS_MATCH_LOGIN1_SIGNALS: &str = "type='signal',interface='org.freedesktop.login1.Manager'";
 const DBUS_MAX_FIELDS_BYTES: usize = 64 * 1024;
 const DBUS_MAX_BODY_BYTES: usize = 256 * 1024;
