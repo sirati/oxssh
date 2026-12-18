@@ -479,8 +479,21 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         )));
     }
 
+    for option in oxssh_config::client::unsupported_options(&resolved) {
+        eprintln!("oxssh: unsupported client option {option} has no effect");
+    }
     if args.print_config {
-        print!("{}", format_ssh_G(&resolved));
+        let mut effective = resolved.clone();
+        let known = load_known_hosts_store(&resolved)?;
+        let has_ca = known.entries().iter()
+            .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority);
+        let defaults = oxssh_ssh2::preferred_algorithms(resolved.require_post_quantum, has_ca);
+        let (pref, warnings, errors) = oxssh_ssh2::kex::resolve_compat_overrides(defaults, &resolved.compat_options);
+        for diagnostic in warnings.iter().chain(&errors) {
+            eprintln!("oxssh: {diagnostic}");
+        }
+        effective.compat_options.extend(oxssh_ssh2::kex::compat_algorithm_names(&pref));
+        print!("{}", format_ssh_G(&effective));
         return Ok(0);
     }
 
@@ -1182,11 +1195,11 @@ async fn connect_with_config(
             .iter()
             .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority)
         {
-            let base_pref = oxssh_ssh2::preferred_algorithms(false, true);
-            ssh2_cfg.preferred = Some(oxssh_ssh2::apply_compat_overrides(
+            let base_pref = oxssh_ssh2::preferred_algorithms(resolved.require_post_quantum, true);
+            ssh2_cfg.preferred = Some(oxssh_ssh2::kex::resolve_compat_overrides(
                 base_pref,
                 &resolved.compat_options,
-            )?);
+            ).0);
         }
         ssh2_cfg.host_key_prompt = params.ssh2_host_key_prompt.clone();
         let ssh2_auth = params.auth.to_ssh2_auth_config();
@@ -1388,6 +1401,13 @@ fn build_connect_params(
         "Loaded {} known_hosts entry(ies) for host key verification.",
         params.known_hosts.entries().len()
     );
+    let has_ca = params.known_hosts.entries().iter()
+        .any(|e| e.marker == oxssh_crypto::known_hosts::KnownHostMarker::CertAuthority);
+    let base = oxssh_ssh2::preferred_algorithms(resolved.require_post_quantum, has_ca);
+    let (_, warnings, errors) = oxssh_ssh2::kex::resolve_compat_overrides(base, &resolved.compat_options);
+    for diagnostic in warnings.iter().chain(&errors) {
+        eprintln!("oxssh: {diagnostic}");
+    }
     params.zero_rtt = zero_rtt;
 
     if !resolved.batch_mode {
@@ -5607,6 +5627,11 @@ async fn drive_ox_session_once(
                         }
                     },
                     OxSessionEvent::RemoteMessage(msg) => match msg {
+                        Ok(Some(OxMessage::SystemNotice {
+                            kind: SystemNoticeKind::General, message, ..
+                        })) if opts.allocate_pty && opts.command.is_none() && !opts.is_subsystem => {
+                            enhance.write_system_notice_stderr(&format_login_notice(&message))?;
+                        }
                         Ok(Some(OxMessage::SessionData {
                             offset,
                             is_stderr,
@@ -7112,6 +7137,7 @@ async fn open_mux_backend_session(
 
     match transport {
         ClientTransport::OxQuic(ox) => {
+            let login_pty = params.pty.is_some() && params.command.is_none() && params.subsystem.is_none();
             let (mut stream, driver, ipc) =
                 crate::mux_bulk::open(&ox, &params, ram_mb, require_pq).await?;
             for (k, v) in &params.env {
@@ -7169,6 +7195,14 @@ async fn open_mux_backend_session(
             tokio::spawn(async move {
                 loop {
                     match reader.recv_message().await {
+                        Ok(Some(OxMessage::SystemNotice {
+                            kind: SystemNoticeKind::General, message, ..
+                        })) if login_pty => {
+                            let ev = SessionOutputEvent::Stderr(format_login_notice(&message));
+                            if output_tx.send(ev).await.is_err() {
+                                break;
+                            }
+                        }
                         Ok(Some(OxMessage::SessionData {
                             is_stderr,
                             compressed_zstd,
@@ -9247,6 +9281,15 @@ fn write_local_stderr(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// These session-local notices must not affect persistent replay offsets.
+// Allow one bounded printable line and supply all terminal escapes locally.
+fn format_login_notice(message: &str) -> Vec<u8> {
+    let line: String = message.chars().take(512)
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    format!("\x1b[31m{line}\x1b[0m\r\n").into_bytes()
+}
+
 /// Format a server-broadcast [`SystemNoticeEvent`] cleanly for raw-mode stderr display,
 /// sanitizing stray terminal control bytes while preserving newlines as CRLF.
 pub fn format_system_notice(host: &str, notice: &SystemNoticeEvent) -> String {
@@ -9377,6 +9420,13 @@ fn run_query_option(query: &str) -> Result<i32> {
 mod tests {
     use super::*;
     use oxssh_term::ScreenDiffEngine;
+
+    #[test]
+    fn login_notice_cannot_inject_terminal_controls_or_extend_the_line() {
+        let notice = format_login_notice("warn\x1b]52;title\x07\r\n\u{009b}!");
+        assert_eq!(notice, b"\x1b[31mwarn]52;title!\x1b[0m\r\n");
+        assert_eq!(format_login_notice(&"x".repeat(4096)).len(), 512 + 11);
+    }
 
     #[test]
     fn saved_session_selectors_respect_account_and_pin() {

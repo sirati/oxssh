@@ -10,6 +10,7 @@
 
 use oxssh_session::sftp::bulk as sftp_bulk;
 
+mod algorithms;
 pub mod auth;
 pub mod backend;
 mod rich;

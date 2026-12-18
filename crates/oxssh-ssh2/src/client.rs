@@ -58,7 +58,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::kex::{
-    NegotiatedAlgorithms, apply_compat_overrides, is_post_quantum_kex, preferred_algorithms,
+    NegotiatedAlgorithms, is_post_quantum_kex, preferred_algorithms,
 };
 use crate::stream::{map_russh_error, split_channel_boxed};
 
@@ -279,7 +279,9 @@ impl Ssh2ClientConfig {
             .iter()
             .any(|e| e.marker == KnownHostMarker::CertAuthority);
         let base_pref = preferred_algorithms(resolved.require_post_quantum, has_ca);
-        let preferred = apply_compat_overrides(base_pref, &resolved.compat_options)?;
+        let (preferred, warnings, errors) = crate::kex::resolve_compat_overrides(base_pref, &resolved.compat_options);
+        for message in warnings { tracing::warn!(%message, "SSH2 configuration"); }
+        for message in errors { tracing::error!(%message, "SSH2 configuration"); }
 
         let forward_agent = match &resolved.forward_agent {
             ForwardAgent::No => None,

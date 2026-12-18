@@ -5,6 +5,8 @@
 //!
 //! Zero locks (`Mutex`/`RwLock`), zero `unsafe` code.
 
+mod login_warning;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -172,6 +174,11 @@ pub struct RunningServer {
 impl RunningServer {
     /// Start a complete `oxsshd` server with [`RunningServerOptions`].
     pub async fn start(options: RunningServerOptions) -> Result<Self> {
+        Self::start_with_algorithms(options, &Default::default()).await
+    }
+
+    /// Start using the OpenSSH transport lists returned by the extended loader.
+    pub async fn start_with_algorithms(options: RunningServerOptions, algorithms: &std::collections::BTreeMap<String,String>) -> Result<Self> {
         options.config.validate()?;
         if options.host_keys.is_empty() {
             return Err(OxError::Config(
@@ -252,13 +259,16 @@ impl RunningServer {
             challenge_pool.clone(),
             Some(Arc::clone(&nologin_check)),
         );
-        let ssh2_cfg = build_ssh2_server_config(
+        let mut ssh2_cfg = build_ssh2_server_config(
             &options.host_keys,
             privsep.clone(),
             &options.config,
             banner_text,
             Some(nologin_check),
         );
+        let degraded = options.config.tcp_enabled && crate::algorithms::configure(
+            &mut ssh2_cfg, &options.config, algorithms, &options.host_keys,
+        )?;
         let ssh3_cfg = build_ssh3_server_config(
             config_rx.clone(),
             options.auth_overrides.clone(),
@@ -319,7 +329,7 @@ impl RunningServer {
 
         let (runtime_ctrl_tx, runtime_ctrl_rx) = mpsc::channel::<RuntimeControlCmd>(64);
         let sys_notice_rx = spawn_system_notice_monitor(options.system_notice_config);
-        let runtime = OxServerRuntime::new(
+        let mut runtime = OxServerRuntime::new(
             config_rx,
             privsep.clone(),
             sessions.clone(),
@@ -330,6 +340,11 @@ impl RunningServer {
             runtime_ctrl_tx.clone(),
             Some(challenge_pool.clone()),
         );
+        runtime.degraded_config = degraded;
+        #[cfg(target_os = "linux")]
+        if degraded {
+            crate::algorithms::notify_degraded();
+        }
         let runtime_task = tokio::spawn(runtime.run(
             ox_quic_rx,
             ssh3_rx,
@@ -658,6 +673,7 @@ struct Ssh3ConnEntry {
 
 /// Unified single-owner lock-free runtime orchestrating QUIC (`oxssh/1`), SSHv2, and SSH3 events.
 pub struct OxServerRuntime {
+    degraded_config: bool,
     config_rx: watch::Receiver<Arc<ServerConfig>>,
     privsep: PrivsepAuthHandle,
     sessions: SessionRegistryHandle,
@@ -702,6 +718,7 @@ impl OxServerRuntime {
             host_label,
             runtime_ctrl_tx,
             challenge_pool,
+            degraded_config: false,
             ox_conns: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
@@ -1106,6 +1123,7 @@ impl OxServerRuntime {
                 };
                 let require_post_quantum = self.config_rx.borrow().require_post_quantum;
                 let ctx = OxSessionLaunchContext {
+                    degraded_config: self.degraded_config,
                     rich_driver,
                     sftp_driver,
                     conn,
@@ -2121,6 +2139,9 @@ impl OxServerRuntime {
         );
         let cwd = default_cwd(&entry.account);
         let effective_cmd = forced.or(requested_exec);
+        let warn_login = login_warning::should_warn(
+            self.degraded_config, is_shell, pty_spec.is_some(), &entry.account.shell,
+        );
         let print_motd = is_shell && entry.effective.print_motd;
         let user_drop = if oxssh_platform::current_euid() == 0 && entry.account.uid != 0 {
             Some(entry.account.to_user_identity())
@@ -2136,6 +2157,9 @@ impl OxServerRuntime {
         let _ = reply.send(SessionRequestReply::AcceptEvents);
 
         tokio::spawn(async move {
+            if warn_login {
+                let _ = session_handle.extended_data(channel_id, 1, login_warning::stderr()).await;
+            }
             if print_motd && let Some(motd) = read_motd_bytes() {
                 let _ = session_handle.data(channel_id, Bytes::from(motd)).await;
             }
@@ -2384,6 +2408,7 @@ impl OxServerRuntime {
                 let x11_display = entry.forwards.x11_display().map(ToOwned::to_owned);
                 let server_addr = self.primary_server_addr();
                 tokio::spawn(drive_ssh3_session(
+                    self.degraded_config,
                     conversation,
                     session,
                     effective,
@@ -2446,6 +2471,7 @@ impl OxServerRuntime {
 // ============================================================================
 
 struct OxSessionLaunchContext {
+    degraded_config: bool,
     rich_driver: Option<quinn_bulk::BulkSidecarDriver>,
     sftp_driver: Option<quinn_bulk::BulkSidecarDriver>,
     conn: OxServerConnectionHandle,
@@ -2825,17 +2851,23 @@ async fn drive_ox_session_open(
     // Emit `/etc/motd` on non-persistent interactive shells without disturbing persistent ring
     // offsets or opt-in `screen_diff` streams.
     let mut offset_shift = 0u64;
+    if login_warning::should_warn(ctx.degraded_config, is_interactive_shell, is_pty, &ctx.account.shell) {
+        let (notice, shift) = login_warning::quic_message(ctx.persist, screen_diff_enabled);
+        let _ = write_message(&mut send, &notice).await;
+        offset_shift = shift;
+    }
     if is_interactive_shell
         && !ctx.persist
         && !screen_diff_enabled
         && ctx.effective.print_motd
         && let Some(motd) = read_motd_bytes()
     {
-        offset_shift = motd.len() as u64;
+        let offset = offset_shift;
+        offset_shift += motd.len() as u64;
         let _ = write_message(
             &mut send,
             &OxMessage::SessionData {
-                offset: 0,
+                offset,
                 is_stderr: false,
                 compressed_zstd: false,
                 payload: motd,
@@ -3542,6 +3574,7 @@ async fn run_ephemeral_ox_piped_exec(
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_ssh3_session(
+    degraded_config: bool,
     conv: AuthenticatedConversation,
     mut session: Ssh3ServerSession,
     effective: EffectiveServerConfig,
@@ -3664,6 +3697,9 @@ async fn drive_ssh3_session(
     };
 
     let (mut writer, mut reader) = session.split();
+    if login_warning::should_warn(degraded_config, is_shell, pty_spec.is_some(), &account.shell) {
+        let _ = writer.send_stderr(login_warning::stderr()).await;
+    }
     if is_shell && effective.print_motd && let Some(motd) = read_motd_bytes() {
         let _ = writer.send_stdout(Bytes::from(motd)).await;
     }

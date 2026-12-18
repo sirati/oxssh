@@ -342,6 +342,7 @@ in
 
         serviceConfig = {
           Type = "exec";
+          NotifyAccess = "main";
           ExecStart = "${cfg.package}/bin/oxsshd -D -e -f /etc/oxssh/oxsshd.toml --data-dir /var/lib/oxssh --sessions-dir /run/oxssh/sessions";
           ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           Restart = "on-failure";

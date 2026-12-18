@@ -3,6 +3,7 @@
 //!
 //! Zero locks, zero `unsafe` code.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -162,14 +163,35 @@ pub fn resolve_sessions_dir(cli: &OxsshdCli) -> PathBuf {
 
 /// Load `ServerConfig` from `-f` (or default search locations) and apply all CLI overrides.
 pub fn load_and_apply_config(cli: &OxsshdCli) -> Result<ServerConfig> {
-    let mut cfg = match &cli.config_file {
-        Some(path) => ServerConfig::load_file(path)?,
-        None => ServerConfig::load_default()?,
+    load_and_apply_config_with_algorithms(cli).map(|(cfg, _)| cfg)
+}
+
+/// Retain transport policy separately because it applies before a login or Match rule exists.
+pub fn load_and_apply_config_with_algorithms(
+    cli: &OxsshdCli,
+) -> Result<(ServerConfig, BTreeMap<String, String>)> {
+    let (mut cfg, file_algorithms) = match &cli.config_file {
+        Some(path) => ServerConfig::load_file_with_algorithms(path)?,
+        None => ServerConfig::load_default_with_algorithms()?,
     };
 
-    // Apply `-o Option=Value` overrides first (in CLI order).
+    let mut algorithms = BTreeMap::new();
     for opt in &cli.options {
+        if let Some((raw_key, raw_value)) = split_option_pair(opt.trim()) {
+            let key = raw_key.to_ascii_lowercase();
+            if matches!(key.as_str(), "ciphers" | "macs" | "kexalgorithms" | "hostkeyalgorithms") {
+                let values = oxssh_config::pattern::split_config_tokens(raw_value.trim())?;
+                if values.len() > 1 {
+                    return Err(OxError::Config(format!("-o {raw_key} requires one algorithm list")));
+                }
+                algorithms.entry(key).or_insert_with(|| values.into_iter().next().unwrap_or_default());
+                continue;
+            }
+        }
         apply_cli_option(&mut cfg, opt)?;
+    }
+    for (key, value) in file_algorithms {
+        algorithms.entry(key).or_insert(value);
     }
 
     // Apply explicit `-h <host_key>` overrides.
@@ -216,7 +238,10 @@ pub fn load_and_apply_config(cli: &OxsshdCli) -> Result<ServerConfig> {
         cfg.allow_users = vec![me.username];
     }
 
-    Ok(cfg)
+    if cfg.use_pam {
+        tracing::warn!("UsePAM yes requested but OxSSH does not run PAM authentication, account or session modules");
+    }
+    Ok((cfg, algorithms))
 }
 
 /// Apply a single OpenSSH-style `-o Option=Value` or `-o "Option Value"` override onto `cfg`.
@@ -443,28 +468,32 @@ pub fn apply_cli_option(cfg: &mut ServerConfig, spec: &str) -> Result<()> {
 
 /// Validate server config and configured host keys / certs / CAs / KRL (`oxsshd -t`).
 pub fn run_test_mode(cli: &OxsshdCli) -> Result<()> {
-    let cfg = load_and_apply_config(cli)?;
+    let (cfg, algorithms) = load_and_apply_config_with_algorithms(cli)?;
     cfg.validate()?;
+    crate::algorithms::preflight(&cfg, &algorithms, true)?;
     validate_crypto_files(&cfg)?;
     Ok(())
 }
 
 /// Load, validate, and dump effective server configuration (`oxsshd -T` / `oxsshd -T -C ...`).
 pub fn run_dump_effective_mode(cli: &OxsshdCli) -> Result<String> {
-    let cfg = load_and_apply_config(cli)?;
+    let (cfg, algorithms) = load_and_apply_config_with_algorithms(cli)?;
     cfg.validate()?;
+    let transport = crate::algorithms::preflight(&cfg, &algorithms, false)?;
 
-    if let Some(ref spec) = cli.connection_spec {
+    let mut output = if let Some(ref spec) = cli.connection_spec {
         let mut ctx = parse_sshd_connection_spec(spec)?;
         if ctx.groups.is_empty() && !ctx.user.is_empty() {
             ctx.groups = crate::auth::lookup_user_group_names(&ctx.user);
         }
         let group_refs: Vec<&str> = ctx.groups.iter().map(String::as_str).collect();
         let eff = cfg.resolve_for_login(&ctx.user, &group_refs, ctx.addr);
-        Ok(eff.dump_effective())
+        eff.dump_effective()
     } else {
-        Ok(cfg.dump_effective())
-    }
+        cfg.dump_effective()
+    };
+    output.push_str(&transport);
+    Ok(output)
 }
 
 /// Load and validate all configured host keys (and optional host certificates, CA keys, and KRL).
@@ -482,47 +511,55 @@ pub fn load_host_keys(cfg: &ServerConfig, auto_generate_dir: Option<&Path>) -> R
         loaded_certs.push(parse_openssh_certificate(&text)?);
     }
 
+    let mut first_error = None;
     for key_path in &cfg.host_keys {
-        if key_path.exists() {
-            let mut kp = HostKeyPair::load(key_path, None)?;
-            if let Some(cert) = loaded_certs
-                .iter()
-                .find(|c| c.public_key() == kp.public_key().key_data())
-            {
-                kp = kp.with_host_certificate(cert.clone())?;
+        // Never create a private key at a path taken from an OpenSSH file. In
+        // particular a missing RSA host key must not turn into an Ed25519 key.
+        let mut kp = match HostKeyPair::load(key_path, None) {
+            Ok(kp) => kp,
+            Err(err) => {
+                tracing::warn!(path = ?key_path, error = %err, "skipping unusable SSH host key");
+                first_error.get_or_insert(err);
+                continue;
             }
-            keys.push(kp);
-        } else if let Some(gen_dir) = auto_generate_dir {
-            let target = if key_path.parent().is_some_and(|p| p.exists()) {
-                key_path.clone()
-            } else {
-                gen_dir.join("ssh_host_ed25519_key")
-            };
-            let kp = HostKeyPair::load_or_generate(&target)?;
-            keys.push(kp);
-        } else {
-            return Err(OxError::Config(format!(
-                "host key '{}' does not exist",
-                key_path.display()
-            )));
+        };
+        if let Some(cert) = loaded_certs.iter().find(|c| c.public_key() == kp.public_key().key_data()) {
+            kp = kp.with_host_certificate(cert.clone())?;
         }
+        keys.push(kp);
+    }
+
+    if loaded_certs.iter().any(|cert| {
+        !keys.iter().any(|key| key.public_key().key_data() == cert.public_key())
+    }) {
+        return Err(OxError::Config("HostCertificate has no usable matching HostKey".into()));
     }
 
     if keys.is_empty() {
-        if let Some(gen_dir) = auto_generate_dir {
-            let target = gen_dir.join("ssh_host_ed25519_key");
-            keys.push(HostKeyPair::load_or_generate(&target)?);
+        // Keep first-run provisioning for the native implicit identity, but
+        // never replace an unreadable or encrypted existing identity.
+        let native = paths::system_server_dir().join("ssh_host_ed25519_key");
+        if let Some(dir) = auto_generate_dir
+            && !dir.starts_with("/etc/ssh")
+            && (cfg.host_keys.is_empty()
+                || (cfg.host_keys.as_slice() == std::slice::from_ref(&native) && !native.try_exists()?)
+                || (cfg.host_keys.as_slice() == [dir.join("ssh_host_ed25519_key")]
+                    && !cfg.host_keys[0].try_exists()?))
+        {
+            keys.push(HostKeyPair::load_or_generate(dir.join("ssh_host_ed25519_key"))?);
         } else {
-            return Err(OxError::Config("no host keys configured".into()));
+            return Err(first_error.unwrap_or_else(|| OxError::Config("no host keys configured".into())));
         }
     }
 
+    // Keep a stable Ed25519 identity first for the QUIC host binding even
+    // when an OpenSSH configuration lists RSA or ECDSA first.
+    keys.sort_by_key(|key| key.public_key().algorithm() != ssh_key::Algorithm::Ed25519);
     Ok(keys)
 }
 
 fn validate_crypto_files(cfg: &ServerConfig) -> Result<()> {
-    let _keys = load_host_keys(cfg, None)?;
-
+    // The strict algorithm preflight already loaded host keys and certificates.
     if let Some(ref ca_path) = cfg.trusted_user_ca_keys {
         let text = std::fs::read_to_string(ca_path).map_err(|e| {
             OxError::Config(format!(
@@ -700,6 +737,43 @@ mod tests {
         assert_eq!(cfg.permit_tunnel, PermitTunnel::PointToPoint);
         assert_eq!(cfg.force_command.as_deref(), Some("internal-sftp -R"));
         assert_eq!(cfg.max_auth_tries, 4);
+    }
+
+    #[test]
+    fn cli_algorithm_options_override_included_values_before_negotiation() {
+        let dir = std::env::temp_dir().join(format!("oxssh-transport-cli-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let host = dir.join("ed25519");
+        HostKeyPair::load_or_generate(&host).unwrap();
+        let missing = dir.join("missing");
+        let file = dir.join("sshd_config");
+        std::fs::write(
+            &file,
+            format!(
+                "Include *.conf\nCiphers aes256-ctr\nHostKey \"{}\"\nHostKey \"{}\"\n",
+                missing.display(),
+                host.display()
+            ),
+        ).unwrap();
+        std::fs::write(dir.join("early.conf"), "Ciphers aes128-ctr\nMACs hmac-sha2-256\n").unwrap();
+        let (cfg, options) = ServerConfig::load_file_with_algorithms(&file).unwrap();
+        assert_eq!(options["ciphers"], "aes128-ctr");
+        assert_eq!(load_host_keys(&cfg, Some(&dir)).unwrap().len(), 1);
+        assert!(!missing.exists());
+
+        let cli = OxsshdCli::try_parse_from([
+            "oxsshd", "-f", file.to_str().unwrap(), "-T",
+            "-o", "Ciphers=aes256-ctr", "-o", "Ciphers aes192-ctr",
+        ]).unwrap();
+        let output = run_dump_effective_mode(&cli).unwrap();
+        assert!(output.contains("ciphers aes256-ctr\n"));
+        assert!(output.contains("macs hmac-sha2-256\n"));
+        run_test_mode(&cli).unwrap();
+        let mut bad = cli;
+        bad.options = vec!["Ciphers=unsupported".into()];
+        assert!(run_test_mode(&bad).is_err());
+        assert!(!missing.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

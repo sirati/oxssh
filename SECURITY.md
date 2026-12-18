@@ -132,3 +132,39 @@ Before a high-assurance deployment, commission an independent protocol and
 implementation review. Include concurrent filesystem changes, replay across
 process restarts, policy reloads, privileged IPC, Windows pipe access, Darwin
 credential handling, resource exhaustion, side channels and key rotation.
+
+## OpenSSH configuration compatibility
+
+Before replacing a listener, keep an existing administrative session open and
+check both the effective configuration and a fresh login on a separate port.
+
+```sh
+oxsshd -t -f /etc/ssh/sshd_config
+oxsshd -T -f /etc/ssh/sshd_config -C user=alice,addr=192.0.2.1
+oxssh -G -F ~/.ssh/config example.org
+```
+
+OpenSSH syntax support is partial. Check stderr for ignored options. Unsupported
+Match criteria and authentication or trust restrictions such as multi-factor
+AuthenticationMethods and RevokedHostKeys can prevent startup or connection.
+OxSSH does not supply PAM session or account processing. A successful parse
+does not establish that PAM, forwarding, or account policy matches OpenSSH.
+
+For SSH2, Ciphers, MACs, KexAlgorithms and HostKeyAlgorithms support replacement,
+append (+), prepend (^) and removal (-) lists. Unsupported or unsafe entries
+are omitted. If a category becomes empty the daemon reports an error and uses
+the safe defaults for that category only. This can broaden an administrator's
+allowlist. RequirePostQuantum remains in effect. An unusable host identity or
+an unenforceable certificate-only server restriction still fails closed.
+The SSH2 lists do not configure TLS on QUIC or SSH3. Restart to change the lists.
+
+The explicit -t check fails on fallback. The -T dump shows the effective lists
+and uses generic host key preferences if the keys cannot be read. A running
+daemon reports fallback in its logs and via systemd STATUS when available.
+New interactive login shells receive a red warning. Commands, subsystems and
+forced commands do not. Older clients may ignore notices on persistent QUIC
+sessions. The client also reports SSH2 fallback on stderr. A usable local
+list cannot guarantee a common algorithm with every peer.
+
+Run `python3 scripts/check_openssh_config.py target/debug` after building both
+binaries to check loopback negotiation, diagnostics and login channel isolation.

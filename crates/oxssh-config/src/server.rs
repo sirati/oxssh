@@ -2,6 +2,8 @@
 //! `[[match]]` block resolution, access control evaluation, validation (`oxsshd -t`),
 //! and effective configuration dumping (`oxsshd -T -C ...`).
 
+mod openssh;
+
 use crate::client::MAX_INCLUDE_DEPTH;
 use crate::pattern::{
     match_address_entry, match_address_list, match_pattern_list_allow_neg_only, match_wildcard,
@@ -916,34 +918,44 @@ impl ServerConfig {
     /// 3. `/etc/ssh/sshd_config` (Unix)
     /// 4. Built-in defaults if none of those files exist.
     pub fn load_default() -> Result<Self> {
+        Self::load_default_with_algorithms().map(|(cfg, _)| cfg)
+    }
+
+    /// Load the default configuration, retaining SSH2 negotiation directives separately.
+    pub fn load_default_with_algorithms() -> Result<(Self, BTreeMap<String, String>)> {
         let system_toml = paths::system_server_dir().join("oxsshd.toml");
         if system_toml.is_file() {
-            return Self::from_toml_file(&system_toml);
+            return Self::load_file_with_algorithms(&system_toml);
         }
         let user_toml = paths::config_dir().join("oxsshd.toml");
         if user_toml.is_file() {
-            return Self::from_toml_file(&user_toml);
+            return Self::load_file_with_algorithms(&user_toml);
         }
         #[cfg(unix)]
         {
             let sshd_cfg = Path::new("/etc/ssh/sshd_config");
             if sshd_cfg.is_file() {
-                return Self::from_sshd_config_file(sshd_cfg);
+                return Self::load_file_with_algorithms(sshd_cfg);
             }
         }
-        Ok(Self::default())
+        Ok((Self::default(), BTreeMap::new()))
     }
 
     /// Loads either a TOML file (`.toml`) or an OpenSSH `sshd_config` file.
     pub fn load_file(path: &Path) -> Result<Self> {
+        Self::load_file_with_algorithms(path).map(|(cfg, _)| cfg)
+    }
+
+    /// Parse once so the transport policy and login settings see the same Include files.
+    pub fn load_file_with_algorithms(path: &Path) -> Result<(Self, BTreeMap<String, String>)> {
         let is_toml = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
         if is_toml {
-            Self::from_toml_file(path)
+            Ok((Self::from_toml_file(path)?, BTreeMap::new()))
         } else {
-            Self::from_sshd_config_file(path)
+            Self::from_sshd_config_file_with_algorithms(path)
         }
     }
 
@@ -966,6 +978,13 @@ impl ServerConfig {
 
     /// Loads `ServerConfig` from an OpenSSH `sshd_config` file (including `Include` files).
     pub fn from_sshd_config_file(path: &Path) -> Result<Self> {
+        Self::from_sshd_config_file_with_algorithms(path).map(|(cfg, _)| cfg)
+    }
+
+    /// Load OpenSSH server settings and the SSH2 transport policy, including drop-ins.
+    pub fn from_sshd_config_file_with_algorithms(
+        path: &Path,
+    ) -> Result<(Self, BTreeMap<String, String>)> {
         let mut parser = SshdConfigParser::default();
         let mut include_stack = Vec::new();
         parser.parse_file(path, &mut include_stack, 0)?;
@@ -974,6 +993,13 @@ impl ServerConfig {
 
     /// Parses `ServerConfig` from an OpenSSH `sshd_config` string.
     pub fn from_sshd_config_str(s: &str) -> Result<Self> {
+        Self::from_sshd_config_str_with_algorithms(s).map(|(cfg, _)| cfg)
+    }
+
+    /// Parse OpenSSH server settings and the SSH2 transport policy.
+    pub fn from_sshd_config_str_with_algorithms(
+        s: &str,
+    ) -> Result<(Self, BTreeMap<String, String>)> {
         let mut parser = SshdConfigParser::default();
         let mut include_stack = Vec::new();
         parser.parse_text(s, None, &mut include_stack, 0)?;
@@ -2050,6 +2076,7 @@ fn split_criteria_str(s: &str) -> Vec<String> {
 
 #[derive(Default)]
 struct SshdConfigParser {
+    algorithms: BTreeMap<String, String>,
     ports: Vec<u16>,
     listen_specs: Vec<ListenSpec>,
     address_family: Option<SshdAddrFamily>,
@@ -2151,7 +2178,8 @@ impl SshdConfigParser {
             ))
         })?;
         include_stack.push(canonical);
-        let res = self.parse_text(&content, path.parent(), include_stack, depth);
+        let res = self.parse_text(&content, path.parent(), include_stack, depth)
+            .map_err(|e| OxError::Config(format!("{}: {e}", path.display())));
         include_stack.pop();
         res
     }
@@ -2164,13 +2192,20 @@ impl SshdConfigParser {
         depth: usize,
     ) -> Result<()> {
         for raw_line in content.lines() {
-            let Some((keyword, rest)) = split_keyword_and_rest(raw_line) else {
+            let Some((keyword, rest)) = split_keyword_and_rest(openssh::without_comment(raw_line)) else {
                 continue;
             };
             let lower = keyword.to_ascii_lowercase();
+            // An empty AllowUsers or ForceCommand must not remove a restriction.
+            if rest.is_empty() && !openssh::is_algorithm(&lower) {
+                return Err(OxError::Config(format!("missing argument for '{keyword}'")));
+            }
 
             if lower == "include" {
                 let patterns = split_config_tokens(&rest)?;
+                if patterns.is_empty() || patterns.iter().any(String::is_empty) {
+                    return Err(OxError::Config("Include requires a path".into()));
+                }
                 for pat in patterns {
                     let p = Path::new(&pat);
                     let resolved = if p.is_absolute() {
@@ -2185,7 +2220,9 @@ impl SshdConfigParser {
                         pat_str.contains('*') || pat_str.contains('?') || pat_str.contains('[');
                     if has_glob {
                         let mut matches: Vec<PathBuf> = match glob::glob(&pat_str) {
-                            Ok(it) => it.filter_map(std::result::Result::ok).collect(),
+                            Ok(it) => it.collect::<std::result::Result<_, _>>().map_err(|err| {
+                                OxError::Config(format!("cannot expand Include '{pat}': {err}"))
+                            })?,
                             Err(e) => {
                                 return Err(OxError::Config(format!(
                                     "invalid sshd_config Include glob '{pat}': {e}"
@@ -2210,6 +2247,21 @@ impl SshdConfigParser {
                     self.cfg.match_blocks.push(prev);
                 }
                 self.current_match = Some(parse_sshd_match_header(&rest)?);
+                continue;
+            }
+
+            if openssh::is_algorithm(&lower) {
+                if self.current_match.is_some() {
+                    return Err(OxError::Config(format!(
+                        "{keyword} is not permitted in a Match block"
+                    )));
+                }
+                let values = split_config_tokens(&rest)?;
+                if values.len() > 1 {
+                    return Err(OxError::Config(format!("{keyword} requires one algorithm list")));
+                }
+                // Preserve an empty list for the transport preflight to diagnose.
+                self.algorithms.entry(lower).or_insert_with(|| values.into_iter().next().unwrap_or_default());
                 continue;
             }
 
@@ -2628,9 +2680,7 @@ impl SshdConfigParser {
                     self.global_set.privsep_user = true;
                 }
             }
-            other => {
-                tracing::debug!(directive = %other, "ignoring non-oxssh sshd_config directive");
-            }
+            other => openssh::unsupported(other, rest)?,
         }
         Ok(())
     }
@@ -2868,14 +2918,12 @@ impl SshdConfigParser {
                     block.permit_rich_transport = Some(parse_bool_option(&first()?)?);
                 }
             }
-            other => {
-                tracing::debug!(directive = %other, "ignoring non-oxssh sshd_config Match directive");
-            }
+            other => openssh::unsupported(other, rest)?,
         }
         Ok(())
     }
 
-    fn finish(mut self) -> Result<ServerConfig> {
+    fn finish(mut self) -> Result<(ServerConfig, BTreeMap<String, String>)> {
         if let Some(last) = self.current_match.take() {
             self.cfg.match_blocks.push(last);
         }
@@ -2915,12 +2963,20 @@ impl SshdConfigParser {
 
         if !self.host_keys.is_empty() {
             self.cfg.host_keys = self.host_keys;
+        } else {
+            // OpenSSH's compiled-in host key paths differ from the OxSSH TOML defaults.
+            #[cfg(unix)]
+            {
+                self.cfg.host_keys = ["ed25519", "ecdsa", "rsa"]
+                    .map(|name| PathBuf::from(format!("/etc/ssh/ssh_host_{name}_key")))
+                    .into();
+            }
         }
         if !self.host_certificates.is_empty() {
             self.cfg.host_certificates = self.host_certificates;
         }
 
-        Ok(self.cfg)
+        Ok((self.cfg, self.algorithms))
     }
 }
 
@@ -2969,8 +3025,8 @@ fn parse_sshd_match_header(clause: &str) -> Result<ServerMatchBlock> {
 
         match key.as_str() {
             "all" => {
-                if negated {
-                    return Err(OxError::Config("cannot negate Match All".into()));
+                if negated || tokens.len() != 1 {
+                    return Err(OxError::Config("Match All must appear alone".into()));
                 }
                 block.all = true;
             }
@@ -2980,6 +3036,9 @@ fn parse_sshd_match_header(clause: &str) -> Result<ServerMatchBlock> {
                 })?;
                 i += 1;
                 let mut entries = split_criteria_str(arg);
+                if entries.is_empty() {
+                    return Err(OxError::Config(format!("empty Match {raw_key} criterion")));
+                }
                 if negated {
                     entries = entries
                         .into_iter()
@@ -3000,14 +3059,10 @@ fn parse_sshd_match_header(clause: &str) -> Result<ServerMatchBlock> {
                 }
             }
             other => {
-                // Skip unknown match criterion argument if present to remain compatible with extra sshd_config criteria.
-                if matches!(other, "host" | "localaddress" | "localport" | "rdomain") {
-                    i += 1;
-                } else {
-                    return Err(OxError::Config(format!(
-                        "unsupported sshd_config Match criterion '{other}'"
-                    )));
-                }
+                // Dropping one criterion can turn a narrow exception into a global grant.
+                return Err(OxError::Config(format!(
+                    "unsupported sshd_config Match criterion '{other}'"
+                )));
             }
         }
     }

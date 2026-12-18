@@ -5,6 +5,12 @@
 //! CLI flags > `-o` options > `-F <file>` (or `~/.config/oxssh/config` >
 //! `~/.ssh/config` > `/etc/ssh/ssh_config`) > defaults.
 
+mod openssh;
+#[cfg(test)]
+mod openssh_tests;
+pub use openssh::unsupported_options;
+use openssh::{ALGORITHMS, check_trust_options, split_config_tokens};
+
 pub use crate::forward::{
     ForwardFlag, format_forward_endpoint, format_forward_spec, parse_config_forward,
     parse_dynamic_forward, parse_forward_flag, parse_forward_spec, parse_stdio_forward,
@@ -13,7 +19,7 @@ pub use crate::forward::{
 use crate::forward::parse_forward_spec_with_meta;
 use crate::pattern::{
     match_pattern_list, match_wildcard, parse_bool_option, parse_ssh_duration,
-    split_config_tokens, split_keyword_and_rest, unquote_single_value,
+    split_keyword_and_rest, unquote_single_value,
 };
 pub use crate::tokens::{TokenContext, expand_path_tokens, expand_tilde, expand_tokens};
 use crate::tokens::{
@@ -1044,16 +1050,13 @@ impl ClientConfigLoader {
                 &PassContext {
                     original_host: target_host,
                     match_host: target_host,
-                    is_canonical: false,
                     is_final: false,
-                    final_snapshot: None,
                     env: &env,
                 },
                 &mut dummy_flags,
                 None,
                 &mut Vec::new(),
                 0,
-                &sources,
             )?;
         }
 
@@ -1065,9 +1068,7 @@ impl ClientConfigLoader {
             &PassContext {
                 original_host: target_host,
                 match_host: target_host,
-                is_canonical: false,
                 is_final: false,
-                final_snapshot: None,
                 env: &env,
             },
             &mut pass1_flags,
@@ -1091,14 +1092,12 @@ impl ClientConfigLoader {
         };
 
         let mut match_host = target_host.to_string();
-        let mut canonicalized_hostname: Option<String> = None;
-        let mut did_canonicalize = false;
+        if let Some(template) = &pass1.hostname {
+            match_host = expand_hostname_tokens(template, target_host)?;
+        }
 
         if should_canonicalize {
-            let candidate = match &pass1.hostname {
-                Some(h) => expand_hostname_tokens(h, target_host)?,
-                None => target_host.to_string(),
-            };
+            let candidate = match_host.clone();
             let max_dots = pass1.canonicalize_max_dots.unwrap_or(1);
             let domains = pass1.canonical_domains.as_deref().unwrap_or(&[]);
             let fallback_local = pass1.canonicalize_fallback_local.unwrap_or(true);
@@ -1120,9 +1119,7 @@ impl ClientConfigLoader {
                     }
                 }
                 if let Some(fqdn) = found {
-                    match_host = fqdn.clone();
-                    canonicalized_hostname = Some(fqdn);
-                    did_canonicalize = true;
+                    match_host = fqdn;
                 } else if !fallback_local {
                     return Err(OxError::Config(format!(
                         "could not resolve hostname '{candidate}' in CanonicalDomains"
@@ -1131,71 +1128,27 @@ impl ClientConfigLoader {
             }
         }
 
-        // Pass 2: re-evaluate after canonicalization or if `Match canonical` was present.
+        // A final pass only fills unset options. Clearing the first pass would
+        // discard Host-alias restrictions and let earlier Match final clauses
+        // replace policy already selected on the initial pass.
         let mut current = pass1;
-        let mut saw_final = pass1_flags.saw_final_match;
-        if did_canonicalize || (should_canonicalize && pass1_flags.saw_canonical_match) {
-            let mut pass2_flags = PassFlags::default();
+        // Freeze the expanded HostName so a template such as %h.example
+        // cannot be expanded twice, and re-match Host against the result.
+        current.hostname = Some("%h".into());
+        if should_canonicalize || pass1_flags.saw_final_match {
             current = evaluate_sources(
-                &base,
+                &current,
                 &sources,
                 &PassContext {
                     original_host: target_host,
                     match_host: &match_host,
-                    is_canonical: true,
-                    is_final: false,
-                    final_snapshot: None,
-                    env: &env,
-                },
-                &mut pass2_flags,
-            )?;
-            saw_final |= pass2_flags.saw_final_match;
-            if let Some(ref fqdn) = canonicalized_hostname
-                && current.hostname.is_none()
-            {
-                current.hostname = Some(fqdn.clone());
-            }
-        }
-
-        // Final pass: if any `Match final` block exists.
-        if saw_final {
-            let snap_host = match &current.hostname {
-                Some(h) => expand_hostname_tokens(h, &match_host)?,
-                None => match_host.clone(),
-            };
-            let snap_user = current
-                .user
-                .clone()
-                .unwrap_or_else(|| env.local_user.clone());
-            let snap_tag = current.tag.clone();
-
-            let snapshot = FinalSnapshot {
-                hostname: snap_host,
-                user: snap_user,
-                tag: snap_tag,
-            };
-
-            let mut final_flags = PassFlags::default();
-            current = evaluate_sources(
-                &base,
-                &sources,
-                &PassContext {
-                    original_host: target_host,
-                    match_host: &match_host,
-                    is_canonical: did_canonicalize || (should_canonicalize && pass1_flags.saw_canonical_match),
                     is_final: true,
-                    final_snapshot: Some(&snapshot),
                     env: &env,
                 },
-                &mut final_flags,
+                &mut PassFlags::default(),
             )?;
-            if let Some(ref fqdn) = canonicalized_hostname
-                && current.hostname.is_none()
-            {
-                current.hostname = Some(fqdn.clone());
-            }
         }
-
+        check_trust_options(&current.compat_options)?;
         current.finalize(target_host, &match_host, &env)
     }
 
@@ -1432,6 +1385,12 @@ pub fn format_ssh_G(cfg: &ResolvedHostConfig) -> String {
         out.push_str(&format!("ignoreunknown {}\n", cfg.ignore_unknown.join(",")));
     }
 
+    for key in ALGORITHMS {
+        if let Some(value) = cfg.compat_options.get(key) {
+            out.push_str(&format!("{key} {value}\n"));
+        }
+    }
+
     // OxSSH extensions
     out.push_str(&format!(
         "transportmode {}\n",
@@ -1522,25 +1481,15 @@ struct EvalEnv {
     allow_match_exec: bool,
 }
 
-#[derive(Debug, Clone)]
-struct FinalSnapshot {
-    hostname: String,
-    user: String,
-    tag: Option<String>,
-}
-
 struct PassContext<'a> {
     original_host: &'a str,
     match_host: &'a str,
-    is_canonical: bool,
     is_final: bool,
-    final_snapshot: Option<&'a FinalSnapshot>,
     env: &'a EvalEnv,
 }
 
 #[derive(Debug, Default)]
 struct PassFlags {
-    saw_canonical_match: bool,
     saw_final_match: bool,
 }
 
@@ -1824,39 +1773,14 @@ impl PartialClientConfig {
     }
 
     fn current_hostname(&self, ctx: &PassContext<'_>) -> String {
-        if let Some(ref h) = self.hostname {
-            expand_hostname_tokens(h, ctx.match_host).unwrap_or_else(|_| h.clone())
-        } else if ctx.is_final
-            && let Some(snap) = ctx.final_snapshot
-        {
-            snap.hostname.clone()
-        } else {
-            ctx.match_host.to_string()
-        }
+        self.hostname.as_ref().map_or_else(
+            || ctx.match_host.to_string(),
+            |h| expand_hostname_tokens(h, ctx.match_host).unwrap_or_else(|_| h.clone()),
+        )
     }
 
     fn current_user(&self, ctx: &PassContext<'_>) -> String {
-        if let Some(ref u) = self.user {
-            u.clone()
-        } else if ctx.is_final
-            && let Some(snap) = ctx.final_snapshot
-        {
-            snap.user.clone()
-        } else {
-            ctx.env.local_user.clone()
-        }
-    }
-
-    fn current_tag<'a>(&'a self, ctx: &'a PassContext<'a>) -> Option<&'a str> {
-        if let Some(ref t) = self.tag {
-            Some(t.as_str())
-        } else if ctx.is_final
-            && let Some(snap) = ctx.final_snapshot
-        {
-            snap.tag.as_deref()
-        } else {
-            None
-        }
+        self.user.clone().unwrap_or_else(|| ctx.env.local_user.clone())
     }
 
     fn current_token_ctx(&self, ctx: &PassContext<'_>) -> TokenContext {
@@ -1973,7 +1897,9 @@ impl PartialClientConfig {
             let mut out = Vec::with_capacity(list.len());
             for item in list {
                 let spec = finalize_forward_spec(item.spec, item.bind_implicit && gateway_ports, &token_ctx)?;
-                out.push(spec);
+                if !out.contains(&spec) {
+                    out.push(spec);
+                }
             }
             Ok(out)
         };
@@ -2208,7 +2134,7 @@ fn evaluate_sources(
     for source in sources {
         match source {
             ConfigSource::File(path) => {
-                evaluate_file(path, &mut state, ctx, flags, &mut include_stack, 0, sources)?;
+                evaluate_file(path, &mut state, ctx, flags, &mut include_stack, 0, path.parent())?;
             }
             ConfigSource::Inline { base_dir, content } => {
                 evaluate_text(
@@ -2219,7 +2145,6 @@ fn evaluate_sources(
                     flags,
                     &mut include_stack,
                     0,
-                    sources,
                 )?;
             }
         }
@@ -2235,7 +2160,7 @@ fn evaluate_file(
     flags: &mut PassFlags,
     include_stack: &mut Vec<PathBuf>,
     depth: usize,
-    sources: &[ConfigSource],
+    base_dir: Option<&Path>,
 ) -> Result<()> {
     if depth > MAX_INCLUDE_DEPTH {
         return Err(OxError::Config(format!(
@@ -2259,17 +2184,7 @@ fn evaluate_file(
     })?;
 
     include_stack.push(canonical);
-    let base_dir = path.parent();
-    let res = evaluate_text(
-        &content,
-        base_dir,
-        state,
-        ctx,
-        flags,
-        include_stack,
-        depth,
-        sources,
-    );
+    let res = evaluate_text(&content, base_dir, state, ctx, flags, include_stack, depth);
     include_stack.pop();
     res
 }
@@ -2283,41 +2198,33 @@ fn evaluate_text(
     flags: &mut PassFlags,
     include_stack: &mut Vec<PathBuf>,
     depth: usize,
-    sources: &[ConfigSource],
 ) -> Result<()> {
     let mut active = true;
 
-    for raw_line in content.lines() {
+    for (index, raw_line) in content.lines().enumerate() {
         let Some((keyword, rest)) = split_keyword_and_rest(raw_line) else {
             continue;
         };
-        let lower = keyword.to_ascii_lowercase();
-
-        if lower == "host" {
-            let patterns = split_config_tokens(&rest)?;
-            if patterns.is_empty() {
-                return Err(OxError::Config("Host directive requires at least one pattern".into()));
-            }
-            active = match_pattern_list(ctx.match_host, &patterns, true);
-            continue;
-        }
-
-        if lower == "match" {
-            active = evaluate_match_clause(&rest, state, ctx, flags)?;
-            continue;
-        }
-
-        apply_directive_line(
-            raw_line,
-            state,
-            active,
-            ctx,
-            flags,
-            base_dir,
-            include_stack,
-            depth,
-            sources,
-        )?;
+        let result = match keyword.to_ascii_lowercase().as_str() {
+            "host" => split_config_tokens(&rest).and_then(|patterns| {
+                if patterns.is_empty() {
+                    return Err(OxError::Config("Host directive requires at least one pattern".into()));
+                }
+                active = match_pattern_list(ctx.match_host, &patterns, true);
+                Ok(())
+            }),
+            "match" => evaluate_match_clause(&rest, state, ctx, flags).map(|m| active = m),
+            _ => apply_directive_line(
+                raw_line, state, active, ctx, flags, base_dir, include_stack, depth,
+            ),
+        };
+        result.map_err(|err| {
+            let path = include_stack.last().map_or_else(
+                || "<inline>".to_string(),
+                |path| path.display().to_string(),
+            );
+            OxError::Config(format!("{path}:{}: {err}", index + 1))
+        })?;
     }
 
     Ok(())
@@ -2366,13 +2273,12 @@ fn evaluate_match_clause(
 
         match key.as_str() {
             "all" => {
-                if negated {
-                    return Err(OxError::Config("cannot negate 'Match all'".into()));
+                if negated || i != tokens.len() || parsed_criteria.len() > 1 {
+                    return Err(OxError::Config("invalid use of 'Match all'".into()));
                 }
                 parsed_criteria.push(MatchCriterion::All);
             }
             "canonical" => {
-                flags.saw_canonical_match = true;
                 parsed_criteria.push(MatchCriterion::Canonical { negated });
             }
             "final" => {
@@ -2424,7 +2330,7 @@ fn evaluate_match_clause(
     for criterion in parsed_criteria {
         let matched = match criterion {
             MatchCriterion::All => true,
-            MatchCriterion::Canonical { negated } => ctx.is_canonical ^ negated,
+            MatchCriterion::Canonical { negated } => ctx.is_final ^ negated,
             MatchCriterion::Final { negated } => ctx.is_final ^ negated,
             MatchCriterion::Host { negated, patterns } => {
                 let host = state.current_hostname(ctx);
@@ -2441,7 +2347,7 @@ fn evaluate_match_clause(
                 match_pattern_list(&ctx.env.local_user, &patterns, false) ^ negated
             }
             MatchCriterion::Tagged { negated, patterns } => {
-                let m = match state.current_tag(ctx) {
+                let m = match state.tag.as_deref() {
                     Some(tag) => match_pattern_list(tag, &patterns, false),
                     None => false,
                 };
@@ -2449,7 +2355,7 @@ fn evaluate_match_clause(
             }
             MatchCriterion::Exec { negated, command } => {
                 if !ctx.env.allow_match_exec {
-                    false ^ negated
+                    return Err(OxError::Config("Match exec is disabled".into()));
                 } else {
                     let token_ctx = state.current_token_ctx(ctx);
                     let expanded = crate::tokens::expand_command(&command, &token_ctx)?;
@@ -2520,7 +2426,6 @@ fn apply_directive_line(
     base_dir: Option<&Path>,
     include_stack: &mut Vec<PathBuf>,
     depth: usize,
-    sources: &[ConfigSource],
 ) -> Result<()> {
     let Some((keyword, rest)) = split_keyword_and_rest(raw_line) else {
         return Ok(());
@@ -2549,7 +2454,8 @@ fn apply_directive_line(
             let has_glob = pat_str.contains('*') || pat_str.contains('?') || pat_str.contains('[');
             if has_glob {
                 let mut matches: Vec<PathBuf> = match glob::glob(&pat_str) {
-                    Ok(paths) => paths.filter_map(std::result::Result::ok).collect(),
+                    Ok(paths) => paths.collect::<std::result::Result<_, _>>()
+                        .map_err(|e| OxError::Config(format!("cannot expand Include: {e}")))?,
                     Err(e) => {
                         return Err(OxError::Config(format!(
                             "invalid Include glob pattern '{pat}': {e}"
@@ -2566,7 +2472,7 @@ fn apply_directive_line(
                             flags,
                             include_stack,
                             depth + 1,
-                            sources,
+                            base_dir,
                         )?;
                     }
                 }
@@ -2578,7 +2484,7 @@ fn apply_directive_line(
                     flags,
                     include_stack,
                     depth + 1,
-                    sources,
+                    base_dir,
                 )?;
             }
         }
@@ -2592,7 +2498,7 @@ fn apply_directive_line(
             for tok in tokens {
                 for pat in tok.split(',') {
                     let trimmed = pat.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && !state.ignore_unknown.iter().any(|s| s == trimmed) {
                         state.ignore_unknown.push(trimmed.to_string());
                     }
                 }
@@ -2601,24 +2507,24 @@ fn apply_directive_line(
         return Ok(());
     }
 
-    // Validate/dispatch all known keywords; ignore inactive assignments after validating keyword name.
-    if !active {
-        if is_known_client_keyword(&lower) || is_ignored_unknown(&lower, &state.ignore_unknown) {
+    // Validate inactive blocks too, without applying settings or running commands.
+    let mut inactive;
+    let state = if active {
+        state
+    } else {
+        if !is_known_client_keyword(&lower) && is_ignored_unknown(&lower, &state.ignore_unknown) {
             return Ok(());
         }
-        return Err(OxError::Config(format!(
-            "unknown ssh_config option '{keyword}'"
-        )));
-    }
-
+        inactive = PartialClientConfig::default();
+        &mut inactive
+    };
     let single_val = || -> Result<String> {
         let tokens = split_config_tokens(&rest)?;
-        if tokens.is_empty() {
-            return Err(OxError::Config(format!(
-                "missing argument for option '{keyword}'"
-            )));
+        match tokens.as_slice() {
+            [value] if !value.is_empty() => Ok(value.clone()),
+            [] | [_] => Err(OxError::Config(format!("missing argument for option '{keyword}'"))),
+            _ => Err(OxError::Config(format!("extra arguments for option '{keyword}'"))),
         }
-        Ok(tokens[0].clone())
     };
 
     match lower.as_str() {
@@ -2652,13 +2558,13 @@ fn apply_directive_line(
                 if state.identity_files.is_empty() {
                     state.identity_files_explicit_none = true;
                 }
-            } else {
+            } else if !state.identity_files.contains(&v) {
                 state.identity_files.push(v);
             }
         }
         "certificatefile" => {
             let v = single_val()?;
-            if !v.eq_ignore_ascii_case("none") {
+            if !v.eq_ignore_ascii_case("none") && !state.certificate_files.contains(&v) {
                 state.certificate_files.push(v);
             }
         }
@@ -2776,15 +2682,14 @@ fn apply_directive_line(
             state.exit_on_forward_failure.get_or_insert(b);
         }
         "proxyjump" => {
-            let v = unquote_single_value(&rest);
-            let jumps = parse_jump_hosts(&v)?;
-            if state.proxy_jump.is_none() {
+            let jumps = parse_jump_hosts(&single_val()?)?;
+            if state.proxy_jump.is_none() && state.proxy_command.is_none() {
                 state.proxy_jump = Some(jumps);
             }
         }
         "proxycommand" => {
             let v = unquote_single_value(&rest);
-            if state.proxy_command.is_none() {
+            if state.proxy_command.is_none() && state.proxy_jump.as_ref().is_none_or(Vec::is_empty) {
                 if v.eq_ignore_ascii_case("none") {
                     state.proxy_command = Some(None);
                 } else {
@@ -2832,7 +2737,7 @@ fn apply_directive_line(
             for tok in tokens {
                 if let Some(neg) = tok.strip_prefix('-') {
                     state.send_env.retain(|p| !match_wildcard(p, neg, false));
-                } else {
+                } else if !state.send_env.contains(&tok) {
                     state.send_env.push(tok);
                 }
             }
@@ -2902,8 +2807,8 @@ fn apply_directive_line(
         "controlmaster" => {
             let v = single_val()?;
             let parsed = match v.to_ascii_lowercase().as_str() {
-                "no" => ControlMaster::No,
-                "yes" => ControlMaster::Yes,
+                "no" | "false" => ControlMaster::No,
+                "yes" | "true" => ControlMaster::Yes,
                 "ask" => ControlMaster::Ask,
                 "auto" => ControlMaster::Auto,
                 "autoask" => ControlMaster::AutoAsk,
@@ -2924,8 +2829,8 @@ fn apply_directive_line(
         "controlpersist" => {
             let v = single_val()?;
             let parsed = match v.to_ascii_lowercase().as_str() {
-                "no" => ControlPersist::No,
-                "yes" => ControlPersist::Yes,
+                "no" | "false" => ControlPersist::No,
+                "yes" | "true" => ControlPersist::Yes,
                 _ => {
                     let secs = parse_ssh_duration(&v)?;
                     if secs == 0 {
@@ -3016,8 +2921,8 @@ fn apply_directive_line(
         "pubkeyauthentication" => {
             let v = single_val()?;
             let parsed = match v.to_ascii_lowercase().as_str() {
-                "no" => PubkeyAuthentication::No,
-                "yes" => PubkeyAuthentication::Yes,
+                "no" | "false" => PubkeyAuthentication::No,
+                "yes" | "true" => PubkeyAuthentication::Yes,
                 "unbound" => PubkeyAuthentication::Unbound,
                 "host-bound" => PubkeyAuthentication::HostBound,
                 _ => {
@@ -3054,8 +2959,8 @@ fn apply_directive_line(
         "tunnel" => {
             let v = single_val()?;
             let parsed = match v.to_ascii_lowercase().as_str() {
-                "no" => TunnelOption::No,
-                "yes" => TunnelOption::Yes,
+                "no" | "false" => TunnelOption::No,
+                "yes" | "true" => TunnelOption::Yes,
                 "point-to-point" => TunnelOption::PointToPoint,
                 "ethernet" => TunnelOption::Ethernet,
                 _ => return Err(OxError::Config(format!("invalid Tunnel '{v}'"))),
@@ -3119,8 +3024,13 @@ fn apply_directive_line(
             state.log_level.get_or_insert(parsed);
         }
         "refuseconnection" => {
-            let b = parse_bool_option(&single_val()?)?;
-            state.refuse_connection.get_or_insert(b);
+            let reason = split_config_tokens(&rest)?;
+            if reason.is_empty() {
+                return Err(OxError::Config("missing RefuseConnection reason".into()));
+            }
+            // Preserve OxSSH's legacy boolean form, accepting OpenSSH's reason text.
+            let refuse = reason.len() != 1 || parse_bool_option(&reason[0]).unwrap_or(true);
+            state.refuse_connection.get_or_insert(refuse);
         }
         "addkeystoagent" => {
             let tokens = split_config_tokens(&rest)?;
@@ -3130,8 +3040,8 @@ fn apply_directive_line(
         "canonicalizehostname" => {
             let v = single_val()?;
             let parsed = match v.to_ascii_lowercase().as_str() {
-                "no" => CanonicalizeHostname::No,
-                "yes" => CanonicalizeHostname::Yes,
+                "no" | "false" => CanonicalizeHostname::No,
+                "yes" | "true" => CanonicalizeHostname::Yes,
                 "always" => CanonicalizeHostname::Always,
                 _ => {
                     return Err(OxError::Config(format!(
@@ -3346,10 +3256,16 @@ fn apply_directive_line(
 
         other => {
             if is_compat_openssh_keyword(other) {
-                state
-                    .compat_options
-                    .entry(other.to_string())
-                    .or_insert_with(|| unquote_single_value(&rest));
+                let value = match other {
+                    "knownhostscommand" => unquote_single_value(&rest),
+                    "ciphers" | "macs" | "kexalgorithms" | "hostkeyalgorithms"
+                    | "revokedhostkeys" | "casignaturealgorithms" | "requiredrsasize" => single_val()?,
+                    _ => split_config_tokens(&rest)?.join(" "),
+                };
+                if value.is_empty() {
+                    return Err(OxError::Config(format!("missing argument for option '{keyword}'")));
+                }
+                state.compat_options.entry(other.into()).or_insert(value);
             } else if is_ignored_unknown(other, &state.ignore_unknown) {
                 tracing::debug!(option = %keyword, "ignoring unknown ssh_config option per IgnoreUnknown");
             } else {
@@ -3432,8 +3348,8 @@ fn parse_log_level(v: &str) -> Result<LogLevel> {
 fn parse_add_keys_to_agent(tokens: &[String]) -> Result<AddKeysToAgent> {
     match tokens {
         [v] => match v.to_ascii_lowercase().as_str() {
-            "no" => Ok(AddKeysToAgent::No),
-            "yes" => Ok(AddKeysToAgent::Yes),
+            "no" | "false" => Ok(AddKeysToAgent::No),
+            "yes" | "true" => Ok(AddKeysToAgent::Yes),
             "ask" => Ok(AddKeysToAgent::Ask),
             "confirm" => Ok(AddKeysToAgent::Confirm),
             _ => Ok(AddKeysToAgent::Timeout(parse_ssh_duration(v)?)),
@@ -3528,9 +3444,7 @@ pub fn parse_tcp_companion_mode(v: &str) -> Result<TcpCompanionMode> {
 }
 
 fn is_ignored_unknown(keyword_lower: &str, patterns: &[String]) -> bool {
-    patterns
-        .iter()
-        .any(|pat| match_wildcard(keyword_lower, pat, true))
+    match_pattern_list(keyword_lower, patterns, true)
 }
 
 /// Value completion category for a client or server configuration option.
@@ -3681,6 +3595,10 @@ pub const CLIENT_CONFIG_OPTIONS: &[ConfigOptionSpec] = &[
     ConfigOptionSpec { name: "ChannelTimeout", value_kind: ConfigValueKind::FreeText, description: "Idle timeout for open channels", is_compat: true },
     ConfigOptionSpec { name: "CheckHostIP", value_kind: ConfigValueKind::Bool, description: "Check host IP address in known_hosts", is_compat: true },
     ConfigOptionSpec { name: "Ciphers", value_kind: ConfigValueKind::Ciphers, description: "Allowed symmetric cipher algorithms", is_compat: true },
+    ConfigOptionSpec { name: "EnableEscapeCommandline", value_kind: ConfigValueKind::Bool, description: "Enable OpenSSH's escape command line", is_compat: true },
+    ConfigOptionSpec { name: "LogVerbose", value_kind: ConfigValueKind::FreeText, description: "Verbose log source patterns", is_compat: true },
+    ConfigOptionSpec { name: "KbdInteractiveDevices", value_kind: ConfigValueKind::FreeText, description: "Keyboard interactive devices", is_compat: true },
+    ConfigOptionSpec { name: "HostbasedKeyTypes", value_kind: ConfigValueKind::KeyAlgorithms, description: "Alias for HostbasedAcceptedAlgorithms", is_compat: true },
     ConfigOptionSpec { name: "EnableSSHKeysign", value_kind: ConfigValueKind::Bool, description: "Enable ssh-keysign helper for hostbased auth", is_compat: true },
     ConfigOptionSpec { name: "FingerprintHash", value_kind: ConfigValueKind::Enum(&["sha256", "md5"]), description: "Hash algorithm for key fingerprints", is_compat: true },
     ConfigOptionSpec { name: "GSSAPIAuthentication", value_kind: ConfigValueKind::Bool, description: "Allow GSSAPI authentication", is_compat: true },
@@ -3746,7 +3664,7 @@ mod tests {
         }
     }
 
-    fn make_temp_dir(label: &str) -> PathBuf {
+    pub(super) fn make_temp_dir(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -3912,8 +3830,9 @@ Host *
 
         let resolved = resolve_from_str(cfg_text, "app").unwrap();
         assert_eq!(resolved.hostname, "app01.internal.corp");
-        assert_eq!(resolved.user, "internaluser");
-        assert_eq!(resolved.port, 2244);
+        // OpenSSH retains the values selected by Host * on pass one.
+        assert_eq!(resolved.user, "defaultuser");
+        assert_eq!(resolved.port, 22);
         assert_eq!(resolved.proxy_jump.len(), 1);
         assert_eq!(resolved.proxy_jump[0].host, "bastion.corp");
     }
@@ -3966,8 +3885,8 @@ Host *
 
         assert_eq!(resolved.original_host, "db1");
         assert_eq!(resolved.hostname, "db1.corp.example.com");
-        assert_eq!(resolved.user, "corpuser");
-        assert_eq!(resolved.port, 2222);
+        assert_eq!(resolved.user, "defaultuser");
+        assert_eq!(resolved.port, 22);
 
         // Unresolvable host fails when CanonicalizeFallbackLocal is no.
         let err = ClientConfigLoader::empty()
@@ -4525,6 +4444,12 @@ Host tsneo-fast
                         _ => "example",
                     };
                     let line = format!("{}={sample}", spec.name);
+                    if matches!(lower.as_str(), "knownhostscommand" | "revokedhostkeys" | "casignaturealgorithms" | "requiredrsasize") {
+                        assert!(ClientConfigLoader::empty()
+                            .with_cli_options([line.as_str()])
+                            .resolve("example").is_err());
+                        continue;
+                    }
                     ClientConfigLoader::empty()
                         .with_local_user("tester")
                         .with_home_dir("/tmp")

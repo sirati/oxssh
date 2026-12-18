@@ -61,9 +61,7 @@ fn main() -> ExitCode {
     }
 
     // Modes that produce structured output or framed IPC on stdout must log strictly to stderr.
-    if !cli.test_config && !cli.extended_test {
-        init_tracing(&cli);
-    }
+    init_tracing(&cli);
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -135,7 +133,7 @@ async fn run(cli: OxsshdCli) -> Result<()> {
     }
 
     // 5. Full daemon startup.
-    let cfg = load_and_apply_config(&cli)?;
+    let (cfg, algorithms) = oxssh_server::cli::load_and_apply_config_with_algorithms(&cli)?;
     cfg.validate()?;
 
     let data_dir = resolve_data_dir(&cli);
@@ -176,14 +174,14 @@ async fn run(cli: OxsshdCli) -> Result<()> {
     options.use_subprocess_holders = true;
     options.auth_overrides = ServerAuthOverrides::default();
 
-    let server = RunningServer::start(options).await?;
+    let server = RunningServer::start_with_algorithms(options, &algorithms).await?;
     info!(
         addrs = ?server.listen_addrs(),
         fingerprint = %server.host_key().fingerprint_sha256(),
         "oxsshd started"
     );
 
-    drive_daemon_signals(&cli, server).await
+    drive_daemon_signals(&cli, server, algorithms).await
 }
 
 async fn run_two_process_privsep_parent(
@@ -291,7 +289,7 @@ async fn run_two_process_privsep_parent(
     Ok(())
 }
 
-async fn drive_daemon_signals(cli: &OxsshdCli, server: RunningServer) -> Result<()> {
+async fn drive_daemon_signals(cli: &OxsshdCli, server: RunningServer, _algorithms: std::collections::BTreeMap<String,String>) -> Result<()> {
     #[cfg(unix)]
     {
         use std::time::Duration;
@@ -311,8 +309,11 @@ async fn drive_daemon_signals(cli: &OxsshdCli, server: RunningServer) -> Result<
                     break;
                 }
                 _ = sighup.recv() => {
-                    match load_and_apply_config(cli) {
-                        Ok(new_cfg) => {
+                    match oxssh_server::cli::load_and_apply_config_with_algorithms(cli) {
+                        Ok((_, changed)) if changed != _algorithms => {
+                            warn!("SIGHUP rejected: SSH2 transport lists changed, restart required");
+                        }
+                        Ok((new_cfg, _)) => {
                             if let Err(err) = server.reload_config(new_cfg) {
                                 warn!(error = %err, "SIGHUP reload rejected");
                             }

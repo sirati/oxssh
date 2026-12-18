@@ -14,6 +14,9 @@ use oxssh_core::{OxError, Result};
 use russh::{Names, Preferred, cipher, compression, kex, mac};
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg};
 
+mod compatibility;
+pub use compatibility::{compat_algorithm_names, resolve_compat_overrides};
+
 /// Default SSHv2 KEX preference order: post-quantum hybrid KEX first, followed
 /// by modern classical curves and strong DH groups, plus RFC 8308 `ext-info`
 /// and OpenSSH strict KEX (CVE-2023-48795 Terrapin mitigation).
