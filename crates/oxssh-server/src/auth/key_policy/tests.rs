@@ -132,3 +132,33 @@ fn authentication_key_policy_applies_to_bare_and_certificate_keys() {
     assert!(p.check(ca.key_data(), None).is_err());
     assert!(p.check(cert.public_key(), Some(&cert)).is_ok());
 }
+
+#[cfg(unix)]
+#[test]
+fn read_principals_rejects_symlinks() {
+    let account = identity();
+    let dir = std::env::temp_dir().join(format!("oxp-sym-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let target = dir.join("real_principals");
+    let link = dir.join("link_principals");
+    std::fs::write(&target, "ops\n").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let policy = Policy {
+        options: ServerKeyPolicy::default(),
+        account,
+        strict_modes: false,
+    };
+    let err = policy
+        .read_principals(&link.to_string_lossy())
+        .expect_err("symlink principal file must be rejected");
+    assert!(matches!(err, OxError::PermissionDenied(_)), "got: {err:?}");
+    assert_eq!(
+        policy.read_principals(&target.to_string_lossy()).unwrap(),
+        Some("ops\n".into())
+    );
+
+    std::fs::remove_file(link).unwrap();
+    std::fs::remove_file(target).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

@@ -7,7 +7,8 @@ pub(super) fn build_ssh3_server_config(
     strict_modes: bool,
 ) -> Ssh3ServerConfig {
     let cur = config_rx.borrow().clone();
-    let mut ssh3_cfg = Ssh3ServerConfig::with_url_path(&cur.ssh3_url_path);
+    let mut ssh3_cfg = Ssh3ServerConfig::with_url_path(&cur.ssh3_url_path)
+        .with_login_grace_time(login_grace(cur.login_grace_time_secs));
 
     let cfg_rx_k = config_rx.clone();
     let ov_k = overrides.clone();

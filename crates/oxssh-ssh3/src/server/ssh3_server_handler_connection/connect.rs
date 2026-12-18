@@ -1,6 +1,7 @@
 //! Validate and register one Extended CONNECT before accepting its channels.
 use super::*;
 
+#[derive(Clone, Copy)]
 pub(super) struct Incoming<'a> {
     pub(super) handler: &'a Ssh3ServerHandler,
     pub(super) conn: &'a quinn::Connection,
@@ -13,6 +14,73 @@ pub(super) struct Incoming<'a> {
 }
 
 impl Incoming<'_> {
+    pub(super) async fn run_pre_auth(
+        self,
+        conversations: &mut HashMap<u64, AuthenticatedConversation>,
+        event_tx: &mpsc::Sender<Ssh3ServerEvent>,
+    ) -> Result<Option<crate::h3_connect::H3ControlHandle>> {
+        let pre_auth = async {
+            let h3_control = start_h3_control(self.conn, LocalH3Settings::default()).await?;
+            loop {
+                let (mut send, mut recv) = match self.conn.accept_bi().await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::debug!(peer = %self.peer_addr, error = %err, "SSH3 QUIC connection closed");
+                        return Ok(None);
+                    }
+                };
+                let first_varint = match read_first_non_grease_varint(&mut recv).await {
+                    Ok(Some(v)) => v,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        tracing::debug!(peer = %self.peer_addr, error = %err, "malformed incoming h3 stream");
+                        let _ = send.reset(quinn::VarInt::from_u32(H3_REQUEST_REJECTED));
+                        continue;
+                    }
+                };
+                if first_varint == H3_FRAME_HEADERS {
+                    let Some(conv) = self.establish(send, recv, conversations).await else {
+                        continue;
+                    };
+                    if event_tx
+                        .send(Ssh3ServerEvent::ConversationEstablished(conv))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(h3_control));
+                }
+                if first_varint == SSH3_CHANNEL_SIGNAL_VALUE {
+                    tracing::warn!(
+                        peer = %self.peer_addr,
+                        "rejecting SSH3 channel before conversation establishment"
+                    );
+                    let _ = send.reset(quinn::VarInt::from_u32(H3_REQUEST_REJECTED));
+                    let _ = recv.stop(quinn::VarInt::from_u32(H3_REQUEST_REJECTED));
+                } else {
+                    tracing::debug!(
+                        peer = %self.peer_addr,
+                        first_varint = format_args!("0x{first_varint:x}"),
+                        "unexpected first varint on HTTP/3 bidirectional stream"
+                    );
+                    let _ = send.reset(quinn::VarInt::from_u32(H3_REQUEST_REJECTED));
+                }
+            }
+        };
+
+        match tokio::time::timeout(self.handler.config.login_grace_time, pre_auth).await {
+            Ok(res) => res,
+            Err(_) => {
+                self.conn.close(
+                    quinn::VarInt::from_u32(H3_NO_ERROR),
+                    b"login grace time expired",
+                );
+                Err(OxError::Timeout("SSH3 login grace time expired".into()))
+            }
+        }
+    }
+
     pub(super) async fn establish(
         self,
         mut send: quinn::SendStream,

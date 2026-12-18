@@ -53,13 +53,33 @@ impl InputDecoder {
         if bytes.len() > BULK_PASTE_THRESHOLD {
             self.utf8_len = 0;
             self.esc_len = 0;
-            if let Some(pos) = find_subslice(bytes, PASTE_START) {
-                let tail = &bytes[pos + PASTE_START.len()..];
-                self.in_bracketed_paste = find_subslice(tail, PASTE_END).is_none();
-                self.paste_end_len = 0;
-            } else if self.in_bracketed_paste && find_subslice(bytes, PASTE_END).is_some() {
-                self.in_bracketed_paste = false;
-                self.paste_end_len = 0;
+            let last_start = rfind_subslice(bytes, PASTE_START);
+            let last_end = rfind_subslice(bytes, PASTE_END);
+            let tail = match (last_start, last_end) {
+                (Some(s), Some(e)) if s > e => {
+                    self.in_bracketed_paste = true;
+                    &bytes[s + PASTE_START.len()..]
+                }
+                (Some(_), Some(_)) => {
+                    self.in_bracketed_paste = false;
+                    &[][..]
+                }
+                (Some(s), None) => {
+                    self.in_bracketed_paste = true;
+                    &bytes[s + PASTE_START.len()..]
+                }
+                (None, Some(_)) => {
+                    self.in_bracketed_paste = false;
+                    &[][..]
+                }
+                (None, None) => bytes,
+            };
+            self.paste_end_len = 0;
+            if self.in_bracketed_paste {
+                let keep = tail.len().min(PASTE_END.len() - 1);
+                let start = tail.len() - keep;
+                self.paste_end_buf[..keep].copy_from_slice(&tail[start..]);
+                self.paste_end_len = keep;
             }
             return vec![DecodedInput::PasteSuppress];
         }
@@ -200,6 +220,6 @@ const fn utf8_expected_len(lead: u8) -> Option<usize> {
     }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }

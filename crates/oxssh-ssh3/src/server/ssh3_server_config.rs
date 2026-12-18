@@ -12,6 +12,7 @@ impl fmt::Debug for Ssh3ServerConfig {
             .field("has_password_verifier", &self.password_verifier.is_some())
             .field("has_oidc_verifier", &self.oidc_verifier.is_some())
             .field("max_channels_per_conn", &self.max_channels_per_conn)
+            .field("login_grace_time", &self.login_grace_time)
             .finish()
     }
 }
@@ -31,6 +32,7 @@ impl Ssh3ServerConfig {
             max_channels_per_conn: DEFAULT_MAX_CHANNELS_PER_CONN,
             max_field_section_size: DEFAULT_MAX_FIELD_SECTION_SIZE,
             auth_failure_floor: DEFAULT_SSH3_AUTH_FAILURE_FLOOR,
+            login_grace_time: DEFAULT_SSH3_LOGIN_GRACE_TIME,
         }
     }
 
@@ -49,12 +51,19 @@ impl Ssh3ServerConfig {
             max_channels_per_conn: DEFAULT_MAX_CHANNELS_PER_CONN,
             max_field_section_size: DEFAULT_MAX_FIELD_SECTION_SIZE,
             auth_failure_floor: DEFAULT_SSH3_AUTH_FAILURE_FLOOR,
+            login_grace_time: DEFAULT_SSH3_LOGIN_GRACE_TIME,
         }
     }
 
     /// Override the uniform pacing floor enforced before returning `401 Unauthorized`.
     pub fn with_auth_failure_floor(mut self, floor: Duration) -> Self {
         self.auth_failure_floor = floor;
+        self
+    }
+
+    /// Override the pre-authentication login grace deadline.
+    pub fn with_login_grace_time(mut self, grace: Duration) -> Self {
+        self.login_grace_time = grace;
         self
     }
 

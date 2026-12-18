@@ -141,9 +141,9 @@ pub(super) fn emit_single_row_diff(
     }
 }
 
-/// Emit a single printable cell character (defensively replacing raw C0/DEL with space).
+/// Emit a single printable cell character (defensively replacing raw C0/DEL/C1 controls with space).
 pub(crate) fn emit_safe_char(out: &mut Vec<u8>, ch: char) {
-    let safe = if ch < ' ' || ch == '\x7f' { ' ' } else { ch };
+    let safe = if ch.is_control() { ' ' } else { ch };
     let mut buf = [0u8; 4];
     let encoded = safe.encode_utf8(&mut buf);
     out.extend_from_slice(encoded.as_bytes());

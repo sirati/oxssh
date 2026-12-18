@@ -140,6 +140,7 @@ mod dual_server_start;
 pub use bind_shared_tcp_udp::bind_server_udp;
 use bind_shared_tcp_udp::*;
 mod udp_accept_loop;
+pub use udp_accept_loop::drive_ssh3_connection_with_permit;
 use udp_accept_loop::*;
 
 impl ActiveSsh2Guard {

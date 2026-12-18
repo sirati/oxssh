@@ -45,6 +45,9 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default minimum latency floor enforced before returning `401 Unauthorized` on SSH3 auth failure.
 pub const DEFAULT_SSH3_AUTH_FAILURE_FLOOR: Duration = Duration::from_millis(200);
 
+/// Default pre-authentication grace deadline before closing an unauthenticated SSH3 connection.
+pub const DEFAULT_SSH3_LOGIN_GRACE_TIME: Duration = Duration::from_secs(120);
+
 /// Pluggable password verifier callback `(username, password, peer_ip) -> bool` (disabled by default).
 pub type PasswordVerifier = Arc<dyn Fn(&str, &str, IpAddr) -> bool + Send + Sync>;
 
@@ -86,6 +89,9 @@ pub struct Ssh3ServerConfig {
     /// Minimum response pacing floor enforced before returning `401 Unauthorized` on auth failure
     /// (default: 200ms + 0..=20ms jitter).
     pub auth_failure_floor: Duration,
+    /// Maximum time allowed before the first authenticated SSH3 conversation is established
+    /// (default: 120s).
+    pub login_grace_time: Duration,
 }
 
 /// Authentication method that succeeded for an SSH3 conversation.

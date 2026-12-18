@@ -205,6 +205,7 @@ impl LocalEchoPredictor {
             && self.last_active
             && !self.pending.is_empty()
             && !post_snap.alt_screen
+            && !post_snap.modes.any_mouse()
             && post_snap.cursor.visible
         {
             let mut sim = SimState::from_snapshot(&post_snap);

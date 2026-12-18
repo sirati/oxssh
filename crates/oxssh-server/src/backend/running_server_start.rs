@@ -140,7 +140,7 @@ impl RunningServer {
             dual_cfg.stateless_reset_key_dir = Some(options.data_dir.clone());
             dual_cfg.ddos = ddos_cfg.clone();
             dual_cfg.quic_handshake_timeout =
-                Duration::from_secs(options.config.login_grace_time_secs.clamp(5, 120));
+                login_grace(options.config.login_grace_time_secs).min(Duration::from_secs(120));
 
             match DualServer::start_with_senders(dual_cfg, senders.clone()).await {
                 Ok(srv) => {

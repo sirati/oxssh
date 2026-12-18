@@ -16,7 +16,6 @@ impl Ssh3ServerHandler {
         let conversation_id = export_ssh3_conversation_id(&conn)?;
         let expected_path = self.config.normalized_path();
 
-        let _h3_control = start_h3_control(&conn, LocalH3Settings::default()).await?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let datagram_router = DatagramRouterHandle::spawn(conn.clone(), shutdown_rx);
 
@@ -25,6 +24,28 @@ impl Ssh3ServerHandler {
         let mut active_channels: usize = 0;
         let (conv_closed_tx, mut conv_closed_rx) = mpsc::channel::<u64>(32);
         let (chan_closed_tx, mut chan_closed_rx) = mpsc::unbounded_channel::<()>();
+
+        let incoming = connect::Incoming {
+            handler: self,
+            conn: &conn,
+            peer_addr,
+            conversation_id,
+            expected_path: &expected_path,
+            datagram_router: &datagram_router,
+            conv_closed_tx: &conv_closed_tx,
+            shutdown_tx: &shutdown_tx,
+        };
+        let _h3_control = match incoming.run_pre_auth(&mut conversations, &event_tx).await {
+            Ok(Some(ctrl)) => ctrl,
+            Ok(None) => {
+                let _ = shutdown_tx.send(true);
+                return Ok(());
+            }
+            Err(err) => {
+                let _ = shutdown_tx.send(true);
+                return Err(err);
+            }
+        };
 
         loop {
             tokio::select! {
@@ -64,17 +85,7 @@ impl Ssh3ServerHandler {
                     };
 
                     if first_varint == H3_FRAME_HEADERS {
-                        let request = connect::Incoming {
-                            handler: self,
-                            conn: &conn,
-                            peer_addr,
-                            conversation_id,
-                            expected_path: &expected_path,
-                            datagram_router: &datagram_router,
-                            conv_closed_tx: &conv_closed_tx,
-                            shutdown_tx: &shutdown_tx,
-                        };
-                        let Some(conv) = request.establish(send, recv, &mut conversations).await else {
+                        let Some(conv) = incoming.establish(send, recv, &mut conversations).await else {
                             continue;
                         };
 
@@ -157,12 +168,7 @@ impl Ssh3ServerHandler {
                                 if let Some(ref perms) = conv.permissions
                                     && !perms.is_open_permitted(&target_host, target_port)
                                 {
-                                    tracing::warn!(
-                                        user = %conv.username,
-                                        target_host = %target_host,
-                                        target_port,
-                                        "direct-tcpip denied by authorized_keys permissions"
-                                    );
+                                    tracing::warn!(user = %conv.username, %target_host, target_port, "direct-tcpip denied by authorized_keys permissions");
                                     let _ = send.reset(quinn::VarInt::from_u32(H3_REQUEST_REJECTED));
                                     continue;
                                 }
@@ -193,12 +199,7 @@ impl Ssh3ServerHandler {
                                 if let Some(ref perms) = conv.permissions
                                     && !perms.is_open_permitted(&target_host, target_port)
                                 {
-                                    tracing::warn!(
-                                        user = %conv.username,
-                                        target_host = %target_host,
-                                        target_port,
-                                        "direct-udp denied by authorized_keys permissions"
-                                    );
+                                    tracing::warn!(user = %conv.username, %target_host, target_port, "direct-udp denied by authorized_keys permissions");
                                     let _ = send.reset(quinn::VarInt::from_u32(H3_REQUEST_REJECTED));
                                     continue;
                                 }

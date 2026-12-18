@@ -155,9 +155,10 @@ pub async fn run_privsep_net_child(
     let next_conn_id = Arc::new(AtomicU64::new(1));
     let banner = read_banner_file(config.banner.as_deref());
     let ssh3_handler = if config.ssh3_enabled {
-        Some(Ssh3ServerHandler::new(Ssh3ServerConfig::with_url_path(
-            &config.ssh3_url_path,
-        )))
+        Some(Ssh3ServerHandler::new(
+            Ssh3ServerConfig::with_url_path(&config.ssh3_url_path)
+                .with_login_grace_time(login_grace(config.login_grace_time_secs)),
+        ))
     } else {
         None
     };
@@ -188,6 +189,7 @@ pub async fn run_privsep_net_child(
                     }
                     maybe_inc = ep.accept() => {
                         let Some(incoming) = maybe_inc else { break; };
+                        let accepted_at = tokio::time::Instant::now();
                         let peer_addr = incoming.remote_address();
                         let peer_ip = peer_addr.ip();
                         if matches!(ddos_c.is_blocked(peer_ip).await, Ok(Some(_))) {
@@ -224,25 +226,23 @@ pub async fn run_privsep_net_child(
                             };
                             match negotiated_alpn(&conn).as_deref() {
                                 Some(a) if a == ALPN_OXSSH_V1 => {
+                                    let remaining = if grace == Duration::MAX {
+                                        grace
+                                    } else {
+                                        grace.saturating_sub(accepted_at.elapsed())
+                                    };
                                     let _ = privsep_connection::handle_privsep_ox_connection(
-                                        cid,
-                                        conn,
-                                        ddos_i,
-                                        permit,
-                                        privsep_i,
-                                        sessions_i,
-                                        host_i,
-                                        b_i,
-                                        max_auth,
-                                        grace,
-                                        ox_i,
+                                        cid, conn, ddos_i, permit, privsep_i, sessions_i, host_i,
+                                        b_i, max_auth, remaining, ox_i,
                                     )
                                     .await;
                                 }
                                 Some(a) if a == ALPN_HTTP3 => {
                                     if let Some(handler) = ssh3_hi {
-                                        permit.release();
-                                        let _ = handler.handle_connection(conn, ssh3_i).await;
+                                        oxssh_transport::dual_listener::drive_ssh3_connection_with_permit(
+                                            handler, conn, peer_ip, permit, ddos_i, ssh3_i,
+                                        )
+                                        .await;
                                     } else {
                                         let _ = ddos_i.record_no_auth(peer_ip).await;
                                         conn.close(

@@ -170,24 +170,35 @@ pub(in super::super) async fn dispatch(
 
 // The public key alone does not distinguish RSA-SHA2 signature variants.
 // The parent has already verified the full signature before using this name.
-fn signature_name(method: &PrivsepAuthMethod) -> Option<String> {
+pub(super) fn signature_name(method: &PrivsepAuthMethod) -> Option<String> {
     use ssh_key::{
         SshSig,
         encoding::{Decode, Decoder},
     };
-    let (blob, cert) = match method {
+    let (blob, key_text) = match method {
         PrivsepAuthMethod::PublicKey {
-            signature_blob,
+            public_key_openssh,
             certificate_openssh,
+            signature_blob,
             ..
-        } => (signature_blob, certificate_openssh.is_some()),
-        PrivsepAuthMethod::ZeroRttFresh { signature_blob, .. } => (signature_blob, false),
+        } => (
+            signature_blob,
+            certificate_openssh
+                .as_deref()
+                .unwrap_or(public_key_openssh.as_str()),
+        ),
+        PrivsepAuthMethod::ZeroRttFresh {
+            public_key_openssh,
+            signature_blob,
+            ..
+        } => (signature_blob, public_key_openssh.as_str()),
         _ => return None,
     };
+    let presented = parse_openssh_pubkey(key_text).ok()?;
     let mut decoder = Decoder::new(blob.as_slice()).ok()?;
     let signature = SshSig::decode(&mut decoder).ok()?;
     let algorithm = decoder.finish(signature).ok()?.algorithm();
-    Some(if cert {
+    Some(if presented.key_data().is_certificate() {
         algorithm.to_certificate_type()
     } else {
         algorithm.as_str().to_owned()

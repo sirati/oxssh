@@ -30,6 +30,7 @@ pub(super) fn spawn_udp_accept_loop(
                     let Some(incoming) = maybe_incoming else {
                         break;
                     };
+                    let accepted_at = tokio::time::Instant::now();
                     let peer_addr = incoming.remote_address();
                     let peer_ip = peer_addr.ip();
 
@@ -108,12 +109,13 @@ pub(super) fn spawn_udp_accept_loop(
                             Some(a) if a == ALPN_OXSSH_V1 => {
                                 if let Some(srv) = ox_srv {
                                     if let Err(e) = srv
-                                        .handle_connection_with_socket(
+                                        .handle_connection_with_socket_since(
                                             conn,
                                             ddos_c,
                                             Some(permit),
                                             ox_tx,
                                             Some(udp_sock_c),
+                                            accepted_at,
                                         )
                                         .await
                                     {
@@ -186,7 +188,7 @@ pub(super) fn spawn_udp_accept_loop(
     })
 }
 
-pub(super) async fn drive_ssh3_connection_with_permit(
+pub async fn drive_ssh3_connection_with_permit(
     handler: Ssh3ServerHandler,
     conn: quinn::Connection,
     peer_ip: IpAddr,
@@ -212,11 +214,15 @@ pub(super) async fn drive_ssh3_connection_with_permit(
         (authed, permit)
     });
 
-    let _ = handler.handle_connection(conn, inner_tx).await;
+    let res = handler.handle_connection(conn, inner_tx).await;
     if let Ok((authed, remaining_permit)) = forwarder.await {
         drop(remaining_permit);
         if !authed {
-            let _ = ddos.record_no_auth(peer_ip).await;
+            if matches!(res, Err(OxError::Timeout(_))) {
+                let _ = ddos.record_grace_timeout(peer_ip).await;
+            } else {
+                let _ = ddos.record_no_auth(peer_ip).await;
+            }
         }
     }
 }

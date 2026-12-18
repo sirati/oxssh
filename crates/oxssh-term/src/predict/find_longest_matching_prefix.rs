@@ -23,7 +23,9 @@ pub(super) fn find_longest_matching_prefix(
 
     for (idx, &op) in queue.iter().enumerate() {
         let op_gives_credit = match op {
-            PredictedOp::InsertChar { epoch, ch, .. } if epoch == current_epoch && ch != ' ' => {
+            PredictedOp::InsertChar { epoch, ch, .. }
+                if epoch == current_epoch && !matches!(ch, ' ' | '*' | '•' | '●') =>
+            {
                 let orig_ch = pre
                     .cell(sim.cursor_col, sim.cursor_row)
                     .map_or(' ', |c| c.ch);

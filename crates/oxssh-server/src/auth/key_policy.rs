@@ -123,22 +123,59 @@ impl Policy {
             .account
             .home_dir
             .join(expand_server_path_tokens(pattern, &self.account));
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => (),
-            Ok(_) => {
-                return Err(OxError::PermissionDenied(
-                    "principal file must be regular".into(),
-                ));
+        #[cfg(unix)]
+        let f = {
+            use rustix::fs::{Mode, OFlags, open};
+            let flags = OFlags::RDONLY
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::NOCTTY;
+            match open(&path, flags, Mode::empty()) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::LOOP) => {
+                    return Err(OxError::PermissionDenied(
+                        "principal file must not be a symlink".into(),
+                    ));
+                }
+                Err(e) => return Err(std::io::Error::from(e).into()),
             }
+        };
+        #[cfg(not(unix))]
+        let f = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
+        };
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(OxError::PermissionDenied(
+                "principal file must be regular".into(),
+            ));
         }
+        #[cfg(unix)]
         if self.strict_modes {
-            check_strict_modes(&path, self.account.uid)?;
-        }
-        let f = std::fs::File::open(&path)?;
-        if !f.metadata()?.is_file() {
-            return Err(OxError::PermissionDenied("invalid principal file".into()));
+            use std::os::unix::fs::MetadataExt;
+            let owner = meta.uid();
+            let mode = meta.mode();
+            if owner != self.account.uid && owner != 0 {
+                return Err(OxError::PermissionDenied(format!(
+                    "StrictModes: bad ownership on {} (owned by uid {owner}, expected {} or root)",
+                    path.display(),
+                    self.account.uid
+                )));
+            }
+            if (mode & 0o022) != 0 {
+                return Err(OxError::PermissionDenied(format!(
+                    "StrictModes: bad modes {:04o} on {} (group or world writable)",
+                    mode & 0o7777,
+                    path.display()
+                )));
+            }
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                check_strict_modes(parent, self.account.uid)?;
+            }
         }
         let mut data = String::new();
         f.take((MAX_AUTH_KEYS_CMD_STDOUT + 1) as u64)

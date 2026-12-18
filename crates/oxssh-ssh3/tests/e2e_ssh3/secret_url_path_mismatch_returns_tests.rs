@@ -165,3 +165,76 @@ async fn e2e_jwt_auth_ed25519_and_ecdsa_exec_with_stdout_stderr_and_exit_status(
         client.close();
     }
 }
+
+#[tokio::test]
+async fn ssh3_login_grace_time_expires_unauthenticated_connection() {
+    let user_key = gen_ed25519_key();
+    let server_cfg = Ssh3ServerConfig::new("/ssh3-grace", verifier_for_keys(&[&user_key]))
+        .with_login_grace_time(Duration::from_millis(200));
+
+    let host_key = HostKeyPair::generate_ed25519("test-ssh3-grace").unwrap();
+    let server_tls = build_server_tls_config(
+        &host_key,
+        &ServerTlsOptions {
+            alpn_protocols: vec![ALPN_HTTP3.to_vec()],
+            server_names: vec!["localhost".to_owned()],
+            enable_zero_rtt: false,
+        },
+    )
+    .unwrap();
+    let quic_server_crypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_tls)).unwrap();
+    let mut quic_server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_crypto));
+    quic_server_cfg.transport_config(Arc::new(default_ssh3_transport_config()));
+
+    let server_ep = quinn::Endpoint::server(
+        quic_server_cfg,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let (client_tls, _verified_rx) = build_client_tls_config(ClientTlsOptions {
+        target_host: "localhost".to_owned(),
+        target_port: server_addr.port(),
+        known_hosts: KnownHostsStore::default(),
+        policy: HostKeyPolicy::AcceptNew,
+        prompt_callback: None,
+        alpn_protocols: vec![ALPN_HTTP3.to_vec()],
+        enable_zero_rtt: false,
+    })
+    .unwrap();
+    let quic_client_crypto =
+        quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+    let mut quic_client_cfg = quinn::ClientConfig::new(Arc::new(quic_client_crypto));
+    quic_client_cfg.transport_config(Arc::new(default_ssh3_transport_config()));
+    let mut client_ep =
+        quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    client_ep.set_default_client_config(quic_client_cfg);
+
+    let handler = Ssh3ServerHandler::new(server_cfg);
+    let (events_tx, _events_rx) = mpsc::channel::<Ssh3ServerEvent>(16);
+    let server_task = tokio::spawn(async move {
+        let incoming = server_ep.accept().await.expect("expected incoming QUIC");
+        let conn = incoming.await.expect("expected QUIC handshake");
+        handler.handle_connection(conn, events_tx).await
+    });
+
+    let raw_conn = client_ep
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+
+    let res = tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("SSH3 login grace timeout did not fire promptly")
+        .expect("server task panicked");
+    assert!(
+        matches!(res, Err(OxError::Timeout(_))),
+        "expected Timeout, got: {res:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), raw_conn.closed())
+        .await
+        .expect("client connection should be closed after login grace timeout");
+}

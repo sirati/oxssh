@@ -64,6 +64,81 @@ mod tests {
         assert!(Proof::Tls([2; 32]).claim(&mut early, &mut tls, now - 10, now));
         assert!(!Proof::Tls([2; 32]).claim(&mut early, &mut tls, now - 10, now + 100_000));
     }
+
+    #[test]
+    fn signature_name_classifies_certificates_in_public_key_and_zero_rtt_fresh() {
+        use ssh_key::{Algorithm, PrivateKey, certificate::Builder, getrandom::SysRng, rand_core::UnwrapErr};
+
+        let mut rng = UnwrapErr(SysRng);
+        let ca = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let user = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let mut cert_builder = Builder::new_with_random_nonce(
+            &mut rng,
+            user.public_key().key_data().clone(),
+            1000,
+            2000,
+        )
+        .unwrap();
+        cert_builder.valid_principal("alice").unwrap();
+        let cert = cert_builder.sign(&ca).unwrap();
+
+        let bare_openssh = user.public_key().to_openssh().unwrap();
+        let cert_openssh = cert.to_openssh().unwrap();
+        let sig = oxssh_crypto::sign_tls_binding(&user, &[7u8; 32], "SHA256:test", "alice").unwrap();
+
+        let bare_pk = PrivsepAuthMethod::PublicKey {
+            public_key_openssh: bare_openssh.clone(),
+            certificate_openssh: None,
+            signature_blob: sig.clone(),
+            exporter_secret: [7u8; 32],
+        };
+        assert_eq!(signature_name(&bare_pk).as_deref(), Some("ssh-ed25519"));
+
+        let cert_in_pk = PrivsepAuthMethod::PublicKey {
+            public_key_openssh: cert_openssh.clone(),
+            certificate_openssh: None,
+            signature_blob: sig.clone(),
+            exporter_secret: [7u8; 32],
+        };
+        assert_eq!(
+            signature_name(&cert_in_pk).as_deref(),
+            Some("ssh-ed25519-cert-v01@openssh.com")
+        );
+
+        let cert_in_field = PrivsepAuthMethod::PublicKey {
+            public_key_openssh: bare_openssh.clone(),
+            certificate_openssh: Some(cert_openssh.clone()),
+            signature_blob: sig.clone(),
+            exporter_secret: [7u8; 32],
+        };
+        assert_eq!(
+            signature_name(&cert_in_field).as_deref(),
+            Some("ssh-ed25519-cert-v01@openssh.com")
+        );
+
+        let bare_0rtt = PrivsepAuthMethod::ZeroRttFresh {
+            public_key_openssh: bare_openssh,
+            signature_blob: sig.clone(),
+            handshake_id: HandshakeId([1; 16]),
+            attempt_idx: 0,
+            timestamp_ms: 1000,
+            client_nonce: [2; 16],
+        };
+        assert_eq!(signature_name(&bare_0rtt).as_deref(), Some("ssh-ed25519"));
+
+        let cert_0rtt = PrivsepAuthMethod::ZeroRttFresh {
+            public_key_openssh: cert_openssh,
+            signature_blob: sig,
+            handshake_id: HandshakeId([1; 16]),
+            attempt_idx: 0,
+            timestamp_ms: 1000,
+            client_nonce: [2; 16],
+        };
+        assert_eq!(
+            signature_name(&cert_0rtt).as_deref(),
+            Some("ssh-ed25519-cert-v01@openssh.com")
+        );
+    }
 }
 
 mod proof;
