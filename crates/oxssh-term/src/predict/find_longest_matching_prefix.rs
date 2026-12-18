@@ -1,54 +1,61 @@
 use super::*;
 
+/// Result of matching a prefix of predicted operations against a confirmed snapshot transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PrefixMatch {
+    pub(super) count: usize,
+    /// `true` if at least one `InsertChar` in the matched prefix belongs to `current_epoch`,
+    /// is non-blank, and differs from the pre-existing cell character (`CorrectNoCredit` guard).
+    pub(super) has_credit: bool,
+}
+
 /// Find the longest non-empty prefix `1..=queue.len()` whose simulated state on `pre`
 /// matches `post`.
 pub(super) fn find_longest_matching_prefix(
     queue: &VecDeque<PredictedOp>,
     pre: &ScreenSnapshot,
     post: &ScreenSnapshot,
-) -> Option<usize> {
+    current_epoch: u64,
+) -> Option<PrefixMatch> {
     let mut sim = SimState::from_snapshot(pre);
-    let mut longest_match: Option<usize> = None;
+    let mut longest_match: Option<PrefixMatch> = None;
+    let mut saw_credit = false;
 
     for (idx, &op) in queue.iter().enumerate() {
+        let op_gives_credit = match op {
+            PredictedOp::InsertChar { epoch, ch, .. } if epoch == current_epoch && ch != ' ' => {
+                let orig_ch = pre
+                    .cell(sim.cursor_col, sim.cursor_row)
+                    .map_or(' ', |c| c.ch);
+                ch != orig_ch
+            }
+            _ => false,
+        };
         if !sim.apply(pre, op) {
             break;
         }
+        if op_gives_credit {
+            saw_credit = true;
+        }
         if sim.matches_snapshot(pre, post) {
-            longest_match = Some(idx + 1);
+            longest_match = Some(PrefixMatch {
+                count: idx + 1,
+                has_credit: saw_credit,
+            });
         }
     }
 
     longest_match
 }
 
-/// Decode the first valid UTF-8 scalar value at the start of `bytes`.
-pub(super) fn decode_next_utf8(bytes: &[u8]) -> Option<(char, usize)> {
-    let max_len = bytes.len().min(4);
-    for len in 1..=max_len {
-        if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
-            let ch = s.chars().next()?;
-            return Some((ch, ch.len_utf8()));
-        }
-    }
-    None
-}
-
-/// Returns `true` for printable single-width ASCII, Latin, Greek, and Cyrillic characters
-/// that can be predicted without ambiguity about glyph display width.
+/// Returns `true` for printable width-1 and width-2 CJK characters that can be predicted
+/// without grapheme-cluster ambiguity (width-0 combining marks, ZWJ, and emoji are excluded).
 pub(super) fn is_predictable_char(ch: char) -> bool {
     if ch.is_control() {
         return false;
     }
-    matches!(
-        ch,
-        '\u{0020}'..='\u{007E}'
-            | '\u{00A0}'..='\u{00AC}'
-            | '\u{00AE}'..='\u{02AF}'
-            | '\u{0370}'..='\u{03FF}'
-            | '\u{0400}'..='\u{0482}'
-            | '\u{048A}'..='\u{052F}'
-            | '\u{1E00}'..='\u{1EFF}'
-            | '\u{1F00}'..='\u{1FFF}'
-    )
+    if matches!(ch as u32, 0x1F300..=0x1FAFF) {
+        return false;
+    }
+    matches!(unicode_char_width(ch), 1 | 2)
 }

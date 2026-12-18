@@ -165,17 +165,8 @@ impl InteractiveEnhanceState {
                 .is_some_and(ClientScreenDecoder::needs_cpr_for_overlay)
     }
 
-    pub(super) fn open_floating_overlay(
-        &mut self,
-        mut overlay: FloatingOverlay,
-        cpr_cursor_row_0based: Option<u16>,
-    ) -> Result<bool> {
-        if !self.can_render_floating_overlay() {
-            return Ok(false);
-        }
-        if overlay.kind == OverlayKind::HelpModal
-            && let Some(ref mut pred) = self.predictor
-        {
+    fn clear_active_predictions(&mut self) -> Result<()> {
+        if let Some(ref mut pred) = self.predictor {
             let clear = pred.clear_predictions();
             if !clear.is_empty() {
                 if let Some(ref mut dec) = self.screen_decoder {
@@ -184,6 +175,18 @@ impl InteractiveEnhanceState {
                 write_local_stdout(&clear)?;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn open_floating_overlay(
+        &mut self,
+        mut overlay: FloatingOverlay,
+        cpr_cursor_row_0based: Option<u16>,
+    ) -> Result<bool> {
+        if !self.can_render_floating_overlay() {
+            return Ok(false);
+        }
+        self.clear_active_predictions()?;
         if overlay.kind == OverlayKind::StatsHud && overlay.anchor.is_none() {
             overlay.anchor = self.stats_hud_anchor;
         }
@@ -203,6 +206,7 @@ impl InteractiveEnhanceState {
         if !self.has_active_overlay() {
             return Ok(());
         }
+        self.clear_active_predictions()?;
         if let Some(ref mut dec) = self.screen_decoder {
             let ansi = dec.update_overlay(overlay);
             if !ansi.is_empty() {

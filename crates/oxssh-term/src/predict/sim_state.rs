@@ -2,34 +2,28 @@ use super::*;
 
 impl SimState {
     pub(super) fn from_snapshot(snap: &ScreenSnapshot) -> Self {
+        let mut touched_rows = BTreeSet::new();
+        touched_rows.insert(snap.cursor.row);
         Self {
             cols: snap.cols,
             rows: snap.rows,
             cursor_col: snap.cursor.col,
             cursor_row: snap.cursor.row,
             overlay: BTreeMap::new(),
+            touched_rows,
         }
     }
 
-    pub(super) fn char_at(&self, base: &ScreenSnapshot, col: u16, row: u16) -> char {
-        if let Some(&ch) = self.overlay.get(&(col, row)) {
-            ch
+    pub(super) fn cell_at(&self, base: &ScreenSnapshot, col: u16, row: u16) -> SimCell {
+        if let Some(&cell) = self.overlay.get(&(col, row)) {
+            cell
         } else {
-            base.cell(col, row).map_or(' ', |c| c.ch)
+            base.cell(col, row).map_or(SimCell::SPACE, |c| SimCell {
+                ch: c.ch,
+                wide: c.wide,
+                wide_spacer: c.wide_spacer,
+            })
         }
-    }
-
-    pub(super) fn is_wide_at(base: &ScreenSnapshot, col: u16, row: u16) -> bool {
-        base.cell(col, row).is_some_and(|c| c.wide || c.wide_spacer)
-    }
-
-    pub(super) fn has_wide_from(base: &ScreenSnapshot, start_col: u16, row: u16) -> bool {
-        for c in start_col..base.cols {
-            if Self::is_wide_at(base, c, row) {
-                return true;
-            }
-        }
-        false
     }
 
     pub(super) fn rightmost_nonblank(
@@ -38,164 +32,248 @@ impl SimState {
         start_col: u16,
         row: u16,
     ) -> Option<u16> {
-        let mut last = None;
-        for c in start_col..self.cols {
-            if self.char_at(base, c, row) != ' ' {
-                last = Some(c);
-            }
-        }
-        last
+        (start_col..self.cols)
+            .rev()
+            .find(|&c| self.cell_at(base, c, row) != SimCell::SPACE)
     }
 
     pub(super) fn row_is_blank(&self, base: &ScreenSnapshot, row: u16) -> bool {
-        for c in 0..self.cols {
-            if Self::is_wide_at(base, c, row) || self.char_at(base, c, row) != ' ' {
-                return false;
-            }
-        }
-        true
+        (0..self.cols).all(|c| self.cell_at(base, c, row) == SimCell::SPACE)
     }
 
-    /// Apply a single [`PredictedOp`] to the simulated state. Returns `false` if the
-    /// operation cannot be predicted safely (e.g., scrolling required or wide glyphs in path).
+    fn prev_char_step(&self, base: &ScreenSnapshot, col: u16, row: u16) -> Option<u16> {
+        if col == 0 {
+            return None;
+        }
+        let prev = self.cell_at(base, col - 1, row);
+        if prev.wide_spacer {
+            (col >= 2 && self.cell_at(base, col - 2, row).wide).then_some(2)
+        } else if prev.wide {
+            None
+        } else {
+            Some(1)
+        }
+    }
+
+    /// Apply a single [`PredictedOp`] to the simulated state.
     pub(super) fn apply(&mut self, base: &ScreenSnapshot, op: PredictedOp) -> bool {
         if self.cols < 2 || self.rows < 1 {
             return false;
         }
         match op {
-            PredictedOp::InsertChar { ch, .. } => {
-                let row = self.cursor_row;
-                let col = self.cursor_col;
-                if row >= self.rows || col >= self.cols {
-                    return false;
-                }
-                if Self::has_wide_from(base, col, row) {
-                    return false;
-                }
-
-                match self.rightmost_nonblank(base, col, row) {
-                    None => {
-                        // Inserting on an empty line tail.
-                        self.set_cell(base, col, row, ch);
-                        if col + 1 < self.cols {
-                            self.cursor_col = col + 1;
-                            true
-                        } else if row + 1 < self.rows && self.row_is_blank(base, row + 1) {
-                            // Clean wrap onto blank next row (never scrolling bottom row).
-                            self.cursor_col = 0;
-                            self.cursor_row = row + 1;
-                            true
-                        } else {
-                            // Bottom-right corner would require scrolling; abort prediction.
-                            self.overlay.remove(&(col, row));
-                            false
-                        }
-                    }
-                    Some(last) => {
-                        // Mid-line insertion: shift tail right if there is slack before EOL.
-                        if last + 1 >= self.cols {
-                            return false;
-                        }
-                        for c in (col..=last).rev() {
-                            let shifted = self.char_at(base, c, row);
-                            self.set_cell(base, c + 1, row, shifted);
-                        }
-                        self.set_cell(base, col, row, ch);
-                        self.cursor_col = col + 1;
-                        true
-                    }
-                }
-            }
-            PredictedOp::Backspace { .. } => {
-                let row = self.cursor_row;
-                let col = self.cursor_col;
-                if col == 0 || row >= self.rows {
-                    return false;
-                }
-                if Self::has_wide_from(base, col - 1, row) {
-                    return false;
-                }
-                match self.rightmost_nonblank(base, col, row) {
-                    None => {
-                        self.cursor_col = col - 1;
-                        self.set_cell(base, self.cursor_col, row, ' ');
-                        true
-                    }
-                    Some(last) => {
-                        for c in col..=last {
-                            let shifted = self.char_at(base, c, row);
-                            self.set_cell(base, c - 1, row, shifted);
-                        }
-                        self.set_cell(base, last, row, ' ');
-                        self.cursor_col = col - 1;
-                        true
-                    }
-                }
-            }
+            PredictedOp::InsertChar { ch, .. } => self.apply_insert(base, ch),
+            PredictedOp::Backspace { .. } => self.apply_backspace(base),
+            PredictedOp::DeleteChar { .. } => self.apply_delete(base),
             PredictedOp::MoveLeft { .. } => {
-                if self.cursor_col == 0 {
+                let Some(step) = self.prev_char_step(base, self.cursor_col, self.cursor_row) else {
                     return false;
-                }
-                if Self::is_wide_at(base, self.cursor_col - 1, self.cursor_row) {
-                    return false;
-                }
-                self.cursor_col -= 1;
+                };
+                self.cursor_col -= step;
                 true
             }
             PredictedOp::MoveRight { .. } => {
-                if self.cursor_col + 1 >= self.cols {
-                    return false;
-                }
-                if Self::is_wide_at(base, self.cursor_col, self.cursor_row) {
-                    return false;
-                }
-                // Only move right within the existing edited line content.
-                if self
-                    .rightmost_nonblank(base, self.cursor_col, self.cursor_row)
-                    .is_none()
+                let cur = self.cell_at(base, self.cursor_col, self.cursor_row);
+                let step = if cur.wide { 2 } else { 1 };
+                if cur.wide_spacer
+                    || self.cursor_col + step >= self.cols
+                    || self
+                        .rightmost_nonblank(base, self.cursor_col, self.cursor_row)
+                        .is_none()
                 {
                     return false;
                 }
-                self.cursor_col += 1;
+                self.cursor_col += step;
                 true
             }
         }
     }
 
-    pub(super) fn set_cell(&mut self, base: &ScreenSnapshot, col: u16, row: u16, ch: char) {
-        let base_ch = base.cell(col, row).map_or(' ', |c| c.ch);
-        if ch == base_ch {
-            self.overlay.remove(&(col, row));
-        } else {
-            self.overlay.insert((col, row), ch);
+    fn apply_insert(&mut self, base: &ScreenSnapshot, ch: char) -> bool {
+        let w = unicode_char_width(ch) as u16;
+        let (row, col) = (self.cursor_row, self.cursor_col);
+        if !matches!(w, 1 | 2) || row >= self.rows || col + w > self.cols {
+            return false;
+        }
+        if self.cell_at(base, col, row).wide_spacer {
+            return false;
+        }
+        match self.rightmost_nonblank(base, col, row) {
+            None => {
+                let prev0 = self.overlay.get(&(col, row)).copied();
+                let prev1 = (w == 2).then(|| self.overlay.get(&(col + 1, row)).copied());
+                self.write_char(base, col, row, ch, w);
+                if col + w < self.cols {
+                    self.cursor_col = col + w;
+                    true
+                } else if row + 1 < self.rows && self.row_is_blank(base, row + 1) {
+                    self.cursor_col = 0;
+                    self.cursor_row = row + 1;
+                    self.touched_rows.insert(self.cursor_row);
+                    true
+                } else {
+                    self.restore_slot(col, row, prev0);
+                    if let Some(p1) = prev1 {
+                        self.restore_slot(col + 1, row, p1);
+                    }
+                    false
+                }
+            }
+            Some(last) => {
+                if last + w >= self.cols {
+                    return false;
+                }
+                for c in (col..=last).rev() {
+                    let shifted = self.cell_at(base, c, row);
+                    self.set_cell(base, c + w, row, shifted);
+                }
+                self.write_char(base, col, row, ch, w);
+                self.cursor_col = col + w;
+                true
+            }
         }
     }
 
-    /// Check whether `post` matches this simulated state derived from `pre`.
-    ///
-    /// Allows server-applied syntax highlighting styles on cells inside `self.overlay`
-    /// while requiring exact character equality everywhere and exact cursor placement.
+    fn apply_backspace(&mut self, base: &ScreenSnapshot) -> bool {
+        let (row, col) = (self.cursor_row, self.cursor_col);
+        if row >= self.rows {
+            return false;
+        }
+        let Some(step) = self.prev_char_step(base, col, row) else {
+            return false;
+        };
+        let erase_col = col - step;
+        match self.rightmost_nonblank(base, col, row) {
+            None => {
+                for c in erase_col..col {
+                    self.set_cell(base, c, row, SimCell::SPACE);
+                }
+            }
+            Some(last) => {
+                for c in col..=last {
+                    let shifted = self.cell_at(base, c, row);
+                    self.set_cell(base, c - step, row, shifted);
+                }
+                for c in (last + 1 - step)..=last {
+                    self.set_cell(base, c, row, SimCell::SPACE);
+                }
+            }
+        }
+        self.cursor_col = erase_col;
+        true
+    }
+
+    fn apply_delete(&mut self, base: &ScreenSnapshot) -> bool {
+        let (row, col) = (self.cursor_row, self.cursor_col);
+        if row >= self.rows || col >= self.cols {
+            return false;
+        }
+        let cur = self.cell_at(base, col, row);
+        if cur.wide_spacer {
+            return false;
+        }
+        let Some(last) = self.rightmost_nonblank(base, col, row) else {
+            return false;
+        };
+        let step = if cur.wide {
+            if col + 1 < self.cols && self.cell_at(base, col + 1, row).wide_spacer {
+                2
+            } else {
+                return false;
+            }
+        } else {
+            1
+        };
+        if col + step <= last {
+            for c in (col + step)..=last {
+                let shifted = self.cell_at(base, c, row);
+                self.set_cell(base, c - step, row, shifted);
+            }
+            for c in (last + 1 - step)..=last {
+                self.set_cell(base, c, row, SimCell::SPACE);
+            }
+        } else {
+            for c in col..col + step {
+                self.set_cell(base, c, row, SimCell::SPACE);
+            }
+        }
+        true
+    }
+
+    fn write_char(&mut self, base: &ScreenSnapshot, col: u16, row: u16, ch: char, width: u16) {
+        if width == 2 {
+            self.set_cell(base, col, row, SimCell::wide_head(ch));
+            self.set_cell(base, col + 1, row, SimCell::wide_spacer());
+        } else {
+            self.set_cell(base, col, row, SimCell::single(ch));
+        }
+    }
+
+    fn restore_slot(&mut self, col: u16, row: u16, prev: Option<SimCell>) {
+        if let Some(cell) = prev {
+            self.overlay.insert((col, row), cell);
+        } else {
+            self.overlay.remove(&(col, row));
+        }
+    }
+
+    pub(super) fn set_cell(&mut self, base: &ScreenSnapshot, col: u16, row: u16, cell: SimCell) {
+        self.touched_rows.insert(row);
+        let base_cell = base.cell(col, row).map_or(SimCell::SPACE, |c| SimCell {
+            ch: c.ch,
+            wide: c.wide,
+            wide_spacer: c.wide_spacer,
+        });
+        if cell == base_cell {
+            self.overlay.remove(&(col, row));
+        } else {
+            self.overlay.insert((col, row), cell);
+        }
+    }
+
+    /// Check whether `post` matches this simulated state on touched rows and cursor.
     pub(super) fn matches_snapshot(&self, pre: &ScreenSnapshot, post: &ScreenSnapshot) -> bool {
-        if pre.cols != post.cols || pre.rows != post.rows || post.alt_screen {
+        if pre.cols != post.cols
+            || pre.rows != post.rows
+            || post.alt_screen
+            || post.cursor.col != self.cursor_col
+            || post.cursor.row != self.cursor_row
+        {
             return false;
         }
-        if post.cursor.col != self.cursor_col || post.cursor.row != self.cursor_row {
-            return false;
-        }
-        for row in 0..post.rows {
-            for col in 0..post.cols {
-                let Some(pre_cell) = pre.cell(col, row) else {
+        for &row in &self.touched_rows {
+            let max_ov = self
+                .overlay
+                .keys()
+                .filter(|&&(_, r)| r == row)
+                .map(|&(c, _)| c)
+                .max()
+                .unwrap_or(0);
+            let end_col = max_ov
+                .max(if row == self.cursor_row {
+                    self.cursor_col
+                } else {
+                    0
+                })
+                .max(if row == pre.cursor.row {
+                    pre.cursor.col
+                } else {
+                    0
+                })
+                .min(post.cols.saturating_sub(1));
+
+            for col in 0..=end_col {
+                let (Some(pre_cell), Some(post_cell)) = (pre.cell(col, row), post.cell(col, row))
+                else {
                     return false;
                 };
-                let Some(post_cell) = post.cell(col, row) else {
-                    return false;
-                };
-                let expected_ch = self.char_at(pre, col, row);
-                if post_cell.ch != expected_ch {
+                let expected = self.cell_at(pre, col, row);
+                if post_cell.ch != expected.ch
+                    || post_cell.wide != expected.wide
+                    || post_cell.wide_spacer != expected.wide_spacer
+                {
                     return false;
                 }
-                // Cells untouched by the prediction must remain completely unchanged.
-                if !self.overlay.contains_key(&(col, row)) && pre_cell != post_cell {
+                if !self.overlay.contains_key(&(col, row)) && pre_cell.ch != post_cell.ch {
                     return false;
                 }
             }

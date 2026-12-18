@@ -19,6 +19,9 @@ impl LocalEchoPredictor {
             rendered_cells: BTreeMap::new(),
             predicted_cursor: None,
             last_active: false,
+            activation: activation::ActivationState::new(),
+            input_decoder: input_parser::InputDecoder::new(),
+            clock_origin: Instant::now(),
         }
     }
 
@@ -37,6 +40,8 @@ impl LocalEchoPredictor {
             self.unconfirmed_probes.clear();
             self.epoch_confirmed = false;
             self.last_active = false;
+            self.activation.reset();
+            self.input_decoder.reset();
         }
     }
 
@@ -58,7 +63,7 @@ impl LocalEchoPredictor {
         self.underline_predictions = underline;
     }
 
-    /// Returns whether speculative glyphs are rendered with dim+underline SGR.
+    /// Returns whether speculative glyphs may be rendered with dim+underline SGR.
     #[must_use]
     pub const fn underline_predictions(&self) -> bool {
         self.underline_predictions
@@ -119,15 +124,34 @@ impl LocalEchoPredictor {
         &self.confirmed
     }
 
-    /// Returns `true` if prediction should activate given current link metrics.
+    /// Returns `true` if prediction should activate given current link metrics and hysteresis.
     #[must_use]
     pub fn is_active(&self, srtt_ms: f64, loss_rate: f64) -> bool {
-        match self.mode {
-            PredictiveEchoMode::Off => false,
-            PredictiveEchoMode::Auto => {
-                srtt_ms >= self.auto_rtt_threshold_ms || loss_rate >= self.auto_loss_threshold
-            }
-            PredictiveEchoMode::Always => true,
+        self.activation.is_active(
+            self.mode,
+            srtt_ms,
+            loss_rate,
+            self.auto_rtt_threshold_ms,
+            self.auto_loss_threshold,
+        )
+    }
+
+    /// Advance glitch detection timers using an explicit millisecond timestamp.
+    pub fn tick_at(&mut self, now_ms: u64) {
+        self.activation
+            .check_pending_glitch(self.oldest_sent_ms(), now_ms);
+    }
+
+    pub(super) fn elapsed_ms(&self) -> u64 {
+        self.clock_origin.elapsed().as_millis() as u64
+    }
+
+    pub(super) fn oldest_sent_ms(&self) -> Option<u64> {
+        match (self.pending.front(), self.unconfirmed_probes.front()) {
+            (Some(a), Some(b)) => Some(a.sent_ms().min(b.sent_ms())),
+            (Some(a), None) => Some(a.sent_ms()),
+            (None, Some(b)) => Some(b.sent_ms()),
+            (None, None) => None,
         }
     }
 }

@@ -12,3 +12,4 @@ fn size(cols: u32, rows: u32) -> WindowSize {
 
 mod confirmed_echo_flow_with_backspace_tests;
 mod ctrl_escape_up_arrow_and_tests;
+mod mosh_parity_tests;

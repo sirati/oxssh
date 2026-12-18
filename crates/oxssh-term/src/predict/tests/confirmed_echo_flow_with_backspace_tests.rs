@@ -123,8 +123,8 @@ fn confirmed_echo_flow_with_backspace_converges_with_zero_residue() {
     assert!(pred.is_epoch_confirmed());
     assert_snapshots_equal(&pred.confirmed().snapshot(), &client.snapshot());
 
-    // User types "ello" -> immediate speculative local echo!
-    let echo_ello = pred.on_user_input(2, b"ello", 80.0, 0.0);
+    // User types "ello" at high latency (>160ms triggers adaptive underline) -> immediate local echo!
+    let echo_ello = pred.on_user_input(2, b"ello", 180.0, 0.0);
     assert!(!echo_ello.is_empty(), "must immediately echo 'ello'");
     client.feed(&echo_ello);
     assert_eq!(client.snapshot().row_text(0), "$ hello");
@@ -163,24 +163,24 @@ fn divergence_rollback_on_tab_completion_converges_100_percent() {
 
     // Confirm epoch with initial command prefix.
     client.feed(&pred.on_server_output(b"$ "));
-    assert!(pred.on_user_input(1, b" ", 80.0, 0.0).is_empty());
-    client.feed(&pred.on_server_output(b" "));
+    assert!(pred.on_user_input(1, b"l", 80.0, 0.0).is_empty());
+    client.feed(&pred.on_server_output(b"l"));
     assert!(pred.is_epoch_confirmed());
 
-    // User types "ls" -> locally predicted with underline.
-    let local = pred.on_user_input(2, b"ls", 80.0, 0.0);
+    // User types "s" -> locally predicted with underline.
+    let local = pred.on_user_input(2, b"s", 80.0, 0.0);
     assert!(!local.is_empty());
     client.feed(&local);
-    assert_eq!(client.snapshot().row_text(0), "$  ls");
+    assert_eq!(client.snapshot().row_text(0), "$ ls");
     assert!(client.snapshot().cell(3, 0).unwrap().style.underline);
 
-    // Server responds with tab-completed "lsblk" instead of just "ls".
-    let srv = pred.on_server_output(b"lsblk");
+    // Server responds with tab-completed "sblk" instead of just "s".
+    let srv = pred.on_server_output(b"sblk");
     client.feed(&srv);
 
     assert_eq!(pred.pending_count(), 0);
     assert!(pred.rendered_overlays().is_empty());
-    assert_eq!(client.snapshot().row_text(0), "$  lsblk");
+    assert_eq!(client.snapshot().row_text(0), "$ lsblk");
     assert!(!client.snapshot().cell(3, 0).unwrap().style.underline);
     assert_snapshots_equal(&pred.confirmed().snapshot(), &client.snapshot());
 }
