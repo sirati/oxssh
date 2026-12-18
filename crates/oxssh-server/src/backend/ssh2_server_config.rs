@@ -127,7 +127,7 @@ pub(super) fn build_ox_quic_server_config(
         .with_zero_rtt_challenge_pool_size(cfg.zero_rtt_challenge_pool_size);
     ox_cfg.banner = banner;
     ox_cfg.max_auth_tries = cfg.max_auth_tries;
-    ox_cfg.login_grace_time = Duration::from_secs(cfg.login_grace_time_secs.clamp(5, 600));
+    ox_cfg.login_grace_time = login_grace(cfg.login_grace_time_secs);
     ox_cfg.max_channels_per_conn = DEFAULT_MAX_CHANNELS_PER_CONN;
     ox_cfg.nologin_check = nologin_check;
     ox_cfg
@@ -280,5 +280,15 @@ pub(super) fn read_motd_bytes() -> Option<Vec<u8>> {
     #[cfg(not(unix))]
     {
         None
+    }
+}
+
+/// Tokio timeout handles Duration::MAX as a deadline in the far future.
+/// Transport-level limits (TCP magic, QUIC/TLS handshake) remain independent.
+pub(super) fn login_grace(seconds: u64) -> Duration {
+    if seconds == 0 {
+        Duration::MAX
+    } else {
+        Duration::from_secs(seconds)
     }
 }

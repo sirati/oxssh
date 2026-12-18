@@ -99,24 +99,14 @@ pub const OXSSH_KEY_ORDER: &[Algorithm] = &[
 
 /// Host certificate algorithms advertised by clients when `@cert-authority`
 /// trust anchors are configured.
-pub const OXSSH_HOST_CERT_ALGORITHMS: &[Algorithm] = &[
-    Algorithm::Ed25519,
-    Algorithm::Ecdsa {
-        curve: EcdsaCurve::NistP256,
-    },
-    Algorithm::Ecdsa {
-        curve: EcdsaCurve::NistP384,
-    },
-    Algorithm::Ecdsa {
-        curve: EcdsaCurve::NistP521,
-    },
-    Algorithm::Rsa {
-        hash: Some(HashAlg::Sha512),
-    },
-    Algorithm::Rsa {
-        hash: Some(HashAlg::Sha256),
-    },
-];
+pub const OXSSH_HOST_CERT_ALGORITHMS: &[Algorithm] = OXSSH_KEY_ORDER;
+
+/// Supported public-key authentication signature types, independent of host keys.
+pub fn user_signature_algorithms() -> Vec<Algorithm> {
+    let mut keys = OXSSH_KEY_ORDER.to_vec();
+    keys.extend([Algorithm::SkEd25519, Algorithm::SkEcdsaSha2NistP256]);
+    keys
+}
 
 /// Compression preference list (uncompressed only for CRIME/BREACH resistance).
 pub const OXSSH_COMPRESSION_ORDER: &[compression::Name] = &[compression::NONE];

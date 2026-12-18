@@ -137,6 +137,7 @@ struct ActiveSsh2Guard {
 mod bind_shared_tcp_udp;
 mod dual_server_config;
 mod dual_server_start;
+pub use bind_shared_tcp_udp::bind_server_udp;
 use bind_shared_tcp_udp::*;
 mod udp_accept_loop;
 use udp_accept_loop::*;

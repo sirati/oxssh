@@ -65,5 +65,8 @@ sha2.workspace = true
 hostname.workspace = true
 dirs.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 russh-sftp.workspace = true

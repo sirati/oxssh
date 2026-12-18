@@ -132,7 +132,7 @@ impl AuthorizedKeysVerifier {
         }
 
         if let Some(perms) = matched_perms {
-            return Ok(perms);
+            return Ok(self.constrained(perms));
         }
 
         Err(last_err.unwrap_or_else(|| {
@@ -189,7 +189,7 @@ impl AuthorizedKeysVerifier {
             }
         }
         if let Some(perms) = matched_perms {
-            return Ok(perms);
+            return Ok(self.constrained(perms));
         }
 
         // 2. Check global `TrustedUserCAKeys`.
@@ -206,7 +206,7 @@ impl AuthorizedKeysVerifier {
                     .map(|(name, _)| std::slice::from_ref(name)),
                 principal.as_ref().map(|(_, options)| options),
             ) {
-                Ok(perms) => return Ok(perms),
+                Ok(perms) => return Ok(self.constrained(perms)),
                 Err(e) => last_err = Some(e),
             }
         }

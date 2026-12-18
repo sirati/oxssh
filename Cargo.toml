@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/russh"]
 members = [
     "crates/oxssh-core",
     "crates/oxssh-rich",
@@ -89,7 +90,7 @@ h3-quinn = { version = "0.0.12", features = ["datagram"] }
 http = "1"
 
 # SSHv2 & SFTP (Post-Quantum ML-KEM / sntrup / ML-DSA)
-russh = { version = "0.66", default-features = false, features = [
+russh = { package = "oxssh-russh", path = "vendor/russh", version = "=0.66.1", default-features = false, features = [
     "aws-lc-rs",
     "kex-mlkem",
     "kex-mlkem-nistp",
@@ -107,7 +108,7 @@ russh-sftp = "4.0"
 
 # Cryptography & SSH keys
 aws-lc-rs = "1.16"
-ssh-key = { version = "=0.7.0-rc.13", features = ["ed25519", "ecdsa", "rsa", "encryption", "alloc", "std", "getrandom", "mldsa"] }
+ssh-key = { version = "=0.7.0-rc.13", features = ["ed25519", "ecdsa", "p256", "p384", "p521", "rsa", "encryption", "alloc", "std", "getrandom", "mldsa"] }
 ssh-encoding = "=0.4.0-rc.2"
 blake3 = "1.8"
 chacha20poly1305 = "0.10"

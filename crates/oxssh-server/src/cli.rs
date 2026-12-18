@@ -13,7 +13,7 @@ use oxssh_config::{
     ServerGatewayPorts, parse_ssh_duration, parse_sshd_connection_spec,
 };
 use oxssh_core::{OxError, Result, paths};
-use oxssh_crypto::{HostKeyPair, RevokedKeys, parse_openssh_certificate, parse_openssh_pubkey};
+use oxssh_crypto::{HostKeyPair, RevokedKeys, load_openssh_certificate, parse_openssh_pubkey};
 use oxssh_platform::UserIdentity;
 
 /// Shell target for `oxsshd --completions <bash|zsh|fish>`.
@@ -36,6 +36,42 @@ pub struct OxsshdCli {
     /// Print help information and exit.
     #[arg(long = "help", action = ArgAction::Help)]
     pub help: Option<bool>,
+
+    /// Restrict IPv4/IPv6 socket creation to IPv4.
+    #[arg(short = '4', overrides_with = "ipv6")]
+    pub ipv4: bool,
+
+    /// Restrict IPv4/IPv6 socket creation to IPv6.
+    #[arg(short = '6', overrides_with = "ipv4")]
+    pub ipv6: bool,
+
+    /// Serve one incoming connection on standard input and output.
+    #[arg(short = 'i', conflicts_with = "udp_only")]
+    pub inetd: bool,
+
+    /// Append diagnostics to a local log file.
+    #[arg(short = 'E', value_name = "LOG_FILE")]
+    pub log_file: Option<PathBuf>,
+
+    /// Suppress non-fatal diagnostics.
+    #[arg(short = 'q', overrides_with_all = ["debug", "verbose"])]
+    pub quiet: bool,
+
+    /// Maximum pre-authentication time (e.g. 2m); zero disables the deadline.
+    #[arg(short = 'g', value_name = "LOGIN_GRACE_TIME", value_parser = parse_grace_time)]
+    pub login_grace: Option<u64>,
+
+    /// utmp host field width. OxSSH uses numeric peer addresses and does not write utmp.
+    #[arg(short = 'u', value_name = "LEN")]
+    pub utmp_len: Option<u32>,
+
+    /// Host certificates for the selected private keys. Repeatable.
+    #[arg(short = 'c', value_name = "HOST_CERT_FILE")]
+    pub host_certificates: Vec<PathBuf>,
+
+    /// Dump configuration without opening host keys or starting the daemon.
+    #[arg(short = 'G', overrides_with_all = ["test_config", "extended_test"])]
+    pub dump_config: bool,
 
     /// Path to server configuration file (`oxsshd.toml` or OpenSSH `sshd_config`).
     #[arg(short = 'f', value_name = "CONFIG")]
@@ -62,7 +98,7 @@ pub struct OxsshdCli {
     pub verbose: u8,
 
     /// Test configuration validity and host keys, then exit.
-    #[arg(short = 't')]
+    #[arg(short = 't', overrides_with = "extended_test")]
     pub test_config: bool,
 
     /// Extended test mode: check configuration, dump effective configuration, and exit.
@@ -70,7 +106,7 @@ pub struct OxsshdCli {
     pub extended_test: bool,
 
     /// Connection parameters for `-T` (`user=...,addr=...,group=...`).
-    #[arg(short = 'C', value_name = "CONNECTION_SPEC")]
+    #[arg(short = 'C', value_name = "CONNECTION_SPEC", requires = "extended_test", conflicts_with_all = ["test_config", "dump_config"])]
     pub connection_spec: Option<String>,
 
     /// Host private key file(s) (overrides configured `HostKey` / `host_keys`). Repeatable.
@@ -118,11 +154,20 @@ pub struct OxsshdCli {
     pub session_holder: bool,
 }
 
+fn parse_grace_time(raw: &str) -> std::result::Result<u64, String> {
+    parse_ssh_duration(raw)
+        .ok()
+        .filter(|&secs| secs <= i32::MAX as u64)
+        .ok_or_else(|| format!("invalid login grace time {raw:?}"))
+}
+
 #[cfg(test)]
 mod tests;
 
 mod load_and_apply_config_with;
 pub use load_and_apply_config_with::*;
+mod dump;
+use dump::format_dump;
 mod apply_cli_option;
 pub use apply_cli_option::*;
 mod load_host_keys;

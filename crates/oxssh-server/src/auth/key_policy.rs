@@ -70,14 +70,11 @@ impl UserKeyPolicy for Policy {
                 "signature algorithm prohibited by policy".into(),
             ));
         }
-        if (subject.is_sk_ecdsa_p256() || subject.is_sk_ed25519())
-            && (p.touch_required() || p.verify_required())
-        {
-            return Err(OxError::AuthFailed(
-                "security-key presence or verification evidence unavailable".into(),
-            ));
-        }
         Ok(())
+    }
+
+    fn security_key_requirements(&self) -> (bool, bool) {
+        (self.options.touch_required(), self.options.verify_required())
     }
 
     fn principal(

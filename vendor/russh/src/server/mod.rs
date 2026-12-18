@@ -89,6 +89,8 @@ pub struct Config {
     pub event_buffer_size: usize,
     /// Lists of preferred algorithms.
     pub preferred: Preferred,
+    /// OxSSH: user signatures for RFC 8308, independent of host identities.
+    pub user_signature_algorithms: Option<Vec<ssh_key::Algorithm>>,
     /// Maximal number of allowed authentication attempts.
     pub max_auth_attempts: usize,
     /// Time after which the connection is garbage-collected.
@@ -121,6 +123,7 @@ impl Default for Config {
             event_buffer_size: 10,
             limits: Limits::default(),
             preferred: Default::default(),
+            user_signature_algorithms: None,
             max_auth_attempts: 10,
             inactivity_timeout: Some(std::time::Duration::from_secs(600)),
             keepalive_interval: None,
@@ -306,6 +309,10 @@ pub trait Handler: Sized {
     ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
         async { Ok(Auth::Accept) }
     }
+
+    /// OxSSH: observe the verified user signature immediately before either
+    /// signed user-auth callback. Never called on unsigned probes.
+    fn verified_user_signature(&mut self, _signature: &ssh_key::Signature) {}
 
     /// Check authentication using the "publickey" method. This method
     /// is called after the signature has been verified and key

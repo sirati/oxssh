@@ -12,6 +12,15 @@ fn rsa_too_small(policy: &EffectiveServerConfig, key: &KeyData) -> bool {
 }
 
 impl Ssh2ServerHandler {
+    pub(super) fn handle_verified_user_signature(&mut self, signature: &ssh_key::Signature) {
+        self.factors.verified_flags = match signature.algorithm() {
+            Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256 => {
+                AuthorizedPermissions::authenticator_flags(signature.as_bytes())
+            }
+            _ => None,
+        };
+    }
+
     pub(super) async fn handle_auth_publickey_offered(
         &mut self,
         user: &str,

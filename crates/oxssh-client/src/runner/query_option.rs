@@ -24,37 +24,80 @@ pub(super) fn parse_russh_sig(sig: &str) -> oxssh_ssh2::Sig {
 }
 
 pub(super) fn run_query_option(query: &str) -> Result<i32> {
-    match query.trim().to_ascii_lowercase().as_str() {
-        "kex" => {
-            for k in OXSSH_KEX_ORDER {
-                println!("{}", k.as_ref());
-            }
-            Ok(0)
+    for name in query_names(query)? {
+        println!("{name}");
+    }
+    Ok(0)
+}
+
+fn query_names(query: &str) -> Result<Vec<String>> {
+    let q = query.trim().to_ascii_lowercase();
+    let names = match q.as_str() {
+        "help" => crate::completions::QUERY_OPTIONS.iter().map(|n| n.to_string()).collect(),
+        "protocol-version" => vec!["2".into()],
+        "compression" => vec!["none".into()],
+        "kex" | "kexalgorithms" => OXSSH_KEX_ORDER.iter().map(|n| n.as_ref())
+            .filter(|n| !n.starts_with("ext-info-") && !n.starts_with("kex-strict-"))
+            .map(str::to_owned).collect(),
+        "cipher" | "ciphers" | "cipher-auth" => OXSSH_CIPHER_ORDER.iter()
+            .map(|n| n.as_ref())
+            .filter(|n| q != "cipher-auth" || n.contains("-gcm@") || n.contains("-poly1305@"))
+            .map(str::to_owned).collect(),
+        "mac" | "macs" => OXSSH_MAC_ORDER.iter().map(|n| n.as_ref().to_owned()).collect(),
+        "key" | "key-plain" | "key-cert" | "key-sig" | "sig" |
+        "pubkeyacceptedalgorithms" | "pubkeyacceptedkeytypes" | "casignaturealgorithms"
+        | "hostkeyalgorithms" => key_names(&q),
+        "oxssh-rich" => vec!["oxssh-rich 1 splice,objects,fdpass".into()],
+        _ => return Err(OxError::Config(format!("unsupported query option '-Q {q}' (see -Q help)"))),
+    };
+    Ok(names)
+}
+
+fn key_names(query: &str) -> Vec<String> {
+    use oxssh_ssh2::russh::keys::Algorithm;
+    let formats = matches!(query, "key" | "key-plain" | "key-cert");
+    let certs = !matches!(query, "key-plain" | "sig" | "casignaturealgorithms");
+    let keys = if query == "hostkeyalgorithms" {
+        OXSSH_KEY_ORDER.to_vec()
+    } else {
+        oxssh_ssh2::kex::user_signature_algorithms()
+    };
+    let mut out = Vec::new();
+    for algorithm in keys {
+        // RSA's storage name is ssh-rsa irrespective of its signature hash.
+        // List the legacy name only in key format queries.
+        let key = if formats && matches!(algorithm, Algorithm::Rsa { .. }) {
+            Algorithm::Rsa { hash: None }
+        } else {
+            algorithm
+        };
+        if query != "key-cert" && !out.contains(&key.to_string()) {
+            out.push(key.to_string());
         }
-        "cipher" | "ciphers" => {
-            for c in OXSSH_CIPHER_ORDER {
-                println!("{}", c.as_ref());
-            }
-            Ok(0)
+        if certs && !out.contains(&key.to_certificate_type()) {
+            out.push(key.to_certificate_type());
         }
-        "mac" | "macs" => {
-            for m in OXSSH_MAC_ORDER {
-                println!("{}", m.as_ref());
-            }
-            Ok(0)
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn query_distinguishes_key_formats_from_signature_algorithms() {
+        for name in crate::completions::QUERY_OPTIONS {
+            assert!(!query_names(name).unwrap().is_empty());
         }
-        "key" | "sig" | "key-sig" => {
-            for k in OXSSH_KEY_ORDER {
-                println!("{k}");
-            }
-            Ok(0)
-        }
-        "oxssh-rich" => {
-            println!("oxssh-rich 1 splice,objects,fdpass");
-            Ok(0)
-        }
-        other => Err(OxError::Config(format!(
-            "unsupported query option '-Q {other}' (supported: kex, cipher, mac, key, sig, oxssh-rich)"
-        ))),
+        let plain=query_names("key-plain").unwrap();
+        assert_eq!(plain.iter().filter(|n| *n=="ssh-rsa").count(),1);
+        assert!(plain.contains(&"sk-ssh-ed25519@openssh.com".to_owned()));
+        let cert=query_names("key-cert").unwrap();
+        assert!(cert.contains(&"ssh-mldsa44-ed25519-cert".into()));
+        let sig=query_names("sig").unwrap();
+        assert!(sig.contains(&"rsa-sha2-256".into()) && sig.contains(&"rsa-sha2-512".into()));
+        assert!(!sig.contains(&"ssh-rsa".into()));
+        assert!(query_names("cipher-auth").unwrap().iter().all(|n| !n.ends_with("-ctr")));
+        assert!(!query_names("KexAlgorithms").unwrap().iter().any(|n| n.starts_with("ext-info-")));
     }
 }

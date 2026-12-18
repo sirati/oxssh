@@ -62,7 +62,9 @@ impl OxQuicServer {
             .await
         {
             Ok(pair)
-                if self
+                if (!matches!(pair.0.algorithm(), ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256)
+                    || pair.1.accepts_security_key_flags(AuthorizedPermissions::authenticator_flags(&body.ssh_signature)))
+                && self
                     .permits_challenge_key(&pair.0, &body, &challenge_id, peer_ip)
                     .await =>
             {

@@ -9,13 +9,10 @@ pub fn load_host_keys(
     let mut loaded_certs = Vec::new();
 
     for cert_path in &cfg.host_certificates {
-        let text = std::fs::read_to_string(cert_path).map_err(|e| {
-            OxError::Config(format!(
-                "failed to read host certificate '{}': {e}",
-                cert_path.display()
-            ))
+        let cert = load_openssh_certificate(cert_path).map_err(|e| {
+            OxError::Config(format!("invalid host certificate {}: {e}", cert_path.display()))
         })?;
-        loaded_certs.push(parse_openssh_certificate(&text)?);
+        loaded_certs.push(cert);
     }
 
     let mut first_error = None;

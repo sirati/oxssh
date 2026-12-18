@@ -199,9 +199,11 @@ pub(super) async fn try_seal_forward_secret_zero_rtt(
             AgentConnectSpec::Env
         }
     };
-    let mut agent = connect_agent_client(&agent_spec).await.ok()?;
-    let identities = agent.request_identities().await.ok()?;
-    let first_pubkey = identities.into_iter().next()?.public_key().into_owned();
+    let agent = connect_agent_client(&agent_spec).await.ok()?;
+    let (mut agent, identities) = oxssh_ssh2::list_agent_identities(agent).await.ok()?;
+    let allowed = resolved.identities_only.then(|| oxssh_crypto::configured_public_keys(&resolved.identity_files));
+    let first_pubkey = identities.into_iter().map(|id|id.public_key().into_owned())
+        .find(|key| allowed.as_ref().is_none_or(|list|list.iter().any(|p|p.key_data()==key.key_data())))?;
     let hash_alg = match first_pubkey.algorithm() {
         oxssh_ssh2::russh::keys::ssh_key::Algorithm::Rsa { .. } => {
             Some(oxssh_ssh2::russh::keys::ssh_key::HashAlg::Sha512)

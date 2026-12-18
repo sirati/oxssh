@@ -22,12 +22,27 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 rcgen.workspace = true
 aws-lc-rs.workspace = true
-ssh-key.workspace = true
+# The tdes feature only enables reading legacy OpenSSH *files*. Neither
+# SSH2 nor QUIC negotiates this cipher for transport.
+ssh-key = { workspace = true, features = ["crypto", "ppk", "tdes", "mldsa44-ed25519", "mldsa87-p384"] }
 ssh-encoding.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
 x25519-dalek.workspace = true
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, features = ["pkcs8"] }
+# Decode existing PEM credentials with RustCrypto. Legacy CBC and the
+# OpenSSL password derivation are restricted to importing existing keys.
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["zeroize"] }
+des = { version = "0.9", features = ["zeroize"] }
+md-5 = { version = "0.11", default-features = false, features = ["zeroize"] }
+pem-rfc7468 = { version = "1", features = ["alloc"] }
+pkcs8 = { version = "0.11", features = ["encryption", "3des", "sha1-insecure"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
+p256 = { version = "0.14", default-features = false, features = ["pkcs8", "arithmetic"] }
+p384 = { version = "0.14", default-features = false, features = ["pkcs8", "arithmetic"] }
+p521 = { version = "0.14", default-features = false, features = ["pkcs8", "arithmetic"] }
+sec1 = { version = "0.8", features = ["der"] }
 rand.workspace = true
 zeroize.workspace = true
 base64.workspace = true
@@ -40,3 +55,14 @@ serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[features]
+default = ["hardware-key"]
+hardware-key = ["dep:authenticator", "dep:log", "p256/ecdsa"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))'.dependencies]
+authenticator = { version = "0.5.0", default-features = false, features = ["crypto_rust"], optional = true }
+log = { version = "0.4", optional = true }

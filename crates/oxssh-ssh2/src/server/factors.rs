@@ -5,6 +5,7 @@ use oxssh_crypto::authorized_keys::PermitTarget;
 
 #[derive(Default)]
 pub(super) struct Factors {
+    pub(super) verified_flags: Option<u8>,
     completed: Vec<MethodKind>,
     keys: Vec<KeyData>,
     permissions: Option<AuthorizedPermissions>,
@@ -105,9 +106,10 @@ impl Ssh2ServerHandler {
         key: Option<&KeyData>,
         started: tokio::time::Instant,
     ) -> std::result::Result<Auth, russh::Error> {
+        let flags = self.factors.verified_flags.take();
         if !self.can_attempt(user, eff.as_ref(), kind)
             || key.is_some_and(|k| {
-                self.factors.used_key(k) || !security_key_allowed(k, &permissions, eff.as_ref())
+                self.factors.used_key(k) || !security_key_allowed(k, &permissions, eff.as_ref(), flags)
             })
         {
             return self.record_auth_failure(started, eff.as_ref()).await;
@@ -156,6 +158,11 @@ impl Ssh2ServerHandler {
             warn!(conn = %self.conn_id, "SSH2 login interrupted by policy change");
             return Err(russh::Error::Disconnect);
         }
+        // An asynchronous verifier can finish after the transport's deadline.
+        // Partial success and unsigned public-key probes never disarm it.
+        if self.login_grace.as_ref().is_some_and(|g| !g.finish()) {
+            return Err(russh::Error::Disconnect);
+        }
         self.authenticated_user = Some(user.to_owned());
         self.permissions = Some(permissions);
         self.effective_policy = eff;
@@ -163,19 +170,21 @@ impl Ssh2ServerHandler {
     }
 }
 
-// russh verifies the signature but does not expose its authenticator flags.
-// A missing presence/verification proof can never satisfy a required flag.
 fn security_key_allowed(
     key: &KeyData,
-    p: &AuthorizedPermissions,
+    permissions: &AuthorizedPermissions,
     eff: Option<&EffectiveServerConfig>,
+    flags: Option<u8>,
 ) -> bool {
     if !matches!(key, KeyData::SkEd25519(_) | KeyData::SkEcdsaSha2NistP256(_)) {
         return true;
     }
-    p.no_touch_required
-        && !p.verify_required
-        && !eff.is_some_and(|e| e.key_policy.touch_required() || e.key_policy.verify_required())
+    let mut policy = permissions.clone();
+    if let Some(eff) = eff {
+        policy.no_touch_required &= !eff.key_policy.touch_required();
+        policy.verify_required |= eff.key_policy.verify_required();
+    }
+    policy.accepts_security_key_flags(flags)
 }
 
 fn targets(

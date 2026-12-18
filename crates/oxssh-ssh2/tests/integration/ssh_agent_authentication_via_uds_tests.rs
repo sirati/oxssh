@@ -65,3 +65,48 @@ async fn ssh_agent_authentication_via_uds() {
     agent_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cancelling_authentication_drops_the_pending_signer() {
+    struct Active(mpsc::UnboundedSender<()>);
+    impl Drop for Active {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let host = HostKeyPair::generate_ed25519("cancel-host").unwrap();
+    let (addr, shutdown, _) = start_server(
+        &host,
+        Ssh2ServerAuth::authorized_keys(AuthorizedKeysVerifier::new()),
+        false,
+    )
+    .await;
+    let mut cfg = Ssh2ClientConfig::new("127.0.0.1", addr.port());
+    cfg.host_key_policy = HostKeyPolicy::Yes;
+    cfg.known_hosts = known_hosts_for("127.0.0.1", addr.port(), host.private_key());
+    let client = Ssh2Client::connect_tcp(addr, cfg).await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut auth = Ssh2AuthConfig::new("cancel-user");
+    auth.try_agent = true;
+    auth.agent = AgentConnectSpec::Custom(Arc::new(move || {
+        let tx = tx.clone();
+        Box::pin(async move {
+            tx.send(()).unwrap();
+            let _active = Active(tx);
+            std::future::pending().await
+        })
+    }));
+    let request = tokio::spawn(async move { client.authenticate(&auth).await });
+    let limit = Duration::from_secs(3);
+    assert_eq!(
+        tokio::time::timeout(limit, rx.recv()).await.unwrap(),
+        Some(())
+    );
+    request.abort();
+    assert_eq!(
+        tokio::time::timeout(limit, rx.recv()).await.unwrap(),
+        Some(())
+    );
+    let _ = shutdown.send(true);
+}

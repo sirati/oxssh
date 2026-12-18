@@ -11,18 +11,18 @@ pub(super) async fn authenticate(
     let host_binding = peer_host_key_binding(conn)?;
     let host_fp = &host_binding.fingerprint_sha256;
 
+    let mut proofs = IdentityProofs::new(auth, &exporter_secret, host_fp);
+
     // In-memory identities.
     for ident in &auth.in_memory_keys {
         let fp = ssh_fingerprint_sha256(ident.private_key.public_key());
         if let Some(srv_pub) = try_pubkey_auth_one(
             send,
             recv,
-            user,
+            &mut proofs,
             "<in-memory>",
             &ident.private_key,
             ident.certificate.as_ref(),
-            &exporter_secret,
-            host_fp,
         )
         .await?
         {
@@ -71,17 +71,8 @@ pub(super) async fn authenticate(
         let fp = ssh_fingerprint_sha256(privkey.public_key());
         let cert = find_matching_user_cert(key_path, privkey.public_key(), &explicit_certs);
         if let Some(ref c) = cert
-            && let Some(srv_pub) = try_pubkey_auth_one(
-                send,
-                recv,
-                user,
-                &label,
-                &privkey,
-                Some(c),
-                &exporter_secret,
-                host_fp,
-            )
-            .await?
+            && let Some(srv_pub) =
+                try_pubkey_auth_one(send, recv, &mut proofs, &label, &privkey, Some(c)).await?
         {
             return Ok(Some(OxAuthOutcome {
                 server_x25519_pub: srv_pub,
@@ -89,17 +80,8 @@ pub(super) async fn authenticate(
                 key_fingerprint: Some(fp),
             }));
         }
-        if let Some(srv_pub) = try_pubkey_auth_one(
-            send,
-            recv,
-            user,
-            &label,
-            &privkey,
-            None,
-            &exporter_secret,
-            host_fp,
-        )
-        .await?
+        if let Some(srv_pub) =
+            try_pubkey_auth_one(send, recv, &mut proofs, &label, &privkey, None).await?
         {
             return Ok(Some(OxAuthOutcome {
                 server_x25519_pub: srv_pub,

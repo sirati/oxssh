@@ -1,5 +1,8 @@
 use super::*;
 
+mod certificates;
+pub(super) use certificates::{Offer, select};
+
 impl ClientActor {
     pub(super) async fn connect_and_list_agent(
         &mut self,
@@ -20,24 +23,24 @@ impl ClientActor {
             );
         }
 
-        let identities = agent.request_identities().await.map_err(|e| {
-            OxError::AuthFailed(format!("failed to list ssh-agent identities: {e}"))
-        })?;
-
-        Ok((agent, identities))
+        list_agent_identities(agent).await
     }
 
     pub(super) async fn try_agent_identities(
         &mut self,
         user: &str,
         agent: &mut AgentClient<BoxAgentStream>,
-        identities: Vec<AgentIdentity>,
+        identities: Vec<Offer>,
     ) -> Result<AgentBatchResult> {
         let mut last_remaining = Vec::new();
         let mut rejected_raw_keys = Vec::new();
         let mut rejected_certs = Vec::new();
 
-        for identity in identities {
+        for Offer {
+            identity,
+            sign_with_subject,
+        } in identities
+        {
             let pubkey = identity.public_key();
             if !self.accepts_identity_size(&pubkey) {
                 continue;
@@ -94,8 +97,14 @@ impl ClientActor {
                         );
                         continue;
                     }
-                    h.authenticate_certificate_with(user, certificate, hash_alg, agent)
-                        .await
+                    if sign_with_subject {
+                        let mut signer = certificates::SubjectSigner(agent);
+                        h.authenticate_certificate_with(user, certificate, hash_alg, &mut signer)
+                            .await
+                    } else {
+                        h.authenticate_certificate_with(user, certificate, hash_alg, agent)
+                            .await
+                    }
                 }
                 AgentIdentity::PublicKey { key, .. } => {
                     h.authenticate_publickey_with(user, key, hash_alg, agent)
@@ -206,7 +215,11 @@ impl ClientActor {
             None => identities,
         };
         let batch = self
-            .try_agent_identities(user, &mut agent, filtered)
+            .try_agent_identities(
+                user,
+                &mut agent,
+                filtered.into_iter().map(Offer::from).collect(),
+            )
             .await?;
         Ok(batch.outcome)
     }

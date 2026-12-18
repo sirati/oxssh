@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn certificate_and_raw_host_key_allowlists_remain_distinct() {
         for (spec, wanted) in [
-            ("-*-cert-*", None),
+            ("-*-cert-*,*-cert", None),
             (
                 "rsa-sha2-256-cert-v01@openssh.com",
                 Some("rsa-sha2-256-cert-v01@openssh.com"),

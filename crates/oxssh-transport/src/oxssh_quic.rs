@@ -41,8 +41,8 @@ use oxssh_crypto::{
     HostKeyPair, OXSSH_TLS_EXPORTER_LABEL, ServerChallengePoolHandle,
     build_pinned_client_tls_config_with_pq, build_tls_binding_sshsig, ct_eq_sha256,
     dummy_ed25519_public_key, dummy_tls_binding_signature, dummy_zero_rtt_fresh_signature,
-    extract_and_verify_host_key_binding, format_openssh_pubkey, load_public_key,
-    parse_openssh_certificate, parse_openssh_pubkey, sign_tls_binding, sign_zero_rtt_fresh,
+    extract_and_verify_host_key_binding, format_openssh_pubkey,
+    parse_openssh_pubkey, sign_tls_binding, sign_zero_rtt_fresh,
     ssh_fingerprint_sha256, tls_binding_signed_data, validate_certificate_keys,
     validate_private_key, validate_public_key, verify_tls_binding, verify_zero_rtt_fresh,
 };

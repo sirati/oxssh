@@ -43,11 +43,18 @@ impl PartialClientConfig {
 
         let identity_files = if self.identity_files.is_empty() && !self.identity_files_explicit_none
         {
-            vec![
-                env.home_dir.join(".ssh").join("id_ed25519"),
-                env.home_dir.join(".ssh").join("id_ecdsa"),
-                env.home_dir.join(".ssh").join("id_rsa"),
+            // Match OpenSSH's default search order. Explicit IdentityFile
+            // entries (including "none") suppress these defaults.
+            [
+                "id_rsa",
+                "id_ecdsa",
+                "id_ecdsa_sk",
+                "id_ed25519",
+                "id_ed25519_sk",
+                "id_mldsa44_ed25519",
             ]
+            .map(|name| env.home_dir.join(".ssh").join(name))
+            .into()
         } else {
             self.identity_files
                 .iter()

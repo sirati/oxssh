@@ -33,7 +33,7 @@ in
           pkgs.cmake
           pkgs.pkg-config
           pkgs.openssh
-        ];
+        ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.udev ];
 
         OXSSH_LIBPAM_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.lib.getLib pkgs.pam}/lib/libpam.so.0";
         RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";

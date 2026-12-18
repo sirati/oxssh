@@ -1541,10 +1541,12 @@ impl Session {
                 "server-sig-algs".encode(&mut enc.write)?;
 
                 NameList(
+                    // OxSSH: the host key list is not the user signature list.
                     self.common
                         .config
-                        .preferred
-                        .key
+                        .user_signature_algorithms
+                        .as_deref()
+                        .unwrap_or(&self.common.config.preferred.key)
                         .iter()
                         .map(|x| x.to_string())
                         .collect(),

@@ -130,8 +130,14 @@ pub(crate) fn server_certificate_names(
             debug!("no host key matching certificate {:?}", cert.key_id());
             continue;
         }
-        let variants: Vec<Algorithm> = pref
-            .key
+        // OxSSH: allow certificates independently from raw host keys.
+        // Preserve the original behavior for unconfigured embedders.
+        let allowed = if pref.host_key_certificates.is_empty() {
+            &pref.key
+        } else {
+            &pref.host_key_certificates
+        };
+        let variants: Vec<Algorithm> = allowed
             .iter()
             .filter(|a| match (&cert.algorithm(), a) {
                 (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,

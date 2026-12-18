@@ -69,6 +69,8 @@ pub struct HostKeyPair {
 #[cfg(test)]
 mod tests;
 
+mod identities;
+pub use identities::*;
 mod host_key_pair;
 pub use host_key_pair::*;
 mod read_key_material;

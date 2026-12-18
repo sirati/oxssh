@@ -65,10 +65,7 @@ use oxssh_transport::{
     OxServerAuth, OxServerConnectionHandle, OxServerEvent, PUBKEY_PROBE_REJECT_FLOOR,
     StartupPermit, auth_failure_deadline, export_oxssh_auth_secret, negotiated_alpn, now_unix_ms,
 };
-use quinn_flaky::{
-    AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
-    flaky_transport_config,
-};
+use quinn_flaky::{build_server_config, flaky_endpoint_config, flaky_transport_config};
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -258,6 +255,8 @@ enum SftpEndpoint {
 #[cfg(test)]
 mod tests;
 
+mod inetd;
+pub use inetd::serve_inetd;
 mod running_server_options;
 pub use running_server_options::*;
 mod ox_conn_entry;

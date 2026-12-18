@@ -8,7 +8,7 @@ impl OxsshdCli {
 
     /// True if `-D` or `-d` is set (matching OpenSSH `sshd`, where `-d` implies foreground).
     pub fn run_in_foreground(&self) -> bool {
-        self.no_daemon || self.debug > 0 || self.single_user
+        self.no_daemon || self.debug > 0 || self.single_user || self.inetd
     }
 }
 
@@ -52,15 +52,41 @@ pub fn load_and_apply_config(cli: &OxsshdCli) -> Result<ServerConfig> {
 pub fn load_and_apply_config_with_algorithms(
     cli: &OxsshdCli,
 ) -> Result<(ServerConfig, BTreeMap<String, String>)> {
-    let (mut cfg, file_algorithms) = match &cli.config_file {
-        Some(path) => ServerConfig::load_file_with_algorithms(path)?,
-        None => ServerConfig::load_default_with_algorithms()?,
+    let family_option = cli.options.iter().find_map(|opt| {
+        let (key, value) = split_option_pair(opt.trim())?;
+        key.eq_ignore_ascii_case("addressfamily")
+            .then(|| unquote(value.trim()).to_ascii_lowercase())
+    });
+    let family = if cli.ipv4 {
+        Some("inet")
+    } else if cli.ipv6 {
+        Some("inet6")
+    } else {
+        family_option.as_deref()
+    };
+    let path = cli
+        .config_file
+        .clone()
+        .or_else(ServerConfig::default_config_path);
+    let native = path.as_ref().is_none_or(|p| {
+        p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    });
+    let (mut cfg, file_algorithms) = match path {
+        Some(path) if native => ServerConfig::load_file_with_algorithms(&path)?,
+        Some(path) => {
+            ServerConfig::from_sshd_config_file_with_listeners(&path, family, &cli.ports)?
+        }
+        None => (ServerConfig::default(), BTreeMap::new()),
     };
 
     let mut algorithms = BTreeMap::new();
     for opt in &cli.options {
         if let Some((raw_key, raw_value)) = split_option_pair(opt.trim()) {
             let key = raw_key.to_ascii_lowercase();
+            if key == "addressfamily" {
+                continue;
+            }
             if matches!(
                 key.as_str(),
                 "ciphers" | "macs" | "kexalgorithms" | "hostkeyalgorithms"
@@ -88,8 +114,15 @@ pub fn load_and_apply_config_with_algorithms(
         cfg.host_keys = cli.host_keys.clone();
     }
 
+    if !cli.host_certificates.is_empty() {
+        cfg.host_certificates = cli.host_certificates.clone();
+    }
+    if let Some(grace) = cli.login_grace {
+        cfg.login_grace_time_secs = grace;
+    }
+
     // Apply explicit `-p <port>` overrides across the configured listen IPs.
-    if !cli.ports.is_empty() {
+    if native && !cli.ports.is_empty() {
         let mut unique_ips: Vec<IpAddr> = Vec::new();
         for addr in &cfg.listen_addrs {
             if !unique_ips.contains(&addr.ip()) {
@@ -112,6 +145,10 @@ pub fn load_and_apply_config_with_algorithms(
         cfg.listen_addrs = new_addrs;
     }
 
+    if let Some(family) = family {
+        apply_address_family(&mut cfg, family)?;
+    }
+
     if cli.udp_only {
         cfg.udp_enabled = true;
         cfg.tcp_enabled = false;
@@ -127,8 +164,28 @@ pub fn load_and_apply_config_with_algorithms(
         cfg.allow_users = vec![me.username];
     }
 
-    if cfg.use_pam {
+    if cfg.use_pam && !cli.dump_config {
         crate::pam::validate()?;
     }
     Ok((cfg, algorithms))
+}
+
+pub(super) fn apply_address_family(cfg: &mut ServerConfig, family: &str) -> Result<()> {
+    let v6 = match family {
+        "any" => {
+            cfg.ipv6_only = false;
+            return Ok(());
+        }
+        "inet" => false,
+        "inet6" => true,
+        _ => return Err(OxError::Config(format!("invalid AddressFamily '{family}'"))),
+    };
+    cfg.listen_addrs.retain(|a| a.is_ipv6() == v6);
+    if cfg.listen_addrs.is_empty() {
+        return Err(OxError::Config(
+            "no ListenAddress in selected address family".into(),
+        ));
+    }
+    cfg.ipv6_only = v6;
+    Ok(())
 }

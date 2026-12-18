@@ -31,10 +31,7 @@ use oxssh_config::{
     ForwardAgent, IdentityAgent, PubkeyAuthentication, ResolvedHostConfig, StrictHostKeyChecking,
 };
 use oxssh_core::{OxError, Result, WindowSize};
-use oxssh_crypto::keys::{
-    parse_openssh_certificate, ssh_fingerprint_sha256, validate_certificate_keys,
-    validate_private_key,
-};
+use oxssh_crypto::keys::{ssh_fingerprint_sha256, validate_certificate_keys, validate_private_key};
 use oxssh_crypto::known_hosts::{
     HostKeyPolicy, HostPolicyDecision, HostVerifyResult, KnownHostMarker, KnownHostsStore,
     append_known_host,
@@ -62,6 +59,7 @@ use crate::stream::{map_russh_error, split_channel_boxed};
 
 mod actor;
 mod agent;
+mod agent_identities;
 mod authenticate;
 mod callbacks;
 mod channel;
@@ -73,17 +71,20 @@ mod handler;
 mod operations;
 mod parallel;
 mod router;
+mod security_key;
 
 use actor::{ClientActor, ClientCmd};
 use router::{InboundChannelEvent, InboundRouterActor, RouterCmd};
 
 pub use agent::connect_agent_client;
+pub use agent_identities::list_agent_identities;
 pub use callbacks::*;
 pub use channel::*;
 pub use config::*;
 pub use credentials::*;
 pub use forwarding::*;
 pub use parallel::*;
+pub use security_key::security_key_pin_callback;
 
 /// Connection handshake snapshot exposed by [`Ssh2Client::connection_info`].
 #[derive(Debug, Clone)]

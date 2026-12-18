@@ -46,8 +46,14 @@ pub struct ShortOptionSpec {
 
 /// Supported `-Q <query_option>` values (matches `run_query_option`).
 pub const QUERY_OPTIONS: &[&str] = &[
+    "help",
     "kex",
     "cipher",
+    "cipher-auth",
+    "compression",
+    "protocol-version",
+    "key-cert",
+    "key-plain",
     "mac",
     "key",
     "sig",

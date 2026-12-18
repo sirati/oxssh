@@ -22,7 +22,7 @@ pub(super) async fn try_agent_auth_sequence(
         "Trying SSH agent ({})",
         describe_ox_agent_spec(agent_spec)
     );
-    let mut agent = match connect_agent_client(agent_spec).await {
+    let agent = match connect_agent_client(agent_spec).await {
         Ok(a) => a,
         Err(e) => {
             debug!(
@@ -34,7 +34,7 @@ pub(super) async fn try_agent_auth_sequence(
         }
     };
 
-    let identities = match agent.request_identities().await {
+    let (mut agent, identities) = match oxssh_ssh2::list_agent_identities(agent).await {
         Ok(ids) => ids,
         Err(e) => {
             debug!(
@@ -51,21 +51,30 @@ pub(super) async fn try_agent_auth_sequence(
         identities.len()
     );
 
-    let allowed_pubkeys: Option<Vec<PublicKey>> = if identities_only && !identity_files.is_empty() {
-        let mut allowed = Vec::new();
-        for p in identity_files {
-            let pub_path = PathBuf::from(format!("{}.pub", p.display()));
-            if let Ok(pk) = load_public_key(&pub_path) {
-                allowed.push(pk);
-            } else if let Ok(pk) = load_public_key(p) {
-                allowed.push(pk);
-            }
+    use oxssh_ssh2::russh::keys::agent::AgentIdentity;
+    let allowed = oxssh_crypto::configured_public_keys(identity_files);
+    let mut certificates = explicit_certs.to_vec();
+    for path in identity_files {
+        let mut companion = path.as_os_str().to_owned();
+        companion.push("-cert.pub");
+        if let Ok(cert) = oxssh_crypto::load_openssh_certificate(companion)
+            && cert.cert_type().is_user() && !certificates.contains(&cert)
+        {
+            certificates.push(cert);
         }
-        Some(allowed)
-    } else {
-        None
-    };
-
+    }
+    for key in &allowed {
+        if let Some(cert) = key.key_data().certificate()
+            && cert.cert_type().is_user() && !certificates.contains(cert)
+        {
+            certificates.push(cert.clone());
+        }
+    }
+    let mut identities = identities;
+    identities.sort_by_key(|id| {
+        let pk = id.public_key();
+        allowed.iter().position(|a| a.key_data() == pk.key_data()).unwrap_or(usize::MAX)
+    });
     let signed_data = tls_binding_signed_data(exporter_secret, host_key_fp, username)?;
 
     for (idx, identity) in identities.into_iter().enumerate() {
@@ -78,19 +87,12 @@ pub(super) async fn try_agent_auth_sequence(
         } else {
             comment.to_string()
         };
-        if let Some(ref allowed) = allowed_pubkeys
-            && !allowed.iter().any(|a| a.key_data() == pubkey.key_data())
-        {
-            debug!(
-                target: "oxssh_diag::d2",
-                "Agent key #{}: {} {} comment=\"{}\" (skipped: IdentitiesOnly=yes)",
-                idx + 1,
-                alg,
-                fp,
-                comment
-            );
-            continue;
-        }
+        let raw_allowed = !identities_only || allowed.iter().any(|a| a.key_data() == pubkey.key_data());
+        let agent_cert = match &identity {
+            AgentIdentity::Certificate {certificate, ..} => Some(certificate),
+            _ => None,
+        };
+        let signing_key = agent_cert.map(|cert| PublicKey::new(cert.clone().into(), ""));
         if let Err(e) = validate_public_key(&pubkey) {
             debug!(
                 target: "oxssh_diag::d2",
@@ -112,19 +114,14 @@ pub(super) async fn try_agent_auth_sequence(
             comment
         );
 
-        // Try matching explicit user certificate first, then raw public key.
-        let matching_cert = explicit_certs
-            .iter()
-            .find(|c| c.public_key() == pubkey.key_data());
-        let attempts: [Option<&Certificate>; 2] = [matching_cert, None];
-
+        // A certificate held by an agent must be addressed by its certificate
+        // blob. A separate CertificateFile uses the matching raw signing key.
+        let certs = certificates.iter().filter(|c| c.public_key() == pubkey.key_data()
+            && agent_cert.is_none_or(|agent| agent == *c));
+        let agent_only = agent_cert.filter(|cert| !identities_only && !certificates.contains(cert));
+        let attempts = certs.chain(agent_only).map(Some)
+            .chain((raw_allowed && agent_cert.is_none()).then_some(None));
         for cert_opt in attempts {
-            if cert_opt.is_none() && matching_cert.is_some() {
-                // Fall back to plain key if cert was rejected.
-            } else if cert_opt.is_some() && matching_cert.is_none() {
-                continue;
-            }
-
             let cert_tag = if cert_opt.is_some() { " cert" } else { "" };
             let public_key_openssh = format_openssh_pubkey(&pubkey)?;
             let certificate_openssh =
@@ -180,7 +177,7 @@ pub(super) async fn try_agent_auth_sequence(
                 _ => None,
             };
             let sig = match agent
-                .sign_request_signature(&pubkey, hash_alg, &signed_data)
+                .sign_request_signature(signing_key.as_ref().unwrap_or(&pubkey), hash_alg, &signed_data)
                 .await
             {
                 Ok(s) => s,
@@ -250,37 +247,29 @@ pub(super) async fn load_key_with_passphrase(
     passphrase_provider: Option<&PassphraseCallback>,
     batch_mode: bool,
 ) -> Result<PrivateKey> {
-    let pem = oxssh_crypto::read_private_key_text(path).await?;
-    let key = PrivateKey::from_openssh(&*pem)
-        .map_err(|e| OxError::Crypto(format!("failed to parse private key: {e}")))?;
-    if key.is_encrypted() {
+    oxssh_crypto::load_private_key_with_prompt(path, || async {
         if batch_mode {
-            return Err(OxError::AuthFailed("encrypted key in batch mode".into()));
+            return Err(OxError::AuthFailed(format!(
+                "key {} is encrypted and BatchMode is enabled",
+                path.display()
+            )));
         }
-        let provider = passphrase_provider
-            .ok_or_else(|| OxError::AuthFailed("no passphrase provider configured".into()))?;
-        let pass = provider(path.to_path_buf())
-            .await
-            .ok_or_else(|| OxError::AuthFailed("passphrase prompt cancelled".into()))?;
-        let dec = key
-            .decrypt(&*pass)
-            .map_err(|e| OxError::AuthFailed(format!("key decrypt failed: {e}")))?;
-        validate_private_key(&dec)?;
-        Ok(dec)
-    } else {
-        validate_private_key(&key)?;
-        Ok(key)
-    }
+        let provider = passphrase_provider.ok_or_else(|| {
+            OxError::AuthFailed(format!(
+                "key {} is encrypted and no passphrase provider is configured",
+                path.display()
+            ))
+        })?;
+        provider(path.to_path_buf()).await.ok_or_else(|| {
+            OxError::AuthFailed(format!("passphrase entry cancelled for {}", path.display()))
+        })
+    })
+    .await
 }
 
 pub(super) fn load_certs(paths: &[PathBuf]) -> Vec<Certificate> {
-    let mut out = Vec::new();
-    for p in paths {
-        if let Ok(txt) = std::fs::read_to_string(p)
-            && let Ok(c) = parse_openssh_certificate(&txt)
-        {
-            out.push(c);
-        }
-    }
-    out
+    paths
+        .iter()
+        .filter_map(|path| oxssh_crypto::load_openssh_certificate(path).ok())
+        .collect()
 }

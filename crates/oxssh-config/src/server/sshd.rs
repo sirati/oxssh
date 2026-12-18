@@ -13,6 +13,7 @@ impl SshdConfigParser {
         };
 
         let family = self.address_family.unwrap_or(SshdAddrFamily::Any);
+        self.cfg.ipv6_only = matches!(family, SshdAddrFamily::Inet6);
         if self.listen_specs.is_empty() {
             let mut addrs = Vec::new();
             for port in ports {
@@ -36,6 +37,15 @@ impl SshdConfigParser {
                     }
                 }
             }
+            if addrs.iter().any(|addr| match family {
+                SshdAddrFamily::Inet => !addr.is_ipv4(),
+                SshdAddrFamily::Inet6 => !addr.is_ipv6(),
+                SshdAddrFamily::Any => false,
+            }) {
+                return Err(OxError::Config(
+                    "ListenAddress conflicts with AddressFamily".into(),
+                ));
+            }
             self.cfg.listen_addrs = addrs;
         }
 
@@ -45,7 +55,7 @@ impl SshdConfigParser {
             // OpenSSH's compiled-in host key paths differ from the OxSSH TOML defaults.
             #[cfg(unix)]
             {
-                self.cfg.host_keys = ["ed25519", "ecdsa", "rsa"]
+                self.cfg.host_keys = ["ed25519", "ecdsa", "rsa", "mldsa44_ed25519"]
                     .map(|name| PathBuf::from(format!("/etc/ssh/ssh_host_{name}_key")))
                     .into();
             }

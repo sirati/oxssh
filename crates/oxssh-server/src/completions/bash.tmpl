@@ -140,7 +140,7 @@ _oxsshd_complete() {{
             _oxsshd_complete_long_val "$prev" "$cur" ""
             return 0
             ;;
-        -f|-h)
+        -f|-h|-c|-E)
             _oxsshd_complete_files "$cur" ""
             return 0
             ;;
@@ -148,7 +148,7 @@ _oxsshd_complete() {{
             _oxsshd_complete_opt_key "$cur" ""
             return 0
             ;;
-        -p|-C)
+        -p|-C|-g|-u)
             return 0
             ;;
     esac
@@ -157,6 +157,8 @@ _oxsshd_complete() {{
     case "$cur" in
         -o?*) _oxsshd_complete_opt_key "${{cur#-o}}" "-o"; return 0 ;;
         -f?*) _oxsshd_complete_files "${{cur#-f}}" "-f"; return 0 ;;
+        -c?*) _oxsshd_complete_files "${{cur#-c}}" "-c"; return 0 ;;
+        -E?*) _oxsshd_complete_files "${{cur#-E}}" "-E"; return 0 ;;
         -h?*) _oxsshd_complete_files "${{cur#-h}}" "-h"; return 0 ;;
     esac
 

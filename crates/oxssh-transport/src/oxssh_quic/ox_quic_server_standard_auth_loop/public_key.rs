@@ -121,6 +121,9 @@ impl OxQuicServer {
             let (Ok(presented_key), Ok(permissions)) = (parsed_res, authz_res) else {
                 unreachable!("all_ok implies parsed_res and authz_res are Ok");
             };
+            if !permissions.accepts_verified_sshsig(&presented_key, signature_blob) {
+                return None;
+            }
             let pk_fp = ssh_fingerprint_sha256(&presented_key);
             return Some((
                 permissions,

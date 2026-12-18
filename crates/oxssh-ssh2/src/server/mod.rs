@@ -58,6 +58,7 @@ mod events;
 mod factors;
 mod handler;
 mod listener;
+mod login_grace;
 mod policy;
 #[cfg(test)]
 mod tests;
@@ -155,6 +156,7 @@ pub struct Ssh2ServerHandler {
     rejected_offers: u32,
     ca_probe_cert: Option<Arc<Certificate>>,
     event_tx: mpsc::Sender<Ssh2ServerEvent>,
+    login_grace: Option<login_grace::LoginGrace>,
     authenticated_user: Option<String>,
     permissions: Option<AuthorizedPermissions>,
     effective_policy: Option<EffectiveServerConfig>,

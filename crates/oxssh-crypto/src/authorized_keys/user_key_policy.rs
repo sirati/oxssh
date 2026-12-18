@@ -6,6 +6,10 @@ pub trait UserKeyPolicy: Send + Sync + std::fmt::Debug {
     /// Check subject and signing CA before any authorization source can grant access.
     fn check(&self, subject: &KeyData, certificate: Option<&Certificate>) -> Result<()>;
 
+    /// Tighten the per-key presence and verification requirements. The
+    /// transport checks them against the actual signed authenticator data.
+    fn security_key_requirements(&self) -> (bool, bool) { (false, false) }
+
     /// Return None for normal username matching, Some for a matched explicit
     /// principal and its restrictions, or an error to reject this certificate.
     /// Only called for valid certificates signed by a trusted global CA.
@@ -19,6 +23,15 @@ pub trait UserKeyPolicy: Send + Sync + std::fmt::Debug {
 }
 
 impl AuthorizedKeysVerifier {
+    pub(super) fn constrained(&self, mut permissions: AuthorizedPermissions) -> AuthorizedPermissions {
+        if let Some(policy) = &self.policy {
+            let (touch, verify) = policy.security_key_requirements();
+            permissions.no_touch_required &= !touch;
+            permissions.verify_required |= verify;
+        }
+        permissions
+    }
+
     /// Refuse to replace an existing policy, which could discard prior restrictions.
     pub fn with_user_key_policy(mut self, policy: impl UserKeyPolicy + 'static) -> Result<Self> {
         if self.policy.is_some() {

@@ -5,21 +5,7 @@ pub(super) fn find_matching_user_cert(
     pubkey: &PublicKey,
     explicit: &[Certificate],
 ) -> Option<Certificate> {
-    for c in explicit {
-        if c.public_key() == pubkey.key_data() && c.cert_type().is_user() {
-            return Some(c.clone());
-        }
-    }
-    let mut cert_os = key_path.as_os_str().to_os_string();
-    cert_os.push("-cert.pub");
-    if let Ok(txt) = std::fs::read_to_string(PathBuf::from(cert_os))
-        && let Ok(c) = parse_openssh_certificate(&txt)
-        && c.public_key() == pubkey.key_data()
-        && c.cert_type().is_user()
-    {
-        return Some(c);
-    }
-    None
+    oxssh_crypto::matching_identity_certificate(key_path, pubkey, explicit)
 }
 
 impl fmt::Display for OxConnectionId {

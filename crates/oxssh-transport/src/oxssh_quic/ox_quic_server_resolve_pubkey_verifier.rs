@@ -92,7 +92,8 @@ impl OxQuicServer {
             let (Ok(pubkey), Ok(perms)) = (parsed_res, authz_res) else {
                 unreachable!("all_ok implies parsed_res and authz_res are Ok");
             };
-            if let Some(method) = OxLoginMethod::from_envelope(&pubkey, signature_blob)
+            if perms.accepts_verified_sshsig(&pubkey, signature_blob)
+                && let Some(method) = OxLoginMethod::from_envelope(&pubkey, signature_blob)
                 && self
                     .config
                     .auth

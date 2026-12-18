@@ -86,6 +86,11 @@ pub fn parse_sshd_connection_spec(spec: &str) -> Result<LoginContext> {
         if trimmed.is_empty() {
             continue;
         }
+        // OpenSSH's standalone invalid-user marker suppresses account/group
+        // lookup. Matching unsupported criteria is rejected by the parser.
+        if trimmed.eq_ignore_ascii_case("invalid-user") {
+            continue;
+        }
         let Some((k, v)) = trimmed.split_once('=') else {
             return Err(OxError::Config(format!(
                 "invalid -C criterion '{trimmed}': expected key=value"
@@ -101,7 +106,12 @@ pub fn parse_sshd_connection_spec(spec: &str) -> Result<LoginContext> {
                 );
             }
             "group" => groups.push(v.trim().to_string()),
-            "host" | "laddr" | "lport" | "rdomain" => {}
+            "lport" => {
+                v.trim()
+                    .parse::<u16>()
+                    .map_err(|_| OxError::Config(format!("invalid local port '{v}' in -C")))?;
+            }
+            "host" | "laddr" | "rdomain" => {}
             other => {
                 return Err(OxError::Config(format!(
                     "unsupported -C criterion '{other}'"

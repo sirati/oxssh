@@ -153,15 +153,10 @@ Host included-box blocked.ad.example
     );
     assert_eq!(
         run_case("COMP_WORDS=(ssh -Q ''); COMP_CWORD=2; _oxssh_complete"),
-        vec![
-            "kex",
-            "cipher",
-            "mac",
-            "key",
-            "sig",
-            "key-sig",
-            "oxssh-rich"
-        ]
+        QUERY_OPTIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
     );
 
     // 8. Host completion from config + Include + known_hosts (excluding wildcards/negations/hashed/revoked)

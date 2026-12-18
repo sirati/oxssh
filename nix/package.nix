@@ -8,6 +8,7 @@
   perl,
   zstd,
   pam ? null,
+  udev ? null,
 }:
 let
   workspaceToml = lib.importTOML ../Cargo.toml;
@@ -24,6 +25,8 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../README.md
+      ../vendor/russh/Cargo.toml
+      ../vendor/russh/src
       (lib.fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs" || file.hasExt "tmpl") ../crates)
     ];
   };
@@ -44,7 +47,7 @@ rustPlatform.buildRustPackage {
 
   buildInputs = [
     zstd
-  ];
+  ] ++ lib.optionals stdenv.hostPlatform.isLinux [ udev ];
 
   # Build the vendored aws-lc-sys matching Cargo.lock instead of probing for system AWS-LC.
   preBuild = ''

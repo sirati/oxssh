@@ -31,6 +31,7 @@ pub(super) fn spawn_tcp_accept_loop(
                             continue;
                         }
                     };
+                    let accepted_at = tokio::time::Instant::now();
                     let _ = stream.set_nodelay(true);
                     let peer_ip = peer_addr.ip();
 
@@ -73,10 +74,10 @@ pub(super) fn spawn_tcp_accept_loop(
                                 return;
                             };
                             match srv
-                                .serve_prefixed_stream(
-                                    Bytes::from_static(TCP_MAGIC_SSH2),
-                                    stream,
+                                .serve_stream_since(
+                                    oxssh_ssh2::PrefixedStream::new(Bytes::from_static(TCP_MAGIC_SSH2), stream),
                                     Some(peer_addr),
+                                    accepted_at,
                                 )
                                 .await
                             {

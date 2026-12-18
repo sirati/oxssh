@@ -12,22 +12,30 @@ impl ServerConfig {
 
     /// Load the default configuration, retaining SSH2 negotiation directives separately.
     pub fn load_default_with_algorithms() -> Result<(Self, BTreeMap<String, String>)> {
+        match Self::default_config_path() {
+            Some(path) => Self::load_file_with_algorithms(&path),
+            None => Ok((Self::default(), BTreeMap::new())),
+        }
+    }
+
+    /// Locate the selected default without reading its contents.
+    pub fn default_config_path() -> Option<PathBuf> {
         let system_toml = paths::system_server_dir().join("oxsshd.toml");
         if system_toml.is_file() {
-            return Self::load_file_with_algorithms(&system_toml);
+            return Some(system_toml);
         }
         let user_toml = paths::config_dir().join("oxsshd.toml");
         if user_toml.is_file() {
-            return Self::load_file_with_algorithms(&user_toml);
+            return Some(user_toml);
         }
         #[cfg(unix)]
         {
             let sshd_cfg = Path::new("/etc/ssh/sshd_config");
             if sshd_cfg.is_file() {
-                return Self::load_file_with_algorithms(sshd_cfg);
+                return Some(sshd_cfg.to_owned());
             }
         }
-        Ok((Self::default(), BTreeMap::new()))
+        None
     }
 
     /// Loads either a TOML file (`.toml`) or an OpenSSH `sshd_config` file.
@@ -74,9 +82,30 @@ impl ServerConfig {
     pub fn from_sshd_config_file_with_algorithms(
         path: &Path,
     ) -> Result<(Self, BTreeMap<String, String>)> {
+        Self::from_sshd_config_file_with_listeners(path, None, &[])
+    }
+
+    /// Apply daemon switches while explicit ListenAddress ports and implicit
+    /// wildcard listeners can still be distinguished from configured ones.
+    pub fn from_sshd_config_file_with_listeners(
+        path: &Path,
+        family: Option<&str>,
+        ports: &[u16],
+    ) -> Result<(Self, BTreeMap<String, String>)> {
         let mut parser = SshdConfigParser::default();
         let mut include_stack = Vec::new();
         parser.parse_file(path, &mut include_stack, 0)?;
+        if let Some(family) = family {
+            parser.address_family = Some(match family {
+                "any" => SshdAddrFamily::Any,
+                "inet" => SshdAddrFamily::Inet,
+                "inet6" => SshdAddrFamily::Inet6,
+                _ => return Err(OxError::Config(format!("invalid AddressFamily '{family}'"))),
+            });
+        }
+        if !ports.is_empty() {
+            parser.ports = ports.to_vec();
+        }
         parser.finish()
     }
 

@@ -19,38 +19,51 @@ impl ClientActor {
                 ClientCmd::AuthenticatePrivateKey {
                     user,
                     credentials,
-                    reply,
+                    mut reply,
                 } => {
                     let (private_key, certificate) = *credentials;
-                    let res = self
-                        .do_auth_private_key(&user, private_key, certificate)
-                        .await;
+                    let res = tokio::select! {
+                        biased;
+                        _ = reply.closed() => break,
+                        result = self.do_auth_private_key(&user, private_key, certificate, None) => result,
+                    };
                     let _ = reply.send(res);
                 }
                 ClientCmd::AuthenticateAgent {
                     user,
                     spec,
                     filter_keys,
-                    reply,
+                    mut reply,
                 } => {
-                    let res = self
-                        .do_auth_agent(&user, &spec, filter_keys.as_deref())
-                        .await;
+                    let res = tokio::select! {
+                        biased;
+                        _ = reply.closed() => break,
+                        result = self.do_auth_agent(&user, &spec, filter_keys.as_deref()) => result,
+                    };
                     let _ = reply.send(res);
                 }
                 ClientCmd::AuthenticateKbdInteractive {
                     user,
                     submethods,
                     callback,
-                    reply,
+                    mut reply,
                 } => {
-                    let res = self
-                        .do_auth_kbd_interactive(&user, submethods, &callback)
-                        .await;
+                    let res = tokio::select! {
+                        biased;
+                        _ = reply.closed() => break,
+                        result = self.do_auth_kbd_interactive(&user, submethods, &callback) => result,
+                    };
                     let _ = reply.send(res);
                 }
-                ClientCmd::AuthenticateSequence { config, reply } => {
-                    let res = self.do_auth_sequence(&config).await;
+                ClientCmd::AuthenticateSequence { config, mut reply } => {
+                    // A losing transport race must release the signer and
+                    // terminal immediately. A half-signed request cannot be
+                    // reused, so retire the actor on caller cancellation.
+                    let res = tokio::select! {
+                        biased;
+                        _ = reply.closed() => break,
+                        result = self.do_auth_sequence(&config) => result,
+                    };
                     if let Ok(ref summary) = res {
                         self.auth_summary_tx.send_replace(Some(summary.clone()));
                     }

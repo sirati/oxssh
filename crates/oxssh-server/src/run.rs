@@ -1,19 +1,73 @@
 use super::*;
 
-pub(super) fn init_tracing(cli: &OxsshdCli) {
+// A single handle opened by the original process, before any privilege
+// transition. Child daemons inherit it as stderr and never re-open the path.
+static LOG: std::sync::OnceLock<Arc<std::fs::File>> = std::sync::OnceLock::new();
+
+pub(super) fn child_stderr() -> std::io::Result<std::process::Stdio> {
+    match LOG.get() {
+        Some(file) => Ok(file.try_clone()?.into()),
+        None => Ok(std::process::Stdio::inherit()),
+    }
+}
+
+pub(super) fn fatal(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Some(file) = LOG.get() {
+        let _ = writeln!(&**file, "oxsshd: {message}");
+    } else {
+        eprintln!("oxsshd: {message}");
+    }
+}
+
+pub(super) fn init_tracing(cli: &OxsshdCli) -> std::io::Result<()> {
     let default_level = match cli.verbosity() {
         0 => "info",
         1 => "debug",
         _ => "trace",
     };
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("oxssh={default_level},warn")));
-
-    let _ = tracing_subscriber::fmt()
+    let filter = if cli.quiet {
+        EnvFilter::new("off")
+    } else {
+        EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new(format!("oxssh={default_level},warn")))
+    };
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .try_init();
+        .with_target(false);
+    if let Some(path) = &cli.log_file {
+        let file = Arc::new(open_log(path)?);
+        LOG.set(file.clone())
+            .map_err(|_| std::io::Error::other("log already open"))?;
+        subscriber.with_ansi(false).with_writer(file).try_init()
+    } else {
+        subscriber.with_writer(std::io::stderr).try_init()
+    }
+    .map_err(std::io::Error::other)
+}
+
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::CREATE
+            | OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::NOCTTY;
+        let file = std::fs::File::from(open(path, flags, Mode::RUSR | Mode::WUSR)?);
+        if !file.metadata()?.is_file() && path != std::path::Path::new("/dev/null") {
+            return Err(std::io::Error::other("log must be a regular file"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
 }
 
 pub(super) async fn run(cli: OxsshdCli) -> Result<()> {
@@ -43,7 +97,7 @@ pub(super) async fn run(cli: OxsshdCli) -> Result<()> {
     }
 
     // 4. Effective configuration dump (`-T` / `-T -C user=...,addr=...`).
-    if cli.extended_test {
+    if cli.extended_test || cli.dump_config {
         let output = run_dump_effective_mode(&cli)?;
         print!("{output}");
         return Ok(());
@@ -73,7 +127,8 @@ pub(super) async fn run(cli: OxsshdCli) -> Result<()> {
     let use_two_process_privsep = oxssh_platform::current_euid() == 0
         && !cli.no_privsep
         && !cli.single_user
-        && !cfg.tcp_enabled;
+        && !cfg.tcp_enabled
+        && !cli.inetd;
     #[cfg(not(unix))]
     let use_two_process_privsep = false;
 
@@ -87,6 +142,10 @@ pub(super) async fn run(cli: OxsshdCli) -> Result<()> {
     options.strict_modes = true;
     options.use_subprocess_holders = true;
     options.auth_overrides = ServerAuthOverrides::default();
+
+    if cli.inetd {
+        return oxssh_server::backend::serve_inetd(options, &algorithms).await;
+    }
 
     let server = RunningServer::start_with_algorithms(options, &algorithms).await?;
     info!(

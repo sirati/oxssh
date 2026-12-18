@@ -25,6 +25,69 @@ pub struct ServerOptionSpec {
 #[rustfmt::skip]
 pub const OXSSHD_PUBLIC_OPTIONS: &[ServerOptionSpec] = &[
     ServerOptionSpec {
+        short: Some('4'),
+        long: None,
+        arg_kind: ServerArgKind::None,
+        repeatable: false,
+        description: "Use IPv4 only",
+    },
+    ServerOptionSpec {
+        short: Some('6'),
+        long: None,
+        arg_kind: ServerArgKind::None,
+        repeatable: false,
+        description: "Use IPv6 only",
+    },
+    ServerOptionSpec {
+        short: Some('i'),
+        long: None,
+        arg_kind: ServerArgKind::None,
+        repeatable: false,
+        description: "Serve one inetd connection",
+    },
+    ServerOptionSpec {
+        short: Some('E'),
+        long: None,
+        arg_kind: ServerArgKind::File,
+        repeatable: false,
+        description: "Append logs to file",
+    },
+    ServerOptionSpec {
+        short: Some('q'),
+        long: None,
+        arg_kind: ServerArgKind::None,
+        repeatable: false,
+        description: "Quiet mode",
+    },
+    ServerOptionSpec {
+        short: Some('g'),
+        long: None,
+        arg_kind: ServerArgKind::FreeText("LOGIN_GRACE_TIME"),
+        repeatable: false,
+        description: "Time allowed to authenticate",
+    },
+    ServerOptionSpec {
+        short: Some('u'),
+        long: None,
+        arg_kind: ServerArgKind::FreeText("LEN"),
+        repeatable: false,
+        description: "utmp hostname width (numeric peer addresses)",
+    },
+    ServerOptionSpec {
+        short: Some('c'),
+        long: None,
+        arg_kind: ServerArgKind::File,
+        repeatable: true,
+        description: "Host certificate file",
+    },
+    ServerOptionSpec {
+        short: Some('G'),
+        long: None,
+        arg_kind: ServerArgKind::None,
+        repeatable: false,
+        description: "Dump configuration without loading host keys",
+    },
+    ServerOptionSpec {
         short: None,
         long: Some("help"),
         arg_kind: ServerArgKind::None,
@@ -170,6 +233,7 @@ pub const OXSSHD_PUBLIC_OPTIONS: &[ServerOptionSpec] = &[
 #[rustfmt::skip]
 pub const OXSSHD_CONFIG_OPTIONS: &[ConfigOptionSpec] = &[
     ConfigOptionSpec { name: "AcceptEnv", value_kind: ConfigValueKind::FreeText, description: "Client environment variable patterns to accept", is_compat: false },
+    ConfigOptionSpec { name: "AddressFamily", value_kind: ConfigValueKind::Enum(&["any", "inet", "inet6"]), description: "IP address family for listeners", is_compat: false },
     ConfigOptionSpec { name: "AllowAgentForwarding", value_kind: ConfigValueKind::Bool, description: "Allow SSH agent forwarding", is_compat: false },
     ConfigOptionSpec { name: "AllowGroups", value_kind: ConfigValueKind::FreeText, description: "Group pattern allowlist", is_compat: false },
     ConfigOptionSpec { name: "AllowStreamLocalForwarding", value_kind: ConfigValueKind::Enum(&["yes", "no", "local", "remote"]), description: "Unix domain socket forwarding policy", is_compat: false },

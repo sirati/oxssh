@@ -10,6 +10,7 @@ impl ClientActor {
         rejected_certs: &mut Vec<Certificate>,
     ) -> Result<Option<AuthSummary>> {
         let user = &cfg.username;
+        let pin = security_key_pin_callback(cfg.kbd_interactive_handler.clone(), cfg.batch_mode);
         // 2b. In-memory private keys / certificates
         if method_allowed(allowed_methods, MethodKind::PublicKey) {
             for ident in &cfg.in_memory_keys {
@@ -39,7 +40,12 @@ impl ClientActor {
                     fp
                 );
                 let outcome = self
-                    .do_auth_private_key(user, ident.private_key.clone(), ident.certificate.clone())
+                    .do_auth_private_key(
+                        user,
+                        ident.private_key.clone(),
+                        ident.certificate.clone(),
+                        pin.clone(),
+                    )
                     .await?;
                 match outcome {
                     AuthOutcome::Success => {
@@ -168,7 +174,12 @@ impl ClientActor {
                         fp
                     );
                     match self
-                        .do_auth_private_key(user, private_key.clone(), Some(cert.clone()))
+                        .do_auth_private_key(
+                            user,
+                            private_key.clone(),
+                            Some(cert.clone()),
+                            pin.clone(),
+                        )
                         .await?
                     {
                         AuthOutcome::Success => {
@@ -222,7 +233,10 @@ impl ClientActor {
                         alg,
                         fp
                     );
-                    match self.do_auth_private_key(user, private_key, None).await? {
+                    match self
+                        .do_auth_private_key(user, private_key, None, pin.clone())
+                        .await?
+                    {
                         AuthOutcome::Success => {
                             debug!(
                                 target: "oxssh_diag::d1",

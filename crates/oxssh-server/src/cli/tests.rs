@@ -141,3 +141,94 @@ force_command = "internal-sftp"
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn command_line_family_certificates_and_grace_override_configuration() {
+    let dir = std::env::temp_dir().join(format!("oxssh-family-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let config = dir.join("sshd_config");
+    std::fs::write(
+        &config,
+        "Port 2100\nAddressFamily inet\nLoginGraceTime 12\nHostCertificate /missing/file\n",
+    )
+    .unwrap();
+    let cli = OxsshdCli::try_parse_from([
+        "oxsshd",
+        "-Gq46",
+        "-g1m15s",
+        "-oHostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com",
+        "-c",
+        "/cert1",
+        "-c/cert2",
+        "-f",
+        config.to_str().unwrap(),
+        "-u0",
+        "-p",
+        "2200",
+    ])
+    .unwrap();
+    assert!(cli.ipv6 && !cli.ipv4 && cli.quiet);
+    assert_eq!(cli.utmp_len, Some(0));
+    let cfg = load_and_apply_config(&cli).unwrap();
+    assert_eq!(cfg.login_grace_time_secs, 75);
+    assert_eq!(
+        cfg.host_certificates,
+        [PathBuf::from("/cert1"), PathBuf::from("/cert2")]
+    );
+    assert!(cfg.ipv6_only);
+    assert_eq!(cfg.listen_addrs, ["[::]:2200".parse().unwrap()]);
+    let dump = run_dump_effective_mode(&cli).unwrap();
+    for line in [
+        "Port 2200",
+        "AddressFamily inet6",
+        "LogLevel QUIET",
+        "LoginGraceTime 75",
+        "HostCertificate /cert2",
+        "HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com",
+    ] {
+        assert!(
+            dump.lines().any(|entry| entry == line),
+            "missing {line}: {dump}"
+        );
+    }
+    std::fs::write(&config, "ListenAddress [::1]:2300\n").unwrap();
+    let cfg = load_and_apply_config(&cli).unwrap();
+    assert_eq!(cfg.listen_addrs, ["[::1]:2300".parse().unwrap()]);
+    std::fs::write(&config, "ListenAddress 127.0.0.1\n").unwrap();
+    assert!(load_and_apply_config(&cli).is_err());
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn connection_specs_and_invalid_flags() {
+    for flags in [
+        &["oxsshd", "-g", "-1"][..],
+        &["oxsshd", "-g99999999999"],
+        &["oxsshd", "-C", "user=guest"],
+        &["oxsshd", "-G", "-C", "lport=22"],
+        &["oxsshd", "-i", "--udp-only"],
+    ] {
+        assert!(OxsshdCli::try_parse_from(flags).is_err(), "{flags:?}");
+    }
+    let test = OxsshdCli::try_parse_from([
+        "oxsshd",
+        "-T",
+        "-C",
+        "invalid-user,user=guest,host=test,addr=10.1.2.3,laddr=127.0.0.1,lport=22,rdomain=default",
+    ])
+    .unwrap();
+    let ctx = parse_sshd_connection_spec(test.connection_spec.as_deref().unwrap()).unwrap();
+    assert_eq!(ctx.user, "guest");
+    assert_eq!(ctx.addr, IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+    assert!(parse_sshd_connection_spec("lport=65536").is_err());
+    let mut cfg = ServerConfig::default();
+    apply_cli_option(&mut cfg, "AddressFamily=inet").unwrap();
+    assert!(!cfg.ipv6_only && cfg.listen_addrs.iter().all(SocketAddr::is_ipv4));
+    assert!(apply_cli_option(&mut cfg, "AddressFamily=inet6").is_err());
+    assert!(
+        OxsshdCli::try_parse_from(["oxsshd", "-ig0"])
+            .unwrap()
+            .run_in_foreground()
+    );
+}

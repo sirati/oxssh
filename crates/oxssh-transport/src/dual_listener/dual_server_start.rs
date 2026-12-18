@@ -48,8 +48,17 @@ impl DualServer {
         let mut aux_tasks = Vec::new();
 
         // Bind TCP and UDP onto the EXACT same port (even when listen_addr.port() == 0).
-        let (tcp_listener, udp_socket, local_addr) =
-            bind_shared_tcp_udp(config.listen_addr, config.tcp_enabled, config.udp_enabled)?;
+        let policy = config
+            .ssh2
+            .as_ref()
+            .and_then(|ssh| ssh.server_policy.as_ref());
+        let ipv6_only = policy.is_some_and(|p| p.ipv6_only);
+        let (tcp_listener, udp_socket, local_addr) = bind_shared_tcp_udp(
+            config.listen_addr,
+            config.tcp_enabled,
+            config.udp_enabled,
+            ipv6_only,
+        )?;
 
         let tcp_addr = tcp_listener.as_ref().and_then(|l| l.local_addr().ok());
         let udp_addr = udp_socket.as_ref().and_then(|s| s.local_addr().ok());
@@ -127,6 +136,12 @@ impl DualServer {
 
         // ---- 2. TCP Demultiplexing Listener ("SSH-" vs "QMUX" vs garbage) ----
         if let Some(listener) = tcp_listener {
+            let peek_timeout = policy
+                .map(|p| p.login_grace_time_secs)
+                .filter(|&secs| secs != 0)
+                .map_or(config.tcp_peek_timeout, |secs| {
+                    config.tcp_peek_timeout.min(Duration::from_secs(secs))
+                });
             let (ssh2_server, permit_reg_tx) = if let Some(ssh2_cfg) = config.ssh2.clone() {
                 let (internal_tx, internal_rx) = mpsc::channel(config.event_queue_depth.max(32));
                 let (reg_tx, reg_rx) = mpsc::channel::<(ConnectionId, StartupPermit)>(256);
@@ -148,7 +163,7 @@ impl DualServer {
                 ssh2_server,
                 permit_reg_tx,
                 mux_bridge.clone(),
-                config.tcp_peek_timeout,
+                peek_timeout,
                 stop_accept_tx.subscribe(),
                 force_disconnect_tx.subscribe(),
                 Arc::clone(&active_ssh2_count),

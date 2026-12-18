@@ -31,7 +31,19 @@ pub(super) async fn run_two_process_privsep_parent(
         .arg(&sessions_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit());
+        .stderr(child_stderr()?);
+    if cli.ipv4 {
+        cmd.arg("-4");
+    }
+    if cli.ipv6 {
+        cmd.arg("-6");
+    }
+    if cli.quiet {
+        cmd.arg("-q");
+    }
+    if let Some(grace) = cli.login_grace {
+        cmd.arg("-g").arg(grace.to_string());
+    }
     if let Some(ref cfg_file) = cli.config_file {
         cmd.arg("-f").arg(cfg_file);
     }

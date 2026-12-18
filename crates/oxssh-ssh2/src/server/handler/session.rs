@@ -1,5 +1,19 @@
 use super::*;
 
+pub(super) const fn window_size(
+    cols: u32,
+    rows: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> WindowSize {
+    WindowSize {
+        cols,
+        rows,
+        pixel_width,
+        pixel_height,
+    }
+}
+
 impl Ssh2ServerHandler {
     pub(super) async fn handle_channel_open_session(
         &mut self,

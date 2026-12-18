@@ -19,7 +19,7 @@ impl ClientActor {
             let configured_pubkeys =
                 load_filter_public_keys(&cfg.in_memory_keys, &cfg.identity_files);
             let mut agent_conn: Option<AgentClient<BoxAgentStream>> = None;
-            let mut remaining_agent_identities: Vec<AgentIdentity> = Vec::new();
+            let mut remaining_agent_identities = Vec::new();
             let mut rejected_raw_keys: Vec<KeyData> = Vec::new();
             let mut rejected_certs: Vec<Certificate> = Vec::new();
 
@@ -36,54 +36,9 @@ impl ClientActor {
                             "SSH agent returned {} identity(ies)",
                             identities.len()
                         );
-                        let mut matching: Vec<(usize, bool, AgentIdentity)> = Vec::new();
-                        for (idx, id) in identities.into_iter().enumerate() {
-                            let pk = id.public_key();
-                            let alg = pk.algorithm().to_string();
-                            let fp = ssh_fingerprint_sha256(&pk);
-                            if used.contains(&fp) {
-                                continue;
-                            }
-                            let comment = pk.comment();
-                            if let Some(pos) = configured_pubkeys
-                                .iter()
-                                .position(|allowed| allowed.key_data() == pk.key_data())
-                            {
-                                debug!(
-                                    target: "oxssh_diag::d2",
-                                    "Agent key #{}: {} {} comment=\"{}\" (matched configured identity)",
-                                    idx + 1,
-                                    alg,
-                                    fp,
-                                    comment
-                                );
-                                // Try certificates before raw keys for the same configured identity.
-                                let is_raw = matches!(id, AgentIdentity::PublicKey { .. });
-                                matching.push((pos, is_raw, id));
-                            } else if !cfg.identities_only {
-                                debug!(
-                                    target: "oxssh_diag::d2",
-                                    "Agent key #{}: {} {} comment=\"{}\" (queued)",
-                                    idx + 1,
-                                    alg,
-                                    fp,
-                                    comment
-                                );
-                                remaining_agent_identities.push(id);
-                            } else {
-                                debug!(
-                                    target: "oxssh_diag::d2",
-                                    "Agent key #{}: {} {} comment=\"{}\" (skipped: IdentitiesOnly=yes)",
-                                    idx + 1,
-                                    alg,
-                                    fp,
-                                    comment
-                                );
-                            }
-                        }
-                        matching.sort_by_key(|(pos, is_raw, _)| (*pos, *is_raw));
-                        let matching_ids: Vec<AgentIdentity> =
-                            matching.into_iter().map(|(_, _, id)| id).collect();
+                        let (matching_ids, remaining) =
+                            agent_keys::select(cfg, &configured_pubkeys, identities, used);
+                        remaining_agent_identities = remaining;
 
                         // 2a. Try agent identities matching configured keys/files first.
                         if !matching_ids.is_empty() {

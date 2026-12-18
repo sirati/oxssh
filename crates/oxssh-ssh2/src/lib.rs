@@ -27,7 +27,7 @@ pub use client::{
     PasswordCallback, QmuxHelloConfig, RemoteStreamLocalForward, RemoteTcpipForward,
     SessionChannelEvent, Ssh2AuthConfig, Ssh2Client, Ssh2ClientConfig, Ssh2ConnectionInfo,
     Ssh2ParallelTcpConnector, Ssh2SessionChannel, Ssh2SessionReader, Ssh2SessionWriter,
-    connect_agent_client, host_key_policy_from_config,
+    connect_agent_client, host_key_policy_from_config, list_agent_identities, security_key_pin_callback,
 };
 pub use kex::{
     NegotiatedAlgorithms, OXSSH_CIPHER_ORDER, OXSSH_COMPRESSION_ORDER, OXSSH_HOST_CERT_ALGORITHMS,

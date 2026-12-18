@@ -130,7 +130,9 @@ pub(super) async fn verify_auth_in_parent(
 
             let key_ok = parsed_res.is_ok();
             let authz_ok = authz_res.is_ok();
-            let sig_ok = sig_res.is_ok();
+            let sig_ok = sig_res.is_ok() && parsed_res.as_ref().is_ok_and(|key| {
+                authz_res.as_ref().is_ok_and(|p| p.accepts_verified_sshsig(key, &signature_blob))
+            });
             let all_ok = policy_ok & key_ok & authz_ok & sig_ok;
 
             if all_ok {
@@ -238,7 +240,9 @@ pub(super) async fn verify_auth_in_parent(
 
             let key_ok = parsed_res.is_ok();
             let authz_ok = authz_res.is_ok();
-            let sig_ok = sig_res.is_ok();
+            let sig_ok = sig_res.is_ok() && parsed_res.as_ref().is_ok_and(|key| {
+                authz_res.as_ref().is_ok_and(|p| p.accepts_verified_sshsig(key, &signature_blob))
+            });
             let all_ok = policy_ok & key_ok & authz_ok & sig_ok;
 
             if all_ok {

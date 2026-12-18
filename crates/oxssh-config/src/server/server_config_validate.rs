@@ -20,6 +20,11 @@ impl ServerConfig {
                 "at least one of udp_enabled or tcp_enabled must be true".into(),
             ));
         }
+        if self.ipv6_only && self.listen_addrs.iter().any(SocketAddr::is_ipv4) {
+            return Err(OxError::Config(
+                "IPv4 listener with IPv6-only policy".into(),
+            ));
+        }
         if self.listen_addrs.is_empty() {
             return Err(OxError::Config(
                 "listen_addrs must contain at least one socket address".into(),

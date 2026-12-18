@@ -70,6 +70,7 @@ impl ClientActor {
         user: &str,
         private_key: PrivateKey,
         certificate: Option<Certificate>,
+        pin: Option<oxssh_crypto::security_key::PinCallback>,
     ) -> Result<AuthOutcome> {
         validate_private_key(&private_key)?;
         if !self.accepts_identity_size(private_key.public_key()) {
@@ -85,8 +86,16 @@ impl ClientActor {
                 remaining_methods: Vec::new(),
             });
         };
-        let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(private_key), hash_alg);
         let h = self.handle.as_unauthenticated_mut()?;
+        if oxssh_crypto::security_key::is_security_key(&private_key) {
+            let outcome =
+                security_key::authenticate(h, user, &private_key, certificate, pin).await?;
+            if outcome.is_success() {
+                self.handle.promote_authenticated();
+            }
+            return Ok(outcome);
+        }
+        let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(private_key), hash_alg);
         let res = match certificate {
             Some(cert) => {
                 validate_certificate_keys(&cert)?;

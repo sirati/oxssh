@@ -14,7 +14,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use oxssh_core::Result;
 use oxssh_server::{
     InProcessPrivsepConfig, OxsshdCli, PrivsepAuthHandle, PrivsepParentServer, RunningServer,
@@ -64,7 +64,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    let cli = OxsshdCli::parse();
+    // sshd permits separate -C arguments. Keep the public parser's existing
+    // Option<String> interface by passing one joined specification downstream.
+    let mut matches = OxsshdCli::command()
+        .mut_arg("connection_spec", |arg| arg.action(clap::ArgAction::Append))
+        .get_matches();
+    let specs = matches
+        .get_many::<String>("connection_spec")
+        .map(|values| values.cloned().collect::<Vec<_>>().join(","));
+    let mut cli = OxsshdCli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+    cli.connection_spec = specs;
 
     if let Some(shell) = cli.completions {
         print!("{}", generate_server_completions(shell));
@@ -81,7 +90,10 @@ fn main() -> ExitCode {
     }
 
     // Modes that produce structured output or framed IPC on stdout must log strictly to stderr.
-    init_tracing(&cli);
+    if let Err(error) = init_tracing(&cli) {
+        eprintln!("oxsshd: failed to initialize diagnostics: {error}");
+        return ExitCode::FAILURE;
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -89,7 +101,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("oxsshd: failed to initialize async runtime: {err}");
+            fatal(format_args!("failed to initialize async runtime: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -97,7 +109,7 @@ fn main() -> ExitCode {
     match rt.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("oxsshd: {err}");
+            fatal(format_args!("{err}"));
             ExitCode::FAILURE
         }
     }

@@ -133,3 +133,14 @@ fn final_pass_matches_expanded_hostname_and_keeps_alias_policy() {
     assert_eq!(cfg.port, 1234);
     assert_eq!(cfg.user, "ops");
 }
+
+#[test]
+fn default_identities_include_security_keys_and_composites() {
+    let host = ClientConfigLoader::empty().with_home_dir("/home/example").resolve("host").unwrap();
+    let names: Vec<_> = host.identity_files.iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+    assert_eq!(names, ["id_rsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519",
+                      "id_ed25519_sk", "id_mldsa44_ed25519"]);
+    let disabled = resolve_from_str("IdentityFile none", "host").unwrap();
+    assert!(disabled.identity_files.is_empty());
+}

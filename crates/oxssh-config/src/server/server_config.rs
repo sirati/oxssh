@@ -5,6 +5,9 @@ use super::*;
 #[serde(default)]
 pub struct ServerConfig {
     pub listen_addrs: Vec<SocketAddr>,
+    /// Enforce IPV6_V6ONLY for AddressFamily inet6 and sshd -6. Native
+    /// TOML defaults preserve dual-stack IPv6 wildcard listeners.
+    pub ipv6_only: bool,
     pub udp_enabled: bool,
     pub tcp_enabled: bool,
     pub host_keys: Vec<PathBuf>,
@@ -81,6 +84,7 @@ impl Default for ServerConfig {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_OXSSH_PORT),
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_OXSSH_PORT),
             ],
+            ipv6_only: false,
             udp_enabled: true,
             tcp_enabled: true,
             host_keys: vec![paths::system_server_dir().join("ssh_host_ed25519_key")],

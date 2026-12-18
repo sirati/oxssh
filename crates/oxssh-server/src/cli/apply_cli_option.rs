@@ -26,6 +26,7 @@ pub fn apply_cli_option(cfg: &mut ServerConfig, spec: &str) -> Result<()> {
     };
 
     match key.as_str() {
+        "addressfamily" => apply_address_family(cfg, &first()?.to_ascii_lowercase())?,
         "port" => {
             let port: u16 = first()?
                 .parse()
@@ -242,11 +243,18 @@ pub fn run_test_mode(cli: &OxsshdCli) -> Result<()> {
 pub fn run_dump_effective_mode(cli: &OxsshdCli) -> Result<String> {
     let (cfg, algorithms) = load_and_apply_config_with_algorithms(cli)?;
     cfg.validate()?;
-    let transport = crate::algorithms::preflight(&cfg, &algorithms, false)?;
+    let transport = if cli.dump_config {
+        crate::algorithms::describe_without_keys(&cfg, &algorithms)?
+    } else {
+        crate::algorithms::preflight(&cfg, &algorithms, false)?
+    };
 
     let mut output = if let Some(ref spec) = cli.connection_spec {
         let mut ctx = parse_sshd_connection_spec(spec)?;
-        if ctx.groups.is_empty() && !ctx.user.is_empty() {
+        let invalid = spec
+            .split(',')
+            .any(|p| p.trim().eq_ignore_ascii_case("invalid-user"));
+        if !invalid && ctx.groups.is_empty() && !ctx.user.is_empty() {
             ctx.groups = crate::auth::lookup_user_group_names(&ctx.user);
         }
         let group_refs: Vec<&str> = ctx.groups.iter().map(String::as_str).collect();
@@ -256,5 +264,5 @@ pub fn run_dump_effective_mode(cli: &OxsshdCli) -> Result<String> {
         cfg.dump_effective()
     };
     output.push_str(&transport);
-    Ok(output)
+    Ok(format_dump(cli, &cfg, output))
 }

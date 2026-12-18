@@ -182,15 +182,16 @@ pub(super) async fn connect_ssh3_with_fallback(
     // Fall back to ssh-agent JWT signing when no local private key / password / bearer token is set.
     if params.auth.pubkey_auth && params.auth.try_agent {
         let conv_id = oxssh_ssh3::export_ssh3_conversation_id(&conn)?;
-        let mut agent = oxssh_ssh2::connect_agent_client(&params.auth.agent).await?;
-        let identities = agent
-            .request_identities()
-            .await
-            .map_err(|e| OxError::AuthFailed(format!("ssh-agent list identities failed: {e}")))?;
+        let agent = oxssh_ssh2::connect_agent_client(&params.auth.agent).await?;
+        let (mut agent, identities) = oxssh_ssh2::list_agent_identities(agent).await?;
         let authority = format!("{}:{}", params.host, params.effective_quic_port());
         let mut last_err = OxError::AuthFailed("no ssh-agent keys accepted by SSH3 server".into());
+        let allowed = params.auth.identities_only.then(|| oxssh_crypto::configured_public_keys(&params.auth.identity_files));
         for identity in identities {
             let pk = identity.public_key();
+            if allowed.as_ref().is_some_and(|keys| !keys.iter().any(|k|k.key_data()==pk.key_data())) {
+                continue;
+            }
             let Ok((signing_input, alg, ssh_hash)) =
                 oxssh_ssh3::wire::build_ssh3_jwt_signing_input_for_pubkey(
                     &pk,

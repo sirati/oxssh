@@ -185,6 +185,9 @@ impl Ssh2ServerConfig {
             maximum_packet_size: self.maximum_packet_size,
             channel_buffer_size: self.channel_buffer_size,
             event_buffer_size: self.event_buffer_size,
+            // RFC 8308 advertises capabilities, not the result of a per-user
+            // authorization check. This must not depend on the daemon host key.
+            user_signature_algorithms: Some(crate::kex::user_signature_algorithms()),
             preferred,
             max_auth_attempts: russh_max_auth_attempts,
             inactivity_timeout: self.inactivity_timeout,

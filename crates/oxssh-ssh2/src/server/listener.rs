@@ -134,6 +134,7 @@ impl Ssh2Server {
             rejected_offers: 0,
             ca_probe_cert: self.ca_probe_cert.clone(),
             event_tx: self.event_tx.clone(),
+            login_grace: None,
             authenticated_user: None,
             permissions: None,
             effective_policy: None,
@@ -152,8 +153,28 @@ impl Ssh2Server {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let handler = self.make_handler(peer_addr);
+        self.serve_stream_since(stream, peer_addr, tokio::time::Instant::now())
+            .await
+    }
+
+    /// Keep a single login deadline when a shared TCP listener consumes a prefix.
+    pub async fn serve_stream_since<S>(
+        &self,
+        stream: S,
+        peer_addr: Option<SocketAddr>,
+        accepted: tokio::time::Instant,
+    ) -> Result<Ssh2ServerSession>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut handler = self.make_handler(peer_addr);
         let conn_id = handler.conn_id;
+        let secs = handler
+            .policy
+            .as_ref()
+            .map_or(0, |p| p.login_grace_time_secs);
+        let (stream, grace) = login_grace::guard(stream, accepted, secs)?;
+        handler.login_grace = grace;
         let running = server::run_stream(Arc::clone(&self.russh_config), stream, handler)
             .await
             .map_err(map_russh_error)?;

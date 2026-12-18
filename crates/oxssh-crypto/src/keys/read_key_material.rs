@@ -1,5 +1,8 @@
 use super::*;
 
+mod private;
+pub use private::load_private_key_with_prompt;
+
 /// Compute the canonical OpenSSH SHA-256 fingerprint (`SHA256:...`) for `KeyData`.
 ///
 /// For certificates, computes the fingerprint of the underlying subject public key
@@ -122,13 +125,10 @@ pub(super) fn key_text(path: &Path, private: bool) -> Result<Zeroizing<String>> 
     Ok(Zeroizing::new(pem.to_owned()))
 }
 
-/// Extract the public component of an encrypted or unencrypted identity.
+/// Extract the public component of an encrypted OpenSSH identity, or
+/// any supported unencrypted identity.
 pub fn identity_public_component(path: &Path) -> Result<PublicKey> {
-    let pem = key_text(path, true)?;
-    let key = PrivateKey::from_openssh(&*pem)
-        .map_err(|_| OxError::Crypto("invalid OpenSSH identity".into()))?;
-    validate_public_key(key.public_key())?;
-    Ok(key.public_key().clone())
+    private::Identity::parse(key_text(path, true)?)?.public()
 }
 
 /// Read PEM for asynchronous passphrase callbacks without blocking the reactor.
@@ -139,30 +139,35 @@ pub async fn read_private_key_text(path: &Path) -> Result<Zeroizing<String>> {
         .map_err(|_| OxError::Crypto("private key reader stopped".into()))?
 }
 
+/// Load a certificate via the same bounded, regular-file reader as public keys.
+pub fn load_openssh_certificate(path: impl AsRef<Path>) -> Result<Certificate> {
+    parse_openssh_certificate(&key_text(path.as_ref(), false)?)
+}
+
+/// A companion certificate can never select a different signing identity.
+pub fn matching_identity_certificate(
+    path: &Path,
+    key: &PublicKey,
+    explicit: &[Certificate],
+) -> Option<Certificate> {
+    let matches = |c: &Certificate| c.cert_type().is_user() && c.public_key() == key.key_data();
+    if let Some(cert) = explicit.iter().find(|c| matches(c)) {
+        return Some(cert.clone());
+    }
+    let mut companion = path.as_os_str().to_os_string();
+    companion.push("-cert.pub");
+    load_openssh_certificate(companion).ok().filter(matches)
+}
+
 /// Load and validate an OpenSSH public key (or certificate) from `path`.
 pub fn load_public_key(path: impl AsRef<Path>) -> Result<PublicKey> {
     let content = key_text(path.as_ref(), false)?;
     parse_openssh_pubkey(&content)
 }
 
-/// Load, optionally decrypt, and validate an OpenSSH private key from `path`.
+/// Load and validate an OpenSSH, PKCS#1 RSA, SEC1 EC or PKCS#8 private key.
 pub fn load_private_key(path: impl AsRef<Path>, passphrase: Option<&str>) -> Result<PrivateKey> {
-    let pem = key_text(path.as_ref(), true)?;
-    let key = PrivateKey::from_openssh(&*pem)
-        .map_err(|e| OxError::Crypto(format!("failed to parse OpenSSH private key: {e}")))?;
-
-    let key = if key.is_encrypted() {
-        let pass = passphrase.ok_or_else(|| {
-            OxError::AuthFailed("private key is encrypted and no passphrase was provided".into())
-        })?;
-        key.decrypt(pass)
-            .map_err(|e| OxError::AuthFailed(format!("failed to decrypt private key: {e}")))?
-    } else {
-        key
-    };
-
-    validate_private_key(&key)?;
-    Ok(key)
+    private::Identity::parse(key_text(path.as_ref(), true)?)?.unlock(passphrase)
 }
 
 // ============================================================================

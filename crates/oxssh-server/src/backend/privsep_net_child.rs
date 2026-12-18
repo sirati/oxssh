@@ -116,7 +116,9 @@ pub async fn run_privsep_net_child(
     let mut bound_addrs = Vec::new();
     let mut endpoints = Vec::new();
     for addr in order_listen_addrs(&config.listen_addrs) {
-        if let Ok(udp_sock) = AdaptiveRedundancySocket::bind(addr, RedundancyConfig::server()) {
+        if let Ok(udp_sock) =
+            oxssh_transport::dual_listener::bind_server_udp(addr, config.ipv6_only)
+        {
             let local = udp_sock.local_addr().unwrap_or(addr);
             let ep = quinn::Endpoint::new_with_abstract_socket(
                 ep_cfg.clone(),
@@ -172,7 +174,7 @@ pub async fn run_privsep_net_child(
         let conn_ids = Arc::clone(&next_conn_id);
         let banner_c = banner.clone();
         let max_auth = config.max_auth_tries;
-        let grace = Duration::from_secs(config.login_grace_time_secs.clamp(5, 120));
+        let grace = login_grace(config.login_grace_time_secs);
         let mut stop_rx = shutdown_rx.clone();
 
         accept_tasks.push(tokio::spawn(async move {
@@ -216,7 +218,7 @@ pub async fn run_privsep_net_child(
 
                         tokio::spawn(async move {
                             let Ok(connecting) = incoming.accept() else { return; };
-                            let Ok(Ok(conn)) = tokio::time::timeout(grace, connecting).await else {
+                            let Ok(Ok(conn)) = tokio::time::timeout(grace.min(Duration::from_secs(120)), connecting).await else {
                                 let _ = ddos_i.record_grace_timeout(peer_ip).await;
                                 return;
                             };
