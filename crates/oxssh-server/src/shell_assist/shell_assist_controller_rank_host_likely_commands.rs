@@ -63,6 +63,12 @@ impl ShellAssistController {
             (true, ShellKind::Unknown, None)
         } else if let Some((shell, _bin, cwd)) = self.resolve_trusted_host_shell(att).await {
             (true, shell, cwd)
+        } else if let Ok(Some(snap)) = att.snapshot_terminal().await
+            && inspect_prompt(&snap).safe_to_probe
+        {
+            // Non-host foreground process (e.g. `ssh other-host`) currently at a safe shell
+            // prompt: allow zero-probe local line editing with native remote Tab/Up/Ctrl-R fallback!
+            (true, ShellKind::Unknown, None)
         } else {
             (false, ShellKind::Unknown, None)
         };
@@ -110,17 +116,36 @@ impl ShellAssistController {
         out
     }
 
-    /// Handle inbound `OxMessage::ShellAssistPayload` sent by the client (e.g. `LinkMetricsHint`).
-    pub fn handle_inbound_client_payload(&mut self, msg: AnsiExtMessage) {
+    /// Handle inbound `OxMessage::ShellAssistPayload` sent by the client (e.g. `LinkMetricsHint`
+    /// or on-demand `HistoryPageRequest` for older history entries).
+    pub fn handle_inbound_client_payload(&mut self, msg: AnsiExtMessage) -> ShellAssistOutputs {
+        let mut out = ShellAssistOutputs::default();
         if !self.is_active() {
-            return;
+            return out;
         }
-        if let AnsiExtMessage::LinkMetricsHint {
-            rtt_ms, loss_ppm, ..
-        } = msg
-        {
-            self.update_link_metrics(rtt_ms, loss_ppm);
+        match msg {
+            AnsiExtMessage::LinkMetricsHint {
+                rtt_ms, loss_ppm, ..
+            } => {
+                self.update_link_metrics(rtt_ms, loss_ppm);
+            }
+            AnsiExtMessage::HistoryPageRequest {
+                before_offset,
+                limit,
+            } => {
+                let total = self.full_history.len();
+                let end = total.saturating_sub(before_offset);
+                let start = end.saturating_sub(limit.clamp(1, 500));
+                let entries = self.full_history[start..end].to_vec();
+                out.upstream_messages.push(AnsiExtMessage::HistoryPage {
+                    total_available: total,
+                    before_offset,
+                    entries,
+                });
+            }
+            _ => {}
         }
+        out
     }
 
     /// Process raw PTY stdout bytes.
@@ -187,7 +212,9 @@ impl ShellAssistController {
         self.initial_probe_started = true;
 
         // Fast zero-PTY-pollution path for trusted host bash/zsh!
-        if let Some((shell, canonical, cwd)) = self.resolve_trusted_host_shell(att).await {
+        if let Some((shell, canonical, cwd, histfile)) =
+            self.resolve_trusted_host_shell_with_histfile(att).await
+        {
             self.last_fg_check_ms = self.now_ms();
             out.cancel_fg_check_timer = true;
             self.last_fg_cwd = cwd;
@@ -199,9 +226,10 @@ impl ShellAssistController {
                         shell,
                     });
             }
-            let limit = effective_history_limit(self.bandwidth_tier, self.max_history);
+            let limit = FULL_HISTORY_LOAD_CAP;
             if !self.full_hook_history_fetched
-                && let Ok(hist_cmd) = build_trusted_history_command(shell, &canonical, None, limit)
+                && let Ok(hist_cmd) =
+                    build_trusted_history_command(shell, &canonical, histfile.as_deref(), limit)
             {
                 self.full_hook_history_fetched = true;
                 spawn_trusted_history_task(
@@ -232,15 +260,16 @@ impl ShellAssistController {
             return out;
         }
 
-        // Foreground process is NOT a trusted host shell (e.g. `ssh`, container, or TUI):
-        // suspend LocalReadline cleanly rather than injecting unsolicited keystrokes into the PTY!
+        // Foreground process is NOT a trusted host shell (e.g. `ssh other-host` or container),
+        // but `inspect_prompt(&snap).safe_to_probe` confirmed a safe interactive shell prompt:
+        // allow local line editing with zero PTY probes and native remote Tab/Up/Ctrl-R fallback!
         self.last_fg_check_ms = self.now_ms();
         out.cancel_fg_check_timer = true;
-        if !self.nested_relay.is_relay_active() && self.last_host_shell_active != Some(false) {
-            self.last_host_shell_active = Some(false);
+        if !self.nested_relay.is_relay_active() && self.last_host_shell_active != Some(true) {
+            self.last_host_shell_active = Some(true);
             out.upstream_messages
                 .push(AnsiExtMessage::ShellAssistStatus {
-                    active: false,
+                    active: true,
                     shell: ShellKind::Unknown,
                 });
         }

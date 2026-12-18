@@ -58,7 +58,13 @@ pub async fn handle_ssh2_reverse_tcp_listen(
                             .await
                         {
                             let mut s = ch.into_stream();
-                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut tcp,
+                                &mut s,
+                                256 * 1024,
+                                256 * 1024,
+                            )
+                            .await;
                         }
                     });
                 }
@@ -140,7 +146,13 @@ pub fn handle_ssh2_streamlocal_listen(
                         tokio::spawn(async move {
                             if let Ok(ch) = sh.channel_open_forwarded_streamlocal(sp_c).await {
                                 let mut s = ch.into_stream();
-                                let _ = tokio::io::copy_bidirectional(&mut uds, &mut s).await;
+                                let _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut uds,
+                                    &mut s,
+                                    256 * 1024,
+                                    256 * 1024,
+                                )
+                                .await;
                             }
                         });
                     }
@@ -242,7 +254,13 @@ pub async fn handle_ssh2_x11_forward(
                             .await
                         {
                             let mut s = ch.into_stream();
-                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut tcp,
+                                &mut s,
+                                256 * 1024,
+                                256 * 1024,
+                            )
+                            .await;
                         }
                     });
                     if single_connection {

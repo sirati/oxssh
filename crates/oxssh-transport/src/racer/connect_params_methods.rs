@@ -35,6 +35,8 @@ impl ConnectParams {
             keepalive_secs: 15,
             capabilities: Capabilities::client_default(),
             require_post_quantum: false,
+            forward_agent: None,
+            allow_x11_forwarding: false,
             local_bind_addr: None,
         }
     }
@@ -106,6 +108,25 @@ impl ConnectParams {
         params.capabilities.nested_passthrough = resolved.nested_terminal_passthrough;
         params.capabilities.multipath = resolved.multipath != MultipathMode::Off;
         params.require_post_quantum = resolved.require_post_quantum;
+        params.forward_agent = match &resolved.forward_agent {
+            oxssh_config::ForwardAgent::No => None,
+            oxssh_config::ForwardAgent::Yes => {
+                if std::env::var_os("SSH_AUTH_SOCK").is_some_and(|v| !v.is_empty()) {
+                    Some(oxssh_ssh2::AgentConnectSpec::Env)
+                } else if let oxssh_config::IdentityAgent::Path(p) = &resolved.identity_agent {
+                    Some(oxssh_ssh2::AgentConnectSpec::Path(p.clone()))
+                } else {
+                    Some(oxssh_ssh2::AgentConnectSpec::Env)
+                }
+            }
+            oxssh_config::ForwardAgent::Path(p) => {
+                Some(oxssh_ssh2::AgentConnectSpec::Path(p.clone()))
+            }
+            oxssh_config::ForwardAgent::EnvVar(var) => std::env::var_os(var)
+                .map(|v| oxssh_ssh2::AgentConnectSpec::Path(PathBuf::from(v)))
+                .or(Some(oxssh_ssh2::AgentConnectSpec::Env)),
+        };
+        params.allow_x11_forwarding = resolved.forward_x11;
         if let Some(ref bind) = resolved.bind_address
             && let Ok(ip) = bind.parse::<IpAddr>()
         {
@@ -153,6 +174,9 @@ impl ConnectParams {
         cfg.hash_known_hosts = self.hash_known_hosts;
         cfg.host_key_prompt = self.ssh2_host_key_prompt.clone();
         cfg.require_post_quantum = self.require_post_quantum;
+        cfg.forward_agent = self.forward_agent.clone();
+        cfg.allow_manual_agent_channels = self.forward_agent.is_some();
+        cfg.allow_x11_forwarding = self.allow_x11_forwarding;
         cfg.connect_timeout = self.connect_timeout;
         cfg.nodelay = true;
         cfg

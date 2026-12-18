@@ -63,6 +63,7 @@ impl ShellAssistController {
             last_fg_cwd: None,
             last_fg_check_ms: 0,
             history_commands: Vec::new(),
+            full_history: Vec::new(),
             recent_hook_commands: Vec::new(),
             known_commands: Vec::new(),
             async_msg_tx,
@@ -126,7 +127,21 @@ impl ShellAssistController {
 
     /// Receive the next asynchronously computed message from a root-verified helper task.
     pub async fn recv_async_message(&mut self) -> Option<AnsiExtMessage> {
-        self.async_msg_rx.recv().await
+        match self.async_msg_rx.recv().await? {
+            AsyncAssistEvent::Wire(msg) => Some(msg),
+            AsyncAssistEvent::FullHistory { epoch, entries } => {
+                let total_available = entries.len();
+                let initial_len = self.max_history.min(total_available);
+                let initial_tail = entries[total_available - initial_len..].to_vec();
+                self.full_history = entries;
+                Some(AnsiExtMessage::HistorySync {
+                    epoch,
+                    total_available,
+                    entries: initial_tail,
+                    incremental: false,
+                })
+            }
+        }
     }
 
     /// Update link metrics and recompute the active [`BandwidthTier`].
@@ -235,12 +250,26 @@ impl ShellAssistController {
         &self,
         att: &SessionAttachment,
     ) -> Option<(ShellKind, PathBuf, Option<PathBuf>)> {
+        self.resolve_trusted_host_shell_with_histfile(att)
+            .await
+            .map(|(shell, bin, cwd, _)| (shell, bin, cwd))
+    }
+
+    pub(super) async fn resolve_trusted_host_shell_with_histfile(
+        &self,
+        att: &SessionAttachment,
+    ) -> Option<(ShellKind, PathBuf, Option<PathBuf>, Option<PathBuf>)> {
+        let fg = att.foreground_process_info().await.ok().flatten();
+        let histfile = fg
+            .as_ref()
+            .filter(|f| f.same_namespace)
+            .and_then(|f| read_process_histfile(f.pid));
         if let Some((shell, ref bin_path)) = self.verified_hook_binary {
             let cwd = self.hook_cwd.clone().or_else(|| self.default_cwd.clone());
-            return Some((shell, bin_path.clone(), cwd));
+            return Some((shell, bin_path.clone(), cwd, histfile));
         }
 
-        let fg = att.foreground_process_info().await.ok().flatten()?;
+        let fg = fg?;
         if !fg.same_namespace {
             return None;
         }
@@ -254,6 +283,6 @@ impl ShellAssistController {
         };
         let canonical = verify_trusted_shell_binary(&fg.exe).ok()?;
         let cwd = fg.cwd.or_else(|| self.default_cwd.clone());
-        Some((shell, canonical, cwd))
+        Some((shell, canonical, cwd, histfile))
     }
 }

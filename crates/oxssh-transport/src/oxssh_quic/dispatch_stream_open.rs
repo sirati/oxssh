@@ -261,7 +261,13 @@ pub async fn serve_direct_tcp_relay(
     let _ = tcp.set_nodelay(true);
     let send = responder.accept(None, "direct-tcp connected").await?;
     let mut quic_stream = OxByteStream::new(send, recv);
-    let _ = tokio::io::copy_bidirectional(&mut quic_stream, &mut tcp).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(
+        &mut quic_stream,
+        &mut tcp,
+        256 * 1024,
+        256 * 1024,
+    )
+    .await;
     let _ = quic_stream.finish();
     Ok(())
 }

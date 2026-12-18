@@ -47,7 +47,15 @@ pub(super) async fn prepare_session_forwards(
     // Agent forwarding (`-A`).
     let agent_override = match &resolved.forward_agent {
         ForwardAgent::No => None,
-        ForwardAgent::Yes => Some(None),
+        ForwardAgent::Yes => {
+            if std::env::var_os("SSH_AUTH_SOCK").is_some_and(|v| !v.is_empty()) {
+                Some(None)
+            } else if let oxssh_config::IdentityAgent::Path(p) = &resolved.identity_agent {
+                Some(Some(p.clone()))
+            } else {
+                Some(None)
+            }
+        }
         ForwardAgent::Path(p) => Some(Some(p.clone())),
         ForwardAgent::EnvVar(var) => Some(std::env::var_os(var).map(PathBuf::from)),
     };

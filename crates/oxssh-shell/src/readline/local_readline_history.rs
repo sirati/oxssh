@@ -53,4 +53,32 @@ impl LocalReadline {
     pub fn kill_ring(&self) -> &[String] {
         &self.kill_ring
     }
+
+    pub(super) fn prepend_older_history(&mut self, older: &[String]) {
+        let mut clean = Vec::with_capacity(older.len());
+        for entry in older {
+            if let Some(trimmed) = history_command(entry)
+                && clean.last().is_none_or(|prev| prev != trimmed)
+            {
+                clean.push(trimmed.to_owned());
+            }
+        }
+        if clean.is_empty() {
+            return;
+        }
+        let added = clean.len();
+        self.remote_history_loaded = self.remote_history_loaded.saturating_add(older.len());
+        clean.append(&mut self.history);
+        self.history = clean;
+        if let Some(ref mut idx) = self.history_index {
+            *idx = idx.saturating_add(added);
+        }
+        if let Some(ref mut s) = self.search {
+            let q = s.query.clone();
+            let matches = self.find_search_matches(&q);
+            if let Some(ref mut s) = self.search {
+                s.matches = matches;
+            }
+        }
+    }
 }

@@ -124,7 +124,13 @@ pub async fn handle_ox_reverse_tcp_listen(
                             .await
                         {
                             Ok(mut ch) => {
-                                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ch).await;
+                                let _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut tcp,
+                                    &mut ch,
+                                    256 * 1024,
+                                    256 * 1024,
+                                )
+                                .await;
                             }
                             Err(err) => {
                                 debug!(error = %err, "failed opening reverse TCP channel to client");

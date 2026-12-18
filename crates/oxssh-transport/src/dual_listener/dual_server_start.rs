@@ -86,7 +86,7 @@ impl DualServer {
                 },
                 config.require_post_quantum,
             )?;
-            let mut transport_cfg = flaky_transport_config(
+            let mut transport_cfg = crate::oxssh_transport_config(
                 config.enable_bbr,
                 config.quic_idle_timeout_secs,
                 config.quic_keepalive_secs,

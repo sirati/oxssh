@@ -230,7 +230,18 @@ pub(crate) async fn bridge_ox_session_attachment_shifted(
                     }
                     Some(msg @ OxMessage::ShellAssistPayload { .. }) => {
                         if let Ok(Some(inner)) = decode_shell_assist_payload(&msg) {
-                            assist.handle_inbound_client_payload(inner);
+                            let out = assist.handle_inbound_client_payload(inner);
+                            if !dispatch_shell_assist_outputs(
+                                out,
+                                &att,
+                                &mut send,
+                                enable_zstd,
+                                &mut timers,
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                     }
                     Some(OxMessage::SessionEnd { .. }) => {

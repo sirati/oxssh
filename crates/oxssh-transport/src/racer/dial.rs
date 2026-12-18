@@ -188,7 +188,7 @@ pub(super) async fn connect_quic_over_mux_pool(
         params.require_post_quantum,
     )?;
 
-    let transport = Arc::new(flaky_transport_config(
+    let transport = Arc::new(crate::oxssh_transport_config(
         params.enable_bbr,
         params.idle_timeout_secs,
         params.keepalive_secs,

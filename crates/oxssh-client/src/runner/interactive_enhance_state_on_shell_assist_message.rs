@@ -7,6 +7,7 @@ impl InteractiveEnhanceState {
             if matches!(
                 msg,
                 AnsiExtMessage::HistorySync { .. }
+                    | AnsiExtMessage::HistoryPage { .. }
                     | AnsiExtMessage::CompletionCacheUpdate { .. }
                     | AnsiExtMessage::ShellHookHello { .. }
                     | AnsiExtMessage::ShellAssistStatus { .. }
@@ -18,6 +19,7 @@ impl InteractiveEnhanceState {
                 msg,
                 AnsiExtMessage::ShellAssistStatus { active: true, .. }
                     | AnsiExtMessage::HistorySync { .. }
+                    | AnsiExtMessage::HistoryPage { .. }
                     | AnsiExtMessage::ShellHookHello { .. }
                     | AnsiExtMessage::CompletionCacheUpdate { .. }
             ) {

@@ -134,6 +134,7 @@ impl LocalReadline {
                 ReadlineAction::default()
             }
             AnsiExtMessage::HistorySync {
+                total_available,
                 entries,
                 incremental,
                 ..
@@ -148,8 +149,24 @@ impl LocalReadline {
                             );
                         }
                     }
+                } else {
+                    self.remote_history_total = (*total_available).max(entries.len());
+                    self.remote_history_loaded = entries.len();
+                    self.history_page_in_flight = false;
                 }
                 self.sync_history(entries.clone(), *incremental);
+                ReadlineAction::default()
+            }
+            AnsiExtMessage::HistoryPage {
+                total_available,
+                before_offset,
+                entries,
+            } => {
+                self.history_page_in_flight = false;
+                self.remote_history_total = (*total_available).max(self.remote_history_loaded);
+                if !entries.is_empty() && *before_offset == self.remote_history_loaded {
+                    self.prepend_older_history(entries);
+                }
                 ReadlineAction::default()
             }
             AnsiExtMessage::ShellHookHello { recent_history, .. } => {

@@ -179,7 +179,13 @@ pub fn spawn_ssh2_direct_tcp(
                 let _ = tcp.set_nodelay(true);
                 acceptor.accept().await;
                 let mut stream = channel.into_stream();
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut stream,
+                    &mut tcp,
+                    256 * 1024,
+                    256 * 1024,
+                )
+                .await;
             }
             Err(_) => {
                 acceptor.reject(ChannelOpenFailure::ConnectFailed).await;
@@ -211,7 +217,13 @@ pub fn spawn_ssh2_direct_streamlocal(
                 Ok(mut uds) => {
                     acceptor.accept().await;
                     let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut uds).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                        &mut stream,
+                        &mut uds,
+                        256 * 1024,
+                        256 * 1024,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     acceptor.reject(ChannelOpenFailure::ConnectFailed).await;

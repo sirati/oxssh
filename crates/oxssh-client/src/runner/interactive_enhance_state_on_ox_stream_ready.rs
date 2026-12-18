@@ -14,7 +14,7 @@ impl InteractiveEnhanceState {
         let caps = client.capabilities();
 
         // 1. Opt-in double-sided terminal ScreenDiff negotiation (honoring live user toggles!).
-        if self.screen_diff_mode != ScreenDiffMode::No && caps.screen_diff {
+        if self.screen_diff_mode != ScreenDiffMode::No {
             let should_enable = match self.screen_diff_mode {
                 ScreenDiffMode::No => false,
                 ScreenDiffMode::Yes => true,
@@ -61,9 +61,7 @@ impl InteractiveEnhanceState {
                 )
                 .await;
 
-            if let Some(ref mut rl) = self.local_readline
-                && caps.shell_assist
-            {
+            if let Some(ref mut rl) = self.local_readline {
                 rl.set_server_confirmed(true);
             }
         }

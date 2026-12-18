@@ -197,6 +197,7 @@ pub(super) fn forward_interactive_input(
             let action = rl.handle_input(&wire_data);
             let local_render = action.local_render;
             let prefetch_hint = action.prefetch_hint;
+            let history_page_request = action.history_page_request;
             if action.handled {
                 handled_by_readline = true;
                 wire_data = action.wire_bytes;
@@ -206,6 +207,18 @@ pub(super) fn forward_interactive_input(
             }
             if let Some(hint) = prefetch_hint {
                 enqueue_prefetch_hint(state.writer_tx, hint);
+            }
+            if let Some((before_offset, limit)) = history_page_request {
+                let req = AnsiExtMessage::HistoryPageRequest {
+                    before_offset,
+                    limit,
+                };
+                if let Ok(payload) = serde_json::to_vec(&req) {
+                    let _ = state.writer_tx.try_send(SessionWriteCmd::ShellAssistPayload {
+                        compressed_zstd: false,
+                        payload,
+                    });
+                }
             }
             if state.enhance.has_pending_tab() {
                 arm_pending_tab_timer(&mut state.pending_tab_gen, state.event_tx);

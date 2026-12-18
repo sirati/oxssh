@@ -66,6 +66,10 @@ pub struct ConnectParams {
     pub capabilities: Capabilities,
     /// Require post-quantum KEX on SSHv2 fallback.
     pub require_post_quantum: bool,
+    /// Optional SSH agent forwarding spec (`-A` / `ForwardAgent`) for SSHv2 handler acceptance.
+    pub forward_agent: Option<oxssh_ssh2::AgentConnectSpec>,
+    /// Whether X11 forwarding (`-X` / `-Y`) is permitted on SSHv2 fallback.
+    pub allow_x11_forwarding: bool,
     /// Optional local bind address for outbound UDP sockets.
     pub local_bind_addr: Option<SocketAddr>,
 }

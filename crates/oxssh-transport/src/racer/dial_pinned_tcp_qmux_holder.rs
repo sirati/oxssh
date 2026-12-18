@@ -40,7 +40,7 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
             vec![ALPN_OXSSH_V1.to_vec()],
             params.require_post_quantum,
         )?;
-        let transport = Arc::new(flaky_transport_config(
+        let transport = Arc::new(crate::oxssh_transport_config(
             params.enable_bbr,
             params.idle_timeout_secs,
             params.keepalive_secs,

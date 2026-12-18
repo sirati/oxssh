@@ -9,14 +9,30 @@ impl LocalReadline {
     ) {
         match key {
             DecodedKey::Ctrl(0x12) => {
-                // Repeat Ctrl-R: cycle to next older match.
-                if let Some(ref mut s) = self.search {
-                    s.direction = SearchDirection::Reverse;
-                    if !s.matches.is_empty() && s.match_pos + 1 < s.matches.len() {
+                // Repeat Ctrl-R: cycle to next older local match, or hand off live search
+                // to the remote shell when we run out of local matches.
+                let exhausted = self
+                    .search
+                    .as_ref()
+                    .is_some_and(|s| s.matches.is_empty() || s.match_pos + 1 >= s.matches.len());
+                if exhausted {
+                    if let Some(s) = self.search.take() {
+                        let repeats = s.matches.len().min(64);
+                        self.handoff_search_to_remote(
+                            action,
+                            SearchDirection::Reverse,
+                            &s.query,
+                            repeats,
+                        );
+                    }
+                    *needs_redraw = false;
+                } else {
+                    if let Some(ref mut s) = self.search {
+                        s.direction = SearchDirection::Reverse;
                         s.match_pos += 1;
                     }
+                    *needs_redraw = true;
                 }
-                *needs_redraw = true;
             }
             DecodedKey::Ctrl(0x13) => {
                 // Repeat Ctrl-S: cycle forward toward newer match.
@@ -69,6 +85,17 @@ impl LocalReadline {
                 });
                 if let Some(q) = next_query {
                     let matches = self.find_search_matches(&q);
+                    if matches.is_empty() && !q.is_empty() {
+                        // Local cache miss: seamlessly hand off the live incremental search to
+                        // the remote shell so its full history answers the query natively.
+                        let dir = self
+                            .search
+                            .take()
+                            .map_or(SearchDirection::Reverse, |s| s.direction);
+                        self.handoff_search_to_remote(action, dir, &q, 0);
+                        *needs_redraw = false;
+                        return;
+                    }
                     if let Some(ref mut s) = self.search {
                         s.matches = matches;
                         s.match_pos = 0;
@@ -198,6 +225,41 @@ impl LocalReadline {
             }
         }
         action.wire_bytes.push(b'\t');
+        self.reset_edit_buffer();
+        self.handed_off_to_remote = true;
+    }
+
+    /// Hand off an active `Ctrl-R`/`Ctrl-S` incremental search to the underlying remote shell
+    /// when local history misses or is exhausted, replaying the search trigger, query, and
+    /// repeat count directly to remote readline/ZLE.
+    pub(super) fn handoff_search_to_remote(
+        &mut self,
+        action: &mut ReadlineAction,
+        direction: SearchDirection,
+        query: &str,
+        extra_repeats: usize,
+    ) {
+        if !self.screen_diff_active {
+            if self.last_cursor_row_offset > 0 {
+                let mut up = String::with_capacity(8);
+                let _ = write!(up, "\x1b[{}A", self.last_cursor_row_offset);
+                action.local_render.extend_from_slice(up.as_bytes());
+            }
+            action.local_render.extend_from_slice(b"\r\x1b[m\x1b[K");
+            if self.last_line_wrapped {
+                action.local_render.extend_from_slice(b"\x1b[J");
+            }
+        }
+        let trigger = match direction {
+            SearchDirection::Reverse => 0x12u8,
+            SearchDirection::Forward => 0x13u8,
+        };
+        action.wire_bytes.push(0x15); // Ctrl-U clears any stale remote partial line
+        action.wire_bytes.push(trigger);
+        action.wire_bytes.extend_from_slice(query.as_bytes());
+        for _ in 0..extra_repeats {
+            action.wire_bytes.push(trigger);
+        }
         self.reset_edit_buffer();
         self.handed_off_to_remote = true;
     }

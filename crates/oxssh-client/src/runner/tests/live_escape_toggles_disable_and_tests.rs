@@ -213,3 +213,75 @@ async fn race_with_user_disconnect_aborts_stalled_future_immediately() {
     assert!(matches!(outcome, DisconnectRace::UserDisconnect));
     assert!(started.elapsed() < Duration::from_millis(500));
 }
+
+#[test]
+fn live_toggles_enable_screen_diff_and_shell_assist_even_with_client_default_caps() {
+    let opts = PrimarySessionOptions {
+        command: None,
+        is_subsystem: false,
+        allocate_pty: true,
+        stdin_null: false,
+        escape_char: EscapeChar::default(),
+        obscure_keystroke_timing: ObscureKeystrokeTiming::No,
+        env_vars: Vec::new(),
+        forward_agent: false,
+        agent_override: None,
+        x11: None,
+        persist_session: true,
+        attach_name: None,
+        saved_attach: None,
+        zero_rtt: false,
+        host: "test".into(),
+        quic_port: 22,
+        screen_diff: ScreenDiffMode::No,
+        predictive_echo: PredictiveEchoConfigMode::No,
+        predict_underline: false,
+        predict_threshold_ms: 40,
+        shell_assist: false,
+        shell_assist_max_history: 1000,
+        nested_terminal_passthrough: false,
+        tcp_companion: TcpCompanionMode::No,
+    };
+    let mut enhance = InteractiveEnhanceState::new(&opts, WindowSize::default());
+    let caps = oxssh_proto::Capabilities::client_default();
+    assert!(!caps.screen_diff);
+    assert!(!caps.shell_assist);
+    let (writer_tx, mut writer_rx) = mpsc::channel::<SessionWriteCmd>(16);
+    let mut pending_writes = VecDeque::new();
+    let mut pending_tab_gen = 0u64;
+
+    let msg_d = enhance.apply_live_feature_toggle(
+        EscapeFeature::ScreenDiff,
+        None,
+        caps,
+        &writer_tx,
+        &mut pending_writes,
+        &mut pending_tab_gen,
+        false,
+    );
+    assert!(msg_d.contains("ON"), "unexpected ~D message: {msg_d}");
+    assert!(enhance.screen_diff_active);
+    assert!(matches!(
+        writer_rx.try_recv(),
+        Ok(SessionWriteCmd::ScreenDiffControl {
+            enabled: true,
+            request_full_resync: true,
+        })
+    ));
+
+    let msg_h = enhance.apply_live_feature_toggle(
+        EscapeFeature::ShellAssist,
+        None,
+        caps,
+        &writer_tx,
+        &mut pending_writes,
+        &mut pending_tab_gen,
+        false,
+    );
+    assert!(msg_h.contains("ON"), "unexpected ~H message: {msg_h}");
+    assert!(enhance.shell_assist_enabled);
+    assert!(matches!(
+        writer_rx.try_recv(),
+        Ok(SessionWriteCmd::ShellAssistConfig { enabled: true, .. })
+    ));
+}

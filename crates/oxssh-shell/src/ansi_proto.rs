@@ -99,6 +99,16 @@ pub enum AnsiExtMessage {
         entries: Vec<String>,
         incremental: bool,
     },
+    /// Client request for older history entries preceding the `before_offset` newest entries
+    /// already cached locally (maintains a proactive lookahead buffer while scrolling Up).
+    HistoryPageRequest { before_offset: usize, limit: usize },
+    /// Server response containing older history entries (oldest-first) immediately preceding
+    /// `before_offset` from the end of the remote history.
+    HistoryPage {
+        total_available: usize,
+        before_offset: usize,
+        entries: Vec<String>,
+    },
     /// Speculative or on-demand completion cache entry for a typed prefix.
     CompletionCacheUpdate {
         prefix: String,

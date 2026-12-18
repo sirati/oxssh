@@ -58,13 +58,21 @@ impl ShellAssistController {
                     match verify_trusted_shell_binary(Path::new(&bin_path)) {
                         Ok(canonical) => {
                             self.verified_hook_binary = Some((shell, canonical.clone()));
-                            if !self.full_hook_history_fetched
-                                && self.bandwidth_tier != BandwidthTier::Slow
-                            {
-                                let limit =
-                                    effective_history_limit(self.bandwidth_tier, self.max_history);
-                                match build_trusted_history_command(shell, &canonical, None, limit)
-                                {
+                            if !self.full_hook_history_fetched {
+                                let histfile = att
+                                    .foreground_process_info()
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .filter(|f| f.same_namespace)
+                                    .and_then(|f| read_process_histfile(f.pid));
+                                let limit = FULL_HISTORY_LOAD_CAP;
+                                match build_trusted_history_command(
+                                    shell,
+                                    &canonical,
+                                    histfile.as_deref(),
+                                    limit,
+                                ) {
                                     Ok(cmd) => {
                                         self.full_hook_history_fetched = true;
                                         self.initial_probe_started = true;
@@ -134,7 +142,9 @@ impl ShellAssistController {
                     .handle_inner_message(msg, Some(mirror_ref));
                 apply_nested_relay_action(action, out);
             }
-            AnsiExtMessage::HistorySync { .. } | AnsiExtMessage::CompletionCacheUpdate { .. } => {
+            AnsiExtMessage::HistorySync { .. }
+            | AnsiExtMessage::HistoryPage { .. }
+            | AnsiExtMessage::CompletionCacheUpdate { .. } => {
                 if self.nested_relay.hop_depth() > 0 {
                     // Nested OxSSH session: strictly obey the dual opt-in gate!
                     let action = self.nested_relay.handle_inner_message(msg, None);
@@ -151,6 +161,7 @@ impl ShellAssistController {
             AnsiExtMessage::ServerAck { .. }
             | AnsiExtMessage::ViewportResolved { .. }
             | AnsiExtMessage::ShellHookRequestFull { .. }
+            | AnsiExtMessage::HistoryPageRequest { .. }
             | AnsiExtMessage::ShellAssistStatus { .. } => {
                 // Server-to-inner messages are not forwarded upstream.
             }

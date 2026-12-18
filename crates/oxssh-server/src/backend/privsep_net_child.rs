@@ -98,7 +98,7 @@ pub async fn run_privsep_net_child(
     ep_cfg.reset_key(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &reset_key)));
     // Generous 10-minute idle timeout (600 s) with 15 s keepalives so flaky links,
     // Wi-Fi roams, and temporary blackouts survive just as reliably as (or better than) TCP.
-    let transport = Arc::new(flaky_transport_config(true, 600, 15));
+    let transport = Arc::new(oxssh_transport::oxssh_transport_config(true, 600, 15));
     let quic_srv_cfg = build_server_config(server_tls, transport)?;
 
     let ddos = DdosHandle::spawn(DdosConfig::from_server_config(&config));

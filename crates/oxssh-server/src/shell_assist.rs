@@ -33,8 +33,7 @@ use oxssh_shell::{
     DEFAULT_HOOK_RECENT_HISTORY, MAX_ANSI_FRAME_BYTES, NestedRelayAction, NestedRelayState,
     ProbeAction, ProbeConfig, PtyShellProber, ShellKind, TrustedShellCommand,
     build_trusted_command_inventory_command, build_trusted_completion_command,
-    build_trusted_history_command, detect_viewport_in_snapshot, effective_history_limit,
-    encode_apc_frame, inspect_prompt, looks_like_filepath_list, looks_like_filepath_token,
+    build_trusted_history_command, detect_viewport_in_snapshot, encode_apc_frame, inspect_prompt, looks_like_filepath_list, looks_like_filepath_token,
     parse_hook_completion_output, parse_hook_history_output, verify_trusted_shell_binary,
 };
 use oxssh_term::{ScreenSnapshot, TerminalMirror};
@@ -50,7 +49,10 @@ pub const SHELL_ASSIST_MIN_COMPRESS_BYTES: usize = 512;
 const TRUSTED_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum stdout bytes read from a root-verified shell helper subprocess.
-const TRUSTED_HELPER_MAX_STDOUT: usize = 256 * 1024;
+const TRUSTED_HELPER_MAX_STDOUT: usize = 4 * 1024 * 1024;
+
+/// Maximum history entries loaded into the server-side paging store from the user's history file.
+const FULL_HISTORY_LOAD_CAP: usize = 50_000;
 
 /// Maximum top completion candidates returned per prefetch request.
 const MAX_PREFETCH_CANDIDATES: usize = 1000;
@@ -116,6 +118,12 @@ pub struct ShellAssistOutputs {
     pub set_probe_suppression: Option<bool>,
 }
 
+/// Internal async helper event delivered back to [`ShellAssistController`].
+pub(super) enum AsyncAssistEvent {
+    Wire(AnsiExtMessage),
+    FullHistory { epoch: u64, entries: Vec<String> },
+}
+
 /// Single-owner, zero-lock controller orchestrating opt-in Bash/Zsh `ShellAssist`
 /// (`.bashrc`/`.zshrc` hook + root-verified helpers + `PtyShellProber`) and dual-opt-in
 /// `NestedTerminalPassthrough` (`AnsiExtStreamParser` + `NestedRelayState`).
@@ -147,10 +155,13 @@ pub struct ShellAssistController {
     last_fg_cwd: Option<PathBuf>,
     last_fg_check_ms: u64,
     history_commands: Vec<String>,
+    /// Complete deduplicated history loaded from the user's shell history file (oldest-first),
+    /// kept in memory on the server to serve instant on-demand `HistoryPageRequest`s.
+    full_history: Vec<String>,
     recent_hook_commands: Vec<String>,
     known_commands: Vec<String>,
-    async_msg_tx: mpsc::Sender<AnsiExtMessage>,
-    async_msg_rx: mpsc::Receiver<AnsiExtMessage>,
+    async_msg_tx: mpsc::Sender<AsyncAssistEvent>,
+    async_msg_rx: mpsc::Receiver<AsyncAssistEvent>,
 }
 
 #[cfg(test)]

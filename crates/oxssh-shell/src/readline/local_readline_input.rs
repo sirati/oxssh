@@ -13,34 +13,34 @@ impl LocalReadline {
         }
         if delegated || !self.is_active() {
             return ReadlineAction {
-                local_render: Vec::new(),
                 wire_bytes: raw_bytes.to_vec(),
-                prefetch_hint: None,
-                handled: false,
+                ..ReadlineAction::default()
             };
         }
 
         let keys = decode_keys(raw_bytes);
         if keys.is_empty() {
             return ReadlineAction {
-                local_render: Vec::new(),
-                wire_bytes: Vec::new(),
-                prefetch_hint: None,
                 handled: true,
+                ..ReadlineAction::default()
             };
         }
 
         let mut action = ReadlineAction {
-            local_render: Vec::new(),
-            wire_bytes: Vec::new(),
-            prefetch_hint: None,
             handled: true,
+            ..ReadlineAction::default()
         };
 
         let mut needs_redraw = false;
         let mut any_handled = false;
 
         for key in keys {
+            if self.handed_off_to_remote {
+                let start = action.wire_bytes.len();
+                encode_decoded_key(&key, &mut action.wire_bytes);
+                let _ = self.observe_passthrough_input(&action.wire_bytes[start..], None);
+                continue;
+            }
             if self.search.is_some() {
                 any_handled = true;
                 self.handle_search_key(key, &mut action, &mut needs_redraw);
@@ -132,6 +132,9 @@ impl LocalReadline {
                     } else {
                         any_handled = true;
                         self.history_prev();
+                        if let Some(req) = self.maybe_request_history_page() {
+                            action.history_page_request = Some(req);
+                        }
                         needs_redraw = true;
                     }
                 }
@@ -150,8 +153,13 @@ impl LocalReadline {
                 }
                 DecodedKey::Ctrl(0x12) => {
                     any_handled = true;
-                    self.enter_search(SearchDirection::Reverse);
-                    needs_redraw = true;
+                    if self.history.is_empty() {
+                        self.handoff_search_to_remote(&mut action, SearchDirection::Reverse, "", 0);
+                        needs_redraw = false;
+                    } else {
+                        self.enter_search(SearchDirection::Reverse);
+                        needs_redraw = true;
+                    }
                 }
                 DecodedKey::Ctrl(0x13) => {
                     any_handled = true;
@@ -267,18 +275,8 @@ impl LocalReadline {
                     // Standalone Escape in normal Emacs mode: no-op.
                     any_handled = true;
                 }
-                DecodedKey::Ctrl(other) => {
-                    action.wire_bytes.push(other);
-                }
-                DecodedKey::Alt(ch) => {
-                    action.wire_bytes.push(0x1b);
-                    let mut buf = [0u8; 4];
-                    action
-                        .wire_bytes
-                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-                DecodedKey::Unknown(bytes) => {
-                    action.wire_bytes.extend_from_slice(&bytes);
+                other @ (DecodedKey::Ctrl(_) | DecodedKey::Alt(_) | DecodedKey::Unknown(_)) => {
+                    encode_decoded_key(&other, &mut action.wire_bytes);
                 }
             }
         }

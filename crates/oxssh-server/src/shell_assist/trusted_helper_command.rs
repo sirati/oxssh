@@ -56,6 +56,31 @@ pub(super) fn seed_mirror_from_snapshot(mirror: &mut TerminalMirror, snap: &Scre
     mirror.feed(seq.as_bytes());
 }
 
+/// Best-effort read of `HISTFILE` from `/proc/{pid}/environ` on Linux so direct host shells
+/// using a custom history file path load their exact history file.
+#[cfg(target_os = "linux")]
+pub(super) fn read_process_histfile(pid: u32) -> Option<PathBuf> {
+    use std::io::Read;
+    let file = std::fs::File::open(format!("/proc/{pid}/environ")).ok()?;
+    let mut buf = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    for entry in buf.split(|&b| b == 0) {
+        if let Some(val) = entry.strip_prefix(b"HISTFILE=")
+            && !val.is_empty()
+            && val != b"/dev/null"
+            && let Ok(s) = std::str::from_utf8(val)
+        {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn read_process_histfile(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
 pub(super) fn spawn_trusted_history_task(
     cmd: TrustedShellCommand,
     user_home_dir: Option<PathBuf>,
@@ -63,7 +88,7 @@ pub(super) fn spawn_trusted_history_task(
     user_gid: Option<u32>,
     prompt_epoch: u64,
     limit: usize,
-    tx: mpsc::Sender<AnsiExtMessage>,
+    tx: mpsc::Sender<AsyncAssistEvent>,
 ) {
     tokio::spawn(async move {
         let Ok(output) = run_trusted_helper_command(cmd, user_home_dir, user_uid, user_gid).await
@@ -73,11 +98,9 @@ pub(super) fn spawn_trusted_history_task(
         let entries = parse_hook_history_output(&output, limit);
         if !entries.is_empty() {
             let _ = tx
-                .send(AnsiExtMessage::HistorySync {
+                .send(AsyncAssistEvent::FullHistory {
                     epoch: prompt_epoch,
-                    total_available: entries.len(),
                     entries,
-                    incremental: false,
                 })
                 .await;
         }
@@ -94,7 +117,7 @@ pub(super) fn spawn_trusted_completion_task(
     level: u8,
     is_path_query: bool,
     max_candidates: usize,
-    tx: mpsc::Sender<AnsiExtMessage>,
+    tx: mpsc::Sender<AsyncAssistEvent>,
 ) {
     tokio::spawn(async move {
         let output = run_trusted_helper_command(cmd, user_home_dir, user_uid, user_gid)
@@ -111,13 +134,15 @@ pub(super) fn spawn_trusted_completion_task(
         }
         candidates.truncate(max_candidates);
         let _ = tx
-            .send(AnsiExtMessage::CompletionCacheUpdate {
-                prefix,
-                level: if is_filepath { 1 } else { level },
-                is_filepath,
-                candidates,
-                exhausted: is_filepath || level >= MAX_SUBCOMMAND_DEPTH,
-            })
+            .send(AsyncAssistEvent::Wire(
+                AnsiExtMessage::CompletionCacheUpdate {
+                    prefix,
+                    level: if is_filepath { 1 } else { level },
+                    is_filepath,
+                    candidates,
+                    exhausted: is_filepath || level >= MAX_SUBCOMMAND_DEPTH,
+                },
+            ))
             .await;
     });
 }

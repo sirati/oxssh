@@ -55,3 +55,19 @@ pub use racer::{
     DirectHolderConnectParams, HandshakeRacer, JumpConnectSpec, MAX_CONCURRENT_DIAL_ENDPOINTS,
     RacedConnection, UnifiedAuthConfig, split_policy_from_multipath_mode,
 };
+
+/// Build a Quinn [`quinn::TransportConfig`] tuned for high-BDP interactive streams and
+/// latency-sensitive forwarding (e.g. `wprs`/Wayland Unix sockets, `-L`/`-R` tunnels)
+/// with 16 MiB per-stream and 32 MiB connection flow-control windows.
+#[must_use]
+pub fn oxssh_transport_config(
+    enable_bbr: bool,
+    idle_timeout_secs: u64,
+    keepalive_secs: u64,
+) -> quinn::TransportConfig {
+    let mut cfg = quinn_flaky::flaky_transport_config(enable_bbr, idle_timeout_secs, keepalive_secs);
+    cfg.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    cfg.receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
+    cfg.send_window(16 * 1024 * 1024);
+    cfg
+}

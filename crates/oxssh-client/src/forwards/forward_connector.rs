@@ -82,6 +82,8 @@ impl ForwardConnector {
     }
 }
 
+const FORWARD_COPY_BUF_BYTES: usize = 256 * 1024;
+
 /// Pump bytes bidirectionally between any local `AsyncRead + AsyncWrite` stream and a
 /// [`ForwardedStream`] without locks.
 pub async fn pump_forwarded_stream<S>(mut local: S, remote: ForwardedStream) -> Result<(u64, u64)>
@@ -90,20 +92,44 @@ where
 {
     match remote {
         ForwardedStream::OxQuic(mut r) => {
-            let counts = tokio::io::copy_bidirectional(&mut local, &mut r).await?;
+            let counts = tokio::io::copy_bidirectional_with_sizes(
+                &mut local,
+                &mut r,
+                FORWARD_COPY_BUF_BYTES,
+                FORWARD_COPY_BUF_BYTES,
+            )
+            .await?;
             Ok(counts)
         }
         ForwardedStream::Ssh2(mut r) => {
-            let counts = tokio::io::copy_bidirectional(&mut local, &mut r).await?;
+            let counts = tokio::io::copy_bidirectional_with_sizes(
+                &mut local,
+                &mut r,
+                FORWARD_COPY_BUF_BYTES,
+                FORWARD_COPY_BUF_BYTES,
+            )
+            .await?;
             Ok(counts)
         }
         ForwardedStream::DirectTcp(mut r) => {
-            let counts = tokio::io::copy_bidirectional(&mut local, &mut r).await?;
+            let counts = tokio::io::copy_bidirectional_with_sizes(
+                &mut local,
+                &mut r,
+                FORWARD_COPY_BUF_BYTES,
+                FORWARD_COPY_BUF_BYTES,
+            )
+            .await?;
             Ok(counts)
         }
         #[cfg(unix)]
         ForwardedStream::DirectUnix(mut r) => {
-            let counts = tokio::io::copy_bidirectional(&mut local, &mut r).await?;
+            let counts = tokio::io::copy_bidirectional_with_sizes(
+                &mut local,
+                &mut r,
+                FORWARD_COPY_BUF_BYTES,
+                FORWARD_COPY_BUF_BYTES,
+            )
+            .await?;
             Ok(counts)
         }
         ForwardedStream::Ssh3(r) => pump_local_and_ssh3(local, r).await,

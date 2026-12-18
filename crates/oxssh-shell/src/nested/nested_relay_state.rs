@@ -179,7 +179,9 @@ impl NestedRelayState {
                     action.forward_upstream.push(resolved);
                 }
             }
-            AnsiExtMessage::HistorySync { .. } | AnsiExtMessage::CompletionCacheUpdate { .. } => {
+            AnsiExtMessage::HistorySync { .. }
+            | AnsiExtMessage::HistoryPage { .. }
+            | AnsiExtMessage::CompletionCacheUpdate { .. } => {
                 if self.is_relay_active() && self.inner_shell_assist_opt_in {
                     action.forward_upstream.push(msg);
                 }
@@ -233,6 +235,7 @@ impl NestedRelayState {
             | AnsiExtMessage::ServerAck { .. }
             | AnsiExtMessage::ShellHookHello { .. }
             | AnsiExtMessage::ShellHookRequestFull { .. }
+            | AnsiExtMessage::HistoryPageRequest { .. }
             | AnsiExtMessage::ShellAssistStatus { .. } => {
                 // Handled directly by the local session controller rather than relayed verbatim.
             }

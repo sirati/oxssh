@@ -97,6 +97,22 @@ pub(super) fn spawn_session_writer(
                         )),
                     }
                 }
+                SessionWriteCmd::ShellAssistPayload {
+                    compressed_zstd,
+                    payload,
+                } => {
+                    match tokio::time::timeout(
+                        write_timeout,
+                        writer.send_shell_assist_payload(compressed_zstd, payload),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(OxError::Timeout(
+                            "timed out writing shell-assist payload to QUIC stream".into(),
+                        )),
+                    }
+                }
                 SessionWriteCmd::Finish => {
                     finished = true;
                     let _ = writer.finish();

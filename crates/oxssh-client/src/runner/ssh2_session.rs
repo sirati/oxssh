@@ -20,7 +20,7 @@ pub(super) async fn run_ssh2_session(
         let _ = channel.set_env(k, v, false).await;
     }
     if opts.forward_agent {
-        let _ = channel.request_agent_forwarding(false).await;
+        let _ = channel.request_agent_forwarding(true).await;
     }
     if let Some(ref x11) = opts.x11 {
         let _ = channel

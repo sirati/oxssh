@@ -32,6 +32,9 @@ impl LocalReadline {
             last_line_wrapped: false,
             pending_tab: None,
             history: Vec::new(),
+            remote_history_total: 0,
+            remote_history_loaded: 0,
+            history_page_in_flight: false,
             session_history: Vec::new(),
             history_index: None,
             saved_draft: String::new(),
@@ -153,6 +156,21 @@ impl LocalReadline {
         let rendered = self.render_line();
         self.record_after_render();
         rendered
+    }
+
+    /// If the user is within [`HISTORY_LOOKAHEAD_BUFFER`] items of the oldest loaded remote
+    /// history entry and more entries exist on the server, return `(before_offset, limit)`
+    /// to proactively fetch the next older page.
+    pub(super) fn maybe_request_history_page(&mut self) -> Option<(usize, usize)> {
+        if self.history_page_in_flight || self.remote_history_loaded >= self.remote_history_total {
+            return None;
+        }
+        let remaining_older = self.history_index.unwrap_or(self.history.len());
+        if remaining_older <= HISTORY_LOOKAHEAD_BUFFER {
+            self.history_page_in_flight = true;
+            return Some((self.remote_history_loaded, HISTORY_PAGE_SIZE));
+        }
+        None
     }
 
     /// Update terminal width used for double-Tab candidate menus.

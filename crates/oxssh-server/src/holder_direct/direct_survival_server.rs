@@ -14,7 +14,7 @@ impl DirectSurvivalServer {
             cfg.require_post_quantum,
         )?;
 
-        let transport = Arc::new(flaky_transport_config(true, 300, 15));
+        let transport = Arc::new(oxssh_transport::oxssh_transport_config(true, 300, 15));
         let quic_srv_cfg = build_server_config(server_tls, transport)?;
         let quic_endpoint = quinn::Endpoint::new_with_abstract_socket(
             flaky_endpoint_config(),

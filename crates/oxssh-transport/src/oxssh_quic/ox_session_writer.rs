@@ -118,6 +118,19 @@ impl OxSessionWriter {
         .await
     }
 
+    /// Send an opaque `ShellAssistPayload` (e.g. `HistoryPageRequest` or `LinkMetricsHint`).
+    pub async fn send_shell_assist_payload(
+        &mut self,
+        compressed_zstd: bool,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        self.write_message(&OxMessage::ShellAssistPayload {
+            compressed_zstd,
+            payload,
+        })
+        .await
+    }
+
     pub fn finish(&mut self) -> Result<()> {
         self.send
             .finish()

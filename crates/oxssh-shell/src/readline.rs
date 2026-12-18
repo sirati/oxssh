@@ -88,6 +88,13 @@ pub struct SearchState {
     pub match_pos: usize,
 }
 
+/// Minimum number of older cached history items kept ahead of the user's Up-arrow cursor
+/// before proactively requesting the next older page from the remote host.
+pub const HISTORY_LOOKAHEAD_BUFFER: usize = 20;
+
+/// Default number of older history entries fetched per on-demand page request.
+pub const HISTORY_PAGE_SIZE: usize = 200;
+
 /// Result returned by [`LocalReadline::handle_input`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadlineAction {
@@ -97,6 +104,8 @@ pub struct ReadlineAction {
     pub wire_bytes: Vec<u8>,
     /// Optional speculative completion prefetch hint for the server.
     pub prefetch_hint: Option<PrefetchHint>,
+    /// Optional `(before_offset, limit)` request to fetch older history entries from the server.
+    pub history_page_request: Option<(usize, usize)>,
     /// `true` if local readline handled the input; `false` means pass raw bytes unmodified.
     pub handled: bool,
 }
@@ -179,6 +188,12 @@ pub struct LocalReadline {
     /// `(line, cursor, double_tab)`.
     pending_tab: Option<(String, usize, bool)>,
     history: Vec<String>,
+    /// Total history entries available on the remote host as reported by `HistorySync` / `HistoryPage`.
+    remote_history_total: usize,
+    /// Number of newest remote-file history entries currently loaded into `self.history`.
+    remote_history_loaded: usize,
+    /// `true` while an older history page request is already in flight.
+    history_page_in_flight: bool,
     /// Chronological commands recorded during the current session (re-merged onto the tail
     /// whenever a non-incremental `HistorySync` arrives from `~/.bash_history` / `~/.zsh_history`).
     session_history: Vec<String>,

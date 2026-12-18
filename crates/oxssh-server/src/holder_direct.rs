@@ -39,7 +39,6 @@ use oxssh_transport::{
 use oxssh_udpmux::{MuxServerBridge, MuxServerBridgeHandle, MuxServerConfig};
 use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
-    flaky_transport_config,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::AsyncReadExt;

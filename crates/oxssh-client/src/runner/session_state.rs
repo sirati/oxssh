@@ -54,6 +54,10 @@ pub(super) enum SessionWriteCmd {
         max_candidates: u16,
         max_depth: u8,
     },
+    ShellAssistPayload {
+        compressed_zstd: bool,
+        payload: Vec<u8>,
+    },
     Finish,
 }
 

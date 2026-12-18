@@ -65,7 +65,7 @@ use oxssh_transport::{
     OxServerAuth, OxServerConnectionHandle, OxServerEvent, PUBKEY_PROBE_REJECT_FLOOR,
     StartupPermit, auth_failure_deadline, export_oxssh_auth_secret, negotiated_alpn, now_unix_ms,
 };
-use quinn_flaky::{build_server_config, flaky_endpoint_config, flaky_transport_config};
+use quinn_flaky::{build_server_config, flaky_endpoint_config};
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;

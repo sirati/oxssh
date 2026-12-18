@@ -22,7 +22,13 @@ pub fn spawn_ox_streamlocal_open(
                 Ok(mut uds) => {
                     if let Ok(send) = responder.accept(None, "connected").await {
                         let mut ch = oxssh_transport::OxByteStream::new(send, recv);
-                        let _ = tokio::io::copy_bidirectional(&mut ch, &mut uds).await;
+                        let _ = tokio::io::copy_bidirectional_with_sizes(
+                            &mut ch,
+                            &mut uds,
+                            256 * 1024,
+                            256 * 1024,
+                        )
+                        .await;
                     }
                 }
                 Err(err) => {
@@ -146,7 +152,13 @@ pub fn handle_ox_streamlocal_listen(
                         let sp = path_str.clone();
                         tokio::spawn(async move {
                             if let Ok(mut ch) = conn_c.open_streamlocal_channel(&sp).await {
-                                let _ = tokio::io::copy_bidirectional(&mut uds, &mut ch).await;
+                                let _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut uds,
+                                    &mut ch,
+                                    256 * 1024,
+                                    256 * 1024,
+                                )
+                                .await;
                             }
                         });
                     }

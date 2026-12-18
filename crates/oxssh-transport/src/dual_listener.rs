@@ -32,7 +32,6 @@ use oxssh_ssh3::{Ssh3ServerConfig, Ssh3ServerEvent, Ssh3ServerHandler};
 use oxssh_udpmux::{MuxServerBridge, MuxServerBridgeHandle, MuxServerConfig};
 use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_server_config, flaky_endpoint_config,
-    flaky_transport_config,
 };
 use rand::RngCore;
 use socket2::{Domain, Protocol, Socket, Type};

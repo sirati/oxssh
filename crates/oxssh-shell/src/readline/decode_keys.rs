@@ -169,3 +169,32 @@ pub(super) fn decode_keys(bytes: &[u8]) -> Vec<DecodedKey> {
     }
     out
 }
+
+pub(super) fn encode_decoded_key(key: &DecodedKey, out: &mut Vec<u8>) {
+    match key {
+        DecodedKey::Char(ch) => {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+        DecodedKey::Ctrl(b) => out.push(*b),
+        DecodedKey::Alt(ch) => {
+            out.push(0x1b);
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+        DecodedKey::Enter => out.push(b'\r'),
+        DecodedKey::Tab => out.push(b'\t'),
+        DecodedKey::Backspace => out.push(0x7f),
+        DecodedKey::Delete => out.extend_from_slice(b"\x1b[3~"),
+        DecodedKey::Escape => out.push(0x1b),
+        DecodedKey::Up => out.extend_from_slice(b"\x1b[A"),
+        DecodedKey::Down => out.extend_from_slice(b"\x1b[B"),
+        DecodedKey::Right => out.extend_from_slice(b"\x1b[C"),
+        DecodedKey::Left => out.extend_from_slice(b"\x1b[D"),
+        DecodedKey::Home => out.extend_from_slice(b"\x1b[H"),
+        DecodedKey::End => out.extend_from_slice(b"\x1b[F"),
+        DecodedKey::CtrlLeft => out.extend_from_slice(b"\x1b[1;5D"),
+        DecodedKey::CtrlRight => out.extend_from_slice(b"\x1b[1;5C"),
+        DecodedKey::Unknown(raw) => out.extend_from_slice(raw),
+    }
+}

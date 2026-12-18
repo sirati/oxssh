@@ -41,12 +41,9 @@ impl InteractiveEnhanceState {
 
         match feature {
             EscapeFeature::ScreenDiff => {
+                let _ = server_caps;
                 let target = enabled.unwrap_or(!self.screen_diff_active);
                 if target {
-                    if !server_caps.screen_diff {
-                        return "\r\n[oxssh: screen-diff not supported by remote server]\r\n"
-                            .to_owned();
-                    }
                     self.screen_diff_mode = ScreenDiffMode::Yes;
                     if self.screen_decoder.is_none() {
                         self.screen_decoder = Some(ClientScreenDecoder::new(
@@ -76,15 +73,13 @@ impl InteractiveEnhanceState {
                         self.shell_mirror =
                             Some(TerminalMirror::new(local_window_size().unwrap_or_default()));
                     }
-                    if server_caps.screen_diff {
-                        queue_ctrl(
-                            SessionWriteCmd::ScreenDiffControl {
-                                enabled: false,
-                                request_full_resync: false,
-                            },
-                            pending_writes,
-                        );
-                    }
+                    queue_ctrl(
+                        SessionWriteCmd::ScreenDiffControl {
+                            enabled: false,
+                            request_full_resync: false,
+                        },
+                        pending_writes,
+                    );
                     "\r\n[oxssh: screen-diff buffering OFF]\r\n".to_owned()
                 }
             }
@@ -113,12 +108,9 @@ impl InteractiveEnhanceState {
                 }
             }
             EscapeFeature::ShellAssist => {
+                let _ = server_caps;
                 let target = enabled.unwrap_or(!self.shell_assist_enabled);
                 if target {
-                    if !server_caps.shell_assist {
-                        return "\r\n[oxssh: shell-assist not supported by remote server]\r\n"
-                            .to_owned();
-                    }
                     let size = local_window_size().unwrap_or_default();
                     let term_cols = size.cols.clamp(1, u32::from(u16::MAX)) as u16;
                     let mut rl = LocalReadline::new(LocalReadlineConfig {
@@ -157,16 +149,14 @@ impl InteractiveEnhanceState {
                     self.shell_mirror = None;
                     self.shell_mirror_has_output = false;
                     self.apc_stdin_parser = None;
-                    if server_caps.shell_assist {
-                        queue_ctrl(
-                            SessionWriteCmd::ShellAssistConfig {
-                                enabled: false,
-                                nested_passthrough: false,
-                                max_history: 0,
-                            },
-                            pending_writes,
-                        );
-                    }
+                    queue_ctrl(
+                        SessionWriteCmd::ShellAssistConfig {
+                            enabled: false,
+                            nested_passthrough: false,
+                            max_history: 0,
+                        },
+                        pending_writes,
+                    );
                     "\r\n[oxssh: shell-assist history & completion OFF]\r\n".to_owned()
                 }
             }
@@ -196,7 +186,7 @@ impl InteractiveEnhanceState {
                 self.shell_mirror = None;
                 self.shell_mirror_has_output = false;
                 self.apc_stdin_parser = None;
-                if was_screen_diff && server_caps.screen_diff {
+                if was_screen_diff {
                     queue_ctrl(
                         SessionWriteCmd::ScreenDiffControl {
                             enabled: false,
@@ -205,7 +195,7 @@ impl InteractiveEnhanceState {
                         pending_writes,
                     );
                 }
-                if was_shell_assist && server_caps.shell_assist {
+                if was_shell_assist {
                     queue_ctrl(
                         SessionWriteCmd::ShellAssistConfig {
                             enabled: false,
