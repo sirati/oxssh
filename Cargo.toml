@@ -22,7 +22,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+# Version of the combined CLI and daemon package used by Nix.
+# Workspace crates declare their own versions in their manifests.
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -44,17 +46,17 @@ oxssh-core = { version = "0.4.0", path = "crates/oxssh-core" }
 oxssh-rich = { version = "0.4.0", path = "crates/oxssh-rich" }
 oxssh-proto = { version = "0.4.0", path = "crates/oxssh-proto" }
 oxssh-crypto = { version = "0.4.0", path = "crates/oxssh-crypto" }
-oxssh-config = { version = "0.4.0", path = "crates/oxssh-config" }
-oxssh-multipath = { version = "0.4.0", path = "crates/oxssh-multipath" }
+oxssh-config = { version = "0.4.1", path = "crates/oxssh-config" }
+oxssh-multipath = { version = "0.4.1", path = "crates/oxssh-multipath" }
 oxssh-udpmux = { version = "0.4.0", path = "crates/oxssh-udpmux" }
-oxssh-ssh2 = { version = "0.4.0", path = "crates/oxssh-ssh2" }
+oxssh-ssh2 = { version = "0.4.1", path = "crates/oxssh-ssh2" }
 oxssh-ssh3 = { version = "0.4.0", path = "crates/oxssh-ssh3" }
-oxssh-platform = { version = "0.4.0", path = "crates/oxssh-platform" }
-oxssh-term = { version = "0.4.0", path = "crates/oxssh-term" }
-oxssh-shell = { version = "0.4.0", path = "crates/oxssh-shell" }
-oxssh-session = { version = "0.4.0", path = "crates/oxssh-session" }
+oxssh-platform = { version = "0.4.1", path = "crates/oxssh-platform" }
+oxssh-term = { version = "0.4.1", path = "crates/oxssh-term" }
+oxssh-shell = { version = "0.5.0", path = "crates/oxssh-shell" }
+oxssh-session = { version = "0.4.1", path = "crates/oxssh-session" }
 oxssh-mux = { version = "0.4.0", path = "crates/oxssh-mux" }
-oxssh-transport = { version = "0.4.0", path = "crates/oxssh-transport" }
+oxssh-transport = { version = "0.5.0", path = "crates/oxssh-transport" }
 
 # Independent transfer engine and UDP redundancy
 oxbulk-core = "0.1.0"
