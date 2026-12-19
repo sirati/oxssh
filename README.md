@@ -40,7 +40,15 @@ They work without a destination, a working network connection or a ControlMaster
 | --- | --- |
 | `oxssh --forwards` | List this Unix user's forwarding entries, including IDs, process IDs, state, direction and endpoints. |
 | `oxssh --forwards stop ID` | Request shutdown of the specific entry. Copy its complete ID from the list. |
-| `oxssh --forwards prune` | Stop every disconnected entry owned by this user on this machine. |
+| `oxssh --forwards prune incoming` | Stop disconnected incoming entries only. |
+| `oxssh --forwards prune stream reverse-stream` | Stop disconnected streams of either kind, leaving listeners alone. |
+| `oxssh --forwards prune all` | Stop every disconnected entry owned by this user on this machine. |
+
+Choose categories from the direction and kind columns of the listing.
+Use `incoming`, `outgoing`, `listener`, `reverse-listener`, `stream`,
+`reverse-stream` or `ControlMaster`. Separate multiple categories with spaces
+or commas. An entry matches if any selected category applies. Bare `prune`
+is rejected, and `all` must be used alone.
 
 **Outgoing** entries belong to local clients. **Incoming** entries belong to
 the local daemon and are visible only to the account that owns them. Stopping a

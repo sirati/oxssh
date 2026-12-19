@@ -1,3 +1,4 @@
+use super::category::PRUNE;
 use super::*;
 use crate::privsep::{current_euid, peer_uid};
 use std::io;
@@ -102,7 +103,9 @@ fn dispatch(
             return false;
         }
         let status = r.state.load(Ordering::Acquire);
-        if status == STOPPED || (op == 2 && status != DETACHED) {
+        if status == STOPPED
+            || (op == PRUNE && (status != DETACHED || !category::matches(id, &r.detail)))
+        {
             return false;
         }
         // If a detached stream reattached after the snapshot, leave it alone.
@@ -150,7 +153,7 @@ async fn handle(
     }
     let op = stream.read_u8().await?;
     let id = stream.read_u64().await?;
-    if op > 2 {
+    if !(matches!(op, 0 | 1) || op == PRUNE && category::valid(id)) {
         return Ok(());
     }
     let (tx, rx) = oneshot::channel();
@@ -205,14 +208,14 @@ pub async fn query(args: &[String]) -> io::Result<()> {
     let (op, target, id) = match args {
         [] => (0, None, 0),
         [s] if s == "list" => (0, None, 0),
-        [s] if s == "prune" => (2, None, 0),
+        [s, categories @ ..] if s == "prune" => (PRUNE, None, category::parse(categories)?),
         [s, key] if s == "stop" => {
             let (owner, id) = parse_id(key)?;
             (1, Some(owner), id)
         }
         _ => {
             return Err(io::Error::other(
-                "usage: oxssh --forwards [list | stop ID | prune]",
+                "usage: oxssh --forwards [list | stop ID | prune CATEGORY... | prune all]",
             ));
         }
     };
@@ -267,7 +270,7 @@ pub async fn query(args: &[String]) -> io::Result<()> {
     } else if failures == 0 {
         println!(
             "{}",
-            if op == 2 {
+            if op == PRUNE {
                 "No disconnected forwards."
             } else {
                 "No forwards."

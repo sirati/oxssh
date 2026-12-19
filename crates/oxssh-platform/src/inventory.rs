@@ -9,6 +9,8 @@ use tokio::sync::{mpsc, oneshot};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+mod category;
+#[cfg(unix)]
 pub use unix::{install, query};
 
 #[cfg(not(unix))]

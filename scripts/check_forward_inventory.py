@@ -31,7 +31,7 @@ def stop(client, uid, other, path, kind):
     identifier = find(client, uid, path, kind)
     assert str(path) not in query(client, other)
     query(client, other, "stop", identifier, success=False)
-    assert identifier not in query(client, uid, "prune")
+    assert identifier not in query(client, uid, "prune", "incoming,outgoing")
     assert identifier in query(client, uid)
     assert identifier in query(client, uid, "stop", identifier)
     until = time.monotonic() + 5
@@ -94,13 +94,32 @@ def exercise_prune(work, client, daemon):
         app.sendall(b"x")
         assert dest.recv(1) == b"x"
         wait_for(lambda: "active incoming reverse-stream" in run() and "active outgoing reverse-stream" in run())
-        assert "No disconnected" in run("prune")
+        assert "No disconnected" in run("prune", "all")
         # Let the client's connection close reach the daemon, but withhold
         # all responses so its fresh account login cannot yet complete.
         router.pause_replies = True
         wait_for(lambda: run().count("disconnected") >= 4, 45)
-        stopped = run("prune")
-        assert stopped.count("stopping") >= 4, stopped
+        def ids(output):
+            return {line.split()[0] for line in output.splitlines() if line and not line.startswith("ID ")}
+
+        before = run()
+        for selectors in [[], ["incoming", "typo"], ["all", "listener"], ["incoming,"]]:
+            bad = subprocess.run([client, "--forwards", "prune", *selectors],
+                                 env=env, capture_output=True, timeout=6)
+            assert bad.returncode != 0 and b"usage:" in bad.stderr
+        assert ids(run()) == ids(before)
+        assert "No disconnected" in run("prune", "stream,ControlMaster")
+        first = run("prune", "reverse-listener")
+        assert first.count("stopping") == 1 and "incoming reverse-listener" in first, first
+        assert ids(run()) == ids(before) - ids(first)
+        second = run("prune", "listener", "incoming")
+        assert second.count("stopping") == 2, second
+        assert "outgoing listener" in second and "incoming reverse-stream" in second, second
+        remaining = run()
+        assert "disconnected outgoing reverse-stream" in remaining, remaining
+        assert ids(remaining) == ids(before) - ids(first) - ids(second)
+        assert ids(run("prune", "all")) == ids(remaining)
+        print("Pruning requires explicit categories and preserves unrelated entries", flush=True)
         wait_for(lambda: not path.exists())
         assert dest.recv(1) == b""
         router.pause_replies = False

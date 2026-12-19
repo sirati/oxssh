@@ -60,7 +60,7 @@ usage: oxssh [-46AaCfGgMNnqsTtVvXxY] [-B bind_interface] [-b bind_address]
              [-R address] [-S ctl_path] [-W host:port]
              [-w local_tun[:remote_tun]] [oxssh_options]
              [user@]hostname [command [argument ...]]
-       oxssh --forwards [list | stop ID | prune]
+       oxssh --forwards [list | stop ID | prune CATEGORY... | prune all]
        oxssh shell-init <bash|zsh>
        oxssh --completions <bash|zsh|fish>
 
@@ -79,7 +79,9 @@ Transport & multipath options:
 Local forwarding inventory (Unix):
   --forwards [list]                          Show this user's incoming and outgoing forwards
   --forwards stop ID                         Stop one listener, stream or ControlMaster
-  --forwards prune                           Stop disconnected entries only
+  --forwards prune CATEGORY...               Stop disconnected entries matching any category
+  --forwards prune all                       Stop all disconnected entries
+  Categories: incoming, outgoing, listener, reverse-listener, stream, reverse-stream, ControlMaster
 
 Session options:
   --[no-]persist                             Keep remote session across drops
