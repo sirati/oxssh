@@ -91,6 +91,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     match remote {
+        ForwardedStream::Resumable(mut stream) => Ok(tokio::io::copy_bidirectional_with_sizes(
+            &mut local,
+            &mut stream,
+            FORWARD_COPY_BUF_BYTES,
+            FORWARD_COPY_BUF_BYTES,
+        )
+        .await?),
         ForwardedStream::OxQuic(mut r) => {
             let counts = tokio::io::copy_bidirectional_with_sizes(
                 &mut local,

@@ -35,26 +35,21 @@ impl MuxKeyboard<'_> {
             check.as_ref(),
         ));
         let _ = write_local_stderr(text.as_bytes());
+        if with_help {
+            self.list_forwards().await;
+        }
     }
 
     async fn list_forwards(&self) {
-        let list = tokio::time::timeout(Duration::from_secs(2), self.client.list_forwards())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let mut out = if list.is_empty() {
-            "No active forwarded connections.\r\n".to_owned()
-        } else {
-            "Master active forwards:\r\n".to_owned()
+        let Ok(Ok(list)) =
+            tokio::time::timeout(Duration::from_millis(300), self.client.list_forwards()).await
+        else {
+            let _ = write_local_stderr(b"Master forwards unavailable\r\n");
+            return;
         };
+        let mut out = format!("Master forwards ({})\r\n", list.len());
         for item in list {
-            out.push_str(&format!(
-                "  #{} {} (bound: {})\r\n",
-                item.id,
-                format_forward_spec(&item.spec),
-                item.bound_addr
-            ));
+            out.push_str(&forward_line(item.id, &item.spec, &item.bound_addr, None));
         }
         let _ = write_local_stderr(out.as_bytes());
     }

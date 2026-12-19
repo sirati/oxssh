@@ -42,46 +42,15 @@ pub(super) async fn replay_session_input(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn restore_session_transport(
     client: &OxQuicClient,
     session_stream: &mut OxSessionStream,
     opts: &PrimarySessionOptions,
     enhance: &mut InteractiveEnhanceState,
     transport_watch_tx: &watch::Sender<ClientTransport>,
-    forward_registry: &ForwardRegistryHandle,
-    aux_stop_rx: &watch::Receiver<bool>,
-    restore_forwarding: bool,
 ) {
-    // Swap transport atomically across netmon, ControlMaster, and all active forwards!
-    let new_transport = ClientTransport::OxQuic(client.clone());
-    let _ = transport_watch_tx.send(new_transport.clone());
-    let _ = tokio::time::timeout(
-        POST_RECONNECT_SETUP_TIMEOUT,
-        forward_registry.replace_transport(new_transport.clone()),
-    )
-    .await;
-
-    if restore_forwarding {
-        if opts.forward_agent {
-            let _ = tokio::time::timeout(
-                POST_RECONNECT_SETUP_TIMEOUT,
-                start_agent_forwarding(
-                    &new_transport,
-                    opts.agent_override.clone(),
-                    aux_stop_rx.clone(),
-                ),
-            )
-            .await;
-        }
-        if let Some(ref x11_cfg) = opts.x11 {
-            let _ = tokio::time::timeout(
-                POST_RECONNECT_SETUP_TIMEOUT,
-                start_x11_forwarding(&new_transport, x11_cfg, aux_stop_rx.clone()),
-            )
-            .await;
-        }
-    }
+    // A resumed shell never becomes an account-level forwarding transport.
+    transport_watch_tx.send_replace(ClientTransport::OxQuic(client.clone()));
     if opts.allocate_pty {
         let size = local_window_size().unwrap_or_default();
         let _ = tokio::time::timeout(

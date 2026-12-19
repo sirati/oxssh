@@ -12,7 +12,10 @@ impl<B: MuxBackend> ControlMasterActor<B> {
                     control_path: self.config.control_path.clone(),
                     primary_attached: self.primary_attached,
                     active_sessions: self.active_sessions.len(),
-                    active_forwards: self.active_forwards.len(),
+                    active_forwards: self
+                        .forward_snapshot
+                        .as_ref()
+                        .map_or_else(|| self.active_forwards.len(), |view| view().len()),
                     stopping: self.stopping,
                 });
             }
@@ -141,8 +144,10 @@ impl<B: MuxBackend> ControlMasterActor<B> {
                 }
             }
             MasterCmd::ListForwards { reply } => {
-                let mut list: Vec<ActiveForwardInfo> =
-                    self.active_forwards.values().cloned().collect();
+                let mut list: Vec<ActiveForwardInfo> = self.forward_snapshot.as_ref().map_or_else(
+                    || self.active_forwards.values().cloned().collect(),
+                    |view| view(),
+                );
                 list.sort_by_key(|f| f.id);
                 let _ = reply.send(list);
             }

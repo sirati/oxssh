@@ -7,6 +7,11 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     match remote {
+        ForwardedStream::Resumable(mut stream) => {
+            tokio::io::copy_bidirectional(&mut tokio::io::join(reader, writer), &mut stream)
+                .await?;
+            Ok(())
+        }
         ForwardedStream::OxQuic(stream) => {
             let (mut send, mut recv) = stream.split();
             let up = async move {

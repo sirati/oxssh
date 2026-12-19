@@ -167,6 +167,7 @@ impl<'a> Keyboard<'a> {
                 EscapeEvent::PrintHelp => {
                     let mut help = format_escape_help(self.opts.escape_char);
                     help.push_str(&self.status());
+                    help.push_str(&forward_help(self.forwards, self.opts));
                     let _ = write_local_stderr(help.as_bytes());
                 }
                 EscapeEvent::ToggleStatsOverlay => {
@@ -179,13 +180,7 @@ impl<'a> Keyboard<'a> {
                 EscapeEvent::ToggleShellAssist => self.toggle(EscapeFeature::ShellAssist, None),
                 EscapeEvent::DisableAllEnhancements => self.toggle(EscapeFeature::All, Some(false)),
                 EscapeEvent::ListForwards => {
-                    let list =
-                        tokio::time::timeout(Duration::from_secs(2), self.forwards.list_forwards())
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .unwrap_or_default();
-                    let _ = write_local_stderr(format_active_forwards(&list).as_bytes());
+                    let _ = write_local_stderr(forward_help(self.forwards, self.opts).as_bytes());
                 }
                 EscapeEvent::Suspend => self.suspend().await,
                 EscapeEvent::OpenCommandLine => {

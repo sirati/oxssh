@@ -97,6 +97,7 @@ pub(super) fn build_help_modal_overlay(
     jump_specs: &[JumpConnectSpec],
     current_handoff: Option<SessionHandoffInfo>,
     enhance: &InteractiveEnhanceState,
+    registry: &ForwardRegistryHandle,
 ) -> FloatingOverlay {
     let status = format_ox_quic_connection_status(
         client,
@@ -107,6 +108,8 @@ pub(super) fn build_help_modal_overlay(
         enhance,
     );
     let help = format_escape_help(opts.escape_char);
+    let detail = forward_help(registry, opts);
+    let status = format!("{detail}{status}");
     let mut lines: Vec<String> = status
         .split('\n')
         .map(|l| l.trim_end_matches('\r').to_owned())

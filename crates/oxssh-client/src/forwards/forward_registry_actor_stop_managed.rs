@@ -9,6 +9,12 @@ impl ForwardRegistryActor {
         let connector = self.connector_tx.borrow().clone();
         if let ForwardConnector::Transport(transport) = connector {
             match (*transport, managed.remote_cancel) {
+                (ClientTransport::OxQuic(c), RemoteCancelHook::Lease(mut lease)) => {
+                    lease.generation = u64::MAX;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), leases::attach(&c, &lease))
+                            .await;
+                }
                 (
                     ClientTransport::OxQuic(c),
                     RemoteCancelHook::OxQuicTcp {
@@ -48,55 +54,46 @@ impl ForwardRegistryActor {
         &mut self,
         new_transport: ClientTransport,
     ) -> Result<()> {
-        // 1. Atomically swap the connector watched by all local `-L` / `-D` listeners!
-        let _ = self
-            .connector_tx
-            .send(ForwardConnector::Transport(Box::new(new_transport)));
+        // Publish even if no local listener is currently subscribed.
+        self.connector_tx.send_replace(new_transport.into());
         self.ssh3_reverse_tx = None;
-
-        // 2. Re-establish all active remote (`-R`) forwards on the newly reconnected transport.
-        let remote_ids: Vec<(ForwardId, ForwardSpec)> = self
+        self.probed = false;
+        let ids: Vec<_> = self
             .forwards
-            .iter()
-            .filter(|(_, f)| {
+            .values()
+            .filter(|f| {
                 matches!(
                     f.spec,
                     ForwardSpec::Remote { .. } | ForwardSpec::ReverseDynamicSocks { .. }
-                )
+                ) && !matches!(f.remote_cancel, RemoteCancelHook::Lease(_))
             })
-            .map(|(id, f)| (*id, f.spec.clone()))
+            .map(|f| f.id)
             .collect();
-
-        for (id, spec) in remote_ids {
-            if let Some(old) = self.forwards.remove(&id) {
-                let _ = old.stop_tx.send(true);
-            }
-            match self.start_forward(id, spec.clone()).await {
-                Ok(restarted) => {
-                    info!(
-                        id,
-                        bound = %restarted.bound_addr,
-                        "re-established remote forward after seamless reconnect"
-                    );
-                    self.forwards.insert(id, restarted);
-                }
-                Err(e) => {
-                    warn!(
-                        id,
-                        spec = %format_forward_spec(&spec),
-                        error = %e,
-                        "failed to re-establish remote forward after reconnect"
-                    );
-                }
-            }
+        for id in ids {
+            self.restart(id).await;
         }
-        Ok(())
+        if self.retry.is_empty() {
+            Ok(())
+        } else {
+            Err(OxError::Transport(format!(
+                "{} reverse forwards pending automatic retry",
+                self.retry.len()
+            )))
+        }
     }
 
     pub(super) async fn shutdown_all(&mut self) {
         let all: Vec<ManagedForward> = self.forwards.drain().map(|(_, v)| v).collect();
-        for managed in all {
+        // Release all live flows concurrently while the authenticated connection
+        // still exists. Individual cancellations use their own listener token.
+        self.lease_stop.send_replace(true);
+        for mut managed in all {
+            if matches!(managed.remote_cancel, RemoteCancelHook::Lease(_)) {
+                managed.remote_cancel = RemoteCancelHook::None;
+            }
             self.stop_managed(managed).await;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.lease_stop.closed()).await;
+        self.publish();
     }
 }

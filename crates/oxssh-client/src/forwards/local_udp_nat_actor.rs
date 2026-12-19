@@ -5,7 +5,7 @@ pub(super) async fn run_local_udp_nat_actor(
     local_sock: Arc<UdpSocket>,
     target_host: String,
     target_port: u16,
-    conn_rx: watch::Receiver<ForwardConnector>,
+    mut conn_rx: watch::Receiver<ForwardConnector>,
     mut stop_rx: watch::Receiver<bool>,
     active_conns: Arc<AtomicUsize>,
     idle_timeout: Duration,
@@ -24,6 +24,11 @@ pub(super) async fn run_local_udp_nat_actor(
                 if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
+            }
+            changed = conn_rx.changed() => {
+                if changed.is_err() { break; }
+                peers.clear();
+                active_conns.store(0,Ordering::Relaxed);
             }
             _ = gc_tick.tick() => {
                 let now = Instant::now();

@@ -38,6 +38,7 @@ impl<B: MuxBackend> ControlMasterActor<B> {
             next_forward_id: 1,
             active_sessions: HashSet::new(),
             active_forwards: HashMap::new(),
+            forward_snapshot: None,
             pending_forwards: 0,
         };
 
@@ -58,6 +59,15 @@ impl<B: MuxBackend> ControlMasterActor<B> {
         let (actor, handle) = Self::bind(config, backend).await?;
         let join = tokio::spawn(actor.run());
         Ok((handle, join))
+    }
+
+    /// Include initial CLI forwards and live updates made outside the mux in status replies.
+    pub fn with_forward_snapshot(
+        mut self,
+        snapshot: impl Fn() -> Vec<ActiveForwardInfo> + Send + Sync + 'static,
+    ) -> Self {
+        self.forward_snapshot = Some(Box::new(snapshot));
+        self
     }
 
     /// Run the single-owner actor event loop until shutdown.

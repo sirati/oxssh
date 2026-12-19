@@ -10,6 +10,7 @@ impl ForwardRegistryActor {
     ) -> Result<ManagedForward> {
         let active_conns = Arc::new(AtomicUsize::new(0));
         let (stop_tx, stop_rx) = watch::channel(false);
+        let resumable = self.resumable.then(|| self.lease_stop.subscribe());
         let conn_rx = self.connector_tx.subscribe();
 
         match bind {
@@ -32,31 +33,15 @@ impl ForwardRegistryActor {
                                 match accepted {
                                     Ok((stream, peer)) => {
                                         let _ = stream.set_nodelay(true);
-                                        let connector = conn_rx.borrow().clone();
+                                        let links = conn_rx.clone();
+                                        let resumable = resumable.clone();
                                         let target_clone = target.clone();
                                         let conns_clone = Arc::clone(&conns);
                                         tokio::spawn(async move {
                                             let _guard = ActiveConnGuard::enter(conns_clone);
-                                            let remote_res = match target_clone {
-                                                ForwardEndpoint::Tcp { host, port } => {
-                                                    connector
-                                                        .open_direct_tcp(
-                                                            &host,
-                                                            port,
-                                                            &peer.ip().to_string(),
-                                                            peer.port(),
-                                                        )
-                                                        .await
-                                                }
-                                                ForwardEndpoint::Unix(path) => {
-                                                    connector
-                                                        .open_streamlocal(&path.to_string_lossy())
-                                                        .await
-                                                }
-                                                ForwardEndpoint::Udp { .. } => Err(OxError::Config(
-                                                    "cannot forward TCP listener directly to UDP target".into(),
-                                                )),
-                                            };
+                                            let remote_res = leases::direct(
+                                                links, target_clone, &peer.ip().to_string(), peer.port(), resumable,
+                                            ).await;
                                             match remote_res {
                                                 Ok(remote) => {
                                                     let _ = pump_forwarded_stream(stream, remote).await;
@@ -123,26 +108,13 @@ impl ForwardRegistryActor {
                                 accepted = listener.accept() => {
                                     match accepted {
                                         Ok((stream, _peer)) => {
-                                            let connector = conn_rx.borrow().clone();
+                                            let links = conn_rx.clone();
+                                            let resumable = resumable.clone();
                                             let target_clone = target.clone();
                                             let conns_clone = Arc::clone(&conns);
                                             tokio::spawn(async move {
                                                 let _guard = ActiveConnGuard::enter(conns_clone);
-                                                let remote_res = match target_clone {
-                                                    ForwardEndpoint::Unix(path) => {
-                                                        connector
-                                                            .open_streamlocal(&path.to_string_lossy())
-                                                            .await
-                                                    }
-                                                    ForwardEndpoint::Tcp { host, port } => {
-                                                        connector
-                                                            .open_direct_tcp(&host, port, "unix", 0)
-                                                            .await
-                                                    }
-                                                    ForwardEndpoint::Udp { .. } => Err(OxError::Config(
-                                                        "cannot forward Unix listener to UDP target".into(),
-                                                    )),
-                                                };
+                                                let remote_res = leases::direct(links, target_clone, "unix", 0, resumable).await;
                                                 match remote_res {
                                                     Ok(remote) => {
                                                         let _ = pump_forwarded_stream(stream, remote).await;

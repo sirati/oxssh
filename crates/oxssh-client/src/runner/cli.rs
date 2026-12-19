@@ -97,7 +97,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
     }
 
     let ActiveForwards {
-        forward_registry,
+        mut forward_registry,
         aux_stop_tx,
         aux_stop_rx,
         agent_override,
@@ -114,7 +114,9 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         } else {
             allocate_pty
         };
-    if transport.as_ox_quic().is_some() {
+    if transport.as_ox_quic().is_some()
+        && (resolved.session_type == SessionType::None || !netmon_persist_enabled)
+    {
         spawn_netmon_migration_task(
             transport_watch_rx.clone(),
             base_params.local_bind_addr,
@@ -143,8 +145,20 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         let mux_cfg =
             ControlMasterConfig::new(ctl_path, map_control_persist(resolved.control_persist))
                 .with_primary_attached(resolved.session_type != SessionType::None);
-        match ControlMasterActor::spawn(mux_cfg, backend).await {
-            Ok((handle, join)) => {
+        match ControlMasterActor::bind(mux_cfg, backend).await {
+            Ok((actor, handle)) => {
+                let view = forward_registry.clone();
+                let join = tokio::spawn(
+                    actor
+                        .with_forward_snapshot(move || view.mux_snapshot())
+                        .run(),
+                );
+                forward_registry.master = Some(format!(
+                    "PID {}, ControlPath {}, ControlPersist {}",
+                    std::process::id(),
+                    ctl_path.display(),
+                    resolved.control_persist
+                ));
                 diag_debug1!(
                     "Control socket \"{}\" listening (ControlMaster={}, ControlPersist={}).",
                     ctl_path.display(),
@@ -279,8 +293,8 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         let _ = join.await;
     }
 
-    let _ = aux_stop_tx.send(true);
     let _ = forward_registry.shutdown().await;
+    let _ = aux_stop_tx.send(true);
     transport_watch_rx.borrow().close();
     Ok(exit_code)
 }

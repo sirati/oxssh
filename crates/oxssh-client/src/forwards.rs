@@ -83,6 +83,7 @@ pub enum ForwardConnector {
 
 /// Unified bidirectional remote stream for TCP, Stdio, Unix, Agent, and X11 forwarding.
 pub enum ForwardedStream {
+    Resumable(tokio::io::DuplexStream),
     OxQuic(OxByteStream),
     Ssh3(Ssh3TcpStream),
     Ssh2(ChannelStream<oxssh_ssh2::russh::client::Msg>),
@@ -135,6 +136,7 @@ pub struct ActiveForwardEntry {
 }
 
 enum RemoteCancelHook {
+    Lease(oxssh_proto::ForwardLease),
     None,
     OxQuicTcp { bind_host: String, bind_port: u16 },
     OxQuicUdp { channel_id: u32 },
@@ -186,6 +188,12 @@ enum RegistryCmd {
 #[derive(Clone, Debug)]
 pub struct ForwardRegistryHandle {
     cmd_tx: mpsc::Sender<RegistryCmd>,
+    snapshot: watch::Receiver<Vec<LiveForward>>,
+    link: watch::Receiver<ForwardConnector>,
+    demand: Arc<tokio::sync::Notify>,
+    pub(crate) master: Option<String>,
+    pub(crate) tunnel: Option<String>,
+    pub(crate) reconnecting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Single-owner Tokio actor owning all active forwarding listeners without locks.
@@ -195,6 +203,12 @@ pub struct ForwardRegistryActor {
     cmd_rx: mpsc::Receiver<RegistryCmd>,
     next_id: ForwardId,
     forwards: HashMap<ForwardId, ManagedForward>,
+    lease_stop: watch::Sender<bool>,
+    resumable: bool,
+    probed: bool,
+    retry: HashMap<ForwardId, Instant>,
+    snapshot_tx: watch::Sender<Vec<LiveForward>>,
+
     /// Shared receiver for server-initiated SSH3 reverse channels (created lazily).
     ssh3_reverse_tx: Option<mpsc::Sender<Ssh3ReverseReg>>,
 }
@@ -276,5 +290,8 @@ mod local_udp_nat_actor;
 use local_udp_nat_actor::*;
 mod remote_udp_nat_actor;
 pub use remote_udp_nat_actor::*;
+mod leases;
+mod live;
+use live::LiveForward;
 mod matches;
 use matches::*;

@@ -6,9 +6,15 @@ impl ForwardRegistryActor {
         connector: impl Into<ForwardConnector>,
         options: ForwardOptions,
     ) -> ForwardRegistryHandle {
-        let (connector_tx, _rx) = watch::channel(connector.into());
+        let (connector_tx, link) = watch::channel(connector.into());
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
+        let (snapshot_tx, snapshot) = watch::channel(Vec::new());
         let actor = Self {
+            snapshot_tx,
+            lease_stop: watch::channel(false).0,
+            resumable: false,
+            probed: false,
+            retry: HashMap::new(),
             connector_tx,
             options,
             cmd_rx,
@@ -17,11 +23,28 @@ impl ForwardRegistryActor {
             ssh3_reverse_tx: None,
         };
         tokio::spawn(actor.run());
-        ForwardRegistryHandle { cmd_tx }
+        ForwardRegistryHandle {
+            cmd_tx,
+            snapshot,
+            link,
+            demand: Arc::default(),
+            master: None,
+            tunnel: None,
+            reconnecting: Arc::default(),
+        }
     }
 
     pub(super) async fn run(mut self) {
-        while let Some(cmd) = self.cmd_rx.recv().await {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let cmd = tokio::select! {
+                cmd = self.cmd_rx.recv() => match cmd { Some(c)=>c, None=>break },
+                _ = tick.tick(), if !self.forwards.is_empty() => {
+                    self.retry_forwards().await;
+                    continue;
+                }
+            };
             match cmd {
                 RegistryCmd::AddForward { spec, reply } => {
                     let res = self.handle_add_forward(spec).await;
@@ -54,6 +77,7 @@ impl ForwardRegistryActor {
                     break;
                 }
             }
+            self.publish();
         }
         self.shutdown_all().await;
     }
@@ -67,6 +91,7 @@ impl ForwardRegistryActor {
         self.next_id = self.next_id.saturating_add(1);
         let entry = managed.snapshot();
         self.forwards.insert(id, managed);
+        self.publish();
         Ok(entry)
     }
 
@@ -75,6 +100,45 @@ impl ForwardRegistryActor {
         id: ForwardId,
         spec: ForwardSpec,
     ) -> Result<ManagedForward> {
+        if !self.probed {
+            let transport = self.connector_tx.borrow().clone();
+            self.resumable = if let ForwardConnector::Transport(t) = transport
+                && let Some(client) = t.as_ox_quic()
+            {
+                leases::supported(client).await
+            } else {
+                false
+            };
+            self.probed = true;
+        }
+        if self.resumable {
+            match &spec {
+                ForwardSpec::Remote { bind, target }
+                    if !matches!(bind, ForwardEndpoint::Udp { .. }) =>
+                {
+                    return self
+                        .leased_listener(id, spec.clone(), bind.clone(), Some(target.clone()))
+                        .await;
+                }
+                ForwardSpec::ReverseDynamicSocks {
+                    bind_host,
+                    bind_port,
+                } => {
+                    return self
+                        .leased_listener(
+                            id,
+                            spec.clone(),
+                            ForwardEndpoint::Tcp {
+                                host: bind_host.clone(),
+                                port: *bind_port,
+                            },
+                            None,
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+        }
         match &spec {
             ForwardSpec::Local { bind, target } => {
                 self.start_local_forward(id, spec.clone(), bind.clone(), target.clone())

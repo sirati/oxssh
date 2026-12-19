@@ -101,8 +101,7 @@ use crate::escape::{
 };
 use crate::forwards::{
     ClientTransport, ForwardOptions, ForwardRegistryActor, ForwardRegistryHandle, X11ForwardConfig,
-    format_active_forwards, run_stdio_forward, start_agent_forwarding, start_tunnel_forwarding,
-    start_x11_forwarding,
+    run_stdio_forward, start_agent_forwarding, start_tunnel_forwarding, start_x11_forwarding,
 };
 use crate::macos_restore::{
     TerminalSessionRestoreRecord, current_terminal_session_id, install_macos_reconnect,
@@ -187,6 +186,9 @@ mod open_initial_ox_session;
 use open_initial_ox_session::*;
 mod drive_persistent_session;
 use drive_persistent_session::*;
+mod forward_help;
+mod forward_recovery;
+use forward_help::*;
 mod restore_session_transport;
 use restore_session_transport::*;
 mod reconnect_ox_session_loop;

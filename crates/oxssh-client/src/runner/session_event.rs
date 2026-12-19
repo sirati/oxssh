@@ -179,6 +179,7 @@ pub(super) fn handle_session_event(
                             state.jump_specs,
                             *state.current_handoff,
                             state.enhance,
+                            state.forward_registry,
                         ),
                         OverlayKind::StatsHud => build_stats_hud_overlay(
                             state.client,

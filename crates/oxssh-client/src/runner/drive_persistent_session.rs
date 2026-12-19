@@ -9,7 +9,6 @@ pub(super) async fn drive_persistent_session(
     opts: &PrimarySessionOptions,
     forward_registry: &ForwardRegistryHandle,
     transport_watch_tx: &watch::Sender<ClientTransport>,
-    aux_stop_rx: &watch::Receiver<bool>,
     overlay_cleanup: &Arc<OverlayCleanupFlags>,
     persist_all_metadata: impl Fn(SessionId, &ResumeSecret, Option<[u8; 32]>, Option<&str>),
 ) -> Result<SessionExitOutcome> {
@@ -278,9 +277,6 @@ pub(super) async fn drive_persistent_session(
             opts,
             &mut enhance,
             transport_watch_tx,
-            forward_registry,
-            aux_stop_rx,
-            path == ResumePath::Reconnected && binding.is_some(),
         )
         .await;
     }

@@ -12,6 +12,7 @@ impl ForwardRegistryActor {
         let bound_addr = listener.local_addr()?.to_string();
         let active_conns = Arc::new(AtomicUsize::new(0));
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let resumable = self.resumable.then(|| self.lease_stop.subscribe());
         let conn_rx = self.connector_tx.subscribe();
         let conns = Arc::clone(&active_conns);
 
@@ -28,7 +29,8 @@ impl ForwardRegistryActor {
                         match accepted {
                             Ok((stream, peer)) => {
                                 let _ = stream.set_nodelay(true);
-                                let connector = conn_rx.borrow().clone();
+                                let links = conn_rx.clone();
+                                let resumable = resumable.clone();
                                 let conns_clone = Arc::clone(&conns);
                                 tokio::spawn(async move {
                                     let _guard = ActiveConnGuard::enter(conns_clone);
@@ -36,14 +38,12 @@ impl ForwardRegistryActor {
                                         stream,
                                         peer,
                                         move |target_host, target_port, peer_addr| async move {
-                                            connector
-                                                .open_direct_tcp(
-                                                    &target_host,
-                                                    target_port,
-                                                    &peer_addr.ip().to_string(),
-                                                    peer_addr.port(),
-                                                )
-                                                .await
+                                            let target = ForwardEndpoint::Tcp {
+                                                host: target_host,
+                                                port: target_port,
+                                            };
+                                            leases::direct(links, target, &peer_addr.ip().to_string(),
+                                                peer_addr.port(), resumable).await
                                         },
                                     )
                                     .await;

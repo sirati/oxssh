@@ -20,6 +20,7 @@ pub(super) async fn handle_session_escape(
                     state.jump_specs,
                     *state.current_handoff,
                     state.enhance,
+                    state.forward_registry,
                 );
                 let _ = request_open_overlay(state.enhance, overlay, state.event_tx);
             } else {
@@ -32,6 +33,7 @@ pub(super) async fn handle_session_escape(
                     *state.current_handoff,
                     state.enhance,
                 ));
+                help.push_str(&forward_help(state.forward_registry, state.opts));
                 let _ = state.enhance.write_system_notice_stderr(help.as_bytes());
             }
         }
@@ -113,15 +115,7 @@ pub(super) async fn handle_session_escape(
             let _ = state.enhance.write_system_notice_stderr(msg.as_bytes());
         }
         EscapeEvent::ListForwards => {
-            let list = tokio::time::timeout(
-                Duration::from_secs(2),
-                state.forward_registry.list_forwards(),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-            let text = format_active_forwards(&list);
+            let text = forward_help(state.forward_registry, state.opts);
             let _ = state.enhance.write_system_notice_stderr(text.as_bytes());
         }
         EscapeEvent::Suspend => {

@@ -129,6 +129,7 @@ pub struct ControlMasterActor<B: MuxBackend> {
     next_forward_id: ForwardId,
     active_sessions: HashSet<u64>,
     active_forwards: HashMap<ForwardId, ActiveForwardInfo>,
+    forward_snapshot: Option<Box<dyn Fn() -> Vec<ActiveForwardInfo> + Send + Sync>>,
     pending_forwards: usize,
 }
 

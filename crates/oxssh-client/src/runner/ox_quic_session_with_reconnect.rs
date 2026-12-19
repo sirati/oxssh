@@ -198,6 +198,23 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
         initial_size,
         initial_last_input_seq,
     };
+    let (shell_tx, shell_rx) = watch::channel(ClientTransport::OxQuic(active.client.clone()));
+    if opts.persist_session {
+        forward_recovery::supervise(
+            base_params.clone(),
+            jump_specs.clone(),
+            forward_registry.clone(),
+            transport_watch_tx.clone(),
+            aux_stop_rx.clone(),
+            &opts,
+        );
+        spawn_netmon_migration_task(
+            shell_rx,
+            base_params.local_bind_addr,
+            true,
+            aux_stop_rx.clone(),
+        );
+    }
     let race_outcome = race_with_user_disconnect(
         user_disconnect_rx,
         drive_persistent_session(
@@ -207,8 +224,7 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
             &jump_specs,
             &opts,
             &forward_registry,
-            &transport_watch_tx,
-            &aux_stop_rx,
+            &shell_tx,
             &overlay_cleanup,
             persist_all_metadata,
         ),
@@ -222,7 +238,6 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
     match race_outcome {
         DisconnectRace::UserDisconnect => {
             let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
-            transport_watch_tx.borrow().close();
             drop(raw_guard);
             drop(established_guard);
             if let Some(ref tid) = term_session_id {
@@ -257,7 +272,6 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
             if !already_printed {
                 let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
             }
-            transport_watch_tx.borrow().close();
             drop(raw_guard);
             drop(established_guard);
             if let Some(ref tid) = term_session_id {

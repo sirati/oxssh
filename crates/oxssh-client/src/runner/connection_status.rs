@@ -142,7 +142,7 @@ pub(super) fn format_mux_slave_connection_status(
     let mut out = String::from("Connection status:\r\n");
     out.push_str(&format!(
         "  Endpoint: {host} (multiplexed via ControlMaster {})\r\n",
-        control_path.display()
+        printable(&control_path.to_string_lossy())
     ));
     match check {
         Some(info) => out.push_str(&format!(
@@ -154,7 +154,7 @@ pub(super) fn format_mux_slave_connection_status(
     out.push_str("  Server supports QuicOxSSH: managed by primary ControlMaster connection\r\n");
     out.push_str(&format!(
         "  Active paths (1):\r\n    - primary: local IPC -> {}\r\n",
-        control_path.display()
+        printable(&control_path.to_string_lossy())
     ));
     out.push_str("Active terminal features: raw passthrough (ControlMaster channel)\r\n");
     out
