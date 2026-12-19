@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-mux"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "oxssh-core",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-platform"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "blake3",
  "crossterm",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-proto"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-transport"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "oxsshd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
