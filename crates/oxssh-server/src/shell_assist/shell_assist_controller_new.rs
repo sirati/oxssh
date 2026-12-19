@@ -259,17 +259,9 @@ impl ShellAssistController {
         &self,
         att: &SessionAttachment,
     ) -> Option<(ShellKind, PathBuf, Option<PathBuf>, Option<PathBuf>)> {
-        let fg = att.foreground_process_info().await.ok().flatten();
-        let histfile = fg
-            .as_ref()
-            .filter(|f| f.same_namespace)
-            .and_then(|f| read_process_histfile(f.pid));
-        if let Some((shell, ref bin_path)) = self.verified_hook_binary {
-            let cwd = self.hook_cwd.clone().or_else(|| self.default_cwd.clone());
-            return Some((shell, bin_path.clone(), cwd, histfile));
-        }
-
-        let fg = fg?;
+        // A hook authenticates a binary path, not continued ownership of the PTY.
+        // In particular, a nested ssh client may now own the same terminal.
+        let fg = att.foreground_process_info().await.ok().flatten()?;
         if !fg.same_namespace {
             return None;
         }
@@ -282,7 +274,16 @@ impl ShellAssistController {
             return None;
         };
         let canonical = verify_trusted_shell_binary(&fg.exe).ok()?;
-        let cwd = fg.cwd.or_else(|| self.default_cwd.clone());
+        let histfile = read_process_histfile(fg.pid);
+        let cwd = fg
+            .cwd
+            .or_else(|| {
+                self.verified_hook_binary
+                    .as_ref()
+                    .filter(|(kind, path)| *kind == shell && *path == canonical)
+                    .and(self.hook_cwd.clone())
+            })
+            .or_else(|| self.default_cwd.clone());
         Some((shell, canonical, cwd, histfile))
     }
 }

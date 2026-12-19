@@ -15,7 +15,12 @@ impl ShellAssistController {
                 prompt_epoch,
                 recent_history,
             } => {
-                if !self.shell_assist_enabled {
+                if !self.shell_assist_enabled
+                    || !self
+                        .resolve_trusted_host_shell(att)
+                        .await
+                        .is_some_and(|(kind, _, _)| kind == shell)
+                {
                     return;
                 }
                 self.prober
@@ -149,7 +154,10 @@ impl ShellAssistController {
                     // Nested OxSSH session: strictly obey the dual opt-in gate!
                     let action = self.nested_relay.handle_inner_message(msg, None);
                     apply_nested_relay_action(action, out);
-                } else if self.shell_assist_enabled && self.prober.is_hook_active() {
+                } else if self.shell_assist_enabled
+                    && self.prober.is_hook_active()
+                    && self.resolve_trusted_host_shell(att).await.is_some()
+                {
                     // Direct local `.bashrc`/`.zshrc` hook emission (no nested beacon).
                     out.upstream_messages.push(msg);
                 }

@@ -65,9 +65,8 @@ impl InteractiveEnhanceState {
             None
         };
 
-        // Keep a lightweight mirror ONLY when shell assist is enabled without screen_diff so
-        // LocalReadline still auto-suspends cleanly on alt-screen and password prompts.
-        let shell_mirror = if opts.shell_assist && screen_decoder.is_none() {
+        // Auto mode can start in raw mode before the first screen diff.
+        let shell_mirror = if opts.shell_assist && opts.screen_diff != ScreenDiffMode::Yes {
             Some(TerminalMirror::new(size))
         } else {
             None
@@ -122,7 +121,11 @@ impl InteractiveEnhanceState {
     }
 
     pub(super) fn sync_overlay_cleanup_flags(&mut self) {
-        let Some(dec) = self.screen_decoder.as_ref().filter(|d| d.has_active_overlay()) else {
+        let Some(dec) = self
+            .screen_decoder
+            .as_ref()
+            .filter(|d| d.has_active_overlay())
+        else {
             self.overlay_cleanup.clear();
             if let Some(ref mut pred) = self.predictor {
                 pred.set_overlay_mouse_only(false);

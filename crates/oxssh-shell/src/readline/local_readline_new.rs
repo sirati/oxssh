@@ -108,7 +108,7 @@ impl LocalReadline {
     pub fn set_host_shell_active(&mut self, active: bool) {
         self.host_shell_active = active;
         if !active {
-            self.handed_off_to_remote = false;
+            self.pending_passthrough_capture = None;
             self.saw_passthrough_typing = false;
             self.reset_edit_buffer();
         }

@@ -14,5 +14,6 @@ export OXSSH_BIN="$target_dir/debug/oxssh"
 export OXSSHD_BIN="$target_dir/debug/oxsshd"
 python3 -B scripts/check_interactive_ssh2.py "$OXSSH_BIN"
 if [[ $(uname -s) == Linux ]]; then
+  python3 -B scripts/check_nested_history.py "$OXSSH_BIN" "$OXSSHD_BIN"
   ./scripts/test_root_podman.sh
 fi

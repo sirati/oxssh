@@ -23,7 +23,8 @@ impl InteractiveEnhanceState {
                     | AnsiExtMessage::ShellHookHello { .. }
                     | AnsiExtMessage::CompletionCacheUpdate { .. }
             ) {
-                if let Some(ref dec) = self.screen_decoder
+                if (self.screen_diff_active || !self.shell_mirror_has_output)
+                    && let Some(ref dec) = self.screen_decoder
                     && dec.is_initialized()
                 {
                     rl.sync_from_snapshot(dec.snapshot());

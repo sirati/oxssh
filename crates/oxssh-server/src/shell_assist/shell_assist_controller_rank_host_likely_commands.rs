@@ -51,7 +51,12 @@ impl ShellAssistController {
         }
         let now = self.now_ms();
         let elapsed = now.saturating_sub(self.last_fg_check_ms);
-        if !force && self.last_host_shell_active.is_some() && elapsed < FG_CHECK_MIN_INTERVAL_MS {
+        // Releasing ownership must precede the child's first output. Only
+        // reacquiring it can safely wait: early keys then reach the PTY.
+        if !force
+            && self.last_host_shell_active == Some(false)
+            && elapsed < FG_CHECK_MIN_INTERVAL_MS
+        {
             let remaining = FG_CHECK_MIN_INTERVAL_MS.saturating_sub(elapsed).max(1);
             out.arm_fg_check_timer = Some(Duration::from_millis(remaining));
             return out;
@@ -59,16 +64,11 @@ impl ShellAssistController {
         self.last_fg_check_ms = now;
         out.cancel_fg_check_timer = true;
 
+        // A shell-looking prompt cannot establish which machine owns its history.
         let (active, shell, cwd) = if self.nested_relay.is_relay_active() {
             (true, ShellKind::Unknown, None)
         } else if let Some((shell, _bin, cwd)) = self.resolve_trusted_host_shell(att).await {
             (true, shell, cwd)
-        } else if let Ok(Some(snap)) = att.snapshot_terminal().await
-            && inspect_prompt(&snap).safe_to_probe
-        {
-            // Non-host foreground process (e.g. `ssh other-host`) currently at a safe shell
-            // prompt: allow zero-probe local line editing with native remote Tab/Up/Ctrl-R fallback!
-            (true, ShellKind::Unknown, None)
         } else {
             (false, ShellKind::Unknown, None)
         };
@@ -260,19 +260,8 @@ impl ShellAssistController {
             return out;
         }
 
-        // Foreground process is NOT a trusted host shell (e.g. `ssh other-host` or container),
-        // but `inspect_prompt(&snap).safe_to_probe` confirmed a safe interactive shell prompt:
-        // allow local line editing with zero PTY probes and native remote Tab/Up/Ctrl-R fallback!
-        self.last_fg_check_ms = self.now_ms();
-        out.cancel_fg_check_timer = true;
-        if !self.nested_relay.is_relay_active() && self.last_host_shell_active != Some(true) {
-            self.last_host_shell_active = Some(true);
-            out.upstream_messages
-                .push(AnsiExtMessage::ShellAssistStatus {
-                    active: true,
-                    shell: ShellKind::Unknown,
-                });
-        }
-        out
+        // Keep native keyboard navigation and search on the foreground PTY.
+        // Never re-enable the host cache just because the child printed a prompt.
+        self.sync_foreground_shell_status(att, true).await
     }
 }

@@ -35,7 +35,12 @@ impl LocalReadline {
         let mut any_handled = false;
 
         for key in keys {
-            if self.handed_off_to_remote {
+            if self.pending_tab.is_some() {
+                self.handoff_line_to_remote_with_tab(&mut action, !self.screen_diff_active);
+                any_handled = true;
+                needs_redraw = false;
+            }
+            if self.handed_off_to_remote || !self.is_active() {
                 let start = action.wire_bytes.len();
                 encode_decoded_key(&key, &mut action.wire_bytes);
                 let _ = self.observe_passthrough_input(&action.wire_bytes[start..], None);

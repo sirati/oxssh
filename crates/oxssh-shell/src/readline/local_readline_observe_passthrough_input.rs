@@ -16,8 +16,15 @@ impl LocalReadline {
         if raw_bytes.is_empty() {
             return None;
         }
+        // Once the PTY has received a prefix, it owns the whole line. A delayed
+        // prompt must never cause a local Ctrl-U + suffix to erase that prefix.
+        let boundary = raw_bytes
+            .iter()
+            .rposition(|b| matches!(b, b'\r' | b'\n' | 3 | 4));
+        let tail = &raw_bytes[boundary.map_or(0, |i| i + 1)..];
+        let keep_remote = !tail.is_empty() && !self.alt_screen && !self.mouse_mode;
         if raw_bytes.iter().any(|&b| b == 0x03 || b == 0x04) {
-            self.handed_off_to_remote = false;
+            self.handed_off_to_remote = keep_remote;
             self.saw_passthrough_typing = false;
             self.pending_passthrough_capture = None;
             if self.snapshot_prompt_ready.is_some() {
@@ -27,6 +34,7 @@ impl LocalReadline {
         }
 
         let Some(enter_idx) = raw_bytes.iter().position(|&b| b == b'\r' || b == b'\n') else {
+            self.handed_off_to_remote |= keep_remote;
             let snap_safe =
                 snap.is_none_or(|s| !s.alt_screen && !s.modes.any_mouse() && s.cursor.visible);
             if self.config.enabled
@@ -45,7 +53,7 @@ impl LocalReadline {
 
         let was_handed_off = self.handed_off_to_remote;
         let had_typing = self.saw_passthrough_typing || enter_idx > 0;
-        self.handed_off_to_remote = false;
+        self.handed_off_to_remote = keep_remote;
         self.saw_passthrough_typing = false;
         if self.snapshot_prompt_ready.is_some() {
             self.snapshot_prompt_ready = Some(false);
