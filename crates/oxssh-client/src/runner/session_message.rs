@@ -102,25 +102,7 @@ pub(super) fn handle_session_message(
                     if !state.enhance.has_pending_tab() {
                         state.pending_tab_gen = state.pending_tab_gen.saturating_add(1);
                     }
-                    if !fallback_wire.is_empty() {
-                        let seq = *state.next_input_seq;
-                        *state.next_input_seq = state.next_input_seq.saturating_add(1);
-                        state.recent_inputs.push(seq, fallback_wire.clone());
-                        if let Err(err) = enqueue_write(
-                            state.writer_tx,
-                            &mut state.pending_writes,
-                            SessionWriteCmd::Input {
-                                seq,
-                                payload: fallback_wire,
-                            },
-                        ) {
-                            return Ok(Some(OxIoOutcome::ReconnectNeeded {
-                                retry_after: None,
-                                reason: describe_disconnect(state.client, Some(&err)),
-                                prefer_tcp_qmux: false,
-                            }));
-                        }
-                    }
+                    return queue_keyboard(state, fallback_wire);
                 }
             }
         }

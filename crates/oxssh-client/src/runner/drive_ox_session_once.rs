@@ -175,20 +175,34 @@ pub(super) async fn drive_ox_session_once(
         bytes_sent,
         bytes_received,
         flaky_rx,
+        pending_keyboard: VecDeque::new(),
         chaff_tx,
         last_logged_redundancy,
         last_logged_high_loss,
         watch_auto_screen_diff,
     };
+    let chaff_sender = state.chaff_tx.clone();
+    let chaff = chaff_sender.as_ref();
     // Main session loop: cancel-safe `mpsc` channels + smooth writer backpressure and ZERO inline
     // blocking network writes, so bulk uploads flow at full speed AND `Enter ~.` never hangs!
     loop {
-        let can_read_stdin = stdin_rx.is_some()
+        let can_read_stdin = state.pending_keyboard.is_empty()
+            && stdin_rx.is_some()
             && !*state.stdin_eof_sent
             && (state.opts.allocate_pty || state.pending_writes.is_empty());
 
         tokio::select! {
             biased;
+
+            // Keep consuming scheduler events while its input channel is full.
+            // Blocking inline here would deadlock when both queues fill.
+            permit = async { chaff.expect("queued keyboard input requires scheduler").reserve().await },
+                if !state.pending_keyboard.is_empty() => {
+                let permit = permit.map_err(|_| OxError::Transport("keyboard scheduler closed".into()))?;
+                if let Some(data) = state.pending_keyboard.pop_front() {
+                    permit.send(data);
+                }
+            }
 
             // Drain any backpressured writes as soon as the dedicated `SessionWriter` frees a slot.
             permit_res = state.writer_tx.reserve(), if !state.pending_writes.is_empty() => {

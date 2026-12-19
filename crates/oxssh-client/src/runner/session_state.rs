@@ -165,6 +165,7 @@ pub(super) struct LiveSessionIo<'a> {
     pub(super) pending_writes: VecDeque<SessionWriteCmd>,
     pub(super) last_sent_ack: u64,
     pub(super) flaky_rx: watch::Receiver<FlakyMetrics>,
+    pub(super) pending_keyboard: VecDeque<Vec<u8>>,
     pub(super) chaff_tx: Option<mpsc::Sender<Vec<u8>>>,
     pub(super) last_logged_redundancy: u8,
     pub(super) last_logged_high_loss: bool,

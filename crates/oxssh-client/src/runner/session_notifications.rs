@@ -148,10 +148,10 @@ pub(super) fn describe_disconnect(client: &OxQuicClient, err: Option<&OxError>) 
 // Enqueue a session write preserving FIFO order and smooth backpressure (so bulk piped
 // uploads like `nix copy`/`scp`/`rsync` pause stdin cleanly when the writer queue fills
 // instead of aborting, while genuine stalls still time out inside `SessionWriter`).
-pub(super) fn enqueue_write(
-    writer_tx: &mpsc::Sender<SessionWriteCmd>,
-    pending_writes: &mut VecDeque<SessionWriteCmd>,
-    cmd: SessionWriteCmd,
+pub(super) fn enqueue_write<T>(
+    writer_tx: &mpsc::Sender<T>,
+    pending_writes: &mut VecDeque<T>,
+    cmd: T,
 ) -> std::result::Result<(), OxError> {
     if pending_writes.is_empty() {
         match writer_tx.try_send(cmd) {
@@ -182,7 +182,7 @@ pub(super) fn arm_pending_tab_timer(
     let tx = event_tx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let _ = tx.try_send(OxSessionEvent::PendingTabTimeout(gen_id));
+        let _ = tx.send(OxSessionEvent::PendingTabTimeout(gen_id)).await;
     });
 }
 

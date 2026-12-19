@@ -214,10 +214,12 @@ pub(super) fn forward_interactive_input(
                     limit,
                 };
                 if let Ok(payload) = serde_json::to_vec(&req) {
-                    let _ = state.writer_tx.try_send(SessionWriteCmd::ShellAssistPayload {
-                        compressed_zstd: false,
-                        payload,
-                    });
+                    let _ = state
+                        .writer_tx
+                        .try_send(SessionWriteCmd::ShellAssistPayload {
+                            compressed_zstd: false,
+                            payload,
+                        });
                 }
             }
             if state.enhance.has_pending_tab() {
@@ -260,29 +262,5 @@ pub(super) fn forward_interactive_input(
         }
     }
 
-    if !wire_data.is_empty() {
-        if let Some(ref tx) = state.chaff_tx {
-            let _ = tx.try_send(wire_data);
-        } else {
-            let seq = *state.next_input_seq;
-            *state.next_input_seq = state.next_input_seq.saturating_add(1);
-            *state.bytes_sent = state.bytes_sent.saturating_add(wire_data.len() as u64);
-            state.recent_inputs.push(seq, wire_data.clone());
-            if let Err(err) = enqueue_write(
-                state.writer_tx,
-                &mut state.pending_writes,
-                SessionWriteCmd::Input {
-                    seq,
-                    payload: wire_data,
-                },
-            ) {
-                return Ok(Some(OxIoOutcome::ReconnectNeeded {
-                    retry_after: None,
-                    reason: describe_disconnect(state.client, Some(&err)),
-                    prefer_tcp_qmux: false,
-                }));
-            }
-        }
-    }
-    Ok(None)
+    queue_keyboard(state, wire_data)
 }
