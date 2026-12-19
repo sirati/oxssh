@@ -77,6 +77,16 @@ impl OxServerRuntime {
                 }
             }
         }
+        if conn.scoped_session_id.is_none()
+            && self.ox_conns.contains_key(&conn.conn_id)
+            && extensions
+                .iter()
+                .any(|e| e == oxssh_proto::FORWARD_LEASE_V1)
+        {
+            answer
+                .supported
+                .push(oxssh_proto::FORWARD_LEASE_V1.to_owned());
+        }
         let _ = reply.send(answer);
     }
 

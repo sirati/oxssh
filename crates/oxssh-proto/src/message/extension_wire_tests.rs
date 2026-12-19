@@ -39,7 +39,18 @@ fn append_only_extension_variants_roundtrip_and_preserve_existing_tags() {
         hello
     );
 
+    let lease = OxMessage::ForwardLease {
+        request: ForwardLease {
+            id: SessionId([1; 16]),
+            secret: ResumeSecret([99; 32]),
+            generation: 1,
+            endpoint: oxssh_core::ForwardEndpoint::Unix("/tmp/fixture.sock".into()),
+            kind: LeaseKind::Accepted,
+        },
+    };
+    assert_eq!(format!("{lease:?}"), "ForwardLease");
     let msgs = vec![
+        lease,
         OxMessage::ExtensionNegotiate {
             extensions: vec![
                 oxssh_core::EXT_BULK_TRANSPORT_V1.to_string(),

@@ -9,6 +9,21 @@ mod sessions;
 impl OxServerRuntime {
     pub(super) async fn handle_ox_event(&mut self, event: OxServerEvent) {
         match event {
+            OxServerEvent::ForwardLease {
+                conn,
+                request,
+                stream,
+            } => {
+                let allowed = self
+                    .ox_conns
+                    .get(&conn.conn_id)
+                    .filter(|_| conn.scoped_session_id.is_none())
+                    .and_then(|entry| {
+                        let policy = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+                        crate::forwarding::leases::authorize(policy, &request, &entry.account).ok()
+                    });
+                self.leases.open(conn.username, request, stream, allowed);
+            }
             OxServerEvent::ZeroRttResumeCheck {
                 username,
                 peer_addr,

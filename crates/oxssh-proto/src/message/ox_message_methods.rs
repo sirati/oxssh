@@ -80,6 +80,7 @@ impl fmt::Debug for OxMessage {
             Self::TrustedRelayOpen { .. } => "TrustedRelayOpen",
             Self::TrustedRelayAck { .. } => "TrustedRelayAck",
             Self::RichTransportOpen { .. } => "RichTransportOpen",
+            Self::ForwardLease { .. } => "ForwardLease",
             Self::RichTransportAck { .. } => "RichTransportAck",
         })
     }

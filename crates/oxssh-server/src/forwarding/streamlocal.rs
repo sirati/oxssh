@@ -79,66 +79,11 @@ pub fn handle_ox_streamlocal_listen(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-
-        let path = PathBuf::from(&socket_path);
-        if let Err(err) = verify_streamlocal_bind(&path, uid, gid, unlink) {
-            return OxControlReply::reject(err.to_string());
-        }
-        if path.exists() {
-            if !unlink {
-                return OxControlReply::reject(format!(
-                    "socket path '{socket_path}' already exists and StreamLocalBindUnlink is disabled"
-                ));
-            }
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_socket() => {
-                    if let Err(err) = std::fs::remove_file(&path) {
-                        return OxControlReply::reject(format!(
-                            "failed to unlink existing socket '{socket_path}': {err}"
-                        ));
-                    }
-                }
-                Ok(_) => {
-                    return OxControlReply::reject(format!(
-                        "refusing to unlink non-socket path '{socket_path}'"
-                    ));
-                }
-                Err(err) => {
-                    return OxControlReply::reject(format!(
-                        "failed inspecting '{socket_path}': {err}"
-                    ));
-                }
-            }
-        }
-
-        let listener = match tokio::net::UnixListener::bind(&path) {
-            Ok(l) => l,
-            Err(err) => {
-                return OxControlReply::reject(format!(
-                    "failed binding Unix socket '{socket_path}': {err}"
-                ));
-            }
-        };
-
-        // Apply OpenSSH StreamLocalBindMask (umask semantics over 0o666; default 0o177 -> 0o600).
-        let effective_mask = if bind_mask == 0 {
-            0o177
-        } else {
-            bind_mask & 0o777
-        };
-        let perm_mode = 0o666 & !effective_mask;
-        let Some(identity) = socket_identity(&path) else {
-            return OxControlReply::reject("failed to identify bound Unix socket");
-        };
-        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(perm_mode)).is_err()
-            || chown_bound_socket(&path, uid, gid).is_err()
+        let (listener, path, identity) = match bind_unix(&socket_path, uid, gid, bind_mask, unlink)
         {
-            if socket_identity(&path) == Some(identity) {
-                let _ = std::fs::remove_file(&path);
-            }
-            return OxControlReply::reject("failed to set Unix socket permissions");
-        }
+            Ok(parts) => parts,
+            Err(err) => return OxControlReply::reject(err.to_string()),
+        };
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         state.streamlocal.insert(
@@ -246,4 +191,78 @@ pub fn handle_ox_agent_forward(
     });
 
     OxControlReply::ok(None, sock_path.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+pub(super) fn bind_unix(
+    socket_path: &str,
+    uid: u32,
+    gid: u32,
+    bind_mask: u32,
+    unlink: bool,
+) -> Result<(tokio::net::UnixListener, PathBuf, (u64, u64))> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let path = PathBuf::from(socket_path);
+    verify_streamlocal_bind(&path, uid, gid, unlink)?;
+    if path.exists() {
+        if !unlink {
+            return Err(OxError::PermissionDenied(format!(
+                "socket path '{socket_path}' already exists and StreamLocalBindUnlink is disabled"
+            )));
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                if let Err(err) = std::fs::remove_file(&path) {
+                    return Err(OxError::PermissionDenied(format!(
+                        "failed to unlink existing socket '{socket_path}': {err}"
+                    )));
+                }
+            }
+            Ok(_) => {
+                return Err(OxError::PermissionDenied(format!(
+                    "refusing to unlink non-socket path '{socket_path}'"
+                )));
+            }
+            Err(err) => {
+                return Err(OxError::PermissionDenied(format!(
+                    "failed inspecting '{socket_path}': {err}"
+                )));
+            }
+        }
+    }
+
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(err) => {
+            return Err(OxError::PermissionDenied(format!(
+                "failed binding Unix socket '{socket_path}': {err}"
+            )));
+        }
+    };
+
+    // Apply OpenSSH StreamLocalBindMask (umask semantics over 0o666; default 0o177 -> 0o600).
+    let effective_mask = if bind_mask == 0 {
+        0o177
+    } else {
+        bind_mask & 0o777
+    };
+    let perm_mode = 0o666 & !effective_mask;
+    let Some(identity) = socket_identity(&path) else {
+        return Err(OxError::PermissionDenied(
+            "failed to identify bound Unix socket".into(),
+        ));
+    };
+    if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(perm_mode)).is_err()
+        || chown_bound_socket(&path, uid, gid).is_err()
+    {
+        if socket_identity(&path) == Some(identity) {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Err(OxError::PermissionDenied(
+            "failed to set Unix socket permissions".into(),
+        ));
+    }
+
+    Ok((listener, path, identity))
 }

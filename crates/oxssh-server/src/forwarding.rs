@@ -78,6 +78,7 @@ pub struct ConnectionForwardState {
 mod tests;
 
 mod forwarding_policy;
+pub(crate) mod leases;
 
 #[cfg(unix)]
 fn socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {

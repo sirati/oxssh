@@ -30,6 +30,7 @@ impl OxServerRuntime {
             runtime_ctrl_tx,
             challenge_pool,
             degraded_config: false,
+            leases: crate::forwarding::leases::Hub::spawn(),
             ox_conns: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),

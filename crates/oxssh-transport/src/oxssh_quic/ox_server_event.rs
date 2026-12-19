@@ -2,6 +2,11 @@ use super::*;
 
 /// Pluggable lock-free events emitted by [`OxQuicServer`] to its backend actor.
 pub enum OxServerEvent {
+    ForwardLease {
+        conn: OxServerConnectionHandle,
+        request: oxssh_proto::ForwardLease,
+        stream: OxByteStream,
+    },
     /// Pre-auth verification hook for `ZeroRttIntent::ResumeSession` / `AuthMethodPayload::SessionResume`
     /// when no synchronous/callback `OxResumeVerifier` is configured on [`OxServerAuth`].
     ///

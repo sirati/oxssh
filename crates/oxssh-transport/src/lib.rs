@@ -16,6 +16,7 @@ pub mod ddos;
 pub mod dual_listener;
 pub mod oxssh_quic;
 pub mod racer;
+pub mod replay_stream;
 mod trusted_relay;
 pub use trusted_relay::{BulkSidecarServerHandle, serve_trusted_relay};
 

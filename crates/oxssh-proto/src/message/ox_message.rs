@@ -275,4 +275,26 @@ pub enum OxMessage {
     RichTransportOpen { mode: u8, max_rx_ram: u64 },
     /// Server acknowledgement for `RichTransportOpen`.
     RichTransportAck { accepted: bool, max_rx_ram: u64, message: String },
+    // Appended wire tag. Only sent after explicit extension negotiation.
+    ForwardLease { request: ForwardLease },
+}
+
+pub const FORWARD_LEASE_V1: &str = "forward-lease-v1@oxssh.dev";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaseKind {
+    Connect,
+    Listen { mask: u32, unlink: bool },
+    Accepted,
+}
+
+/// A capability is unique to one socket, including each accepted reverse flow.
+/// Generation zero creates a lease. Later generations must never redial a target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardLease {
+    pub id: SessionId,
+    pub secret: ResumeSecret,
+    pub generation: u64,
+    pub endpoint: oxssh_core::ForwardEndpoint,
+    pub kind: LeaseKind,
 }
