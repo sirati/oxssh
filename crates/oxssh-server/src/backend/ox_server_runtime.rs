@@ -31,6 +31,7 @@ impl OxServerRuntime {
             challenge_pool,
             degraded_config: false,
             leases: crate::forwarding::leases::Hub::spawn(),
+            lease_events: mpsc::channel(128),
             ox_conns: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
@@ -129,6 +130,7 @@ impl OxServerRuntime {
                     }
                 }
 
+                Some(open) = self.lease_events.1.recv() => self.handle_lease(open),
                 ev = ssh2_rx.recv(), if !ssh2_closed => {
                     match ev {
                         Some(event) => self.handle_ssh2_event(event).await,

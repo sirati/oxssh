@@ -64,7 +64,12 @@ impl<B: MuxBackend> ControlMasterActor<B> {
     /// Include initial CLI forwards and live updates made outside the mux in status replies.
     pub fn with_forward_snapshot(
         mut self,
-        snapshot: impl Fn() -> Vec<ActiveForwardInfo> + Send + Sync + 'static,
+        snapshot: impl Fn() -> Vec<ActiveForwardInfo>
+        + Send
+        + Sync
+        + RefUnwindSafe
+        + UnwindSafe
+        + 'static,
     ) -> Self {
         self.forward_snapshot = Some(Box::new(snapshot));
         self

@@ -7,11 +7,6 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     match remote {
-        ForwardedStream::Resumable(mut stream) => {
-            tokio::io::copy_bidirectional(&mut tokio::io::join(reader, writer), &mut stream)
-                .await?;
-            Ok(())
-        }
         ForwardedStream::OxQuic(stream) => {
             let (mut send, mut recv) = stream.split();
             let up = async move {
@@ -144,7 +139,19 @@ where
 ///
 /// Reused by both `-D` (local SOCKS listener dialing over the SSH transport) and `-R [bind:]port`
 /// (reverse dynamic SOCKS listener dialing targets locally).
-pub async fn serve_socks_stream<S, F, Fut>(
+pub async fn serve_socks_stream<S, F, Fut>(stream: S, peer_addr: SocketAddr, dial: F) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(String, u16, SocketAddr) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<ForwardedStream>> + Send + 'static,
+{
+    serve_registry_socks(stream, peer_addr, move |host, port, peer| async move {
+        dial(host, port, peer).await.map(RegistryStream::from)
+    })
+    .await
+}
+
+pub(super) async fn serve_registry_socks<S, F, Fut>(
     mut stream: S,
     peer_addr: SocketAddr,
     dial: F,
@@ -152,7 +159,7 @@ pub async fn serve_socks_stream<S, F, Fut>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: FnOnce(String, u16, SocketAddr) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<ForwardedStream>> + Send + 'static,
+    Fut: Future<Output = Result<RegistryStream>> + Send + 'static,
 {
     let mut ver_buf = [0u8; 1];
     stream.read_exact(&mut ver_buf).await?;
@@ -173,7 +180,7 @@ pub(super) async fn serve_socks5<S, F, Fut>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: FnOnce(String, u16, SocketAddr) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<ForwardedStream>> + Send + 'static,
+    Fut: Future<Output = Result<RegistryStream>> + Send + 'static,
 {
     // 1. Greeting: VER(0x05 already read) | NMETHODS | METHODS[NMETHODS]
     let mut nmethods_buf = [0u8; 1];
@@ -258,7 +265,7 @@ where
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
             stream.flush().await?;
-            let _ = pump_forwarded_stream(stream, remote).await?;
+            let _ = pump_registry_stream(stream, remote).await?;
             Ok(())
         }
         Err(err) => {

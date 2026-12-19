@@ -41,6 +41,7 @@ impl OxServerRuntime {
             conn.close(b"nologin active");
             return;
         }
+        conn.enable_forward_leases(self.lease_events.0.clone());
         self.ox_conns.insert(
             conn.conn_id,
             OxConnEntry {

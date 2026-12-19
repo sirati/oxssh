@@ -4,7 +4,7 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU8, Ordering},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 
 #[cfg(unix)]
 mod category;
@@ -75,13 +75,13 @@ struct Record {
     detail: String,
     service: Service,
     state: Arc<AtomicU8>,
-    stop: oneshot::Sender<()>,
+    stop: watch::Sender<()>,
 }
 
 /// The endpoint owner holds this guard for exactly the socket's lifetime.
 pub struct Registration {
     state: Arc<AtomicU8>,
-    stop: Option<oneshot::Receiver<()>>,
+    stop: Option<watch::Receiver<()>>,
 }
 
 impl Registration {
@@ -92,7 +92,7 @@ impl Registration {
     pub fn track_as(uid: u32, detail: String, detached: bool, service: Service) -> Self {
         let state = Arc::new(AtomicU8::new(if detached { DETACHED } else { ACTIVE }));
         let stop = REGISTRY.get().and_then(|registry| {
-            let (stop, rx) = oneshot::channel();
+            let (stop, rx) = watch::channel(());
             let record = Record {
                 uid,
                 id: rand::random(),
@@ -129,7 +129,7 @@ impl Registration {
 
     pub async fn cancelled(&mut self) {
         if let Some(rx) = &mut self.stop
-            && rx.await.is_ok()
+            && rx.changed().await.is_ok()
         {
             return;
         }

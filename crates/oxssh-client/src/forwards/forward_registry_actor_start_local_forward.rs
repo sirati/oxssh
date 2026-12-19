@@ -44,7 +44,7 @@ impl ForwardRegistryActor {
                                             ).await;
                                             match remote_res {
                                                 Ok(remote) => {
-                                                    let _ = pump_forwarded_stream(stream, remote).await;
+                                                    let _ = pump_registry_stream(stream, remote).await;
                                                 }
                                                 Err(e) => {
                                                     debug!(error = %e, "local TCP forward dial failed");
@@ -121,7 +121,7 @@ impl ForwardRegistryActor {
                                                 let remote_res = leases::direct(links, target_clone, "unix", 0, resumable, false).await;
                                                 match remote_res {
                                                     Ok(remote) => {
-                                                        let _ = pump_forwarded_stream(stream, remote).await;
+                                                        let _ = pump_registry_stream(stream, remote).await;
                                                     }
                                                     Err(e) => {
                                                         debug!(error = %e, "local Unix forward dial failed");

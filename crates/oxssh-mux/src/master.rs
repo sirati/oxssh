@@ -15,6 +15,7 @@ use oxssh_core::{ForwardSpec, OxError, Result, WindowSize};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -111,6 +112,9 @@ pub struct ControlMasterHandle {
 // ControlMasterActor
 // ---------------------------------------------------------------------------
 
+type ForwardSnapshot =
+    dyn Fn() -> Vec<ActiveForwardInfo> + Send + Sync + RefUnwindSafe + UnwindSafe;
+
 /// Single-owner Tokio actor hosting an OpenSSH-compatible `ControlMaster` IPC endpoint.
 pub struct ControlMasterActor<B: MuxBackend> {
     config: ControlMasterConfig,
@@ -129,7 +133,7 @@ pub struct ControlMasterActor<B: MuxBackend> {
     next_forward_id: ForwardId,
     active_sessions: HashSet<u64>,
     active_forwards: HashMap<ForwardId, ActiveForwardInfo>,
-    forward_snapshot: Option<Box<dyn Fn() -> Vec<ActiveForwardInfo> + Send + Sync>>,
+    forward_snapshot: Option<Box<ForwardSnapshot>>,
     pending_forwards: usize,
 }
 

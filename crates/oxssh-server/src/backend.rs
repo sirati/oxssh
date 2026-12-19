@@ -210,6 +210,10 @@ pub struct OxServerRuntime {
     runtime_ctrl_tx: mpsc::Sender<RuntimeControlCmd>,
     challenge_pool: Option<ServerChallengePoolHandle>,
     leases: crate::forwarding::leases::Hub,
+    lease_events: (
+        mpsc::Sender<oxssh_transport::oxssh_quic::LeaseOpen>,
+        mpsc::Receiver<oxssh_transport::oxssh_quic::LeaseOpen>,
+    ),
     ox_conns: HashMap<OxConnectionId, OxConnEntry>,
     ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
     ssh3_conns: HashMap<Ssh3ConversationKey, Ssh3ConnEntry>,

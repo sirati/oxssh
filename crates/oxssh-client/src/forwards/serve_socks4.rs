@@ -8,7 +8,7 @@ pub(super) async fn serve_socks4<S, F, Fut>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: FnOnce(String, u16, SocketAddr) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<ForwardedStream>> + Send + 'static,
+    Fut: Future<Output = Result<RegistryStream>> + Send + 'static,
 {
     // VER(0x04 already read) | CD(1) | DSTPORT(2) | DSTIP(4) | USERID...0x00 [| DOMAIN...0x00]
     let mut req = [0u8; 7];
@@ -59,7 +59,7 @@ where
                 ])
                 .await?;
             stream.flush().await?;
-            let _ = pump_forwarded_stream(stream, remote).await?;
+            let _ = pump_registry_stream(stream, remote).await?;
             Ok(())
         }
         Err(err) => {

@@ -44,7 +44,11 @@ impl OxQuicServer {
                 .checked_sub(accepted_at.elapsed())
                 .filter(|d| !d.is_zero());
             match remaining {
-                Some(rem) => tokio::time::timeout(rem, self.run_pre_auth(&conn, peer_addr, &ddos, &event_tx)).await.map_err(|_| ()),
+                Some(rem) => {
+                    tokio::time::timeout(rem, self.run_pre_auth(&conn, peer_addr, &ddos, &event_tx))
+                        .await
+                        .map_err(|_| ())
+                }
                 None => Err(()),
             }
         };
@@ -103,6 +107,7 @@ impl OxQuicServer {
             .and_then(|s| s.split_whitespace().next())
             .map(str::to_owned);
         let conn_handle = OxServerConnectionHandle {
+            lease_handler: watch::channel(None).0,
             relay_bytes: Arc::new(AtomicU64::new(0)),
             relay_registry: self.relay_registry.clone(),
             conn_id,
@@ -224,29 +229,25 @@ impl OxQuicServer {
                     active_c.fetch_add(1, Ordering::Relaxed);
 
                     tokio::spawn(async move {
+                        use oxssh_proto::StreamHeader::{Lease, Message};
                         let res = tokio::time::timeout(
                             Duration::from_secs(10),
-                            read_message(&mut recv),
+                            oxssh_proto::read_stream_header(&mut recv),
                         ).await;
                         match res {
-                            Ok(Ok(OxMessage::ZeroRttSessionChallengeRequest {
+                            Ok(Ok(Message(OxMessage::ZeroRttSessionChallengeRequest {
                                 session_id,
                                 resume_secret,
                                 client_device_binding,
                                 requested_count,
-                            })) => {
+                            }))) => {
                                 this.handle_session_zero_rtt_challenge_request(
-                                    &conn_h,
-                                    session_id,
-                                    resume_secret,
-                                    client_device_binding,
-                                    requested_count,
-                                    send,
-                                    &ev_tx,
+                                    &conn_h, session_id, resume_secret,
+                                    client_device_binding, requested_count, send, &ev_tx,
                                 )
                                 .await;
                             }
-                            Ok(Ok(OxMessage::ExtensionNegotiate { extensions })) => {
+                            Ok(Ok(Message(OxMessage::ExtensionNegotiate { extensions }))) => {
                                 this.negotiate_stream_extensions(
                                     &conn_h,
                                     &conn_c,
@@ -257,7 +258,11 @@ impl OxQuicServer {
                                     send,
                                 ).await;
                             }
-                            Ok(Ok(hdr)) => {
+                            Ok(Ok(Lease(request))) => {
+                                set_stream_priority(&send, StreamPriority::Forward);
+                                conn_h.dispatch_lease(request, OxByteStream::new(send, recv)).await;
+                            }
+                            Ok(Ok(Message(hdr))) => {
                                 dispatch_stream_open(
                                     hdr, conn_h, conn_c, demux_c, send, recv, ev_tx, sock_rx_c,
                                 )

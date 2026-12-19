@@ -139,6 +139,7 @@ pub struct OxControlReply {
 /// Cloneable server-side handle for an authenticated `oxssh/1` connection.
 #[derive(Clone)]
 pub struct OxServerConnectionHandle {
+    pub(super) lease_handler: watch::Sender<Option<mpsc::Sender<LeaseOpen>>>,
     pub(crate) relay_bytes: Arc<AtomicU64>,
     pub(crate) relay_registry: crate::trusted_relay::RelayRegistry,
     pub conn_id: OxConnectionId,

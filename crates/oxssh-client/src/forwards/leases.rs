@@ -28,13 +28,7 @@ pub(super) async fn attach(
         .map_err(|e| OxError::Transport(e.to_string()))?;
     let mut wire = OxByteStream::new(send, recv);
     wire.set_priority(oxssh_core::StreamPriority::Forward);
-    write_message(
-        &mut wire,
-        &OxMessage::ForwardLease {
-            request: req.clone(),
-        },
-    )
-    .await?;
+    oxssh_proto::write_forward_lease(&mut wire, req).await?;
     match read_message(&mut wire).await? {
         OxMessage::ChannelResponse {
             ok: true,
@@ -180,7 +174,7 @@ pub(super) async fn direct(
     port: u16,
     resumable: Option<watch::Receiver<bool>>,
     socks: bool,
-) -> Result<ForwardedStream> {
+) -> Result<RegistryStream> {
     if let Some(stop) = resumable {
         while current(&mut links).is_some_and(|c| c.connection().close_reason().is_some()) {
             links
@@ -196,7 +190,7 @@ pub(super) async fn direct(
             socks,
         )
         .await?;
-        return Ok(ForwardedStream::Resumable(stream));
+        return Ok(RegistryStream::Resumable(stream));
     }
     let connector = links.borrow().clone();
     match endpoint {
@@ -206,6 +200,7 @@ pub(super) async fn direct(
         ForwardEndpoint::Unix(path) => connector.open_streamlocal(&path.to_string_lossy()).await,
         ForwardEndpoint::Udp { .. } => Err(OxError::Config("stream cannot forward to UDP".into())),
     }
+    .map(RegistryStream::from)
 }
 
 impl ForwardRegistryActor {
@@ -274,7 +269,7 @@ impl ForwardRegistryActor {
                         return;
                     };
                     if let Some(target) = target {
-                        pump_reverse_target(ForwardedStream::Resumable(socket), target).await;
+                        pump_reverse_target(RegistryStream::Resumable(socket), target).await;
                     } else {
                         let _ = serve_socks_stream(
                             socket,

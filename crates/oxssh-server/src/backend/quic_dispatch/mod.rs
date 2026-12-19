@@ -7,24 +7,30 @@ mod resume;
 mod sessions;
 
 impl OxServerRuntime {
+    pub(super) fn handle_lease(&self, open: oxssh_transport::oxssh_quic::LeaseOpen) {
+        let Some(entry) = self.ox_conns.get(&open.connection) else {
+            return;
+        };
+        let conn = &entry.conn;
+        let allowed = if conn.scoped_session_id.is_none()
+            && conn.connection().stable_id() == open.transport_id
+        {
+            let policy = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+            crate::forwarding::leases::authorize(policy, &open.request, &entry.account).ok()
+        } else {
+            None
+        };
+        self.leases.open(
+            conn.username.clone(),
+            conn.peer_addr,
+            open.request,
+            open.stream,
+            allowed,
+        );
+    }
+
     pub(super) async fn handle_ox_event(&mut self, event: OxServerEvent) {
         match event {
-            OxServerEvent::ForwardLease {
-                conn,
-                request,
-                stream,
-            } => {
-                let allowed = self
-                    .ox_conns
-                    .get(&conn.conn_id)
-                    .filter(|_| conn.scoped_session_id.is_none())
-                    .and_then(|entry| {
-                        let policy = ForwardingPolicy::new(&entry.effective, &conn.permissions);
-                        crate::forwarding::leases::authorize(policy, &request, &entry.account).ok()
-                    });
-                self.leases
-                    .open(conn.username, conn.peer_addr, request, stream, allowed);
-            }
             OxServerEvent::ZeroRttResumeCheck {
                 username,
                 peer_addr,

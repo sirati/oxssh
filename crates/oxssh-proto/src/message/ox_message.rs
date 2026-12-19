@@ -275,8 +275,6 @@ pub enum OxMessage {
     RichTransportOpen { mode: u8, max_rx_ram: u64 },
     /// Server acknowledgement for `RichTransportOpen`.
     RichTransportAck { accepted: bool, max_rx_ram: u64, message: String },
-    // Appended wire tag. Only sent after explicit extension negotiation.
-    ForwardLease { request: ForwardLease },
 }
 
 pub const FORWARD_LEASE_V1: &str = "forward-lease-v1@oxssh.dev";

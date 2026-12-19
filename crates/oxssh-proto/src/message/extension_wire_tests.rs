@@ -39,18 +39,7 @@ fn append_only_extension_variants_roundtrip_and_preserve_existing_tags() {
         hello
     );
 
-    let lease = OxMessage::ForwardLease {
-        request: ForwardLease {
-            id: SessionId([1; 16]),
-            secret: ResumeSecret([99; 32]),
-            generation: 1,
-            endpoint: oxssh_core::ForwardEndpoint::Unix("/tmp/fixture.sock".into()),
-            kind: LeaseKind::Accepted,
-        },
-    };
-    assert_eq!(format!("{lease:?}"), "ForwardLease");
     let msgs = vec![
-        lease,
         OxMessage::ExtensionNegotiate {
             extensions: vec![
                 oxssh_core::EXT_BULK_TRANSPORT_V1.to_string(),
@@ -103,4 +92,35 @@ fn append_only_extension_variants_roundtrip_and_preserve_existing_tags() {
         let decoded: OxMessage = decode_payload(&encoded).expect("decode extension msg");
         assert_eq!(decoded, msg);
     }
+}
+
+#[tokio::test]
+async fn negotiated_forward_lease_keeps_its_stream_tag() {
+    let request = ForwardLease {
+        id: SessionId([1; 16]),
+        secret: ResumeSecret([99; 32]),
+        generation: 1,
+        endpoint: oxssh_core::ForwardEndpoint::Unix("/tmp/fixture.sock".into()),
+        kind: LeaseKind::Accepted,
+    };
+    let mut buf = Vec::new();
+    crate::write_forward_lease(&mut buf, &request)
+        .await
+        .unwrap();
+    let last = OxMessage::RichTransportAck {
+        accepted: true,
+        max_rx_ram: 0,
+        message: String::new(),
+    };
+    assert_eq!(encode_payload(&last).unwrap()[0], 75);
+    assert_eq!(buf[4], 76);
+    assert_eq!(buf[5..], encode_payload(&request).unwrap());
+    assert!(crate::read_message(&mut &buf[..]).await.is_err());
+    let crate::StreamHeader::Lease(decoded) =
+        crate::read_stream_header(&mut &buf[..]).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(decoded, request);
+    assert!(!format!("{decoded:?}").contains("99"));
 }

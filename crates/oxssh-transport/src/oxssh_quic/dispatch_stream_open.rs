@@ -46,14 +46,6 @@ pub(super) async fn dispatch_stream_open(
     adaptive_socket: Option<watch::Receiver<Option<Arc<AdaptiveRedundancySocket>>>>,
 ) {
     let ev = match hdr {
-        OxMessage::ForwardLease { request } => {
-            set_stream_priority(&send, StreamPriority::Forward);
-            OxServerEvent::ForwardLease {
-                conn: conn_handle,
-                request,
-                stream: OxByteStream::new(send, recv),
-            }
-        }
         OxMessage::SessionOpen { name, persist } => {
             set_stream_priority(&send, StreamPriority::Shell);
             OxServerEvent::SessionOpen {

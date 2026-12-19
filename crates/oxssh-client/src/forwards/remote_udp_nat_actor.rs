@@ -152,13 +152,16 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-pub(super) async fn pump_reverse_target(remote: ForwardedStream, target: ForwardEndpoint) {
+pub(super) async fn pump_reverse_target(
+    remote: impl Into<RegistryStream>,
+    target: ForwardEndpoint,
+) {
     match target {
         ForwardEndpoint::Tcp { host, port } => {
             match TcpStream::connect((host.as_str(), port)).await {
                 Ok(local) => {
                     let _ = local.set_nodelay(true);
-                    let _ = pump_forwarded_stream(local, remote).await;
+                    let _ = pump_registry_stream(local, remote).await;
                 }
                 Err(e) => {
                     debug!(host = %host, port, error = %e, "reverse TCP forward local connect failed");
@@ -170,7 +173,7 @@ pub(super) async fn pump_reverse_target(remote: ForwardedStream, target: Forward
             {
                 match tokio::net::UnixStream::connect(&path).await {
                     Ok(local) => {
-                        let _ = pump_forwarded_stream(local, remote).await;
+                        let _ = pump_registry_stream(local, remote).await;
                     }
                     Err(e) => {
                         debug!(path = %path.display(), error = %e, "reverse Unix forward local connect failed");

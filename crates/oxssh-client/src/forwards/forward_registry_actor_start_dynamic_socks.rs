@@ -34,7 +34,7 @@ impl ForwardRegistryActor {
                                 let conns_clone = Arc::clone(&conns);
                                 tokio::spawn(async move {
                                     let _guard = ActiveConnGuard::enter(conns_clone);
-                                    let res = serve_socks_stream(
+                                    let res = serve_registry_socks(
                                         stream,
                                         peer,
                                         move |target_host, target_port, peer_addr| async move {

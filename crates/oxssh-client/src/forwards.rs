@@ -83,7 +83,6 @@ pub enum ForwardConnector {
 
 /// Unified bidirectional remote stream for TCP, Stdio, Unix, Agent, and X11 forwarding.
 pub enum ForwardedStream {
-    Resumable(tokio::io::DuplexStream),
     OxQuic(OxByteStream),
     Ssh3(Ssh3TcpStream),
     Ssh2(ChannelStream<oxssh_ssh2::russh::client::Msg>),

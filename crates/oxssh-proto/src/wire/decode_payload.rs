@@ -18,6 +18,10 @@ pub fn encode_message(msg: &OxMessage) -> Result<Vec<u8>> {
 
 /// Decode a single `OxMessage` from an async reader with strict length cap.
 pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<OxMessage> {
+    decode_payload(&read_frame_bytes(reader).await?)
+}
+
+async fn read_frame_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Zeroizing<Vec<u8>>> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     reader.read_exact(&mut hdr).await?;
     let len = u32::from_be_bytes(hdr) as usize;
@@ -29,7 +33,47 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<OxMess
     }
     let mut buf = Zeroizing::new(vec![0u8; len]);
     reader.read_exact(&mut buf).await?;
-    decode_payload(&buf)
+    Ok(buf)
+}
+
+// Wire tag 76 follows RichTransportAck. It is reserved for stream opens only.
+// Keep extension dispatch separate from the exhaustive public OxMessage enum.
+const LEASE_TAG: u8 = 76;
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StreamHeader {
+    Message(OxMessage),
+    Lease(crate::ForwardLease),
+}
+
+pub async fn read_stream_header<R: AsyncRead + Unpin>(reader: &mut R) -> Result<StreamHeader> {
+    let frame = read_frame_bytes(reader).await?;
+    if frame[0] == LEASE_TAG {
+        decode_payload(&frame[1..]).map(StreamHeader::Lease)
+    } else {
+        decode_payload(&frame).map(StreamHeader::Message)
+    }
+}
+
+/// Write a negotiated forwarding stream header using the same frame limit as control messages.
+pub async fn write_forward_lease<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request: &crate::ForwardLease,
+) -> Result<()> {
+    let bytes = Zeroizing::new(encode_payload(request)?);
+    let len = bytes.len() + 1;
+    if len > MAX_FRAME_BYTES {
+        return Err(OxError::FrameTooLarge {
+            actual: len,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    writer.write_u32(len as u32).await?;
+    writer.write_u8(LEASE_TAG).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 /// Write a single `OxMessage` to an async writer and flush.

@@ -91,13 +91,6 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     match remote {
-        ForwardedStream::Resumable(mut stream) => Ok(tokio::io::copy_bidirectional_with_sizes(
-            &mut local,
-            &mut stream,
-            FORWARD_COPY_BUF_BYTES,
-            FORWARD_COPY_BUF_BYTES,
-        )
-        .await?),
         ForwardedStream::OxQuic(mut r) => {
             let counts = tokio::io::copy_bidirectional_with_sizes(
                 &mut local,
@@ -193,4 +186,36 @@ pub async fn run_stdio_forward(
 ) -> Result<()> {
     let remote = transport.open_stdio(target_host, target_port).await?;
     pump_stdio(tokio::io::stdin(), tokio::io::stdout(), remote).await
+}
+
+// Keep replay plumbing private so callers can still exhaustively match
+// the published ForwardedStream variants.
+pub(super) enum RegistryStream {
+    Plain(Box<ForwardedStream>),
+    Resumable(tokio::io::DuplexStream),
+}
+
+impl From<ForwardedStream> for RegistryStream {
+    fn from(stream: ForwardedStream) -> Self {
+        Self::Plain(Box::new(stream))
+    }
+}
+
+pub(super) async fn pump_registry_stream<S>(
+    mut local: S,
+    remote: impl Into<RegistryStream>,
+) -> Result<(u64, u64)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match remote.into() {
+        RegistryStream::Plain(stream) => pump_forwarded_stream(local, *stream).await,
+        RegistryStream::Resumable(mut stream) => Ok(tokio::io::copy_bidirectional_with_sizes(
+            &mut local,
+            &mut stream,
+            FORWARD_COPY_BUF_BYTES,
+            FORWARD_COPY_BUF_BYTES,
+        )
+        .await?),
+    }
 }
