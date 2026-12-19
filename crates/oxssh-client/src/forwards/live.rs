@@ -7,7 +7,55 @@ pub(super) struct LiveForward {
 }
 
 impl ForwardRegistryActor {
+    pub(super) fn track_listener(&mut self, f: &ManagedForward) {
+        use oxssh_platform::{current_euid, inventory::Registration};
+        let name = match f.spec {
+            ForwardSpec::Local { .. } => "-L",
+            ForwardSpec::Remote { .. } => "-R",
+            ForwardSpec::DynamicSocks { .. } => "-D",
+            ForwardSpec::ReverseDynamicSocks { .. } => "-R SOCKS",
+            ForwardSpec::Stdio { .. } => "-W",
+        };
+        let mut detail = format!(
+            "outgoing listener {name} {} (bound {})",
+            format_forward_spec(&f.spec),
+            f.bound_addr
+        );
+        if let Some(destination) = &self.destination {
+            detail.push_str(" via ");
+            detail.push_str(destination);
+        }
+        self.inventory
+            .insert(f.id, Registration::track(current_euid(), detail, false));
+    }
+
+    pub(super) async fn refresh_inventory(&mut self) {
+        self.update_availability();
+        let mut stop = Vec::new();
+        for (id, reg) in &self.inventory {
+            if reg.is_stopped()
+                || (!self.retry.contains_key(id)
+                    && self.forwards.get(id).is_some_and(|f| *f.stop_tx.borrow()))
+            {
+                stop.push(*id);
+            }
+        }
+        for id in stop {
+            let _ = self.remove_and_stop(id).await;
+        }
+        self.publish();
+    }
+
+    fn update_availability(&self) {
+        let disconnected = matches!(&*self.connector_tx.borrow(),ForwardConnector::Transport(t)
+            if t.as_ox_quic().is_some_and(|c|c.connection().close_reason().is_some()));
+        for (id, reg) in &self.inventory {
+            reg.set_detached(disconnected || self.retry.contains_key(id));
+        }
+    }
+
     pub(super) fn publish(&self) {
+        self.update_availability();
         let mut entries: Vec<_> = self
             .forwards
             .values()
@@ -86,6 +134,9 @@ impl ForwardRegistryActor {
             Ok(Ok(mut f)) => {
                 f.spec = original;
                 self.forwards.insert(id, f);
+                if let Some(reg) = self.inventory.get(&id) {
+                    reg.set_detached(false);
+                }
                 self.retry.remove(&id);
                 info!(id, "restored reverse forward");
                 self.publish();

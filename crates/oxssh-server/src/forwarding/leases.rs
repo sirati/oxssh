@@ -63,6 +63,7 @@ pub(crate) fn authorize(
 
 pub(crate) struct Hub(mpsc::Sender<Open>);
 struct Open {
+    peer: SocketAddr,
     user: String,
     req: ForwardLease,
     auth: Authority,
@@ -71,6 +72,7 @@ struct Open {
 }
 
 struct Lease {
+    revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     user: String,
     req: ForwardLease,
     auth: Authority,
@@ -118,8 +120,36 @@ impl Hub {
         let weak = tx.downgrade();
         tokio::spawn(async move {
             let mut leases = HashMap::<SessionId, Lease>::new();
+            let mut revoked = std::collections::VecDeque::new();
             while let Some(mut open) = rx.recv().await {
-                leases.retain(|_, entry| !entry.tx.is_closed());
+                leases.retain(|id, entry| {
+                    if entry.revoked.load(std::sync::atomic::Ordering::Acquire) {
+                        if revoked.len() >= MAX_TOTAL {
+                            revoked.pop_front();
+                        }
+                        revoked.push_back(*id);
+                        false
+                    } else {
+                        !entry.tx.is_closed()
+                    }
+                });
+                if revoked.contains(&open.req.id) {
+                    if let Some(mut wire) = open.wire.take() {
+                        tokio::spawn(async move {
+                            let _ = write_message(
+                                &mut wire,
+                                &OxMessage::ChannelResponse {
+                                    ok: false,
+                                    bound_port: None,
+                                    message: "forward stopped locally".into(),
+                                },
+                            )
+                            .await;
+                            let _ = wire.finish();
+                        });
+                    }
+                    continue;
+                }
                 let req = &open.req;
                 if let Some(old) = leases.get_mut(&req.id) {
                     if let Some(wire) = open.wire {
@@ -158,16 +188,18 @@ impl Hub {
                 if let Some(wire) = open.wire.take() {
                     let _ = tx.try_send(wire);
                 }
+                let revoked = std::sync::Arc::default();
                 leases.insert(
                     req.id,
                     Lease {
+                        revoked: std::sync::Arc::clone(&revoked),
                         user: open.user.clone(),
                         req: req.clone(),
                         auth: open.auth.clone(),
                         tx,
                     },
                 );
-                tokio::spawn(serve(open, weak.clone(), links));
+                tokio::spawn(serve(open, weak.clone(), links, revoked));
             }
         });
         Self(tx)
@@ -176,6 +208,7 @@ impl Hub {
     pub(crate) fn open(
         &self,
         user: String,
+        peer: SocketAddr,
         req: ForwardLease,
         wire: OxByteStream,
         auth: Option<Authority>,
@@ -185,6 +218,7 @@ impl Hub {
             return;
         };
         if let Err(e) = self.0.try_send(Open {
+            peer,
             user,
             req,
             wire: Some(wire),
@@ -197,91 +231,10 @@ impl Hub {
     }
 }
 
-async fn serve(
-    mut open: Open,
-    hub: mpsc::WeakSender<Open>,
-    mut links: mpsc::Receiver<OxByteStream>,
-) {
-    let mut state = ReplayStream::default();
-    let (mut socket, port) =
-        match tokio::time::timeout(Duration::from_secs(20), prepare(&mut open, hub)).await {
-            Ok(Ok(pair)) => pair,
-            _ => {
-                if let Ok(wire) = links.try_recv() {
-                    reject(wire);
-                }
-                return;
-            }
-        };
-    let mut current = None;
-    loop {
-        let mut wire = match current.take() {
-            Some(w) => w,
-            None => match tokio::time::timeout(DETACHED, links.recv()).await {
-                Ok(Some(w)) => w,
-                _ => return,
-            },
-        };
-        // A newer authenticated attachment preempts even a half-open old path.
-        tokio::select! {
-            biased;
-            next = links.recv() => {
-                if next.is_none() { return; }
-                current = next;
-            }
-            result = async {
-                reply(&mut wire, true, port).await.ok()?;
-                state.attach(&mut socket, &mut wire).await.ok()
-            } => if result.is_some() { return; }
-        }
-    }
-}
-
+mod serve;
+use serve::serve;
 mod listener;
 use listener::prepare;
 
-#[test]
-fn reattachment_requires_the_same_authority_and_a_new_generation() {
-    let (tx, _links) = mpsc::channel(1);
-    let auth = Authority {
-        uid: 1000,
-        gid: 1000,
-        bind: None,
-    };
-    let mut req = ForwardLease {
-        id: SessionId([1; 16]),
-        secret: ResumeSecret([2; 32]),
-        generation: 1,
-        endpoint: ForwardEndpoint::Tcp {
-            host: "localhost".into(),
-            port: 8080,
-        },
-        kind: LeaseKind::Connect,
-    };
-    let lease = Lease {
-        user: "alice".into(),
-        auth: auth.clone(),
-        req: req.clone(),
-        tx,
-    };
-    assert!(!lease.permits("alice", &auth, &req));
-    req.generation += 1;
-    assert!(lease.permits("alice", &auth, &req));
-    assert!(!lease.permits("bob", &auth, &req));
-    assert!(!lease.permits(
-        "alice",
-        &Authority {
-            uid: 1001,
-            ..auth.clone()
-        },
-        &req
-    ));
-    let mut bad = req.clone();
-    bad.kind = LeaseKind::Accepted;
-    assert!(!lease.permits("alice", &auth, &bad));
-    bad = req.clone();
-    bad.endpoint = ForwardEndpoint::Unix("/tmp/example.sock".into());
-    assert!(!lease.permits("alice", &auth, &bad));
-    req.secret = ResumeSecret([3; 32]);
-    assert!(!lease.permits("alice", &auth, &req));
-}
+#[cfg(test)]
+mod tests;

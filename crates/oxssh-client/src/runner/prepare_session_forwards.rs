@@ -10,7 +10,16 @@ pub(super) async fn prepare_session_forwards(
         stream_local_bind_unlink: resolved.stream_local_bind_unlink,
         ..ForwardOptions::default()
     };
-    let mut forward_registry = ForwardRegistryActor::spawn(transport.clone(), fwd_opts);
+    let mut forward_registry = ForwardRegistryActor::spawn_for(
+        transport.clone().into(),
+        fwd_opts,
+        Some(format!(
+            "{}@{} ({})",
+            resolved.user,
+            resolved.hostname,
+            transport.protocol_name()
+        )),
+    );
     let (aux_stop_tx, aux_stop_rx) = watch::channel(false);
 
     if !resolved.clear_all_forwardings {

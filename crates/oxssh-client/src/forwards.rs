@@ -152,7 +152,7 @@ struct ManagedForward {
     stop_tx: watch::Sender<bool>,
     active_conns: Arc<AtomicUsize>,
     remote_cancel: RemoteCancelHook,
-    local_unix_cleanup: Option<PathBuf>,
+    local_unix_cleanup: Option<(PathBuf, u64, u64)>,
 }
 
 #[allow(
@@ -203,6 +203,8 @@ pub struct ForwardRegistryActor {
     cmd_rx: mpsc::Receiver<RegistryCmd>,
     next_id: ForwardId,
     forwards: HashMap<ForwardId, ManagedForward>,
+    inventory: HashMap<ForwardId, oxssh_platform::inventory::Registration>,
+    destination: Option<String>,
     lease_stop: watch::Sender<bool>,
     resumable: bool,
     probed: bool,

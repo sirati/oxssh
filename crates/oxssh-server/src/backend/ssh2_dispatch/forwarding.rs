@@ -55,7 +55,14 @@ impl OxServerRuntime {
     ) {
         if let Some(entry) = self.ssh2_conns.get(&conn_id) {
             let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
-            spawn_ssh2_direct_tcp(pol, host_to_connect, port_to_connect, channel, acceptor);
+            spawn_ssh2_direct_tcp_owned(
+                Some(entry.account.uid),
+                pol,
+                host_to_connect,
+                port_to_connect,
+                channel,
+                acceptor,
+            );
         } else {
             tokio::spawn(async move {
                 acceptor
@@ -103,8 +110,15 @@ impl OxServerRuntime {
     ) {
         let res = if let Some(entry) = self.ssh2_conns.get_mut(&conn_id) {
             let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
-            handle_ssh2_reverse_tcp_listen(pol, &mut entry.forwards, address, port, session_handle)
-                .await
+            handle_ssh2_reverse_tcp_listen_owned(
+                Some(entry.account.uid),
+                pol,
+                &mut entry.forwards,
+                address,
+                port,
+                session_handle,
+            )
+            .await
         } else {
             oxssh_ssh2::TcpipForwardReply::Rejected
         };

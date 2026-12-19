@@ -14,6 +14,17 @@ use rand::RngCore;
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().is_some_and(|s| s == "--forwards") {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|rt| rt.block_on(oxssh_platform::inventory::query(&raw_args[1..])));
+        if let Err(e) = result {
+            eprintln!("oxssh: {e}");
+            std::process::exit(EXIT_CODE_ERROR);
+        }
+        return;
+    }
     let parsed = match CliArgs::parse_from(raw_args.iter().cloned()) {
         Ok(a) => a,
         Err(e) => {
@@ -54,6 +65,7 @@ fn main() {
     };
 
     let exit_code = rt.block_on(async move {
+        let _inventory = oxssh_platform::inventory::install();
         match ClientRunner::run(parsed).await {
             Ok(code) => code,
             Err(e) => {

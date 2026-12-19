@@ -84,12 +84,31 @@ impl<B: MuxBackend> ControlMasterActor<B> {
 
         let mut pending_ack: Option<oneshot::Receiver<()>> = None;
 
+        let mut inventory = Some(oxssh_platform::inventory::Registration::track(
+            oxssh_platform::current_euid(),
+            format!(
+                "outgoing ControlMaster {}",
+                self.config.control_path.display()
+            ),
+            false,
+        ));
         let reason = loop {
+            if self.listener.is_none() {
+                inventory = None;
+            }
             if let Some(reason) = self.check_immediate_exit() {
                 break reason;
             }
 
             tokio::select! {
+                () = async {
+                    if let Some(reg)=&mut inventory { reg.cancelled().await; }
+                    else { std::future::pending::<()>().await; }
+                } => {
+                    // Same semantics as -O stop. Attached sessions may finish.
+                    self.stopping = true;
+                    self.listener = None;
+                }
                 () = &mut backend_closed => {
                     tracing::info!(
                         control_path = %self.config.control_path.display(),

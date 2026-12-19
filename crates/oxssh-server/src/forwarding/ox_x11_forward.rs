@@ -156,7 +156,8 @@ pub fn spawn_ox_tunnel_open(
 // SSHv2 (`russh`) Forwarding Handlers
 // ============================================================================
 
-pub fn spawn_ssh2_direct_tcp(
+pub(crate) fn spawn_ssh2_direct_tcp_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     host_to_connect: String,
     port_to_connect: u16,
@@ -173,25 +174,29 @@ pub fn spawn_ssh2_direct_tcp(
         return;
     }
 
-    tokio::spawn(async move {
-        match TcpStream::connect((host_to_connect.as_str(), port_to_connect)).await {
-            Ok(mut tcp) => {
-                let _ = tcp.set_nodelay(true);
-                acceptor.accept().await;
-                let mut stream = channel.into_stream();
-                let _ = tokio::io::copy_bidirectional_with_sizes(
-                    &mut stream,
-                    &mut tcp,
-                    256 * 1024,
-                    256 * 1024,
-                )
-                .await;
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming stream {host_to_connect}:{port_to_connect}"),
+        async move {
+            match TcpStream::connect((host_to_connect.as_str(), port_to_connect)).await {
+                Ok(mut tcp) => {
+                    let _ = tcp.set_nodelay(true);
+                    acceptor.accept().await;
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                        &mut stream,
+                        &mut tcp,
+                        256 * 1024,
+                        256 * 1024,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    acceptor.reject(ChannelOpenFailure::ConnectFailed).await;
+                }
             }
-            Err(_) => {
-                acceptor.reject(ChannelOpenFailure::ConnectFailed).await;
-            }
-        }
-    });
+        },
+    );
 }
 
 pub fn spawn_ssh2_direct_streamlocal(
@@ -223,24 +228,28 @@ pub fn spawn_ssh2_direct_streamlocal(
             });
             return;
         }
-        tokio::spawn(async move {
-            match tokio::net::UnixStream::connect(&socket_path).await {
-                Ok(mut uds) => {
-                    acceptor.accept().await;
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional_with_sizes(
-                        &mut stream,
-                        &mut uds,
-                        256 * 1024,
-                        256 * 1024,
-                    )
-                    .await;
+        legacy_api::spawn_forward(
+            Some(uid),
+            format!("incoming stream {socket_path}"),
+            async move {
+                match tokio::net::UnixStream::connect(&socket_path).await {
+                    Ok(mut uds) => {
+                        acceptor.accept().await;
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional_with_sizes(
+                            &mut stream,
+                            &mut uds,
+                            256 * 1024,
+                            256 * 1024,
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        acceptor.reject(ChannelOpenFailure::ConnectFailed).await;
+                    }
                 }
-                Err(_) => {
-                    acceptor.reject(ChannelOpenFailure::ConnectFailed).await;
-                }
-            }
-        });
+            },
+        );
     }
 
     #[cfg(not(unix))]

@@ -62,7 +62,8 @@ where
     reader_task.abort();
 }
 
-pub fn spawn_ssh3_direct_tcp(
+pub(crate) fn spawn_ssh3_direct_tcp_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     target_host: String,
     target_port: u16,
@@ -71,15 +72,20 @@ pub fn spawn_ssh3_direct_tcp(
     if policy.check_local_tcp(&target_host, target_port).is_err() {
         return;
     }
-    tokio::spawn(async move {
-        if let Ok(tcp) = TcpStream::connect((target_host.as_str(), target_port)).await {
-            let _ = tcp.set_nodelay(true);
-            bridge_ssh3_tcp_stream(stream, tcp).await;
-        }
-    });
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming stream {target_host}:{target_port}"),
+        async move {
+            if let Ok(tcp) = TcpStream::connect((target_host.as_str(), target_port)).await {
+                let _ = tcp.set_nodelay(true);
+                bridge_ssh3_tcp_stream(stream, tcp).await;
+            }
+        },
+    );
 }
 
-pub fn spawn_ssh3_direct_udp(
+pub(crate) fn spawn_ssh3_direct_udp_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     target_host: String,
     target_port: u16,
@@ -88,51 +94,55 @@ pub fn spawn_ssh3_direct_udp(
     if policy.check_local_udp(&target_host, target_port).is_err() {
         return;
     }
-    tokio::spawn(async move {
-        let target_addr: SocketAddr =
-            match tokio::net::lookup_host((target_host.as_str(), target_port)).await {
-                Ok(mut it) => match it.next() {
-                    Some(a) => a,
-                    None => return,
-                },
-                Err(_) => return,
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming stream udp/{target_host}:{target_port}"),
+        async move {
+            let target_addr: SocketAddr =
+                match tokio::net::lookup_host((target_host.as_str(), target_port)).await {
+                    Ok(mut it) => match it.next() {
+                        Some(a) => a,
+                        None => return,
+                    },
+                    Err(_) => return,
+                };
+            let bind_ip = if target_addr.is_ipv6() {
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
             };
-        let bind_ip = if target_addr.is_ipv6() {
-            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        };
-        let Ok(sock) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await else {
-            return;
-        };
-        if sock.connect(target_addr).await.is_err() {
-            return;
-        }
+            let Ok(sock) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await else {
+                return;
+            };
+            if sock.connect(target_addr).await.is_err() {
+                return;
+            }
 
-        let mut buf = vec![0u8; 65_535];
-        loop {
-            tokio::select! {
-                dgram = channel.recv() => {
-                    match dgram {
-                        Some(payload) => {
-                            let _ = sock.send(&payload).await;
-                        }
-                        None => break,
-                    }
-                }
-                res = sock.recv(&mut buf) => {
-                    match res {
-                        Ok(n) => {
-                            if channel.send(&buf[..n]).is_err() {
-                                break;
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                tokio::select! {
+                    dgram = channel.recv() => {
+                        match dgram {
+                            Some(payload) => {
+                                let _ = sock.send(&payload).await;
                             }
+                            None => break,
                         }
-                        Err(_) => break,
+                    }
+                    res = sock.recv(&mut buf) => {
+                        match res {
+                            Ok(n) => {
+                                if channel.send(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
                     }
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 pub fn handle_ssh3_agent_forward(

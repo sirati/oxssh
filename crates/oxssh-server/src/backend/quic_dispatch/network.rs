@@ -11,7 +11,14 @@ impl OxServerRuntime {
     ) {
         if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
             let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
-            spawn_ox_direct_tcp(pol, target_host, target_port, recv, responder);
+            spawn_ox_direct_tcp_owned(
+                Some(entry.account.uid),
+                pol,
+                target_host,
+                target_port,
+                recv,
+                responder,
+            );
         } else {
             tokio::spawn(async move {
                 responder.reject("not authenticated").await;
@@ -29,7 +36,15 @@ impl OxServerRuntime {
         let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
             let perms = conn.permissions.clone();
             let pol = ForwardingPolicy::new(&entry.effective, &perms);
-            handle_ox_reverse_tcp_listen(pol, &mut entry.forwards, conn, bind_host, bind_port).await
+            handle_ox_reverse_tcp_listen_owned(
+                Some(entry.account.uid),
+                pol,
+                &mut entry.forwards,
+                conn,
+                bind_host,
+                bind_port,
+            )
+            .await
         } else {
             oxssh_transport::OxControlReply::reject("not authenticated")
         };
@@ -60,7 +75,13 @@ impl OxServerRuntime {
     ) {
         if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
             let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
-            spawn_ox_direct_udp(pol, target_host, target_port, responder);
+            spawn_ox_direct_udp_owned(
+                Some(entry.account.uid),
+                pol,
+                target_host,
+                target_port,
+                responder,
+            );
         } else {
             tokio::spawn(async move {
                 responder.reject("not authenticated").await;
@@ -78,7 +99,8 @@ impl OxServerRuntime {
     ) {
         if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
             let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
-            handle_ox_reverse_udp_listen(
+            handle_ox_reverse_udp_listen_owned(
+                Some(entry.account.uid),
                 pol,
                 &mut entry.forwards,
                 channel_id,

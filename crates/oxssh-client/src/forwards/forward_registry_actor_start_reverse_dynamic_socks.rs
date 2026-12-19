@@ -243,6 +243,7 @@ impl ForwardRegistryActor {
 
     pub(super) async fn remove_and_stop(&mut self, id: ForwardId) -> Result<()> {
         self.retry.remove(&id);
+        self.inventory.remove(&id);
         let Some(managed) = self.forwards.remove(&id) else {
             return Ok(());
         };

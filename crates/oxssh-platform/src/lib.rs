@@ -23,6 +23,7 @@
 //! anywhere in this crate.
 
 pub mod agent;
+pub mod inventory;
 pub mod ipc;
 pub mod netmon;
 #[cfg(target_os = "linux")]
@@ -39,9 +40,7 @@ pub use agent::{
 };
 pub use ipc::{LocalIpcListener, LocalIpcStream};
 #[cfg(unix)]
-pub use ipc::{
-    set_fd_cloexec, unix_stream_from_inherited_fd,
-};
+pub use ipc::{set_fd_cloexec, unix_stream_from_inherited_fd};
 pub use netmon::{
     ClockJumpDetector, DEFAULT_NETMON_POLL_INTERVAL, DEFAULT_WAKE_JUMP_THRESHOLD,
     NetworkChangeEvent, current_network_fingerprint, probe_route_local_ip,

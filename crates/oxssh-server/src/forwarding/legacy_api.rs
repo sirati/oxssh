@@ -1,0 +1,111 @@
+//! Preserve the standalone forwarding entry points. Daemon dispatch supplies
+//! the authenticated account UID to the corresponding internal functions.
+use super::*;
+
+pub(super) fn spawn_forward(
+    uid: Option<u32>,
+    detail: String,
+    task: impl Future<Output = ()> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        if let Some(uid) = uid {
+            let mut handle = oxssh_platform::inventory::Registration::track(uid, detail, false);
+            tokio::select! {
+                biased;
+                _=handle.cancelled()=>{},
+                _=task=>{},
+            }
+        } else {
+            task.await;
+        }
+    });
+}
+
+pub fn spawn_ox_direct_tcp(
+    policy: ForwardingPolicy<'_>,
+    target_host: String,
+    target_port: u16,
+    recv: quinn::RecvStream,
+    responder: OxChannelResponder,
+) {
+    spawn_ox_direct_tcp_owned(None, policy, target_host, target_port, recv, responder)
+}
+
+pub fn spawn_ox_direct_udp(
+    policy: ForwardingPolicy<'_>,
+    target_host: String,
+    target_port: u16,
+    responder: OxUdpChannelResponder,
+) {
+    spawn_ox_direct_udp_owned(None, policy, target_host, target_port, responder)
+}
+
+pub async fn handle_ox_reverse_tcp_listen(
+    policy: ForwardingPolicy<'_>,
+    state: &mut ConnectionForwardState,
+    conn: OxServerConnectionHandle,
+    bind_host: String,
+    bind_port: u16,
+) -> OxControlReply {
+    handle_ox_reverse_tcp_listen_owned(None, policy, state, conn, bind_host, bind_port).await
+}
+
+pub async fn handle_ox_reverse_udp_listen(
+    policy: ForwardingPolicy<'_>,
+    state: &mut ConnectionForwardState,
+    channel_id: u32,
+    bind_host: String,
+    bind_port: u16,
+    responder: OxUdpChannelResponder,
+) {
+    handle_ox_reverse_udp_listen_owned(
+        None, policy, state, channel_id, bind_host, bind_port, responder,
+    )
+    .await
+}
+
+pub async fn handle_ssh2_reverse_tcp_listen(
+    policy: ForwardingPolicy<'_>,
+    state: &mut ConnectionForwardState,
+    bind_host: String,
+    bind_port: u16,
+    session_handle: oxssh_ssh2::russh::server::Handle,
+) -> TcpipForwardReply {
+    handle_ssh2_reverse_tcp_listen_owned(None, policy, state, bind_host, bind_port, session_handle)
+        .await
+}
+
+pub fn spawn_ssh2_direct_tcp(
+    policy: ForwardingPolicy<'_>,
+    host_to_connect: String,
+    port_to_connect: u16,
+    channel: oxssh_ssh2::russh::Channel<oxssh_ssh2::russh::server::Msg>,
+    acceptor: ChannelOpenAcceptor,
+) {
+    spawn_ssh2_direct_tcp_owned(
+        None,
+        policy,
+        host_to_connect,
+        port_to_connect,
+        channel,
+        acceptor,
+    )
+}
+
+pub fn spawn_ssh3_direct_tcp(
+    policy: ForwardingPolicy<'_>,
+    target_host: String,
+    target_port: u16,
+    stream: Ssh3TcpStream,
+) {
+    spawn_ssh3_direct_tcp_owned(None, policy, target_host, target_port, stream)
+}
+
+pub fn spawn_ssh3_direct_udp(
+    policy: ForwardingPolicy<'_>,
+    target_host: String,
+    target_port: u16,
+    channel: Ssh3UdpChannel,
+) {
+    spawn_ssh3_direct_udp_owned(None, policy, target_host, target_port, channel)
+}

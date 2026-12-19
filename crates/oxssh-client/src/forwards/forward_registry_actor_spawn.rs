@@ -6,11 +6,20 @@ impl ForwardRegistryActor {
         connector: impl Into<ForwardConnector>,
         options: ForwardOptions,
     ) -> ForwardRegistryHandle {
-        let (connector_tx, link) = watch::channel(connector.into());
+        Self::spawn_for(connector.into(), options, None)
+    }
+
+    pub(crate) fn spawn_for(
+        connector: ForwardConnector,
+        options: ForwardOptions,
+        destination: Option<String>,
+    ) -> ForwardRegistryHandle {
+        let (connector_tx, link) = watch::channel(connector);
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (snapshot_tx, snapshot) = watch::channel(Vec::new());
         let actor = Self {
             snapshot_tx,
+            destination,
             lease_stop: watch::channel(false).0,
             resumable: false,
             probed: false,
@@ -20,6 +29,7 @@ impl ForwardRegistryActor {
             cmd_rx,
             next_id: 1,
             forwards: HashMap::new(),
+            inventory: HashMap::new(),
             ssh3_reverse_tx: None,
         };
         tokio::spawn(actor.run());
@@ -41,6 +51,7 @@ impl ForwardRegistryActor {
             let cmd = tokio::select! {
                 cmd = self.cmd_rx.recv() => match cmd { Some(c)=>c, None=>break },
                 _ = tick.tick(), if !self.forwards.is_empty() => {
+                    self.refresh_inventory().await;
                     self.retry_forwards().await;
                     continue;
                 }
@@ -90,6 +101,7 @@ impl ForwardRegistryActor {
         let managed = self.start_forward(id, spec).await?;
         self.next_id = self.next_id.saturating_add(1);
         let entry = managed.snapshot();
+        self.track_listener(&managed);
         self.forwards.insert(id, managed);
         self.publish();
         Ok(entry)

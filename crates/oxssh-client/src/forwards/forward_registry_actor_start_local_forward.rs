@@ -76,10 +76,13 @@ impl ForwardRegistryActor {
             ForwardEndpoint::Unix(local_path) => {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
+                    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
                     if self.options.stream_local_bind_unlink && local_path.exists() {
-                        let _ = std::fs::remove_file(&local_path);
+                        if !local_path.symlink_metadata()?.file_type().is_socket() {
+                            return Err(OxError::Config("refusing to unlink a non-socket".into()));
+                        }
+                        std::fs::remove_file(&local_path)?;
                     }
                     let listener = tokio::net::UnixListener::bind(&local_path).map_err(|e| {
                         std::io::Error::new(
@@ -87,6 +90,7 @@ impl ForwardRegistryActor {
                             format!("bind [{}]: {e}", local_path.display()),
                         )
                     })?;
+                    let identity = local_path.symlink_metadata()?;
                     let mode = 0o666 & !self.options.stream_local_bind_mask;
                     let _ = std::fs::set_permissions(
                         &local_path,
@@ -142,7 +146,7 @@ impl ForwardRegistryActor {
                         stop_tx,
                         active_conns,
                         remote_cancel: RemoteCancelHook::None,
-                        local_unix_cleanup: Some(local_path),
+                        local_unix_cleanup: Some((local_path, identity.dev(), identity.ino())),
                     })
                 }
                 #[cfg(not(unix))]

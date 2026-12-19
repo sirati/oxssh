@@ -79,7 +79,13 @@ impl OxServerRuntime {
             } => {
                 if let Some(entry) = self.ssh3_conns.get(&ssh3_key(&conversation)) {
                     let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
-                    spawn_ssh3_direct_tcp(pol, target_host, target_port, stream);
+                    spawn_ssh3_direct_tcp_owned(
+                        Some(entry.account.uid),
+                        pol,
+                        target_host,
+                        target_port,
+                        stream,
+                    );
                 }
             }
             Ssh3ServerEvent::DirectUdpOpened {
@@ -91,7 +97,13 @@ impl OxServerRuntime {
             } => {
                 if let Some(entry) = self.ssh3_conns.get(&ssh3_key(&conversation)) {
                     let pol = ForwardingPolicy::new(&entry.effective, &entry.permissions);
-                    spawn_ssh3_direct_udp(pol, target_host, target_port, channel);
+                    spawn_ssh3_direct_udp_owned(
+                        Some(entry.account.uid),
+                        pol,
+                        target_host,
+                        target_port,
+                        channel,
+                    );
                 }
             }
             Ssh3ServerEvent::AuthAgentOpened {

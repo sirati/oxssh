@@ -104,6 +104,7 @@ pub(super) async fn run(cli: OxsshdCli) -> Result<()> {
     }
 
     // 5. Full daemon startup.
+    let _inventory = oxssh_platform::inventory::install();
     let (cfg, algorithms) = oxssh_server::cli::load_and_apply_config_with_algorithms(&cli)?;
     cfg.validate()?;
 

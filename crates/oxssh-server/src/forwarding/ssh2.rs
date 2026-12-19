@@ -1,6 +1,7 @@
 use super::*;
 
-pub async fn handle_ssh2_reverse_tcp_listen(
+pub(crate) async fn handle_ssh2_reverse_tcp_listen_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     state: &mut ConnectionForwardState,
     bind_host: String,
@@ -33,44 +34,48 @@ pub async fn handle_ssh2_reverse_tcp_listen(
         bind_host
     };
 
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        break;
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming reverse-listener {advertised_addr}:{actual_port}"),
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((mut tcp, peer)) = accepted else { break; };
+                        let _ = tcp.set_nodelay(true);
+                        let sh = session_handle.clone();
+                        let addr_c = advertised_addr.clone();
+                        legacy_api::spawn_forward(owner,format!("incoming reverse-stream from {peer}"),async move {
+                            if let Ok(ch) = sh
+                                .channel_open_forwarded_tcpip(
+                                    addr_c,
+                                    u32::from(actual_port),
+                                    peer.ip().to_string(),
+                                    u32::from(peer.port()),
+                                )
+                                .await
+                            {
+                                let mut s = ch.into_stream();
+                                let _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut tcp,
+                                    &mut s,
+                                    256 * 1024,
+                                    256 * 1024,
+                                )
+                                .await;
+                            }
+                        });
                     }
                 }
-                accepted = listener.accept() => {
-                    let Ok((mut tcp, peer)) = accepted else { break; };
-                    let _ = tcp.set_nodelay(true);
-                    let sh = session_handle.clone();
-                    let addr_c = advertised_addr.clone();
-                    tokio::spawn(async move {
-                        if let Ok(ch) = sh
-                            .channel_open_forwarded_tcpip(
-                                addr_c,
-                                u32::from(actual_port),
-                                peer.ip().to_string(),
-                                u32::from(peer.port()),
-                            )
-                            .await
-                        {
-                            let mut s = ch.into_stream();
-                            let _ = tokio::io::copy_bidirectional_with_sizes(
-                                &mut tcp,
-                                &mut s,
-                                256 * 1024,
-                                256 * 1024,
-                            )
-                            .await;
-                        }
-                    });
-                }
             }
-        }
-    });
+        },
+    );
 
     TcpipForwardReply::Accepted {
         bound_port: actual_port,
@@ -140,11 +145,21 @@ pub fn handle_ssh2_streamlocal_listen(
                 identity,
             },
         );
+        let mut registration = oxssh_platform::inventory::Registration::track(
+            uid,
+            format!("incoming reverse-listener {socket_path}"),
+            false,
+        );
         let sp = socket_path;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
+                    _ = registration.cancelled() => {
+                        let path = std::path::Path::new(&sp);
+                        if socket_identity(path)==Some(identity) { let _=std::fs::remove_file(path); }
+                        break;
+                    }
                     changed = stop_rx.changed() => {
                         if changed.is_err() || *stop_rx.borrow() {
                             break;
@@ -154,7 +169,7 @@ pub fn handle_ssh2_streamlocal_listen(
                         let Ok((mut uds, _)) = accepted else { break; };
                         let sh = session_handle.clone();
                         let sp_c = sp.clone();
-                        tokio::spawn(async move {
+                        legacy_api::spawn_forward(Some(uid),format!("incoming reverse-stream {}",sp),async move {
                             if let Ok(ch) = sh.channel_open_forwarded_streamlocal(sp_c).await {
                                 let mut s = ch.into_stream();
                                 let _ = tokio::io::copy_bidirectional_with_sizes(

@@ -78,6 +78,8 @@ pub struct ConnectionForwardState {
 mod tests;
 
 mod forwarding_policy;
+mod legacy_api;
+pub use legacy_api::*;
 pub(crate) mod leases;
 
 #[cfg(unix)]

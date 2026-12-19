@@ -22,7 +22,8 @@ impl OxServerRuntime {
                         let policy = ForwardingPolicy::new(&entry.effective, &conn.permissions);
                         crate::forwarding::leases::authorize(policy, &request, &entry.account).ok()
                     });
-                self.leases.open(conn.username, request, stream, allowed);
+                self.leases
+                    .open(conn.username, conn.peer_addr, request, stream, allowed);
             }
             OxServerEvent::ZeroRttResumeCheck {
                 username,

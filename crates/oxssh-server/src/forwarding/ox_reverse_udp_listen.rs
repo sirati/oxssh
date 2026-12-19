@@ -42,7 +42,8 @@ pub fn normalize_bind_key(host: &str) -> String {
 // ============================================================================
 
 /// Handle `OxServerEvent::DirectTcpOpen` and `OxServerEvent::StdioForwardOpen`.
-pub fn spawn_ox_direct_tcp(
+pub(crate) fn spawn_ox_direct_tcp_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     target_host: String,
     target_port: u16,
@@ -56,15 +57,22 @@ pub fn spawn_ox_direct_tcp(
         });
         return;
     }
-    tokio::spawn(async move {
-        if let Err(err) = serve_direct_tcp_relay(&target_host, target_port, recv, responder).await {
-            debug!(%target_host, target_port, error = %err, "direct TCP relay ended");
-        }
-    });
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming stream {target_host}:{target_port}"),
+        async move {
+            if let Err(err) =
+                serve_direct_tcp_relay(&target_host, target_port, recv, responder).await
+            {
+                debug!(%target_host, target_port, error = %err, "direct TCP relay ended");
+            }
+        },
+    );
 }
 
 /// Handle `OxServerEvent::ReverseTcpListen` (`-R` TCP).
-pub async fn handle_ox_reverse_tcp_listen(
+pub(crate) async fn handle_ox_reverse_tcp_listen_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     state: &mut ConnectionForwardState,
     conn: OxServerConnectionHandle,
@@ -93,54 +101,58 @@ pub async fn handle_ox_reverse_tcp_listen(
     }
 
     let advertised_host = bind_host;
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let (mut tcp, peer) = match accepted {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            debug!(error = %err, "reverse TCP accept failed");
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming reverse-listener {advertised_host}:{actual_port}"),
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
-                    };
-                    let _ = tcp.set_nodelay(true);
-                    let conn_c = conn.clone();
-                    let host_c = advertised_host.clone();
-                    tokio::spawn(async move {
-                        match conn_c
-                            .open_reverse_tcp_channel(
-                                &host_c,
-                                actual_port,
-                                &peer.ip().to_string(),
-                                peer.port(),
-                            )
-                            .await
-                        {
-                            Ok(mut ch) => {
-                                let _ = tokio::io::copy_bidirectional_with_sizes(
-                                    &mut tcp,
-                                    &mut ch,
-                                    256 * 1024,
-                                    256 * 1024,
-                                )
-                                .await;
-                            }
+                    }
+                    accepted = listener.accept() => {
+                        let (mut tcp, peer) = match accepted {
+                            Ok(pair) => pair,
                             Err(err) => {
-                                debug!(error = %err, "failed opening reverse TCP channel to client");
+                                debug!(error = %err, "reverse TCP accept failed");
+                                break;
                             }
-                        }
-                    });
+                        };
+                        let _ = tcp.set_nodelay(true);
+                        let conn_c = conn.clone();
+                        let host_c = advertised_host.clone();
+                        legacy_api::spawn_forward(owner,format!("incoming reverse-stream from {peer}"),async move {
+                            match conn_c
+                                .open_reverse_tcp_channel(
+                                    &host_c,
+                                    actual_port,
+                                    &peer.ip().to_string(),
+                                    peer.port(),
+                                )
+                                .await
+                            {
+                                Ok(mut ch) => {
+                                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                                        &mut tcp,
+                                        &mut ch,
+                                        256 * 1024,
+                                        256 * 1024,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    debug!(error = %err, "failed opening reverse TCP channel to client");
+                                }
+                            }
+                        });
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 
     OxControlReply::ok(Some(actual_port), "listening")
 }
@@ -161,7 +173,8 @@ pub fn handle_ox_reverse_tcp_cancel(
 }
 
 /// Handle `OxServerEvent::DirectUdpOpen` and `OxServerEvent::ProxyJumpUdpOpen`.
-pub fn spawn_ox_direct_udp(
+pub(crate) fn spawn_ox_direct_udp_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     target_host: String,
     target_port: u16,
@@ -174,15 +187,20 @@ pub fn spawn_ox_direct_udp(
         });
         return;
     }
-    tokio::spawn(async move {
-        if let Err(err) = serve_udp_relay(&target_host, target_port, responder).await {
-            debug!(%target_host, target_port, error = %err, "UDP relay ended");
-        }
-    });
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming stream udp/{target_host}:{target_port}"),
+        async move {
+            if let Err(err) = serve_udp_relay(&target_host, target_port, responder).await {
+                debug!(%target_host, target_port, error = %err, "UDP relay ended");
+            }
+        },
+    );
 }
 
 /// Handle `OxServerEvent::ReverseUdpListen` (`-R udp:...`).
-pub async fn handle_ox_reverse_udp_listen(
+pub(crate) async fn handle_ox_reverse_udp_listen_owned(
+    owner: Option<u32>,
     policy: ForwardingPolicy<'_>,
     state: &mut ConnectionForwardState,
     channel_id: u32,
@@ -222,46 +240,50 @@ pub async fn handle_ox_reverse_udp_listen(
         let _ = old.send(true);
     }
 
-    tokio::spawn(async move {
-        let (udp_sender, mut udp_receiver) = udp_ch.split();
-        let mut buf = vec![0u8; 65_535];
-        let mut last_peer: Option<SocketAddr> = None;
+    legacy_api::spawn_forward(
+        owner,
+        format!("incoming reverse-listener udp/{resolved_host}:{actual_port}"),
+        async move {
+            let (udp_sender, mut udp_receiver) = udp_ch.split();
+            let mut buf = vec![0u8; 65_535];
+            let mut last_peer: Option<SocketAddr> = None;
 
-        loop {
-            tokio::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        break;
-                    }
-                }
-                recv_res = sock.recv_from(&mut buf) => {
-                    match recv_res {
-                        Ok((n, peer)) => {
-                            last_peer = Some(peer);
-                            if udp_sender.send(peer.to_string(), buf[..n].to_vec()).await.is_err() {
-                                break;
-                            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
                         }
-                        Err(_) => break,
                     }
-                }
-                maybe_dgram = udp_receiver.recv() => {
-                    let Some((peer_str, payload)) = maybe_dgram else {
-                        break;
-                    };
-                    let target = peer_str
-                        .parse::<SocketAddr>()
-                        .ok()
-                        .or(last_peer);
-                    if let Some(addr) = target {
-                        let _ = sock.send_to(&payload, addr).await;
+                    recv_res = sock.recv_from(&mut buf) => {
+                        match recv_res {
+                            Ok((n, peer)) => {
+                                last_peer = Some(peer);
+                                if udp_sender.send(peer.to_string(), buf[..n].to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    maybe_dgram = udp_receiver.recv() => {
+                        let Some((peer_str, payload)) = maybe_dgram else {
+                            break;
+                        };
+                        let target = peer_str
+                            .parse::<SocketAddr>()
+                            .ok()
+                            .or(last_peer);
+                        if let Some(addr) = target {
+                            let _ = sock.send_to(&payload, addr).await;
+                        }
                     }
                 }
             }
-        }
-        udp_receiver.close();
-    });
+            udp_receiver.close();
+        },
+    );
 }
 
 /// Handle `OxServerEvent::ReverseUdpCancel`.

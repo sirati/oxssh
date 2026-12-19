@@ -3,8 +3,14 @@ use super::*;
 impl ForwardRegistryActor {
     pub(super) async fn stop_managed(&self, managed: ManagedForward) {
         let _ = managed.stop_tx.send(true);
-        if let Some(ref path) = managed.local_unix_cleanup {
-            let _ = std::fs::remove_file(path);
+        #[cfg(unix)]
+        if let Some((ref path, dev, ino)) = managed.local_unix_cleanup {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = path.symlink_metadata()
+                && (meta.dev(), meta.ino()) == (dev, ino)
+            {
+                let _ = std::fs::remove_file(path);
+            }
         }
         let connector = self.connector_tx.borrow().clone();
         if let ForwardConnector::Transport(transport) = connector {
@@ -83,6 +89,7 @@ impl ForwardRegistryActor {
     }
 
     pub(super) async fn shutdown_all(&mut self) {
+        self.inventory.clear();
         let all: Vec<ManagedForward> = self.forwards.drain().map(|(_, v)| v).collect();
         // Release all live flows concurrently while the authenticated connection
         // still exists. Individual cancellations use their own listener token.

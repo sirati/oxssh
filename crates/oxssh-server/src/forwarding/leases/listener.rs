@@ -72,6 +72,7 @@ pub(super) async fn prepare(
     // socket capabilities. Every data flow has its own QUIC stream and window.
     let (stream, mut control) = tokio::io::duplex(4096);
     let user = open.user.clone();
+    let peer = open.peer;
     let endpoint = req.endpoint.clone();
     let auth = auth.clone();
     tokio::spawn(async move {
@@ -93,6 +94,7 @@ pub(super) async fn prepare(
                 kind: LeaseKind::Accepted,
             };
             let msg = Open {
+                peer,
                 user: user.clone(),
                 req: req.clone(),
                 auth: auth.clone(),

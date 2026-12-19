@@ -26,27 +26,31 @@ pub fn spawn_ox_streamlocal_open(
             });
             return;
         }
-        tokio::spawn(async move {
-            match tokio::net::UnixStream::connect(&socket_path).await {
-                Ok(mut uds) => {
-                    if let Ok(send) = responder.accept(None, "connected").await {
-                        let mut ch = oxssh_transport::OxByteStream::new(send, recv);
-                        let _ = tokio::io::copy_bidirectional_with_sizes(
-                            &mut ch,
-                            &mut uds,
-                            256 * 1024,
-                            256 * 1024,
-                        )
-                        .await;
+        legacy_api::spawn_forward(
+            Some(uid),
+            format!("incoming stream {socket_path}"),
+            async move {
+                match tokio::net::UnixStream::connect(&socket_path).await {
+                    Ok(mut uds) => {
+                        if let Ok(send) = responder.accept(None, "connected").await {
+                            let mut ch = oxssh_transport::OxByteStream::new(send, recv);
+                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                &mut ch,
+                                &mut uds,
+                                256 * 1024,
+                                256 * 1024,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        responder
+                            .reject(format!("Unix connect to '{socket_path}' failed: {err}"))
+                            .await;
                     }
                 }
-                Err(err) => {
-                    responder
-                        .reject(format!("Unix connect to '{socket_path}' failed: {err}"))
-                        .await;
-                }
-            }
-        });
+            },
+        );
     }
 
     #[cfg(not(unix))]
@@ -95,11 +99,21 @@ pub fn handle_ox_streamlocal_listen(
             },
         );
 
+        let mut registration = oxssh_platform::inventory::Registration::track(
+            uid,
+            format!("incoming reverse-listener {socket_path}"),
+            false,
+        );
         let path_str = socket_path;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
+                    _ = registration.cancelled() => {
+                        let path = std::path::Path::new(&path_str);
+                        if socket_identity(path)==Some(identity) { let _=std::fs::remove_file(path); }
+                        break;
+                    }
                     changed = stop_rx.changed() => {
                         if changed.is_err() || *stop_rx.borrow() {
                             break;
@@ -112,7 +126,7 @@ pub fn handle_ox_streamlocal_listen(
                         };
                         let conn_c = conn.clone();
                         let sp = path_str.clone();
-                        tokio::spawn(async move {
+                        legacy_api::spawn_forward(Some(uid),format!("incoming reverse-stream {}",path_str),async move {
                             if let Ok(mut ch) = conn_c.open_streamlocal_channel(&sp).await {
                                 let _ = tokio::io::copy_bidirectional_with_sizes(
                                     &mut uds,
