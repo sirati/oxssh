@@ -31,7 +31,7 @@ fn strip_restore_args_removes_transient_flags_and_preserves_user_options() {
         "--wait-for-network",
         "--attach=old",
         "--shell-assist",
-        "tspapa",
+        "server",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -44,7 +44,7 @@ fn strip_restore_args_removes_transient_flags_and_preserves_user_options() {
             "--screen-diff",
             "yes",
             "--shell-assist",
-            "tspapa"
+            "server"
         ]
     );
 }
@@ -70,7 +70,7 @@ fn terminal_session_record_roundtrip_and_install_uninstall_on_symlinked_bashrc()
     std::os::unix::fs::symlink(&nix_bashrc, home.join(".bashrc")).unwrap();
 
     let report =
-        install_macos_reconnect_in(&home, &cfg, Path::new("/Users/sirati/.local/bin/oxssh"))
+        install_macos_reconnect_in(&home, &cfg, Path::new("/Users/tester/.local/bin/oxssh"))
             .expect("install hook");
     assert!(report.hook_script_path.is_file());
     #[cfg(unix)]
@@ -81,7 +81,7 @@ fn terminal_session_record_roundtrip_and_install_uninstall_on_symlinked_bashrc()
     );
 
     // Idempotent second install must not duplicate marker block.
-    let _ = install_macos_reconnect_in(&home, &cfg, Path::new("/Users/sirati/.local/bin/oxssh"))
+    let _ = install_macos_reconnect_in(&home, &cfg, Path::new("/Users/tester/.local/bin/oxssh"))
         .expect("reinstall hook");
     #[cfg(unix)]
     {
@@ -95,15 +95,15 @@ fn terminal_session_record_roundtrip_and_install_uninstall_on_symlinked_bashrc()
     let rec = TerminalSessionRestoreRecord {
         remote_user: Some("alice".into()),
         term_session_id: "BB9AC8A3-200E-42CA-82BB-FF735827B4AC".into(),
-        host: "papa-nixos-desktop2026.tailb624ab.ts.net".into(),
+        host: "server.example.test".into(),
         quic_port: 2323,
         session_id: sid,
         name: None,
         resume_secret: secret,
         server_x25519_pub: None,
         host_key_fingerprint: Some("SHA256:test".into()),
-        oxssh_bin: PathBuf::from("/Users/sirati/.local/bin/oxssh"),
-        args: vec!["-p".into(), "2323".into(), "tspapa".into()],
+        oxssh_bin: PathBuf::from("/Users/tester/.local/bin/oxssh"),
+        args: vec!["-p".into(), "2323".into(), "server".into()],
         cwd: None,
         updated_at_secs: 1_700_000_000,
     };

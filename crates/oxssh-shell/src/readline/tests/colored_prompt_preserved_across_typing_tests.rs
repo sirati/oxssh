@@ -216,8 +216,8 @@ fn colored_prompt_preserved_across_typing_search_clear_and_double_tab() {
         pixel_height: 0,
     };
     let mut tty = TerminalMirror::new(dims);
-    // Exact style of user's NixOS prompt.sh: green bold host + blue bold path + `$ `
-    tty.feed(b"@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~/devel\x1b[0m$ ");
+    // Synthetic colored prompt: green bold host + blue bold path + `$ `
+    tty.feed(b"@\x1b[32;1mnode\x1b[0m:\x1b[34;1m~/build\x1b[0m$ ");
 
     let mut rl = active_readline();
     rl.set_term_cols(80);
@@ -238,13 +238,13 @@ fn colored_prompt_preserved_across_typing_search_clear_and_double_tab() {
     let a1 = rl.handle_input(b"git ch");
     tty.feed(&a1.local_render);
     let s1 = tty.snapshot();
-    assert_eq!(s1.cell(1, 0).unwrap().ch, 'p');
+    assert_eq!(s1.cell(1, 0).unwrap().ch, 'n');
     assert_eq!(s1.cell(1, 0).unwrap().style.fg, TermColor::Named(2));
     assert!(s1.cell(1, 0).unwrap().style.bold);
     assert_eq!(s1.cell(6, 0).unwrap().ch, '~');
     assert_eq!(s1.cell(6, 0).unwrap().style.fg, TermColor::Named(4));
     assert!(s1.cell(6, 0).unwrap().style.bold);
-    assert!(s1.row_text(0).contains("@papa:~/devel$ git ch"));
+    assert!(s1.row_text(0).contains("@node:~/build$ git ch"));
 
     // 2. Ctrl-R search then Ctrl-G cancel -> prompt MUST be repainted WITH ALL COLORS!
     let a2 = rl.handle_input(b"\x12sys");
@@ -256,7 +256,7 @@ fn colored_prompt_preserved_across_typing_search_clear_and_double_tab() {
     assert!(s3.cell(1, 0).unwrap().style.bold);
     assert_eq!(s3.cell(6, 0).unwrap().style.fg, TermColor::Named(4));
     assert!(s3.cell(6, 0).unwrap().style.bold);
-    assert!(s3.row_text(0).contains("@papa:~/devel$ git ch"));
+    assert!(s3.row_text(0).contains("@node:~/build$ git ch"));
 
     // 3. Double-Tab menu prints candidates and repaints full colored prompt below!
     let a4 = rl.handle_input(b"\t\t");
@@ -264,7 +264,7 @@ fn colored_prompt_preserved_across_typing_search_clear_and_double_tab() {
     let s4 = tty.snapshot();
     let prompt_row = s4.cursor.row;
     assert!(prompt_row >= 2);
-    assert_eq!(s4.cell(1, prompt_row).unwrap().ch, 'p');
+    assert_eq!(s4.cell(1, prompt_row).unwrap().ch, 'n');
     assert_eq!(
         s4.cell(1, prompt_row).unwrap().style.fg,
         TermColor::Named(2)

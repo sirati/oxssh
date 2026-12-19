@@ -6,27 +6,27 @@ use super::*;
 
 #[tokio::test]
 async fn e2e_dual_stack_interleaving_and_multi_target_alias_parsing() {
-    let specs = parse_target_list("100.110.132.92, [fd7a::1]:2323, tsneo.local:2222", 22).unwrap();
+    let specs = parse_target_list("192.0.2.42, [2001:db8::1]:2323, relay.test:2222", 22).unwrap();
     assert_eq!(specs.len(), 3);
-    assert_eq!(specs[0].host, "100.110.132.92");
+    assert_eq!(specs[0].host, "192.0.2.42");
     assert_eq!(specs[0].port, Some(22));
-    assert_eq!(specs[1].host, "fd7a::1");
+    assert_eq!(specs[1].host, "2001:db8::1");
     assert_eq!(specs[1].port, Some(2323));
-    assert_eq!(specs[2].host, "tsneo.local");
+    assert_eq!(specs[2].host, "relay.test");
     assert_eq!(specs[2].port, Some(2222));
 
     // Simulate resolved multi-target dual-stack results (including a duplicate address).
-    let v4_0 = SocketAddr::from((Ipv4Addr::new(100, 110, 132, 92), 22));
-    let v6_1 = SocketAddr::from((Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 1), 2323));
+    let v4_0 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 42), 22));
+    let v6_1 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 2323));
     let v6_2 = SocketAddr::from((Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 22), 2222));
     let v4_2 = SocketAddr::from((Ipv4Addr::new(192, 168, 50, 22), 2222));
 
     let raw = vec![
-        ResolvedTarget::new(0, "100.110.132.92", v4_0),
-        ResolvedTarget::new(1, "fd7a::1", v6_1),
-        ResolvedTarget::new(2, "tsneo.local", v6_2),
-        ResolvedTarget::new(2, "tsneo.local", v4_2),
-        ResolvedTarget::new(2, "tsneo.local", v4_0), // duplicate must be deduped
+        ResolvedTarget::new(0, "192.0.2.42", v4_0),
+        ResolvedTarget::new(1, "2001:db8::1", v6_1),
+        ResolvedTarget::new(2, "relay.test", v6_2),
+        ResolvedTarget::new(2, "relay.test", v4_2),
+        ResolvedTarget::new(2, "relay.test", v4_0), // duplicate must be deduped
     ];
 
     let interleaved = interleave_dual_stack(raw);
@@ -46,7 +46,7 @@ async fn e2e_dual_stack_interleaving_and_multi_target_alias_parsing() {
     );
 
     // Parallel resolution of IP literals works cleanly with dual-stack interleaving.
-    let literal_specs = parse_target_list("100.110.132.92, [fd7a::1]:2323", 22).unwrap();
+    let literal_specs = parse_target_list("192.0.2.42, [2001:db8::1]:2323", 22).unwrap();
     let resolved = DialPlan::resolve_all_targets(&literal_specs, 22, AddressFamilyFilter::Any)
         .await
         .unwrap();
@@ -88,7 +88,7 @@ async fn e2e_shared_handshake_id_bonding_rejects_replays_and_tampered_macs() {
     let decoded_primary = MultipathJoinPacket::from_bytes(&wire_primary).unwrap();
     let id_v6 = PathIdentity::new(
         PathId(1),
-        SocketAddr::from((Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 1), 2323)),
+        SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 2323)),
         "quic",
     );
 
@@ -114,7 +114,7 @@ async fn e2e_shared_handshake_id_bonding_rejects_replays_and_tampered_macs() {
     let decoded_v4 = MultipathJoinPacket::from_bytes(&sibling_v4_pkt.to_bytes()).unwrap();
     let id_v4 = PathIdentity::new(
         PathId(2),
-        SocketAddr::from((Ipv4Addr::new(100, 110, 132, 92), 2323)),
+        SocketAddr::from((Ipv4Addr::new(192, 0, 2, 42), 2323)),
         "quic",
     );
     assert_eq!(

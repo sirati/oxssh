@@ -171,7 +171,7 @@ impl ShellAssistController {
             }
         }
 
-        // Foreground process is NOT a trusted host shell (e.g. nested `ssh hetzner1`, `docker`,
+        // Foreground process is NOT a trusted host shell (e.g. nested `ssh server01`, `docker`,
         // `vim`, `btop`): NEVER inject `\t\t` probes into the live PTY! Tell the client to
         // suspend LocalReadline and hand off any pending Tab directly to the remote program.
         if !self.nested_relay.is_relay_active() {

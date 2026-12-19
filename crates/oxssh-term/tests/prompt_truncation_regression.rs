@@ -4,14 +4,14 @@ use oxssh_term::{
     ScreenDiffEngine, StreamingSignalScanner, TermColor, TerminalMirror,
 };
 
-const DONE_LINE: &[u8] = b"Done. The new configuration is /nix/store/7x8ssqk1gi9ws1469x8xx3lkb27dgclc-nixos-system-papa-nixos-desktop2026-26.11.20261111.d4f25a3\r\n";
+const DONE_LINE: &[u8] = b"Done. The new configuration is /nix/store/00000000000000000000000000000000-nixos-system-test-shell-fixture-001-00.00.20000101.0000000\r\n";
 
 const BRACKETED_PASTE_ON: &[u8] = b"\x1b[?2004h";
 
 const PS1_SINGLE: &[u8] = concat!(
-    "\x1b]0;sirati@papa-nixos-desktop2026: ~/sirati-nixos\x07",
-    "@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:",
-    "\x1b[34;1m~\x1b[0m\x1b[34;1m/\x1b[0m\x1b[33;1msirati-nixos/\x1b[0m\x1b[0m ",
+    "\x1b]0;tester@test-shell-fixture-001: ~/example-repo\x07",
+    "@\x1b[32;1mtest-shell-fixture-001\x1b[0m:",
+    "\x1b[34;1m~\x1b[0m\x1b[34;1m/\x1b[0m\x1b[33;1mexample-repo/\x1b[0m\x1b[0m ",
     "\x1b[31m\u{25cf}10\x1b[0m",
     "\x1b[34m\u{271a}24\x1b[0m",
     "\x1b[36m\u{2026}2\x1b[0m",
@@ -19,7 +19,7 @@ const PS1_SINGLE: &[u8] = concat!(
 )
 .as_bytes();
 
-const EXPECTED_PROMPT_TEXT: &str = "@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$";
+const EXPECTED_PROMPT_TEXT: &str = "@test-shell-fixture-001:~/example-repo/ ●10✚24…2⚑1$";
 
 fn size(cols: u32, rows: u32) -> WindowSize {
     WindowSize {
@@ -39,7 +39,7 @@ fn ps1_double_cr() -> Vec<u8> {
 }
 
 fn split_after_colon_offset() -> usize {
-    let marker = b"papa-nixos-desktop2026\x1b[0m:";
+    let marker = b"test-shell-fixture-001\x1b[0m:";
     PS1_SINGLE
         .windows(marker.len())
         .position(|w| w == marker)
@@ -111,12 +111,12 @@ fn nixos_rebuild_done_and_ps1_single_chunk_and_chunked_across_widths() {
                 EXPECTED_PROMPT_TEXT,
                 "prompt text truncated at {cols}x{rows}"
             );
-            // Verify key SGR colors after `@papa-nixos-desktop2026:` are preserved.
+            // Verify key SGR colors after `@test-shell-fixture-001:` are preserved.
             let row = loc_snap.cursor.row;
             assert_eq!(loc_snap.cell(24, row).unwrap().ch, '~');
             assert_eq!(loc_snap.cell(24, row).unwrap().style.fg, TermColor::Named(4));
             assert!(loc_snap.cell(24, row).unwrap().style.bold);
-            assert_eq!(loc_snap.cell(26, row).unwrap().ch, 's');
+            assert_eq!(loc_snap.cell(26, row).unwrap().ch, 'e');
             assert_eq!(loc_snap.cell(26, row).unwrap().style.fg, TermColor::Named(3));
 
             // Step 3: User presses Enter -> newline + second prompt.
@@ -139,7 +139,7 @@ fn nixos_rebuild_done_and_ps1_single_chunk_and_chunked_across_widths() {
             );
         }
 
-        // Chunked right after `@papa-nixos-desktop2026:` at every required width.
+        // Chunked right after `@test-shell-fixture-001:` at every required width.
         let dims = size(cols, 24);
         let mut server = ScreenDiffEngine::new(dims);
         let mut decoder = ClientScreenDecoder::new(dims);
@@ -175,13 +175,13 @@ fn nixos_rebuild_done_and_ps1_single_chunk_and_chunked_across_widths() {
 #[test]
 fn frame_coalescer_tracks_split_osc_titles_and_never_stalls_on_unterminated_osc() {
     let mut scanner = StreamingSignalScanner::new();
-    // Split right in the middle of the prompt's OSC 0 title (`\x1b]0;sirati@papa-nixos-desktop2026: `).
-    let sig1 = scanner.scan(b"\x1b]0;sirati@papa-nixos-desktop2026: ");
+    // Split right in the middle of the prompt's OSC 0 title (`\x1b]0;tester@test-shell-fixture-001: `).
+    let sig1 = scanner.scan(b"\x1b]0;tester@test-shell-fixture-001: ");
     assert!(
         sig1.has_incomplete_tail,
         "split OSC title must report incomplete tail so FrameCoalescer coalesces it with the prompt"
     );
-    let sig2 = scanner.scan(b"~/sirati-nixos\x07@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:$ ");
+    let sig2 = scanner.scan(b"~/example-repo\x07@\x1b[32;1mtest-shell-fixture-001\x1b[0m:$ ");
     assert!(
         !sig2.has_incomplete_tail,
         "terminated OSC + complete prompt must clear incomplete tail"
@@ -193,7 +193,7 @@ fn frame_coalescer_tracks_split_osc_titles_and_never_stalls_on_unterminated_osc(
     assert_eq!(d0, FrameDecision::EmitNow);
     fc.on_flush_us(0);
 
-    let d1 = fc.on_chunk_us(53_000, b"\x1b]0;sirati@papa-nixos-desktop2026: ");
+    let d1 = fc.on_chunk_us(53_000, b"\x1b]0;tester@test-shell-fixture-001: ");
     assert!(
         matches!(d1, FrameDecision::HoldUntil(w) if w.as_millis() <= 10),
         "split OSC title should hold briefly for coalescing, got {d1:?}"
@@ -244,7 +244,7 @@ fn decoder_note_local_output_persists_style_and_reanchors_cursor_with_cup() {
     local_tty.feed(local2);
     decoder.note_local_output(local2);
 
-    // Local display now has magenta "stale" instead of `~/sirati-nixos/ ●10✚24…2⚑1$ `.
+    // Local display now has magenta "stale" instead of `~/example-repo/ ●10✚24…2⚑1$ `.
     let row = local_tty.snapshot().cursor.row;
     assert_eq!(local_tty.snapshot().cell(24, row).unwrap().ch, 's');
     assert_eq!(

@@ -2,12 +2,12 @@ use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn test_addr_v4(last: u8) -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::new(100, 110, 132, last), 2222))
+    SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), 2222))
 }
 
 fn test_addr_v6(last: u16) -> SocketAddr {
     SocketAddr::from((
-        Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, last),
+        Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, last),
         2222,
     ))
 }

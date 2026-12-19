@@ -215,13 +215,13 @@ async fn doctor_report_shows_multipath_interactive_modes_and_vault_backend() {
 
 #[test]
 fn cli_parses_persist_and_macos_terminal_reconnect_flags() {
-    let args = CliArgs::parse_from(["--persist", "--wait-for-network", "-p", "2323", "tspapa"])
+    let args = CliArgs::parse_from(["--persist", "--wait-for-network", "-p", "2323", "server"])
         .expect("parse persist + wait-for-network");
     assert_eq!(args.persist_session, Some(true));
     assert!(args.wait_for_network);
     assert_eq!(
         args.raw_argv,
-        vec!["--persist", "--wait-for-network", "-p", "2323", "tspapa"]
+        vec!["--persist", "--wait-for-network", "-p", "2323", "server"]
     );
     let resolved = args
         .resolve_config_with_loader(ClientConfigLoader::empty())
@@ -229,7 +229,7 @@ fn cli_parses_persist_and_macos_terminal_reconnect_flags() {
     assert!(resolved.persist_session);
     assert!(resolved.persist_session_explicit);
 
-    let no_persist = CliArgs::parse_from(["--no-persist", "tspapa"]).expect("parse --no-persist");
+    let no_persist = CliArgs::parse_from(["--no-persist", "server"]).expect("parse --no-persist");
     let resolved_no = no_persist
         .resolve_config_with_loader(ClientConfigLoader::empty())
         .expect("resolve no-persist");

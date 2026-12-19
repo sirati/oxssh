@@ -37,7 +37,7 @@ fn full_terminal_transcript(term: &TerminalMirror) -> Vec<String> {
 }
 
 /// Seed a simulated local terminal with both negative-line scrollback history AND
-/// visible pre-SSH output ending right below the user's `ssh ... tspapa` invocation.
+/// visible pre-SSH output ending right below the user's `ssh ... server` invocation.
 fn seed_local_terminal_with_history(cols: u32, rows: u32) -> (TerminalMirror, Vec<String>) {
     let mut local = TerminalMirror::new(size(cols, rows));
     let mut expected = Vec::new();
@@ -47,7 +47,7 @@ fn seed_local_terminal_with_history(cols: u32, rows: u32) -> (TerminalMirror, Ve
         local.feed(format!("{line}\r\n").as_bytes());
         expected.push(line);
     }
-    let ssh_cmd = "@macbook-neo:~$ ssh --screen-diff yes --predict auto --shell-assist --wait-for-network --persist --predict-underline tspapa";
+    let ssh_cmd = "@client-node:~$ ssh --screen-diff yes --predict auto --shell-assist --wait-for-network --persist --predict-underline server";
     local.feed(format!("{ssh_cmd}\r\n").as_bytes());
     let cols_usize = cols as usize;
     let mut start = 0;

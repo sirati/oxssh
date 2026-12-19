@@ -5,7 +5,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
     let primary_addr: SocketAddr = "100.64.0.10:23".parse().unwrap();
     let sibling_udp_addr: SocketAddr = "192.168.1.10:23".parse().unwrap();
     let snap = OxConnectionStatusSnapshot {
-        host: "tspapa".into(),
+        host: "server".into(),
         port: 23,
         remote_addr: primary_addr,
         alpn: "oxssh/1".into(),
@@ -13,7 +13,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
         used_zero_rtt: true,
         persist_session: true,
         server_banner: Some("OxSSH-0.1.0".into()),
-        jump_chain: Some("bastion:22 -> tspapa:23".into()),
+        jump_chain: Some("bastion:22 -> server:23".into()),
         primary_kind: OxTransportKind::DirectUdp,
         primary_qmux_links: None,
         primary_rtt_ms: 42,
@@ -62,7 +62,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
     let text = format_ox_quic_status_snapshot(&snap);
     assert!(text.contains("Protocol: QuicOxSSH (alpn=oxssh/1, 0-RTT=yes, persist=yes)"));
     assert!(text.contains("Server supports QuicOxSSH: yes (OxSSH-0.1.0)"));
-    assert!(text.contains("ProxyJump route: bastion:22 -> tspapa:23"));
+    assert!(text.contains("ProxyJump route: bastion:22 -> server:23"));
     assert!(text.contains("Active paths (3, multipath policy=auto):"));
     assert!(text.contains("primary: direct UDP QUIC -> 100.64.0.10:23"));
     assert!(text.contains("drops=6 (3.0%)"));
@@ -74,7 +74,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
 
     // SSHv2 to an OxSSH server detects QuicOxSSH support from banner.
     let ssh2_ox = format_ssh2_status_details(
-        "tspapa",
+        "server",
         Some("100.64.0.10:22".parse().unwrap()),
         None,
         Some("SSH-2.0-OxSSH_0.1.0"),
@@ -92,7 +92,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
 
     // SSHv2 to a plain OpenSSH server reports QuicOxSSH unsupported.
     let ssh2_open = format_ssh2_status_details(
-        "hetzner1",
+        "server01",
         Some("1.2.3.4:22".parse().unwrap()),
         None,
         Some("SSH-2.0-OpenSSH_9.9"),
@@ -104,7 +104,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
 
     // ControlMaster mux slave reports socket path and master info.
     let mux = format_mux_slave_connection_status(
-        "tspapa",
+        "server",
         Path::new("/tmp/oxssh-ctl.sock"),
         Some(&MasterCheckInfo {
             master_pid: 4242,

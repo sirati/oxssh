@@ -166,7 +166,7 @@ fn mouse_scroll_focus_keypad_and_kitty_modes_roundtrip_via_motion_codec() {
 
     // Frame 1: Colored prompt on server MUST preserve pre-existing local terminal lines
     // (zero `\x1b[2J`, zero `\x1b[H`, prompt lands immediately on row 15!).
-    engine.feed_pty_output(b"@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+    engine.feed_pty_output(b"@\x1b[32;1mnode\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
     let mf1 = engine.render_motion_frame().unwrap();
     let out1 = decoder.decode_bytes(&mf1.encode()).unwrap();
     let out1_str = String::from_utf8_lossy(&out1);
@@ -184,7 +184,7 @@ fn mouse_scroll_focus_keypad_and_kitty_modes_roundtrip_via_motion_codec() {
     for i in 0..15u16 {
         assert_eq!(snap1.row_text(i), format!("pre-existing local line {i}"));
     }
-    assert_eq!(snap1.row_text(15), "@papa:~$");
+    assert_eq!(snap1.row_text(15), "@node:~$");
     assert_eq!(snap1.cursor.row, 15);
     assert_eq!(snap1.cursor.col, 9);
 
@@ -233,7 +233,7 @@ fn mouse_scroll_focus_keypad_and_kitty_modes_roundtrip_via_motion_codec() {
     for i in 0..15u16 {
         assert_eq!(snap4.row_text(i), format!("pre-existing local line {i}"));
     }
-    assert_eq!(snap4.row_text(15), "@papa:~$");
+    assert_eq!(snap4.row_text(15), "@node:~$");
     assert_eq!(snap4.cursor.row, 15);
     assert_eq!(snap4.cursor.col, 9);
     assert_eq!(snap4.cell(1, 15).unwrap().style.fg, TermColor::Named(2));
@@ -251,7 +251,7 @@ fn client_screen_decoder_stays_synced_across_local_readline_output() {
     let mut decoder = ClientScreenDecoder::new(dims);
     let mut local_tty = TerminalMirror::new(dims);
 
-    engine.feed_pty_output(b"@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+    engine.feed_pty_output(b"@\x1b[32;1mnode\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
     let mf1 = engine.render_motion_frame().unwrap();
     local_tty.feed(&decoder.decode_bytes(&mf1.encode()).unwrap());
     assert_snapshots_equal(&engine.mirror().snapshot(), &local_tty.snapshot());
@@ -262,8 +262,8 @@ fn client_screen_decoder_stays_synced_across_local_readline_output() {
     local_tty.feed(local_draw);
     decoder.note_local_output(local_draw);
 
-    // Now server echoes `ls\r\nfile1  file2\r\n@papa:~$ ` and sends incremental MotionDiffFrame.
-    engine.feed_pty_output(b"ls\r\nfile1  file2\r\n@\x1b[32;1mpapa\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+    // Now server echoes `ls\r\nfile1  file2\r\n@node:~$ ` and sends incremental MotionDiffFrame.
+    engine.feed_pty_output(b"ls\r\nfile1  file2\r\n@\x1b[32;1mnode\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
     let mf2 = engine.render_motion_frame().unwrap();
     let out2 = decoder.decode_bytes(&mf2.encode()).unwrap();
     local_tty.feed(&out2);

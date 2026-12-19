@@ -116,22 +116,22 @@ fn host_shell_status_suspends_on_nested_ssh_and_diff_overlay_keeps_typed_line() 
         pixel_width: 0,
         pixel_height: 0,
     });
-    tty.feed(b"\x1b[1;32muser@papa\x1b[m:$ ");
+    tty.feed(b"\x1b[1;32muser@node\x1b[m:$ ");
     rl.sync_from_snapshot(&tty.snapshot());
 
-    // Type `ssh hetzner1` locally, then simulate a remote ScreenDiff repainting the prompt.
-    let typed = rl.handle_input(b"ssh hetzner1");
+    // Type `ssh server01` locally, then simulate a remote ScreenDiff repainting the prompt.
+    let typed = rl.handle_input(b"ssh server01");
     tty.feed(&typed.local_render);
-    tty.feed(b"\x1b[1;1H\x1b[1;32muser@papa\x1b[m:$ \x1b[K");
+    tty.feed(b"\x1b[1;1H\x1b[1;32muser@node\x1b[m:$ \x1b[K");
     let re_overlay = rl.render_overlay_after_remote_diff();
     assert!(!re_overlay.is_empty());
     tty.feed(&re_overlay);
     assert!(
-        tty.snapshot().row_text(0).contains("ssh hetzner1"),
+        tty.snapshot().row_text(0).contains("ssh server01"),
         "typed command line must remain visible after remote ScreenDiff repaint"
     );
 
-    // When user launches `ssh hetzner1`, server sends ShellAssistStatus { active: false }.
+    // When user launches `ssh server01`, server sends ShellAssistStatus { active: false }.
     rl.apply_server_message_action(
         &AnsiExtMessage::ShellAssistStatus {
             active: false,
@@ -144,7 +144,7 @@ fn host_shell_status_suspends_on_nested_ssh_and_diff_overlay_keeps_typed_line() 
     assert!(!raw.handled);
     assert_eq!(raw.wire_bytes, b"ls -la\t");
 
-    // When `ssh hetzner1` exits, server sends ShellAssistStatus { active: true }.
+    // When `ssh server01` exits, server sends ShellAssistStatus { active: true }.
     rl.apply_server_message_action(
         &AnsiExtMessage::ShellAssistStatus {
             active: true,
@@ -161,8 +161,8 @@ fn full_history_sync_preserves_session_commands_and_deduplicates_overlap() {
 
     // User executes commands BEFORE delayed initial `HistorySync { incremental: false }` arrives.
     rl.handle_input(b"btop\r");
-    rl.handle_input(b"systemctl status --user t3\r");
-    assert_eq!(rl.history(), &["btop", "systemctl status --user t3"]);
+    rl.handle_input(b"systemctl status --user db\r");
+    assert_eq!(rl.history(), &["btop", "systemctl status --user db"]);
 
     // Delayed `~/.bash_history` full sync arrives (does NOT yet include session commands).
     rl.apply_server_message(&AnsiExtMessage::HistorySync {
@@ -173,12 +173,12 @@ fn full_history_sync_preserves_session_commands_and_deduplicates_overlap() {
     });
     assert_eq!(
         rl.history(),
-        &["ls -la", "git status", "btop", "systemctl status --user t3"]
+        &["ls -la", "git status", "btop", "systemctl status --user db"]
     );
 
-    // Up arrow MUST show `systemctl status --user t3`, then `btop`, then `git status`!
+    // Up arrow MUST show `systemctl status --user db`, then `btop`, then `git status`!
     rl.handle_input(b"\x1b[A");
-    assert_eq!(rl.line(), "systemctl status --user t3");
+    assert_eq!(rl.line(), "systemctl status --user db");
     rl.handle_input(b"\x1b[A");
     assert_eq!(rl.line(), "btop");
     rl.handle_input(b"\x1b[A");
@@ -193,7 +193,7 @@ fn full_history_sync_preserves_session_commands_and_deduplicates_overlap() {
     });
     assert_eq!(
         rl.history(),
-        &["ls -la", "git status", "btop", "systemctl status --user t3"]
+        &["ls -la", "git status", "btop", "systemctl status --user db"]
     );
 }
 
@@ -212,8 +212,8 @@ fn tab_handoff_and_post_btop_passthrough_commands_captured_for_up_arrow() {
     let mut rl = active_readline();
     rl.set_screen_diff_active(true);
 
-    // Initial prompt on papa.
-    tty.feed(b"@papa-nixos-desktop2026:~$ ");
+    // Initial prompt on node.
+    tty.feed(b"@test-shell-fixture-001:~$ ");
     rl.sync_from_snapshot(&tty.snapshot());
     assert!(rl.is_active());
 
@@ -230,7 +230,7 @@ fn tab_handoff_and_post_btop_passthrough_commands_captured_for_up_arrow() {
     );
 
     // 2. Exit btop -> primary screen restored, empty Enter, new prompt.
-    tty.feed(b"\x1b[?25h\x1b[?1003l\x1b[?1049l@papa-nixos-desktop2026:~$ \r\n@papa-nixos-desktop2026:~$ ");
+    tty.feed(b"\x1b[?25h\x1b[?1003l\x1b[?1049l@test-shell-fixture-001:~$ \r\n@test-shell-fixture-001:~$ ");
     rl.set_host_shell_active(true);
     rl.sync_from_snapshot(&tty.snapshot());
     assert!(rl.is_active());
@@ -244,18 +244,18 @@ fn tab_handoff_and_post_btop_passthrough_commands_captured_for_up_arrow() {
     assert_eq!(handoff.wire_bytes, b"\x15systemctl status --user t\t");
     assert!(!rl.is_active());
 
-    // Remote Bash echoes completion `systemctl status --user t3`.
-    tty.feed(b"systemctl status --user t3");
+    // Remote Bash echoes completion `systemctl status --user db`.
+    tty.feed(b"systemctl status --user db");
     rl.sync_from_snapshot(&tty.snapshot());
     assert!(!rl.is_active());
 
     // User presses Enter -> passthrough observation resets handoff AND captures command!
     let captured = rl.observe_passthrough_input(b"\r", Some(&tty.snapshot()));
-    assert_eq!(captured.as_deref(), Some("systemctl status --user t3"));
+    assert_eq!(captured.as_deref(), Some("systemctl status --user db"));
 
     // Command prints error and Bash renders fresh prompt.
     tty.feed(
-            b"\r\nFailed to connect to user scope bus via local transport\r\n@papa-nixos-desktop2026:~$ ",
+            b"\r\nFailed to connect to user scope bus via local transport\r\n@test-shell-fixture-001:~$ ",
         );
     rl.sync_from_snapshot(&tty.snapshot());
     assert!(rl.is_active());
@@ -268,9 +268,9 @@ fn tab_handoff_and_post_btop_passthrough_commands_captured_for_up_arrow() {
         incremental: false,
     });
 
-    // Pressing Up arrow MUST show `systemctl status --user t3`!
+    // Pressing Up arrow MUST show `systemctl status --user db`!
     rl.handle_input(b"\x1b[A");
-    assert_eq!(rl.line(), "systemctl status --user t3");
+    assert_eq!(rl.line(), "systemctl status --user db");
     rl.handle_input(b"\x1b[A");
     assert_eq!(rl.line(), "btop");
     rl.handle_input(b"\x1b[A");

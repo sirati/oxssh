@@ -85,11 +85,11 @@ fn htop_fuzzy_vertical_scroll_up_with_mutating_metrics_saves_over_60_percent() {
     let mut engine = ScreenDiffEngine::new(dims);
     let mut client = TerminalMirror::new(dims);
 
-    let users = ["root    ", "sirati  ", "postgres", "systemd ", "www-data"];
+    let users = ["root    ", "tester  ", "postgres", "systemd ", "www-data"];
     let cmds = [
         "/usr/lib/systemd/systemd --switched-root --system --deserialize=42",
         "/usr/bin/rust-analyzer --log-file /tmp/ra.log --proc-macro-srv",
-        "/home/sirati/.nix-profile/bin/cargo test --workspace --release",
+        "/home/tester/.nix-profile/bin/cargo test --workspace --release",
         "/usr/bin/python3 -m torch.distributed.run --nproc_per_node=8 train.py",
         "/nix/store/x9a2k8-postgres-16.4/bin/postgres -D /var/lib/pg/data",
         "/usr/bin/qemu-system-x86_64 -enable-kvm -m 16G -smp 8 -drive vm.qcow2",

@@ -28,7 +28,7 @@ fn fresh_ssh_session_and_repeat_reconnect_zero_blank_gaps_and_full_history_prese
         local_tty.feed(&p0);
 
         // Remote bash outputs its prompt.
-        server.feed_pty_output(b"@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+        server.feed_pty_output(b"@\x1b[32;1mtest-shell-fixture-001\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
         let f1 = server.render_motion_frame().expect("prompt frame");
         let out1 = decoder.decode_bytes(&f1.encode()).unwrap();
         assert_no_primary_clear_or_abs_cup(&out1, "initial prompt");
@@ -37,7 +37,7 @@ fn fresh_ssh_session_and_repeat_reconnect_zero_blank_gaps_and_full_history_prese
 
         // User types `whi` + Tab -> bash displays completion candidates and new prompt.
         server.feed_pty_output(
-            b"whi\r\nwhich  while\r\n@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:\x1b[34;1m~\x1b[0m$ ",
+            b"whi\r\nwhich  while\r\n@\x1b[32;1mtest-shell-fixture-001\x1b[0m:\x1b[34;1m~\x1b[0m$ ",
         );
         let f2 = server.render_motion_frame().expect("tab completion frame");
         let out2 = decoder.decode_bytes(&f2.encode()).unwrap();
@@ -55,14 +55,14 @@ fn fresh_ssh_session_and_repeat_reconnect_zero_blank_gaps_and_full_history_prese
     }
 
     expected_lines.extend([
-        "@papa-nixos-desktop2026:~$ whi".to_owned(),
+        "@test-shell-fixture-001:~$ whi".to_owned(),
         "which  while".to_owned(),
-        "@papa-nixos-desktop2026:~$ exit".to_owned(),
+        "@test-shell-fixture-001:~$ exit".to_owned(),
         "logout".to_owned(),
     ]);
 
     // Local shell prints its prompt immediately after `logout` and user runs `ssh` a SECOND time!
-    let ssh_cmd2 = "@macbook-neo:~$ ssh --screen-diff yes --predict auto --shell-assist --wait-for-network --persist --predict-underline tspapa";
+    let ssh_cmd2 = "@client-node:~$ ssh --screen-diff yes --predict auto --shell-assist --wait-for-network --persist --predict-underline server";
     local_tty.feed(format!("{ssh_cmd2}\r\n").as_bytes());
     expected_lines.push(ssh_cmd2.to_owned());
 
@@ -76,14 +76,14 @@ fn fresh_ssh_session_and_repeat_reconnect_zero_blank_gaps_and_full_history_prese
         assert_no_primary_clear_or_abs_cup(&out0, "second session init resync");
         local_tty.feed(&out0);
 
-        server.feed_pty_output(b"@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
+        server.feed_pty_output(b"@\x1b[32;1mtest-shell-fixture-001\x1b[0m:\x1b[34;1m~\x1b[0m$ ");
         let f1 = server.render_motion_frame().expect("second session prompt");
         let out1 = decoder.decode_bytes(&f1.encode()).unwrap();
         assert_no_primary_clear_or_abs_cup(&out1, "second session prompt");
         local_tty.feed(&out1);
         assert_eq!(server.mirror().snapshot(), *decoder.snapshot());
     }
-    expected_lines.push("@papa-nixos-desktop2026:~$".to_owned());
+    expected_lines.push("@test-shell-fixture-001:~$".to_owned());
 
     let actual_transcript = full_terminal_transcript(&local_tty);
     assert_eq!(
@@ -106,7 +106,7 @@ fn seq_1_to_100_scrolls_every_line_into_local_scrollback_with_zero_gaps_or_loss(
     let mut decoder = ClientScreenDecoder::new(dims);
 
     // Initial prompt.
-    server.feed_pty_output(b"@papa:~$ ");
+    server.feed_pty_output(b"@node:~$ ");
     let out0 = decoder
         .decode_bytes(&server.render_motion_frame().unwrap().encode())
         .unwrap();
@@ -116,7 +116,7 @@ fn seq_1_to_100_scrolls_every_line_into_local_scrollback_with_zero_gaps_or_loss(
     // Feed `seq 1 100` in mixed bursts (single lines, 10-line bursts, and a big 50-line burst
     // exceeding the 20-row viewport height in a single coalesced frame!).
     server.feed_pty_output(b"seq 1 100\r\n");
-    expected_lines.push("@papa:~$ seq 1 100".to_owned());
+    expected_lines.push("@node:~$ seq 1 100".to_owned());
     let out_cmd = decoder
         .decode_bytes(&server.render_motion_frame().unwrap().encode())
         .unwrap();
@@ -143,8 +143,8 @@ fn seq_1_to_100_scrolls_every_line_into_local_scrollback_with_zero_gaps_or_loss(
         assert_eq!(server.mirror().snapshot(), *decoder.snapshot());
     }
 
-    server.feed_pty_output(b"@papa:~$ ");
-    expected_lines.push("@papa:~$".to_owned());
+    server.feed_pty_output(b"@node:~$ ");
+    expected_lines.push("@node:~$".to_owned());
     let out_end = decoder
         .decode_bytes(&server.render_motion_frame().unwrap().encode())
         .unwrap();
@@ -168,8 +168,8 @@ fn inline_cr_progress_and_multiline_cuu_updates_preserve_pre_ssh_history() {
     let mut decoder = ClientScreenDecoder::new(dims);
 
     // Single-line `\r` progress bar updates.
-    server.feed_pty_output(b"@papa:~$ cargo build\r\n");
-    expected_lines.push("@papa:~$ cargo build".to_owned());
+    server.feed_pty_output(b"@node:~$ cargo build\r\n");
+    expected_lines.push("@node:~$ cargo build".to_owned());
     local_tty.feed(
         &decoder
             .decode_bytes(&server.render_motion_frame().unwrap().encode())
@@ -196,7 +196,7 @@ fn inline_cr_progress_and_multiline_cuu_updates_preserve_pre_ssh_history() {
     local_tty.feed(&out_m1);
 
     server.feed_pty_output(
-        b"\x1b[1A\r[1/2] fetching crate-a 100% done\x1b[K\r\n[2/2] fetching crate-b 100% done\x1b[K\r\n@papa:~$ ",
+        b"\x1b[1A\r[1/2] fetching crate-a 100% done\x1b[K\r\n[2/2] fetching crate-b 100% done\x1b[K\r\n@node:~$ ",
     );
     let out_m2 = decoder
         .decode_bytes(&server.render_motion_frame().unwrap().encode())
@@ -208,7 +208,7 @@ fn inline_cr_progress_and_multiline_cuu_updates_preserve_pre_ssh_history() {
     expected_lines.extend([
         "[1/2] fetching crate-a 100% done".to_owned(),
         "[2/2] fetching crate-b 100% done".to_owned(),
-        "@papa:~$".to_owned(),
+        "@node:~$".to_owned(),
     ]);
 
     assert_eq!(full_terminal_transcript(&local_tty), expected_lines);
@@ -224,12 +224,12 @@ fn alt_screen_btop_enter_diff_and_exit_preserves_primary_and_scrollback_100_perc
 
     // Primary shell output before launching btop.
     server.feed_pty_output(
-        b"@\x1b[32;1mpapa\x1b[0m:~$ echo hello\r\nhello\r\n@\x1b[32;1mpapa\x1b[0m:~$ btop\r\n",
+        b"@\x1b[32;1mnode\x1b[0m:~$ echo hello\r\nhello\r\n@\x1b[32;1mnode\x1b[0m:~$ btop\r\n",
     );
     expected_lines.extend([
-        "@papa:~$ echo hello".to_owned(),
+        "@node:~$ echo hello".to_owned(),
         "hello".to_owned(),
-        "@papa:~$ btop".to_owned(),
+        "@node:~$ btop".to_owned(),
     ]);
     let out1 = decoder
         .decode_bytes(&server.render_motion_frame().unwrap().encode())
@@ -257,8 +257,8 @@ fn alt_screen_btop_enter_diff_and_exit_preserves_primary_and_scrollback_100_perc
     assert_eq!(server.mirror().snapshot(), local_tty.snapshot());
 
     // Leave alt-screen (`\x1b[?1049l`) and print next prompt on primary screen.
-    server.feed_pty_output(b"\x1b[?25h\x1b[?1049l@\x1b[32;1mpapa\x1b[0m:~$ ");
-    expected_lines.push("@papa:~$".to_owned());
+    server.feed_pty_output(b"\x1b[?25h\x1b[?1049l@\x1b[32;1mnode\x1b[0m:~$ ");
+    expected_lines.push("@node:~$".to_owned());
     let out_back = decoder
         .decode_bytes(&server.render_motion_frame().unwrap().encode())
         .unwrap();

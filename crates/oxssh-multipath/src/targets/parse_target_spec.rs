@@ -1,11 +1,11 @@
 use super::*;
 
 /// Parse a single target specification:
-/// - Plain hostname: `tsneo.tailnet.ts.net`
-/// - Hostname with port: `tsneo.local:2323`
-/// - IPv4 address: `100.110.132.92` or `100.110.132.92:2323`
-/// - Bare IPv6 address: `fd7a:115c:a1e0::1`
-/// - Bracketed IPv6 (or host) with optional port: `[fd7a:115c:a1e0::1]:2323`, `[::1]`
+/// - Plain hostname: `node.example.test`
+/// - Hostname with port: `relay.test:2323`
+/// - IPv4 address: `192.0.2.42` or `192.0.2.42:2323`
+/// - Bare IPv6 address: `2001:db8:1::1`
+/// - Bracketed IPv6 (or host) with optional port: `[2001:db8:1::1]:2323`, `[::1]`
 pub fn parse_target_spec(raw: &str, default_port: u16) -> Result<TargetSpec> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -43,7 +43,7 @@ pub fn parse_target_spec(raw: &str, default_port: u16) -> Result<TargetSpec> {
         });
     }
 
-    // Bare IPv4 or bare IPv6 (e.g. `100.110.132.92` or `fd7a:115c:a1e0::1`).
+    // Bare IPv4 or bare IPv6 (e.g. `192.0.2.42` or `2001:db8:1::1`).
     if trimmed.parse::<IpAddr>().is_ok() {
         return Ok(TargetSpec {
             host: trimmed.to_string(),
@@ -52,7 +52,7 @@ pub fn parse_target_spec(raw: &str, default_port: u16) -> Result<TargetSpec> {
         });
     }
 
-    // IPv4:port (SocketAddr::parse handles `100.110.132.92:2323`).
+    // IPv4:port (SocketAddr::parse handles `192.0.2.42:2323`).
     if let Ok(sock) = trimmed.parse::<SocketAddr>() {
         if sock.port() == 0 {
             return Err(OxError::Config(format!(

@@ -4,28 +4,28 @@ use std::time::Instant;
 
 #[test]
 fn parses_all_target_spec_formats() {
-    let plain = parse_target_spec("tsneo.tailnet.ts.net", 22).unwrap();
-    assert_eq!(plain.host, "tsneo.tailnet.ts.net");
+    let plain = parse_target_spec("node.example.test", 22).unwrap();
+    assert_eq!(plain.host, "node.example.test");
     assert_eq!(plain.port, Some(22));
 
-    let host_port = parse_target_spec("tsneo.local:2323", 22).unwrap();
-    assert_eq!(host_port.host, "tsneo.local");
+    let host_port = parse_target_spec("relay.test:2323", 22).unwrap();
+    assert_eq!(host_port.host, "relay.test");
     assert_eq!(host_port.port, Some(2323));
 
-    let v4 = parse_target_spec("100.110.132.92", 22).unwrap();
-    assert_eq!(v4.host, "100.110.132.92");
+    let v4 = parse_target_spec("192.0.2.42", 22).unwrap();
+    assert_eq!(v4.host, "192.0.2.42");
     assert_eq!(v4.port, Some(22));
 
-    let v4_port = parse_target_spec("100.110.132.92:2323", 22).unwrap();
-    assert_eq!(v4_port.host, "100.110.132.92");
+    let v4_port = parse_target_spec("192.0.2.42:2323", 22).unwrap();
+    assert_eq!(v4_port.host, "192.0.2.42");
     assert_eq!(v4_port.port, Some(2323));
 
-    let v6_bare = parse_target_spec("fd7a:115c:a1e0::1", 22).unwrap();
-    assert_eq!(v6_bare.host, "fd7a:115c:a1e0::1");
+    let v6_bare = parse_target_spec("2001:db8:1::1", 22).unwrap();
+    assert_eq!(v6_bare.host, "2001:db8:1::1");
     assert_eq!(v6_bare.port, Some(22));
 
-    let v6_bracket_port = parse_target_spec("[fd7a:115c:a1e0::1]:2323", 22).unwrap();
-    assert_eq!(v6_bracket_port.host, "fd7a:115c:a1e0::1");
+    let v6_bracket_port = parse_target_spec("[2001:db8:1::1]:2323", 22).unwrap();
+    assert_eq!(v6_bracket_port.host, "2001:db8:1::1");
     assert_eq!(v6_bracket_port.port, Some(2323));
 
     let v6_bracket_no_port = parse_target_spec("[::1]", 2222).unwrap();
@@ -38,10 +38,10 @@ fn rejects_invalid_target_specs() {
     assert!(parse_target_spec("", 22).is_err());
     assert!(parse_target_spec("   ", 22).is_err());
     assert!(parse_target_spec("host:0", 22).is_err());
-    assert!(parse_target_spec("100.110.132.92:0", 22).is_err());
+    assert!(parse_target_spec("192.0.2.42:0", 22).is_err());
     assert!(parse_target_spec("host:notaport", 22).is_err());
-    assert!(parse_target_spec("[fd7a::1", 22).is_err());
-    assert!(parse_target_spec("[fd7a::1]junk", 22).is_err());
+    assert!(parse_target_spec("[2001:db8::1", 22).is_err());
+    assert!(parse_target_spec("[2001:db8::1]junk", 22).is_err());
     assert!(parse_target_spec("not:valid:ipv6:22", 22).is_err());
     assert!(parse_target_spec("[not:an:ipv6]:22", 22).is_err());
 }
@@ -49,16 +49,16 @@ fn rejects_invalid_target_specs() {
 #[test]
 fn parses_comma_and_whitespace_separated_target_lists() {
     let specs = parse_target_list(
-        "100.110.132.92, [fd7a::1]:2323, tsneo.local:2222\t::1\nhost.a",
+        "192.0.2.42, [2001:db8::1]:2323, relay.test:2222\t::1\nhost.a",
         22,
     )
     .unwrap();
     assert_eq!(specs.len(), 5);
-    assert_eq!(specs[0].host, "100.110.132.92");
+    assert_eq!(specs[0].host, "192.0.2.42");
     assert_eq!(specs[0].port, Some(22));
-    assert_eq!(specs[1].host, "fd7a::1");
+    assert_eq!(specs[1].host, "2001:db8::1");
     assert_eq!(specs[1].port, Some(2323));
-    assert_eq!(specs[2].host, "tsneo.local");
+    assert_eq!(specs[2].host, "relay.test");
     assert_eq!(specs[2].port, Some(2222));
     assert_eq!(specs[3].host, "::1");
     assert_eq!(specs[3].port, Some(22));
@@ -70,10 +70,10 @@ fn parses_comma_and_whitespace_separated_target_lists() {
 
 #[test]
 fn interleaves_dual_stack_and_deduplicates_across_targets() {
-    let v6_a1 = SocketAddr::from((Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 1), 22));
-    let v6_a2 = SocketAddr::from((Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 2), 22));
-    let v4_a1 = SocketAddr::from((Ipv4Addr::new(100, 110, 132, 92), 22));
-    let v6_b1 = SocketAddr::from((Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, 3), 2323));
+    let v6_a1 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 22));
+    let v6_a2 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), 22));
+    let v4_a1 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 42), 22));
+    let v6_b1 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3), 2323));
     let v4_b1 = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 2323));
     let v4_c1 = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 5), 2222));
 

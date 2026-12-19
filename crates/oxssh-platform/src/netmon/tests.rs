@@ -63,7 +63,7 @@ fn volatile_macos_and_link_local_interfaces_are_ignored() {
         Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4)
     )));
     assert!(!unix_ifaddrs::is_volatile_link_local(IpAddr::V4(
-        Ipv4Addr::new(100, 110, 132, 92)
+        Ipv4Addr::new(192, 0, 2, 42)
     )));
 }
 

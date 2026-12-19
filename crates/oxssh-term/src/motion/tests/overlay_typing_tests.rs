@@ -13,7 +13,7 @@ fn update_overlay_preserves_local_readline_typing_and_releases_mouse_capture() {
     for i in 0..22 {
         let _ = writeln!(init, "line_{i:02}\r");
     }
-    init.push_str("sirati@papa:~$ ");
+    init.push_str("tester@node:~$ ");
     engine.feed_pty_output(init.as_bytes());
     client_term.feed(&decoder.decode(&engine.render_motion_frame().unwrap()));
 
@@ -42,7 +42,7 @@ fn update_overlay_preserves_local_readline_typing_and_releases_mouse_capture() {
         client_term
             .snapshot()
             .row_text(prompt_row)
-            .contains("sirati@papa:~$ systemctl status")
+            .contains("tester@node:~$ systemctl status")
     );
 
     // Simulate 600 ms live stats refresh + releasing mouse capture (`capture_mouse: false`).
@@ -57,7 +57,7 @@ fn update_overlay_preserves_local_readline_typing_and_releases_mouse_capture() {
         client_term
             .snapshot()
             .row_text(prompt_row)
-            .contains("sirati@papa:~$ systemctl status"),
+            .contains("tester@node:~$ systemctl status"),
         "overlay refresh must never erase locally typed text: {:?}",
         client_term.snapshot().row_text(prompt_row)
     );
@@ -81,7 +81,7 @@ fn wrap_local_overlay_output_preserves_pending_predictive_echo() {
     let mut term = TerminalMirror::new(dims);
 
     // Establish confirmed prompt and confirmed epoch (`a` echoed by server).
-    let init = b"sirati@papa:~$ ";
+    let init = b"tester@node:~$ ";
     term.feed(&pred.on_server_output(init));
     let _ = pred.on_user_input(1, b"a", 320.0, 0.0);
     term.feed(&pred.on_server_output(b"a"));
@@ -92,7 +92,7 @@ fn wrap_local_overlay_output_preserves_pending_predictive_echo() {
     let pred_bytes = pred.on_user_input(2, b"bcd", 320.0, 0.0);
     assert!(!pred_bytes.is_empty());
     term.feed(&pred_bytes);
-    assert!(term.snapshot().row_text(0).contains("sirati@papa:~$ abcd"));
+    assert!(term.snapshot().row_text(0).contains("tester@node:~$ abcd"));
     assert_eq!(pred.pending_count(), 3);
 
     // Simulate a 600 ms overlay refresh painting at row 1 col 50 and returning cursor to confirmed.
@@ -103,12 +103,12 @@ fn wrap_local_overlay_output_preserves_pending_predictive_echo() {
     // Pending predictions MUST stay visible and queued (NOT cleared)!
     assert_eq!(pred.pending_count(), 3);
     assert!(pred.is_epoch_confirmed());
-    assert!(term.snapshot().row_text(0).contains("sirati@papa:~$ abcd"));
+    assert!(term.snapshot().row_text(0).contains("tester@node:~$ abcd"));
     assert!(term.snapshot().row_text(1).contains("325ms"));
 
     // Server later confirms `bcd` cleanly!
     let confirmed_out = pred.on_server_output(b"bcd");
     term.feed(&confirmed_out);
     assert_eq!(pred.pending_count(), 0);
-    assert!(term.snapshot().row_text(0).contains("sirati@papa:~$ abcd"));
+    assert!(term.snapshot().row_text(0).contains("tester@node:~$ abcd"));
 }

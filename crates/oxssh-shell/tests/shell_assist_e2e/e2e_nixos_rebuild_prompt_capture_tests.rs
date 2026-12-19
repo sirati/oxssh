@@ -1,7 +1,7 @@
 use super::*;
 
 /// 10. Prompt inspection and `LocalReadline` + `ClientScreenDecoder` + `LocalEchoPredictor`
-///     regression for the `nixos-rebuild` -> `Done. ...` -> `@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$ `
+///     regression for the `nixos-rebuild` -> `Done. ...` -> `@test-shell-fixture-001:~/example-repo/ ●10✚24…2⚑1$ `
 ///     prompt truncation bug (`ScreenDiffFrame` before `ShellAssistStatus`, stale shorter
 ///     `prompt_col`/`prompt_ansi` after `Enter`, and chunked prompt split after `:`).
 #[test]
@@ -11,38 +11,38 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
         ClientScreenDecoder, LocalEchoPredictor, PredictiveEchoMode, ScreenDiffEngine, TermColor,
     };
 
-    const DONE_LINE: &[u8] = b"Done. The new configuration is /nix/store/7x8ssqk1gi9ws1469x8xx3lkb27dgclc-nixos-system-papa-nixos-desktop2026-26.11.20261111.d4f25a3\r\n";
+    const DONE_LINE: &[u8] = b"Done. The new configuration is /nix/store/00000000000000000000000000000000-nixos-system-test-shell-fixture-001-00.00.20000101.0000000\r\n";
     const SHORT_PS1: &[u8] = concat!(
-        "\x1b]0;sirati@papa-nixos-desktop2026: ~\x07",
-        "@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:",
+        "\x1b]0;tester@test-shell-fixture-001: ~\x07",
+        "@\x1b[32;1mtest-shell-fixture-001\x1b[0m:",
         "\x1b[34;1m~\x1b[0m$ ",
     )
     .as_bytes();
     const LONG_PS1: &[u8] = concat!(
-        "\x1b]0;sirati@papa-nixos-desktop2026: ~/sirati-nixos\x07",
-        "@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:",
-        "\x1b[34;1m~\x1b[0m\x1b[34;1m/\x1b[0m\x1b[33;1msirati-nixos/\x1b[0m\x1b[0m ",
+        "\x1b]0;tester@test-shell-fixture-001: ~/example-repo\x07",
+        "@\x1b[32;1mtest-shell-fixture-001\x1b[0m:",
+        "\x1b[34;1m~\x1b[0m\x1b[34;1m/\x1b[0m\x1b[33;1mexample-repo/\x1b[0m\x1b[0m ",
         "\x1b[31m\u{25cf}10\x1b[0m",
         "\x1b[34m\u{271a}24\x1b[0m",
         "\x1b[36m\u{2026}2\x1b[0m",
         "\x1b[34;1m\u{2691}1\x1b[0m$ ",
     )
     .as_bytes();
-    const EXPECTED_LONG: &str = "@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$";
+    const EXPECTED_LONG: &str = "@test-shell-fixture-001:~/example-repo/ ●10✚24…2⚑1$";
 
-    // 1. Verify `inspect_prompt` on the exact full prompt vs partial `@papa-nixos-desktop2026:`.
+    // 1. Verify `inspect_prompt` on the exact full prompt vs partial `@test-shell-fixture-001:`.
     let colon_split = LONG_PS1
-        .windows(b"papa-nixos-desktop2026\x1b[0m:".len())
-        .position(|w| w == b"papa-nixos-desktop2026\x1b[0m:")
+        .windows(b"test-shell-fixture-001\x1b[0m:".len())
+        .position(|w| w == b"test-shell-fixture-001\x1b[0m:")
         .expect("colon marker")
-        + b"papa-nixos-desktop2026\x1b[0m:".len();
+        + b"test-shell-fixture-001\x1b[0m:".len();
 
     let mut probe_mirror = TerminalMirror::new(win_size(120, 24));
     probe_mirror.feed(&LONG_PS1[..colon_split]);
     let partial_info = inspect_prompt(&probe_mirror.snapshot());
     assert!(
         !partial_info.safe_to_probe,
-        "partial `@papa-nixos-desktop2026:` must NOT be treated as a ready prompt"
+        "partial `@test-shell-fixture-001:` must NOT be treated as a ready prompt"
     );
     assert_eq!(partial_info.detected_shell_hint, ShellKind::Unknown);
 
@@ -50,7 +50,7 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
     let full_info = inspect_prompt(&probe_mirror.snapshot());
     assert!(
         full_info.safe_to_probe,
-        "full prompt `@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$ ` must be safe_to_probe"
+        "full prompt `@test-shell-fixture-001:~/example-repo/ ●10✚24…2⚑1$ ` must be safe_to_probe"
     );
     assert_eq!(full_info.detected_shell_hint, ShellKind::Bash);
     assert_eq!(full_info.prompt_end_col, 52);
@@ -96,7 +96,7 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
             }
         };
 
-        // Start in `~` with shorter 27-col prompt `@papa-nixos-desktop2026:~$ `.
+        // Start in `~` with shorter 27-col prompt `@test-shell-fixture-001:~$ `.
         server.feed_pty_output(SHORT_PS1);
         deliver_frame(
             &mut server,
@@ -108,8 +108,8 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
         assert!(rl.is_active());
         assert_eq!(rl.prompt_col(), Some(27));
 
-        // User submits `cd ~/sirati-nixos && sudo nixos-rebuild switch` + Enter.
-        let typed = rl.handle_input(b"cd ~/sirati-nixos && sudo nixos-rebuild switch");
+        // User submits `cd ~/example-repo && sudo nixos-rebuild switch` + Enter.
+        let typed = rl.handle_input(b"cd ~/example-repo && sudo nixos-rebuild switch");
         let out = predictor.on_local_passthrough(&typed.local_render);
         decoder.note_local_output(&out);
         local_tty.feed(&out);
@@ -126,7 +126,7 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
         );
 
         // Remote echoes command, suspends host shell while nixos-rebuild runs, prints `Done. ...`.
-        server.feed_pty_output(b"cd ~/sirati-nixos && sudo nixos-rebuild switch\r\n");
+        server.feed_pty_output(b"cd ~/example-repo && sudo nixos-rebuild switch\r\n");
         server.feed_pty_output(DONE_LINE);
         deliver_frame(
             &mut server,
@@ -141,7 +141,7 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
         });
         assert!(!rl.is_active());
 
-        // Partial prompt `@papa-nixos-desktop2026:` arrives BEFORE the rest of the prompt AND
+        // Partial prompt `@test-shell-fixture-001:` arrives BEFORE the rest of the prompt AND
         // BEFORE `ShellAssistStatus { active: true }`.
         server.feed_pty_output(b"\x1b[?2004h");
         server.feed_pty_output(&LONG_PS1[..colon_split]);
@@ -155,7 +155,7 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
         assert_eq!(rl.prompt_col(), None);
         assert!(!rl.is_active());
 
-        // Second half `~/sirati-nixos/ ●10✚24…2⚑1$ ` arrives BEFORE `ShellAssistStatus { active: true }`!
+        // Second half `~/example-repo/ ●10✚24…2⚑1$ ` arrives BEFORE `ShellAssistStatus { active: true }`!
         server.feed_pty_output(&LONG_PS1[colon_split..]);
         deliver_frame(
             &mut server,
@@ -197,7 +197,7 @@ fn e2e_nixos_rebuild_prompt_capture_race_and_stale_geometry_regression() {
         );
         assert_eq!(snap.cell(24, prow).unwrap().ch, '~');
         assert_eq!(snap.cell(24, prow).unwrap().style.fg, TermColor::Named(4));
-        assert_eq!(snap.cell(26, prow).unwrap().ch, 's');
+        assert_eq!(snap.cell(26, prow).unwrap().ch, 'e');
         assert_eq!(snap.cell(26, prow).unwrap().style.fg, TermColor::Named(3));
     }
 }

@@ -9,19 +9,19 @@ async fn test8_multi_target_alias_dialing_bypasses_dead_primary_and_config_defau
     // 1. Verify ConnectParams::from_resolved opt-in defaults vs explicit enablement.
     let default_cfg = resolve_from_str(
         "Host multi\n\
-         HostName 100.110.132.92\n\
+         HostName 192.0.2.42\n\
          Port 2323\n\
-         HostNames 192.168.1.50:2323, [fd7a:115c:a1e0::92]:2323\n\
+         HostNames 198.51.100.50:2323, [2001:db8:1::92]:2323\n\
          User alice\n",
         "multi",
     )
     .unwrap();
     let default_params = ConnectParams::from_resolved(&default_cfg).unwrap();
-    assert_eq!(default_params.effective_dial_host(), "100.110.132.92");
+    assert_eq!(default_params.effective_dial_host(), "192.0.2.42");
     assert_eq!(default_params.port, 2323);
     assert_eq!(
         default_params.alt_targets,
-        vec!["192.168.1.50:2323", "[fd7a:115c:a1e0::92]:2323"]
+        vec!["198.51.100.50:2323", "[2001:db8:1::92]:2323"]
     );
     assert_eq!(default_params.address_family, AddressFamily::Any);
     assert_eq!(default_params.multipath_mode, MultipathMode::Auto);

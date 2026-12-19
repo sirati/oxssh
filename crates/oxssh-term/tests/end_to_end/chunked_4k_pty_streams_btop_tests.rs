@@ -3,11 +3,11 @@ use super::*;
 #[test]
 fn chunked_4k_pty_streams_btop_htop_watch_slow_script_zero_torn_frames() {
     let dims = size(120, 30);
-    let users = ["root    ", "sirati  ", "postgres", "systemd ", "www-data"];
+    let users = ["root    ", "tester  ", "postgres", "systemd ", "www-data"];
     let cmds = [
         "/usr/lib/systemd/systemd --switched-root --system",
         "/usr/bin/rust-analyzer --log-file /tmp/ra.log",
-        "/home/sirati/.nix-profile/bin/cargo test --release",
+        "/home/tester/.nix-profile/bin/cargo test --release",
         "/nix/store/x9a2k8-postgres/bin/postgres -D /var/lib/pg",
         "/usr/bin/qemu-system-x86_64 -enable-kvm -m 16G",
         "/usr/bin/dockerd -H fd:// --containerd=/run/c.sock",

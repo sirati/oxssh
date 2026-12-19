@@ -21,7 +21,7 @@ fn btop_split_pane_and_rgb_braille_sparkline_d4_unified_sota() {
         ("qemu-kvm", "/usr/bin/qemu-system-x86_64 -m 16G"),
         ("neovim-0.11", "/usr/bin/nvim --embed diff.rs"),
         ("dockerd", "/usr/bin/dockerd -H fd://"),
-        ("cargo-build", "/home/sirati/.cargo/bin/cargo test"),
+        ("cargo-build", "/home/tester/.cargo/bin/cargo test"),
         ("pipewire", "/usr/bin/pipewire --daemon"),
     ];
     let series: Vec<usize> = (0..200).map(|i| ((i * 7 + (i * i) % 13) % 8) + 1).collect();

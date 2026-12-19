@@ -108,10 +108,10 @@ fn screen_diff_predict_shell_assist_and_multipath_defaults_and_opt_in() {
     assert_eq!(default_cfg.multipath, MultipathMode::Auto);
 
     let opt_in_cfg = r#"
-Host tsneo-fast
-    HostName siratis-macbook-neo.tailb624ab.ts.net
-    HostNames 100.110.132.92:2323, [fd7a:115c:a1e0::92]:2323
-    AltHostName 192.168.1.50:2323
+Host relay-fast
+    HostName client.example.test
+    HostNames 192.0.2.42:2323, [2001:db8:1::92]:2323
+    AltHostName 198.51.100.50:2323
     Port 2323
     ScreenDiff yes
     PredictiveEcho auto
@@ -122,7 +122,7 @@ Host tsneo-fast
     NestedTerminalPassthrough yes
     Multipath split
 "#;
-    let resolved = resolve_from_str(opt_in_cfg, "tsneo-fast").unwrap();
+    let resolved = resolve_from_str(opt_in_cfg, "relay-fast").unwrap();
     assert_eq!(resolved.screen_diff, ScreenDiffMode::Yes);
     assert_eq!(resolved.predictive_echo, PredictiveEchoConfigMode::Auto);
     assert!(!resolved.predict_underline);
@@ -134,10 +134,10 @@ Host tsneo-fast
     assert_eq!(
         resolved.all_target_specs(),
         vec![
-            "siratis-macbook-neo.tailb624ab.ts.net",
-            "100.110.132.92:2323",
-            "[fd7a:115c:a1e0::92]:2323",
-            "192.168.1.50:2323",
+            "client.example.test",
+            "192.0.2.42:2323",
+            "[2001:db8:1::92]:2323",
+            "198.51.100.50:2323",
         ]
     );
     let g = format_ssh_G(&resolved);

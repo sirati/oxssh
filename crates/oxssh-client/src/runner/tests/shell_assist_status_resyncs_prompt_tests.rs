@@ -57,7 +57,7 @@ fn shell_assist_status_resyncs_prompt_from_screen_decoder_when_frame_arrives_fir
         attach_name: None,
         saved_attach: None,
         zero_rtt: false,
-        host: "tspapa".to_owned(),
+        host: "server".to_owned(),
         quic_port: 2323,
         screen_diff: ScreenDiffMode::Yes,
         predictive_echo: PredictiveEchoConfigMode::Auto,
@@ -82,12 +82,12 @@ fn shell_assist_status_resyncs_prompt_from_screen_decoder_when_frame_arrives_fir
     // `ShellAssistStatus { active: true }`.
     let mut server = ScreenDiffEngine::new(size);
     server.feed_pty_output(
-            b"Done. The new configuration is /nix/store/7x8ssqk1gi9ws1469x8xx3lkb27dgclc-nixos-system-papa-nixos-desktop2026-26.11.20261111.d4f25a3\r\n",
+            b"Done. The new configuration is /nix/store/00000000000000000000000000000000-nixos-system-test-shell-fixture-001-00.00.20000101.0000000\r\n",
         );
     let ps1 = concat!(
-        "\x1b]0;sirati@papa-nixos-desktop2026: ~/sirati-nixos\x07",
-        "@\x1b[32;1mpapa-nixos-desktop2026\x1b[0m:",
-        "\x1b[34;1m~\x1b[0m\x1b[34;1m/\x1b[0m\x1b[33;1msirati-nixos/\x1b[0m\x1b[0m ",
+        "\x1b]0;tester@test-shell-fixture-001: ~/example-repo\x07",
+        "@\x1b[32;1mtest-shell-fixture-001\x1b[0m:",
+        "\x1b[34;1m~\x1b[0m\x1b[34;1m/\x1b[0m\x1b[33;1mexample-repo/\x1b[0m\x1b[0m ",
         "\x1b[31m\u{25cf}10\x1b[0m",
         "\x1b[34m\u{271a}24\x1b[0m",
         "\x1b[36m\u{2026}2\x1b[0m",
@@ -129,7 +129,7 @@ fn shell_assist_status_resyncs_prompt_from_screen_decoder_when_frame_arrives_fir
     assert_eq!(rl.prompt_col(), Some(52));
     assert_eq!(
         rl.prompt_display(),
-        "@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$ "
+        "@test-shell-fixture-001:~/example-repo/ ●10✚24…2⚑1$ "
     );
 }
 

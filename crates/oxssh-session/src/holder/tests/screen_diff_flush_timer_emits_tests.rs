@@ -54,10 +54,10 @@ async fn screen_diff_flush_timer_emits_held_chunked_prompt_without_user_input() 
     // is split across writes (triggering `FrameDecision::HoldUntil` in FrameCoalescer)
     // with NO subsequent writes or user input!
     let script = concat!(
-        "printf 'Done. The new configuration is /nix/store/7x8ssqk1gi9ws1469x8xx3lkb27dgclc-nixos-system-papa-nixos-desktop2026-26.11.20261111.d4f25a3\\r\\n'; ",
-        "printf '\\033[?2004h\\033]0;sirati@papa-nixos-desktop2026: '; ",
-        "printf '~/sirati-nixos\\007@\\033[32;1mpapa-nixos-desktop2026\\033[0m:'; ",
-        "printf '\\033[34;1m~\\033[0m\\033[34;1m/\\033[0m\\033[33;1msirati-nixos/\\033[0m \\033[31m\\xe2\\x97\\x8f10\\033[0m\\033[34m\\xe2\\x9c\\x9a24\\033[0m\\033[36m\\xe2\\x80\\xa62\\033[0m\\033[34;1m\\xe2\\x9a\\x911\\033[0m$ '\n"
+        "printf 'Done. The new configuration is /nix/store/00000000000000000000000000000000-nixos-system-test-shell-fixture-001-00.00.20000101.0000000\\r\\n'; ",
+        "printf '\\033[?2004h\\033]0;tester@test-shell-fixture-001: '; ",
+        "printf '~/example-repo\\007@\\033[32;1mtest-shell-fixture-001\\033[0m:'; ",
+        "printf '\\033[34;1m~\\033[0m\\033[34;1m/\\033[0m\\033[33;1mexample-repo/\\033[0m \\033[31m\\xe2\\x97\\x8f10\\033[0m\\033[34m\\xe2\\x9c\\x9a24\\033[0m\\033[36m\\xe2\\x80\\xa62\\033[0m\\033[34;1m\\xe2\\x9a\\x911\\033[0m$ '\n"
     );
     assert!(
         att.send_input(1, script.as_bytes().to_vec())
@@ -65,7 +65,7 @@ async fn screen_diff_flush_timer_emits_held_chunked_prompt_without_user_input() 
             .expect("send script")
     );
 
-    let expected = "@papa-nixos-desktop2026:~/sirati-nixos/ ●10✚24…2⚑1$";
+    let expected = "@test-shell-fixture-001:~/example-repo/ ●10✚24…2⚑1$";
     timeout(Duration::from_secs(3), async {
         loop {
             match att.next_event().await {
