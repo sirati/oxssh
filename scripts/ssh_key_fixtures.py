@@ -143,7 +143,7 @@ def agent(work, key, stock, env, cert=None):
 
 
 @contextmanager
-def listener(work, cmd, directives, env):
+def listener(work, cmd, directives, env, *, with_process=False):
     with socket.socket() as reserve:
         reserve.bind((HOST, 0))
         port = reserve.getsockname()[1]
@@ -159,4 +159,4 @@ def listener(work, cmd, directives, env):
 
     with process([*cmd, "-f", config], env) as proc:
         ready(proc, listening)
-        yield port
+        yield (port, proc) if with_process else port

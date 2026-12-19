@@ -110,6 +110,23 @@ environment. Configure required variables through trusted server policy.
 Windows local named pipes restrict access to the owner and reject remote
 clients. Native Windows and Darwin runtime tests remain necessary.
 
+## Live forwarding recovery
+
+The native `forward-lease-v1@oxssh.dev` extension is negotiated on a fully
+authenticated daemon connection. Shell-only resume credentials cannot open
+or reattach forwards. When needed the client reconnects separately, pinning
+the original host fingerprint and using account authentication without
+terminal prompts. This can require a key or agent to remain available.
+
+Each flow has an independent random secret kept in memory. Reattachment
+requires the same account, endpoint, operation, effective bind address and
+secret, a newer generation, and a fresh policy check. A missing flow cannot
+silently create another connection to its target. The replay window is
+4 MiB per direction. The server caps live and detached entries at 256 per
+UID and 2,048 overall, including reverse listeners. If a client disappears
+without releasing its entries, detached entries expire after 24 hours.
+Closing an application or a server can still end a flow.
+
 ## Repeatable checks
 
 From the repository root, run the security checks in the development shell.
@@ -134,7 +151,8 @@ or set `OXSSH_PODMAN_IMAGE` to a trusted local BusyBox image. Run
 The container uses loopback only. It mounts the test programs, scripts and
 their Nix dependencies read-only. It creates disposable accounts, keys, shell
 histories and SSH configurations. The tests cover SSH2 with delayed replies,
-an OxSSH session with a nested OpenSSH hop, and root-to-user socket forwarding
+an OxSSH session with a nested OpenSSH hop, endpoint suspension, repeated
+path loss during bidirectional transfers, and root-to-user socket forwarding
 over SSH2 and QUIC. Keep fixtures synthetic. Use reserved example domains and
 documentation addresses, and never copy live prompts, account paths, network
 identifiers, history or terminal captures into tests or failure reports.

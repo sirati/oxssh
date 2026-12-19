@@ -11,6 +11,26 @@ It also supports:
 
 See [SECURITY.md](https://github.com/sirati/oxssh/blob/main/SECURITY.md) for deployment boundaries, compatibility changes and verification commands.
 
+## Forwarding through a reconnect
+
+Press Enter, then `~?`, to see ControlMaster details and the live forwarding
+table. Use `~#` for the full listing on a small terminal. Local and reverse
+entries show their bound address or Unix path and destination. The owning
+client also shows active connection counts.
+
+Two updated OxSSH endpoints automatically negotiate stream recovery for
+local and reverse TCP, Unix sockets and SOCKS connections over native QUIC.
+During a path outage the endpoints keep their application sockets open.
+Writes may block once the buffers fill. After reconnect, each direction
+continues from its last acknowledged byte. UDP mappings refresh, but lost
+datagrams are not replayed.
+
+This works while both processes and application sockets survive. It cannot
+override application deadlines, a process restart, or a target closing its
+socket. Old peers keep their original forwarding protocol. An intentional
+disconnect releases the forwards. `--persist` does not save forwarding rules
+for a future client. A running ControlMaster still follows `ControlPersist`.
+
 ## Incremental Nix builds
 
 Run `nix build .#oxssh` to build both executables and shell completions.
