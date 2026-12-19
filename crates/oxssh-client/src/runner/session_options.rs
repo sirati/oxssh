@@ -27,7 +27,6 @@ pub(super) struct PrimarySessionOptions {
     pub(super) obscure_keystroke_timing: ObscureKeystrokeTiming,
     pub(super) env_vars: Vec<(String, String)>,
     pub(super) forward_agent: bool,
-    pub(super) agent_override: Option<PathBuf>,
     pub(super) x11: Option<X11ForwardConfig>,
     pub(super) persist_session: bool,
     pub(super) attach_name: Option<String>,

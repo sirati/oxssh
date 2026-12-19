@@ -28,6 +28,7 @@ pub fn spawn_ox_streamlocal_open(
         }
         legacy_api::spawn_forward(
             Some(uid),
+            oxssh_platform::inventory::Service::Socket,
             format!("incoming stream {socket_path}"),
             async move {
                 match tokio::net::UnixStream::connect(&socket_path).await {
@@ -99,11 +100,7 @@ pub fn handle_ox_streamlocal_listen(
             },
         );
 
-        let mut registration = oxssh_platform::inventory::Registration::track(
-            uid,
-            format!("incoming reverse-listener {socket_path}"),
-            false,
-        );
+        let mut registration = legacy_api::socket_listener(uid, &socket_path);
         let path_str = socket_path;
         tokio::spawn(async move {
             loop {
@@ -126,7 +123,7 @@ pub fn handle_ox_streamlocal_listen(
                         };
                         let conn_c = conn.clone();
                         let sp = path_str.clone();
-                        legacy_api::spawn_forward(Some(uid),format!("incoming reverse-stream {}",path_str),async move {
+                        legacy_api::spawn_forward(Some(uid),oxssh_platform::inventory::Service::Socket,format!("incoming reverse-stream {}",path_str),async move {
                             if let Ok(mut ch) = conn_c.open_streamlocal_channel(&sp).await {
                                 let _ = tokio::io::copy_bidirectional_with_sizes(
                                     &mut uds,

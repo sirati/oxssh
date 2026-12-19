@@ -64,13 +64,16 @@ pub(super) fn forward_help(
             Some(e.active_connections),
         ));
     }
-    if opts.forward_agent {
+    use oxssh_platform::inventory::Service;
+    if registry.enabled(Service::Agent) {
         text.push_str("  -A SSH agent requested\r\n");
     }
-    if opts.x11.is_some() {
+    if registry.enabled(Service::X11) {
         text.push_str("  -X X11 requested\r\n");
     }
-    if let Some(iface) = &registry.tunnel {
+    if registry.enabled(Service::Tunnel)
+        && let Some(iface) = &registry.tunnel
+    {
         text.push_str(&format!("  -w tunnel {}\r\n", printable(iface)));
     }
     text

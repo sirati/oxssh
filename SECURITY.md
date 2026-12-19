@@ -136,8 +136,10 @@ and checks the caller's effective UID on every connection. Requests carry no
 user-supplied UID. Even root's listing is scoped to root-owned entries.
 
 Inventory IDs are independent of authentication and resume secrets. Only
-display metadata and management commands go through this interface. A prune
-request skips entries that have already resumed. Use separate Unix accounts
+display metadata and management commands go through this interface. Pruning
+previews matching IDs before prompting. Only those IDs can be submitted after
+confirmation, and each registry checks the disconnected state again. Without
+a terminal, cleanup requires an explicit `--confirmed`. Use separate Unix accounts
 when processes should not control each other's forwarding sockets.
 
 ## Repeatable checks

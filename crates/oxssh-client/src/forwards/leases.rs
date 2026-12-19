@@ -1,18 +1,11 @@
 //! Per-flow attachments. The consumer sees one duplex stream for its entire life.
 use super::*;
 use oxssh_core::{ResumeSecret, SessionId};
-use oxssh_proto::{FORWARD_LEASE_V1, ForwardLease, LeaseKind};
+use oxssh_proto::{ForwardLease, LeaseKind};
 use oxssh_transport::replay_stream::ReplayStream;
 use tokio::io::DuplexStream;
 
 type Links = watch::Receiver<ForwardConnector>;
-
-pub(super) async fn supported(client: &OxQuicClient) -> bool {
-    client
-        .negotiate_extensions(&[FORWARD_LEASE_V1])
-        .await
-        .is_ok_and(|e| e.supported.iter().any(|name| name == FORWARD_LEASE_V1))
-}
 
 fn request(endpoint: ForwardEndpoint, kind: LeaseKind) -> ForwardLease {
     ForwardLease {
@@ -69,6 +62,7 @@ async fn start(
     mut req: ForwardLease,
     mut shutdown: watch::Receiver<bool>,
     listener_stop: Option<watch::Sender<bool>>,
+    socks: bool,
 ) -> Result<(DuplexStream, Option<u16>)> {
     let client = current(&mut links)
         .ok_or_else(|| OxError::Transport("no native forwarding link".into()))?;
@@ -81,7 +75,7 @@ async fn start(
             "stream"
         };
         let mut registration = listener_stop.is_none().then(|| {
-            oxssh_platform::inventory::Registration::track(
+            oxssh_platform::inventory::Registration::track_as(
                 oxssh_platform::current_euid(),
                 format!(
                     "outgoing {kind} {} via {}",
@@ -89,6 +83,11 @@ async fn start(
                     client.connection().remote_address()
                 ),
                 false,
+                if socks {
+                    oxssh_platform::inventory::Service::Socks
+                } else {
+                    (&req.endpoint).into()
+                },
             )
         });
         let mark = registration.as_ref().map(|reg| reg.activity());
@@ -180,6 +179,7 @@ pub(super) async fn direct(
     origin: &str,
     port: u16,
     resumable: Option<watch::Receiver<bool>>,
+    socks: bool,
 ) -> Result<ForwardedStream> {
     if let Some(stop) = resumable {
         while current(&mut links).is_some_and(|c| c.connection().close_reason().is_some()) {
@@ -188,7 +188,14 @@ pub(super) async fn direct(
                 .await
                 .map_err(|_| OxError::Transport("forwarding stopped".into()))?;
         }
-        let (stream, _) = start(links, request(endpoint, LeaseKind::Connect), stop, None).await?;
+        let (stream, _) = start(
+            links,
+            request(endpoint, LeaseKind::Connect),
+            stop,
+            None,
+            socks,
+        )
+        .await?;
         return Ok(ForwardedStream::Resumable(stream));
     }
     let connector = links.borrow().clone();
@@ -224,6 +231,7 @@ impl ForwardRegistryActor {
             lease.clone(),
             shutdown.clone(),
             Some(stop_tx.clone()),
+            target.is_none(),
         )
         .await?;
         let bound_addr = match &bind {
@@ -261,7 +269,8 @@ impl ForwardRegistryActor {
                 let guard = ActiveConnGuard::enter(conns.clone());
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let Ok((socket, _)) = start(links, req, shutdown, None).await else {
+                    let Ok((socket, _)) = start(links, req, shutdown, None, target.is_none()).await
+                    else {
                         return;
                     };
                     if let Some(target) = target {

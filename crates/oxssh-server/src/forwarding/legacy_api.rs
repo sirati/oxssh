@@ -4,12 +4,14 @@ use super::*;
 
 pub(super) fn spawn_forward(
     uid: Option<u32>,
+    service: oxssh_platform::inventory::Service,
     detail: String,
     task: impl Future<Output = ()> + Send + 'static,
 ) {
     tokio::spawn(async move {
         if let Some(uid) = uid {
-            let mut handle = oxssh_platform::inventory::Registration::track(uid, detail, false);
+            let mut handle =
+                oxssh_platform::inventory::Registration::track_as(uid, detail, false, service);
             tokio::select! {
                 biased;
                 _=handle.cancelled()=>{},
@@ -108,4 +110,14 @@ pub fn spawn_ssh3_direct_udp(
     channel: Ssh3UdpChannel,
 ) {
     spawn_ssh3_direct_udp_owned(None, policy, target_host, target_port, channel)
+}
+
+#[cfg(unix)]
+pub(super) fn socket_listener(uid: u32, path: &str) -> oxssh_platform::inventory::Registration {
+    oxssh_platform::inventory::Registration::track_as(
+        uid,
+        format!("incoming reverse-listener {path}"),
+        false,
+        oxssh_platform::inventory::Service::Socket,
+    )
 }

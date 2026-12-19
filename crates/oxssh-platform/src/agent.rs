@@ -51,34 +51,8 @@ pub async fn connect_local_agent(override_path: Option<&Path>) -> Result<AgentSt
     Ok(stream)
 }
 
-fn resolve_local_agent_path(override_path: Option<&Path>) -> Result<PathBuf> {
-    if let Some(p) = override_path {
-        if p.as_os_str().is_empty() {
-            return Err(OxError::Config("empty SSH agent socket path".to_owned()));
-        }
-        return Ok(p.to_path_buf());
-    }
-
-    #[cfg(unix)]
-    {
-        match std::env::var_os("SSH_AUTH_SOCK") {
-            Some(val) if !val.is_empty() => Ok(PathBuf::from(val)),
-            _ => Err(OxError::Config(
-                "SSH_AUTH_SOCK is not set; no local SSH agent available".to_owned(),
-            )),
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(val) = std::env::var_os("SSH_AUTH_SOCK")
-            && !val.is_empty()
-        {
-            return Ok(PathBuf::from(val));
-        }
-        Ok(PathBuf::from(WINDOWS_DEFAULT_AGENT_PIPE))
-    }
-}
+mod path;
+use path::resolve_local_agent_path;
 
 /// Drop guard that stops the [`AgentForwardListener`] background accept task
 /// and removes the socket and private `0700` directory on drop.
@@ -223,10 +197,17 @@ impl AgentForwardListener {
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        let mut inventory = crate::inventory::Registration::track_as(
+            expected_uid,
+            format!("incoming ssh-agent {}", socket_path.display()),
+            false,
+            crate::inventory::Service::Agent,
+        );
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
+                    _ = inventory.cancelled() => break,
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
                             break;
@@ -238,6 +219,7 @@ impl AgentForwardListener {
                                 // The guard can be dropped while a separate receiver is full.
                                 tokio::select! {
                                     biased;
+                                    _ = inventory.cancelled() => break,
                                     _ = shutdown_rx.changed() => break,
                                     result = tx.send(stream) => {
                                         if result.is_err() {

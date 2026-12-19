@@ -40,7 +40,7 @@ impl ForwardRegistryActor {
                                         tokio::spawn(async move {
                                             let _guard = ActiveConnGuard::enter(conns_clone);
                                             let remote_res = leases::direct(
-                                                links, target_clone, &peer.ip().to_string(), peer.port(), resumable,
+                                                links, target_clone, &peer.ip().to_string(), peer.port(), resumable, false,
                                             ).await;
                                             match remote_res {
                                                 Ok(remote) => {
@@ -118,7 +118,7 @@ impl ForwardRegistryActor {
                                             let conns_clone = Arc::clone(&conns);
                                             tokio::spawn(async move {
                                                 let _guard = ActiveConnGuard::enter(conns_clone);
-                                                let remote_res = leases::direct(links, target_clone, "unix", 0, resumable).await;
+                                                let remote_res = leases::direct(links, target_clone, "unix", 0, resumable, false).await;
                                                 match remote_res {
                                                     Ok(remote) => {
                                                         let _ = pump_forwarded_stream(stream, remote).await;

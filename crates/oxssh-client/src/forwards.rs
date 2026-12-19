@@ -109,9 +109,7 @@ pub struct X11ForwardConfig {
     pub single_connection: bool,
 }
 
-// ============================================================================
-// ForwardRegistryActor (Single-Owner Lock-Free Actor)
-// ============================================================================
+// Forward registry
 
 /// Options governing local socket binding and UDP NAT GC in [`ForwardRegistryActor`].
 #[derive(Debug, Clone)]
@@ -191,6 +189,7 @@ pub struct ForwardRegistryHandle {
     snapshot: watch::Receiver<Vec<LiveForward>>,
     link: watch::Receiver<ForwardConnector>,
     demand: Arc<tokio::sync::Notify>,
+    auxiliary: Vec<(oxssh_platform::inventory::Service, watch::Receiver<bool>)>,
     pub(crate) master: Option<String>,
     pub(crate) tunnel: Option<String>,
     pub(crate) reconnecting: Arc<std::sync::atomic::AtomicBool>,
@@ -247,6 +246,7 @@ struct ActiveConnGuard {
     counter: Arc<AtomicUsize>,
 }
 
+pub(crate) mod auxiliary;
 mod client_transport;
 mod forward_connector;
 pub use forward_connector::*;

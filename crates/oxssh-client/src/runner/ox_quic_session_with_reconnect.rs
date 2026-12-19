@@ -206,7 +206,6 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
             forward_registry.clone(),
             transport_watch_tx.clone(),
             aux_stop_rx.clone(),
-            &opts,
         );
         spawn_netmon_migration_task(
             shell_rx,

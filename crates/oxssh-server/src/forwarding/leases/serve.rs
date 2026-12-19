@@ -28,7 +28,7 @@ pub(super) async fn serve(
     {
         *bound = port;
     }
-    let mut registration = oxssh_platform::inventory::Registration::track(
+    let mut registration = oxssh_platform::inventory::Registration::track_as(
         open.auth.uid,
         format!(
             "incoming {kind} {} from {}",
@@ -36,6 +36,7 @@ pub(super) async fn serve(
             open.peer
         ),
         false,
+        (&endpoint).into(),
     );
     let mark = registration.activity();
     let drive = async {

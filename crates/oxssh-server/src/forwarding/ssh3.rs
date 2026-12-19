@@ -74,6 +74,7 @@ pub(crate) fn spawn_ssh3_direct_tcp_owned(
     }
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Tcp,
         format!("incoming stream {target_host}:{target_port}"),
         async move {
             if let Ok(tcp) = TcpStream::connect((target_host.as_str(), target_port)).await {
@@ -96,6 +97,7 @@ pub(crate) fn spawn_ssh3_direct_udp_owned(
     }
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Udp,
         format!("incoming stream udp/{target_host}:{target_port}"),
         async move {
             let target_addr: SocketAddr =

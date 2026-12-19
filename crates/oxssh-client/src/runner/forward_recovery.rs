@@ -24,17 +24,15 @@ pub(super) fn supervise(
     registry: ForwardRegistryHandle,
     account: watch::Sender<ClientTransport>,
     stop: watch::Receiver<bool>,
-    opts: &PrimarySessionOptions,
 ) {
-    let agent = opts.forward_agent.then(|| opts.agent_override.clone());
-    let x11 = opts.x11.clone();
+    use oxssh_platform::inventory::Service;
     account_params(&mut params);
     for hop in &mut jumps {
         account_params(&mut hop.params);
     }
     let use_mux = params.transport_mode == TransportMode::QuicOverUdpMux;
     let fallback = params.tcp_companion != TcpCompanionMode::No;
-    let mut shutdown = stop.clone();
+    let mut shutdown = stop;
     tokio::spawn(async move {
         let run = async {
             let mut independent = false;
@@ -49,7 +47,10 @@ pub(super) fn supervise(
                     client.connection().closed().await;
                 }
                 independent = true;
-                if registry.master.is_none() && agent.is_none() && x11.is_none() {
+                if registry.master.is_none()
+                    && !registry.enabled(Service::Agent)
+                    && !registry.enabled(Service::X11)
+                {
                     registry.wait_for_demand().await;
                 }
                 registry.reconnecting.store(true, Ordering::Release);
@@ -89,34 +90,6 @@ pub(super) fn supervise(
                     let _ = write_local_stderr(format!("\r\n[oxssh: {e}]\r\n").as_bytes());
                 }
                 registry.reconnecting.store(false, Ordering::Release);
-                if let Some(path) = &agent
-                    && !matches!(
-                        tokio::time::timeout(
-                            POST_RECONNECT_SETUP_TIMEOUT,
-                            start_agent_forwarding(&next, path.clone(), stop.clone())
-                        )
-                        .await,
-                        Ok(Ok(_))
-                    )
-                {
-                    let _ = write_local_stderr(
-                        b"\r\n[oxssh: agent forwarding could not be restored]\r\n",
-                    );
-                }
-                if let Some(cfg) = &x11
-                    && !matches!(
-                        tokio::time::timeout(
-                            POST_RECONNECT_SETUP_TIMEOUT,
-                            start_x11_forwarding(&next, cfg, stop.clone())
-                        )
-                        .await,
-                        Ok(Ok(_))
-                    )
-                {
-                    let _ = write_local_stderr(
-                        b"\r\n[oxssh: X11 forwarding could not be restored]\r\n",
-                    );
-                }
             }
         };
         tokio::select! { biased; _ = shutdown.changed()=>{}, _ = run=>{} }

@@ -36,6 +36,7 @@ pub(crate) async fn handle_ssh2_reverse_tcp_listen_owned(
 
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Tcp,
         format!("incoming reverse-listener {advertised_addr}:{actual_port}"),
         async move {
             loop {
@@ -51,7 +52,7 @@ pub(crate) async fn handle_ssh2_reverse_tcp_listen_owned(
                         let _ = tcp.set_nodelay(true);
                         let sh = session_handle.clone();
                         let addr_c = advertised_addr.clone();
-                        legacy_api::spawn_forward(owner,format!("incoming reverse-stream from {peer}"),async move {
+                        legacy_api::spawn_forward(owner,oxssh_platform::inventory::Service::Tcp,format!("incoming reverse-stream from {peer}"),async move {
                             if let Ok(ch) = sh
                                 .channel_open_forwarded_tcpip(
                                     addr_c,
@@ -145,11 +146,7 @@ pub fn handle_ssh2_streamlocal_listen(
                 identity,
             },
         );
-        let mut registration = oxssh_platform::inventory::Registration::track(
-            uid,
-            format!("incoming reverse-listener {socket_path}"),
-            false,
-        );
+        let mut registration = legacy_api::socket_listener(uid, &socket_path);
         let sp = socket_path;
         tokio::spawn(async move {
             loop {
@@ -169,7 +166,7 @@ pub fn handle_ssh2_streamlocal_listen(
                         let Ok((mut uds, _)) = accepted else { break; };
                         let sh = session_handle.clone();
                         let sp_c = sp.clone();
-                        legacy_api::spawn_forward(Some(uid),format!("incoming reverse-stream {}",sp),async move {
+                        legacy_api::spawn_forward(Some(uid),oxssh_platform::inventory::Service::Socket,format!("incoming reverse-stream {}",sp),async move {
                             if let Ok(ch) = sh.channel_open_forwarded_streamlocal(sp_c).await {
                                 let mut s = ch.into_stream();
                                 let _ = tokio::io::copy_bidirectional_with_sizes(

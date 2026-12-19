@@ -40,15 +40,25 @@ They work without a destination, a working network connection or a ControlMaster
 | --- | --- |
 | `oxssh --forwards` | List this Unix user's forwarding entries, including IDs, process IDs, state, direction and endpoints. |
 | `oxssh --forwards stop ID` | Request shutdown of the specific entry. Copy its complete ID from the list. |
-| `oxssh --forwards prune incoming` | Stop disconnected incoming entries only. |
-| `oxssh --forwards prune stream reverse-stream` | Stop disconnected streams of either kind, leaving listeners alone. |
-| `oxssh --forwards prune all` | Stop every disconnected entry owned by this user on this machine. |
+| `oxssh --forwards prune sockets` | Preview disconnected Unix socket forwards. |
+| `oxssh --forwards prune ssh-agents` | Preview disconnected SSH agent forwarding. |
+| `oxssh --forwards prune tcp udp` | Preview disconnected TCP and UDP forwards. |
+| `oxssh --forwards prune all` | Preview all disconnected entries. |
+| `oxssh --forwards prune sockets,udp --confirmed` | Print the preview and prune without prompting. |
 
-Choose categories from the direction and kind columns of the listing.
-Use `incoming`, `outgoing`, `listener`, `reverse-listener`, `stream`,
-`reverse-stream` or `ControlMaster`. Separate multiple categories with spaces
-or commas. An entry matches if any selected category applies. Bare `prune`
-is rejected, and `all` must be used alone.
+**Prune always prints its selection first.** At the `[y/N]` prompt, press Enter
+to cancel or type `y` or `yes` to proceed. If stdin or stdout is not a terminal,
+the default is a dry run. Use `--confirmed` for unattended cleanup. After
+confirmation, OxSSH rechecks each previewed ID and lists entries it kept
+open, including any that reconnected during the prompt.
+
+Select a service (`sockets`, `ssh-agents`, `tcp`, `udp`, `socks`, `x11`,
+`tunnel`), direction (`incoming`, `outgoing`) or kind (`listener`,
+`reverse-listener`, `stream`, `reverse-stream`, `ControlMaster`). The listing
+shows service labels in brackets. Unix sockets, forwarded agents, and SOCKS
+are separate categories. Listeners use the bound endpoint type and streams
+use their own endpoint type. Multiple categories separated by spaces or
+commas match **any** selection. Bare `prune` is rejected. Use `all` alone.
 
 **Outgoing** entries belong to local clients. **Incoming** entries belong to
 the local daemon and are visible only to the account that owns them. Stopping a

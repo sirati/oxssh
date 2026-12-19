@@ -7,9 +7,49 @@ use std::sync::{
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(unix)]
-mod unix;
-#[cfg(unix)]
 mod category;
+#[cfg(unix)]
+mod unix;
+
+/// Forwarding service, determined before endpoint names are rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    Tcp,
+    Udp,
+    Socket,
+    Socks,
+    Agent,
+    X11,
+    Tunnel,
+    Other,
+}
+
+impl From<&oxssh_core::ForwardEndpoint> for Service {
+    fn from(endpoint: &oxssh_core::ForwardEndpoint) -> Self {
+        use oxssh_core::ForwardEndpoint::*;
+        match endpoint {
+            Tcp { .. } => Self::Tcp,
+            Udp { .. } => Self::Udp,
+            Unix(_) => Self::Socket,
+        }
+    }
+}
+
+impl Service {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Socket => "sockets",
+            Self::Socks => "socks",
+            Self::Agent => "ssh-agents",
+            Self::X11 => "x11",
+            Self::Tunnel => "tunnel",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[cfg(unix)]
 pub use unix::{install, query};
 
@@ -33,6 +73,7 @@ struct Record {
     uid: u32,
     id: u64,
     detail: String,
+    service: Service,
     state: Arc<AtomicU8>,
     stop: oneshot::Sender<()>,
 }
@@ -45,6 +86,10 @@ pub struct Registration {
 
 impl Registration {
     pub fn track(uid: u32, detail: String, detached: bool) -> Self {
+        Self::track_as(uid, detail, detached, Service::Other)
+    }
+
+    pub fn track_as(uid: u32, detail: String, detached: bool, service: Service) -> Self {
         let state = Arc::new(AtomicU8::new(if detached { DETACHED } else { ACTIVE }));
         let stop = REGISTRY.get().and_then(|registry| {
             let (stop, rx) = oneshot::channel();
@@ -52,6 +97,7 @@ impl Registration {
                 uid,
                 id: rand::random(),
                 detail,
+                service,
                 state: state.clone(),
                 stop,
             };

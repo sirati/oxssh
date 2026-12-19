@@ -221,7 +221,6 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             obscure_keystroke_timing: resolved.obscure_keystroke_timing,
             env_vars,
             forward_agent: agent_enabled,
-            agent_override: agent_override.flatten(),
             x11: x11_config,
             persist_session: effective_persist_session,
             attach_name: args

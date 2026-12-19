@@ -38,6 +38,7 @@ impl ForwardRegistryActor {
             snapshot,
             link,
             demand: Arc::default(),
+            auxiliary: Vec::new(),
             master: None,
             tunnel: None,
             reconnecting: Arc::default(),
@@ -117,7 +118,7 @@ impl ForwardRegistryActor {
             self.resumable = if let ForwardConnector::Transport(t) = transport
                 && let Some(client) = t.as_ox_quic()
             {
-                leases::supported(client).await
+                live::supported(client).await
             } else {
                 false
             };

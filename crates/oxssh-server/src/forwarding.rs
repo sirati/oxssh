@@ -74,6 +74,34 @@ pub struct ConnectionForwardState {
     pub x11: Option<X11ForwardGuard>,
 }
 
+impl ConnectionForwardState {
+    pub fn agent_socket_path(&self) -> Option<&std::path::Path> {
+        self.agent.as_ref().map(AgentForwardGuard::socket_path)
+    }
+
+    pub fn x11_display(&self) -> Option<&str> {
+        self.x11.as_ref().map(|x| x.display.as_str())
+    }
+
+    pub fn cancel_all(&mut self) {
+        for (_, tx) in self.reverse_tcp.drain() {
+            let _ = tx.send(true);
+        }
+        for (_, tx) in self.reverse_udp.drain() {
+            let _ = tx.send(true);
+        }
+        self.streamlocal.clear();
+        self.agent = None;
+        self.x11 = None;
+    }
+}
+
+impl Drop for ConnectionForwardState {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

@@ -1,33 +1,5 @@
 use super::*;
 
-impl ConnectionForwardState {
-    pub fn agent_socket_path(&self) -> Option<&std::path::Path> {
-        self.agent.as_ref().map(AgentForwardGuard::socket_path)
-    }
-
-    pub fn x11_display(&self) -> Option<&str> {
-        self.x11.as_ref().map(|x| x.display.as_str())
-    }
-
-    pub fn cancel_all(&mut self) {
-        for (_, tx) in self.reverse_tcp.drain() {
-            let _ = tx.send(true);
-        }
-        for (_, tx) in self.reverse_udp.drain() {
-            let _ = tx.send(true);
-        }
-        self.streamlocal.clear();
-        self.agent = None;
-        self.x11 = None;
-    }
-}
-
-impl Drop for ConnectionForwardState {
-    fn drop(&mut self) {
-        self.cancel_all();
-    }
-}
-
 pub fn normalize_bind_key(host: &str) -> String {
     let trimmed = host.trim();
     if trimmed.is_empty() || trimmed == "*" || trimmed == "localhost" {
@@ -59,6 +31,7 @@ pub(crate) fn spawn_ox_direct_tcp_owned(
     }
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Tcp,
         format!("incoming stream {target_host}:{target_port}"),
         async move {
             if let Err(err) =
@@ -103,6 +76,7 @@ pub(crate) async fn handle_ox_reverse_tcp_listen_owned(
     let advertised_host = bind_host;
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Tcp,
         format!("incoming reverse-listener {advertised_host}:{actual_port}"),
         async move {
             loop {
@@ -124,7 +98,7 @@ pub(crate) async fn handle_ox_reverse_tcp_listen_owned(
                         let _ = tcp.set_nodelay(true);
                         let conn_c = conn.clone();
                         let host_c = advertised_host.clone();
-                        legacy_api::spawn_forward(owner,format!("incoming reverse-stream from {peer}"),async move {
+                        legacy_api::spawn_forward(owner,oxssh_platform::inventory::Service::Tcp,format!("incoming reverse-stream from {peer}"),async move {
                             match conn_c
                                 .open_reverse_tcp_channel(
                                     &host_c,
@@ -189,6 +163,7 @@ pub(crate) fn spawn_ox_direct_udp_owned(
     }
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Udp,
         format!("incoming stream udp/{target_host}:{target_port}"),
         async move {
             if let Err(err) = serve_udp_relay(&target_host, target_port, responder).await {
@@ -242,6 +217,7 @@ pub(crate) async fn handle_ox_reverse_udp_listen_owned(
 
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Udp,
         format!("incoming reverse-listener udp/{resolved_host}:{actual_port}"),
         async move {
             let (udp_sender, mut udp_receiver) = udp_ch.split();

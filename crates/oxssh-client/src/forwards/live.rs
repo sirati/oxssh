@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) async fn supported(client: &OxQuicClient) -> bool {
+    client
+        .negotiate_extensions(&[oxssh_proto::FORWARD_LEASE_V1])
+        .await
+        .is_ok_and(|e| {
+            e.supported
+                .iter()
+                .any(|name| name == oxssh_proto::FORWARD_LEASE_V1)
+        })
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct LiveForward {
     entry: ActiveForwardEntry,
@@ -8,7 +19,17 @@ pub(super) struct LiveForward {
 
 impl ForwardRegistryActor {
     pub(super) fn track_listener(&mut self, f: &ManagedForward) {
+        use oxssh_platform::inventory::Service;
         use oxssh_platform::{current_euid, inventory::Registration};
+        let service = match &f.spec {
+            ForwardSpec::Local { bind, .. } | ForwardSpec::Remote { bind, .. } => {
+                Service::from(bind)
+            }
+            ForwardSpec::DynamicSocks { .. } | ForwardSpec::ReverseDynamicSocks { .. } => {
+                Service::Socks
+            }
+            ForwardSpec::Stdio { .. } => Service::Tcp,
+        };
         let name = match f.spec {
             ForwardSpec::Local { .. } => "-L",
             ForwardSpec::Remote { .. } => "-R",
@@ -25,8 +46,10 @@ impl ForwardRegistryActor {
             detail.push_str(" via ");
             detail.push_str(destination);
         }
-        self.inventory
-            .insert(f.id, Registration::track(current_euid(), detail, false));
+        self.inventory.insert(
+            f.id,
+            Registration::track_as(current_euid(), detail, false, service),
+        );
     }
 
     pub(super) async fn refresh_inventory(&mut self) {

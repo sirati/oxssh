@@ -176,6 +176,7 @@ pub(crate) fn spawn_ssh2_direct_tcp_owned(
 
     legacy_api::spawn_forward(
         owner,
+        oxssh_platform::inventory::Service::Tcp,
         format!("incoming stream {host_to_connect}:{port_to_connect}"),
         async move {
             match TcpStream::connect((host_to_connect.as_str(), port_to_connect)).await {
@@ -230,6 +231,7 @@ pub fn spawn_ssh2_direct_streamlocal(
         }
         legacy_api::spawn_forward(
             Some(uid),
+            oxssh_platform::inventory::Service::Socket,
             format!("incoming stream {socket_path}"),
             async move {
                 match tokio::net::UnixStream::connect(&socket_path).await {

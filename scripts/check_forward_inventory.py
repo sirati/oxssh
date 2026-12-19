@@ -42,6 +42,34 @@ def stop(client, uid, other, path, kind):
     print(f"  [PASS] {kind} isolated by UID and stopped by ID", flush=True)
 
 
+def interactive_prune(client, env, categories, answer, before_answer=None):
+    import pty
+    import select
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen([client, "--forwards", "prune", *categories], env=env,
+                                stdin=slave, stdout=slave, stderr=slave)
+        try:
+            output = b""
+            while b"[y/N]" not in output:
+                assert select.select([master], [], [], 6)[0], output
+                output += os.read(master, 8192)
+            assert b"Would prune" in output and b"disconnected" in output
+            if before_answer:
+                before_answer()
+            os.write(master, answer + b"\n")
+            assert proc.wait(timeout=6) == 0
+            while select.select([master], [], [], .1)[0]:
+                output += os.read(master, 8192)
+            return output.decode()
+        finally:
+            proc.kill()
+            proc.wait()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def exercise_prune(work, client, daemon):
     from contextlib import ExitStack
     from check_forward_resume import Router
@@ -78,7 +106,18 @@ def exercise_prune(work, client, daemon):
         listener_socket.settimeout(6)
         listener_socket.bind(str(target))
         listener_socket.listen()
-        cmd = [client, "-N", "-F", "/dev/null", "--transport", "quic", "--no-tcp-companion",
+        # Disposable endpoint only. No human agent or credentials are mounted.
+        env["SSH_AUTH_SOCK"] = str(work / "fixture-agent.sock")
+        agent = stack.enter_context(socket.socket(socket.AF_UNIX))
+        agent.bind(env["SSH_AUTH_SOCK"])
+        agent.listen()
+        ports = []
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_STREAM):
+            with socket.socket(socket.AF_INET, kind) as reserve:
+                reserve.bind((HOST, 0))
+                ports.append(reserve.getsockname()[1])
+        cmd = [client, "-N", "-A", "-L", f"{HOST}:{ports[0]}:{HOST}:12345",
+               "-L", f"udp:{HOST}:{ports[1]}:{HOST}:12346", "-D", f"{HOST}:{ports[2]}", "-F", "/dev/null", "--transport", "quic", "--no-tcp-companion",
                "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oIdentityAgent=none",
                "-oExitOnForwardFailure=yes", "-oStrictHostKeyChecking=yes",
                f"-oUserKnownHostsFile={known}", "-oGlobalKnownHostsFile=/dev/null",
@@ -98,28 +137,48 @@ def exercise_prune(work, client, daemon):
         # Let the client's connection close reach the daemon, but withhold
         # all responses so its fresh account login cannot yet complete.
         router.pause_replies = True
-        wait_for(lambda: run().count("disconnected") >= 4, 45)
-        def ids(output):
-            return {line.split()[0] for line in output.splitlines() if line and not line.startswith("ID ")}
+        wait_for(lambda: run().count("disconnected") >= 8, 45)
+        def ids(output, state=None):
+            return {line.split()[0] for line in output.splitlines()
+                    if len(line.split()) >= 3 and line.split()[2] in
+                    ([state] if state else ["active", "disconnected", "stopping"])}
 
+        # A prompt can remain open through an entire reconnect. Even a yes
+        # must preserve the recovered stream and disclose that it was kept.
+        def recover():
+            router.pause_replies = False
+            wait_for(lambda: "active outgoing reverse-stream" in run()
+                     and "active incoming reverse-stream" in run(), 35)
+
+        recovered = interactive_prune(client, env, ["sockets"], b"yes", recover)
+        assert not ids(recovered, "stopping") and "Kept open" in recovered and "(reconnected)" in recovered, recovered
+        app.sendall(b"y")
+        assert dest.recv(1) == b"y"
+        router.pause_replies = True
+        wait_for(lambda: run().count("disconnected") >= 8, 45)
         before = run()
-        for selectors in [[], ["incoming", "typo"], ["all", "listener"], ["incoming,"]]:
+        for selectors in [[], ["incoming", "typo"], ["all", "listener"], ["incoming,"], ["--confirmed"]]:
             bad = subprocess.run([client, "--forwards", "prune", *selectors],
                                  env=env, capture_output=True, timeout=6)
             assert bad.returncode != 0 and b"usage:" in bad.stderr
+        dry = run("prune", "sockets")
+        assert "Dry run" in dry and len(ids(dry)) == 4 and "[tcp]" not in dry, dry
+        assert "Cancelled" in interactive_prune(client, env, ["all"], b"")
+        assert "Cancelled" in interactive_prune(client, env, ["all"], b"n")
         assert ids(run()) == ids(before)
-        assert "No disconnected" in run("prune", "stream,ControlMaster")
-        first = run("prune", "reverse-listener")
-        assert first.count("stopping") == 1 and "incoming reverse-listener" in first, first
-        assert ids(run()) == ids(before) - ids(first)
-        second = run("prune", "listener", "incoming")
-        assert second.count("stopping") == 2, second
-        assert "outgoing listener" in second and "incoming reverse-stream" in second, second
-        remaining = run()
-        assert "disconnected outgoing reverse-stream" in remaining, remaining
-        assert ids(remaining) == ids(before) - ids(first) - ids(second)
-        assert ids(run("prune", "all")) == ids(remaining)
-        print("Pruning requires explicit categories and preserves unrelated entries", flush=True)
+        first = interactive_prune(client, env, ["tcp", "udp"], b"y")
+        assert len(ids(first, "stopping")) == 2, first
+        kept = first.split("Kept open", 1)[1]
+        assert "[sockets]" in kept and "[ssh-agents]" in kept and "[socks]" in kept
+        assert "(outside preview)" in kept
+        assert ids(kept) == ids(run()) == ids(before) - ids(first, "stopping")
+        second = run("prune", "--confirmed", "ssh-agents,socks")
+        assert len(ids(second, "stopping")) == 2 and "Kept open" in second, second
+        assert ids(run()) == ids(dry)
+        assert "No disconnected" in run("prune", "tcp", "--confirmed")
+        final = run("prune", "all", "--confirmed")
+        assert ids(final, "stopping") == ids(dry) and "No forwards left open" in final, final
+        print("Service categories, TTY confirmation, dry run and kept-open report passed", flush=True)
         wait_for(lambda: not path.exists())
         assert dest.recv(1) == b""
         router.pause_replies = False

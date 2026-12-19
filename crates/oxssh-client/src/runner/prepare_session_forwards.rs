@@ -71,8 +71,14 @@ pub(super) async fn prepare_session_forwards(
 
     if let Some(ref override_path) = agent_override {
         diag_debug1!("Requesting authentication agent forwarding.");
-        if let Err(e) =
-            start_agent_forwarding(transport, override_path.clone(), aux_stop_rx.clone()).await
+        if let Err(e) = forward_registry
+            .start_auxiliary(
+                transport,
+                aux_stop_rx.clone(),
+                Auxiliary::Agent(override_path.clone()),
+                &resolved.hostname,
+            )
+            .await
         {
             emit_pre_session_error(&format!(
                 "oxssh: agent forwarding failed: {}",
@@ -94,7 +100,15 @@ pub(super) async fn prepare_session_forwards(
                     },
                     cfg.screen_number
                 );
-                if let Err(e) = start_x11_forwarding(transport, &cfg, aux_stop_rx.clone()).await {
+                if let Err(e) = forward_registry
+                    .start_auxiliary(
+                        transport,
+                        aux_stop_rx.clone(),
+                        Auxiliary::X11(cfg.clone()),
+                        &resolved.hostname,
+                    )
+                    .await
+                {
                     emit_pre_session_error(&format!(
                         "oxssh: X11 forwarding failed: {}",
                         format_setup_error(&e)
@@ -124,14 +138,19 @@ pub(super) async fn prepare_session_forwards(
                 TunnelMode::PointToPoint
             }
         };
-        let iface = start_tunnel_forwarding(
-            transport,
-            mode,
-            resolved.tunnel_device.local,
-            resolved.tunnel_device.remote,
-            aux_stop_rx.clone(),
-        )
-        .await?;
+        let iface = forward_registry
+            .start_auxiliary(
+                transport,
+                aux_stop_rx.clone(),
+                Auxiliary::Tunnel(
+                    mode,
+                    resolved.tunnel_device.local,
+                    resolved.tunnel_device.remote,
+                ),
+                &resolved.hostname,
+            )
+            .await?
+            .ok_or_else(|| OxError::Transport("missing tunnel interface".into()))?;
         forward_registry.tunnel = Some(iface.to_string());
         diag_debug1!("Tunnel device {} established (mode={:?}).", iface, mode);
     }

@@ -43,7 +43,7 @@ impl ForwardRegistryActor {
                                                 port: target_port,
                                             };
                                             leases::direct(links, target, &peer_addr.ip().to_string(),
-                                                peer_addr.port(), resumable).await
+                                                peer_addr.port(), resumable, true).await
                                         },
                                     )
                                     .await;

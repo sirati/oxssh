@@ -51,7 +51,6 @@ fn shell_assist_status_resyncs_prompt_from_screen_decoder_when_frame_arrives_fir
         obscure_keystroke_timing: ObscureKeystrokeTiming::No,
         env_vars: Vec::new(),
         forward_agent: false,
-        agent_override: None,
         x11: None,
         persist_session: true,
         attach_name: None,
