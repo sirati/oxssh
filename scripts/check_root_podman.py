@@ -66,6 +66,7 @@ def main() -> int:
         ("check_interactive_ssh2.py", [oxssh_bin]),
         ("check_nested_history.py", [oxssh_bin, oxsshd_bin]),
         ("check_forward_resume.py", [oxssh_bin, oxsshd_bin]),
+        ("check_forward_inventory.py", [oxssh_bin, oxsshd_bin]),
     ]:
         subprocess.run(
             [sys.executable, "-B", Path(__file__).with_name(script), *args],

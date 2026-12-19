@@ -127,6 +127,19 @@ UID and 2,048 overall, including reverse listeners. If a client disappears
 without releasing its entries, detached entries expire after 24 hours.
 Closing an application or a server can still end a flow.
 
+### Local forwarding inventory
+
+The Unix CLI and daemon expose a local control socket with a random name
+under `/tmp`. The client checks the socket owner and the server's kernel peer
+credentials. The root daemon allows local connections from multiple accounts
+and checks the caller's effective UID on every connection. Requests carry no
+user-supplied UID. Even root's listing is scoped to root-owned entries.
+
+Inventory IDs are independent of authentication and resume secrets. Only
+display metadata and management commands go through this interface. A prune
+request skips entries that have already resumed. Use separate Unix accounts
+when processes should not control each other's forwarding sockets.
+
 ## Repeatable checks
 
 From the repository root, run the security checks in the development shell.

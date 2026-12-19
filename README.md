@@ -31,6 +31,31 @@ socket. Old peers keep their original forwarding protocol. An intentional
 disconnect releases the forwards. `--persist` does not save forwarding rules
 for a future client. A running ControlMaster still follows `ControlPersist`.
 
+## Managing local forwarding sockets
+
+Run these commands in a separate terminal on the machine that owns the sockets.
+They work without a destination, a working network connection or a ControlMaster.
+
+| Command | Effect |
+| --- | --- |
+| `oxssh --forwards` | List this Unix user's forwarding entries, including IDs, process IDs, state, direction and endpoints. |
+| `oxssh --forwards stop ID` | Request shutdown of the specific entry. Copy its complete ID from the list. |
+| `oxssh --forwards prune` | Stop every disconnected entry owned by this user on this machine. |
+
+**Outgoing** entries belong to local clients. **Incoming** entries belong to
+the local daemon and are visible only to the account that owns them. Stopping a
+listener prevents new connections. Stop a stream separately to close its
+existing connection. Stopping a ControlMaster behaves like `-O stop`, allowing
+attached sessions to finish.
+
+Pruning discards pending recovery for the selected sockets. Use it only when
+you no longer want those connections to resume. Run the list again to confirm
+shutdown. An unreachable machine cannot receive a stop request. Run the command
+there too if it still holds a disconnected socket.
+
+The inventory covers updated OxSSH processes sharing the same Unix `/tmp`.
+It does not scan other programs' sockets or delete unrelated files.
+
 ## Incremental Nix builds
 
 Run `nix build .#oxssh` to build both executables and shell completions.

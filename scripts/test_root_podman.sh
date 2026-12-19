@@ -104,7 +104,7 @@ while IFS= read -r path; do
   mounts+=(-v "$path:$path:ro")
 done <<< "$closure"
 for script in root_podman_fixture root_podman_forwarding check_root_podman \
-              check_nested_history check_interactive_ssh2 check_forward_resume ssh_key_fixtures; do
+              check_nested_history check_interactive_ssh2 check_forward_resume check_forward_inventory ssh_key_fixtures; do
   mounts+=(-v "$SCRIPT_DIR/$script.py:/opt/oxssh/$script.py:ro")
 done
 

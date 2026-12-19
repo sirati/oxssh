@@ -25,6 +25,7 @@ class Router:
         self.front.bind((HOST, 0))
         self.port = self.front.getsockname()[1]
         self.blocked = set()
+        self.pause_replies = False
         self.routes = {}
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -42,7 +43,7 @@ class Router:
                         self.routes[peer].sendto(data, (HOST, self.server))
                 else:
                     origin = next(key for key, value in self.routes.items() if value == sock)
-                    if origin not in self.blocked:
+                    if not self.pause_replies and origin not in self.blocked:
                         self.front.sendto(data, origin)
         for sock in [self.front, *self.routes.values()]:
             sock.close()
@@ -274,6 +275,14 @@ AllowStreamLocalForwarding yes
                     target.settimeout(8)
                     read_exact(target, b"fresh")
         print("All listeners accepted fresh connections", flush=True)
+        listing = subprocess.check_output([client, "--forwards"], env=env, text=True, timeout=6)
+        control_id = next(line.split()[0] for line in listing.splitlines()
+                          if f"ControlMaster {ctl}" in line)
+        subprocess.run([client, "--forwards", "stop", control_id], env=env, check=True, timeout=6)
+        until = time.monotonic() + 4
+        while ctl.exists() and time.monotonic() < until:
+            time.sleep(.05)
+        assert not ctl.exists() and proc.poll() is None
         os.write(fd, b"\r~.")
         proc.wait(timeout=8)
         until = time.monotonic() + 3

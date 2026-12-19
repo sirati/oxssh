@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 
+from check_forward_inventory import stop as stop_forward
 from root_podman_fixture import (
     ALICE_UID,
     ALICE_GID,
@@ -134,6 +135,7 @@ def verify_transport(
         assert probe.returncode == 0, (
             f"[{transport}] alice -L echo failed: rc={probe.returncode} stderr={probe.stderr!r}"
         )
+        stop_forward(oxssh_bin, ALICE_UID, BOB_UID, alice_local_sock, "outgoing listener")
     finally:
         terminate_proc(alice_fwd)
         alice_local_sock.unlink(missing_ok=True)
@@ -208,6 +210,7 @@ def verify_transport(
             assert probe.returncode == 0, (
                 f"[{transport}] alice -R echo failed: rc={probe.returncode} stderr={probe.stderr!r}"
             )
+            stop_forward(oxssh_bin, ALICE_UID, BOB_UID, REV_SOCK, "incoming reverse-listener")
         finally:
             terminate_proc(alice_rev)
             REV_SOCK.unlink(missing_ok=True)
