@@ -123,14 +123,21 @@ nix build --impure --no-link --file nix/tests/rich-fd.nix
 
 The first command refreshes RustSec advisories, checks the lockfile and
 workspace lint policy, then runs tests serially with short temporary paths.
-It also exercises history navigation and reverse search against stock sshd
-with 350 ms of simulated response latency. On Linux the suite requires
-rootless Podman and a locally available BusyBox image. Prepare it once with
-`podman pull docker.io/library/busybox:latest` or set `OXSSH_PODMAN_IMAGE`
-to a trusted local BusyBox image. Run `scripts/test_root_podman.sh` separately
-to test the Nix package. The container runs oxsshd as UID 0 with no external
-network and a read-only Nix store. It tests session UIDs, socket ownership,
-and access by two different accounts over both SSH2 and QUIC.
+
+### Isolated interactive tests
+
+On Linux the security suite requires rootless Podman and a locally available
+BusyBox image. Prepare it once with `podman pull docker.io/library/busybox:latest`
+or set `OXSSH_PODMAN_IMAGE` to a trusted local BusyBox image. Run
+`nix develop -c scripts/test_root_podman.sh` separately to test the Nix package.
+
+The container uses loopback only. It mounts the test programs, scripts and
+their Nix dependencies read-only. It creates disposable accounts, keys, shell
+histories and SSH configurations. The tests cover SSH2 with delayed replies,
+an OxSSH session with a nested OpenSSH hop, and root-to-user socket forwarding
+over SSH2 and QUIC. Keep fixtures synthetic. Use reserved example domains and
+documentation addresses, and never copy live prompts, account paths, network
+identifiers, history or terminal captures into tests or failure reports.
 
 The worker test requires Linux user namespaces, subordinate UID and GID
 ranges and an ordinary user. It never needs host root. See [BULK.md](BULK.md)

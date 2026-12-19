@@ -10,7 +10,7 @@ from root_podman_fixture import (
     ALICE_GID,
     BOB_UID,
     BOB_GID,
-    WPRS_SOCK,
+    ECHO_SOCK,
     REV_SOCK,
     EVIL_SOCK,
     wait_for_path,
@@ -117,7 +117,7 @@ def verify_transport(
     alice_local_sock.unlink(missing_ok=True)
     alice_fwd = subprocess.Popen(
         oxssh_base_args(oxssh_bin, port, alice_key, known_hosts, transport)
-        + ["-N", "-o", "ExitOnForwardFailure=yes", "-L", f"{alice_local_sock}:{WPRS_SOCK}", "alice@127.0.0.1"],
+        + ["-N", "-o", "ExitOnForwardFailure=yes", "-L", f"{alice_local_sock}:{ECHO_SOCK}", "alice@127.0.0.1"],
         user=ALICE_UID,
         group=ALICE_GID, extra_groups=[],
         env=alice_env,
@@ -129,7 +129,7 @@ def verify_transport(
             f"[{transport}] alice -L socket did not appear; rc={alice_fwd.poll()} "
             f"stderr={alice_fwd.stderr.read() if alice_fwd.poll() is not None else b''!r}"
         )
-        payload = f"wprs-direct-{transport}\n".encode()
+        payload = f"echo-direct-{transport}\n".encode()
         probe = probe_unix_echo(alice_local_sock, payload, ALICE_UID, ALICE_GID)
         assert probe.returncode == 0, (
             f"[{transport}] alice -L echo failed: rc={probe.returncode} stderr={probe.stderr!r}"
@@ -137,14 +137,14 @@ def verify_transport(
     finally:
         terminate_proc(alice_fwd)
         alice_local_sock.unlink(missing_ok=True)
-    print(f"  [PASS] ({transport}) direct StreamLocal (-L) as alice -> {WPRS_SOCK} echoed cleanly", flush=True)
+    print(f"  [PASS] ({transport}) direct StreamLocal (-L) as alice -> {ECHO_SOCK} echoed cleanly", flush=True)
 
     # Bob must be rejected when attempting to forward to alice's 0700/0600 socket
     bob_local_sock = work / f"bob-local-{transport}.sock"
     bob_local_sock.unlink(missing_ok=True)
     bob_fwd = subprocess.Popen(
         oxssh_base_args(oxssh_bin, port, bob_key, known_hosts, transport)
-        + ["-N", "-o", "ExitOnForwardFailure=yes", "-L", f"{bob_local_sock}:{WPRS_SOCK}", "bob@127.0.0.1"],
+        + ["-N", "-o", "ExitOnForwardFailure=yes", "-L", f"{bob_local_sock}:{ECHO_SOCK}", "bob@127.0.0.1"],
         user=BOB_UID,
         group=BOB_GID, extra_groups=[],
         env=bob_env,
@@ -155,7 +155,7 @@ def verify_transport(
         if wait_for_path(bob_local_sock, timeout=10.0, proc=bob_fwd):
             probe = probe_unix_echo(bob_local_sock, f"bob-must-fail-{transport}\n".encode(), BOB_UID, BOB_GID)
             assert probe.returncode != 0, (
-                f"[{transport}] SECURITY REGRESSION: bob succeeded forwarding to alice's {WPRS_SOCK}!"
+                f"[{transport}] SECURITY REGRESSION: bob succeeded forwarding to alice's {ECHO_SOCK}!"
             )
         else:
             # Also acceptable if oxssh rejected the forward immediately
@@ -165,7 +165,7 @@ def verify_transport(
     finally:
         terminate_proc(bob_fwd)
         bob_local_sock.unlink(missing_ok=True)
-    print(f"  [PASS] ({transport}) direct StreamLocal (-L) as bob -> {WPRS_SOCK} rejected (DAC enforced)", flush=True)
+    print(f"  [PASS] ({transport}) direct StreamLocal (-L) as bob -> {ECHO_SOCK} rejected (DAC enforced)", flush=True)
 
     # (c) Remote StreamLocal bind (-R / streamlocal-forward@openssh.com)
     rev_target_sock = work / f"rev-target-{transport}.sock"

@@ -16,10 +16,10 @@ BOB_GID = 1001
 SSHD_UID = 74
 SSHD_GID = 74
 
-WPRS_DIR = Path("/run/user/1000")
-WPRS_SOCK = WPRS_DIR / "wprs.sock"
-REV_SOCK = WPRS_DIR / "rev.sock"
-EVIL_SOCK = WPRS_DIR / "evil.sock"
+ECHO_DIR = Path("/run/user/1000")
+ECHO_SOCK = ECHO_DIR / "echo.sock"
+REV_SOCK = ECHO_DIR / "rev.sock"
+EVIL_SOCK = ECHO_DIR / "evil.sock"
 
 
 def run_echo_server(sock_path: Path, mode: int) -> None:
@@ -143,9 +143,9 @@ def setup_users_and_dirs() -> None:
 
     Path("/run/user").mkdir(parents=True, exist_ok=True)
     os.chmod("/run/user", 0o755)
-    WPRS_DIR.mkdir(parents=True, exist_ok=True)
-    os.chown(WPRS_DIR, ALICE_UID, ALICE_GID)
-    os.chmod(WPRS_DIR, 0o700)
+    ECHO_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(ECHO_DIR, ALICE_UID, ALICE_GID)
+    os.chmod(ECHO_DIR, 0o700)
 
 
 def pick_dual_stack_loopback_port() -> int:

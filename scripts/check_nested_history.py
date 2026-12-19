@@ -108,6 +108,8 @@ AllowUsers {user}
 
 
 if __name__ == "__main__":
+    if not Path("/run/.containerenv").is_file() or os.uname().nodename != "fixture.test":
+        sys.exit("Use scripts/test_root_podman.sh to run the isolated PTY tests")
     for mode in ("no", "yes", "auto"):
-        with tempfile.TemporaryDirectory(dir=Path.home()) as directory:
+        with tempfile.TemporaryDirectory(dir="/home/alice") as directory:
             main(Path(directory), *sys.argv[1:], mode)

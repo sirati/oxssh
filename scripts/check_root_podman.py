@@ -5,8 +5,8 @@ Intended to run inside a rootless Podman container as UID 0 (root), invoked by
 scripts/test_root_podman.sh. Verifies over both SSHv2 and QUIC (oxssh/1):
   1. Exec privilege drop (alice -> 1000:1000, bob -> 1001:1001)
   2. Direct StreamLocal connect (-L / direct-streamlocal@openssh.com):
-     - alice connects to /run/user/1000/wprs.sock (0700 dir, 0600 sock) -> succeeds
-     - bob attempts to connect to /run/user/1000/wprs.sock -> rejected (DAC)
+     - alice connects to /run/user/1000/echo.sock (0700 dir, 0600 sock) -> succeeds
+     - bob attempts to connect to /run/user/1000/echo.sock -> rejected (DAC)
   3. Remote StreamLocal bind (-R / streamlocal-forward@openssh.com):
      - alice binds /run/user/1000/rev.sock -> succeeds, owned by 1000:1000, echoes
      - bob attempts to bind /run/user/1000/evil.sock -> rejected, file not created
@@ -26,8 +26,8 @@ from root_podman_fixture import (
     ALICE_GID,
     BOB_UID,
     BOB_GID,
-    WPRS_DIR,
-    WPRS_SOCK,
+    ECHO_DIR,
+    ECHO_SOCK,
     REV_SOCK,
     EVIL_SOCK,
     run_echo_server,
@@ -56,12 +56,28 @@ def main() -> int:
     oxsshd_bin = os.environ.get("OXSSHD_BIN", "/opt/oxssh/bin/oxsshd")
     ssh_keygen_bin = os.environ.get("SSH_KEYGEN_BIN", "ssh-keygen")
 
+    if not Path("/run/.containerenv").is_file() or os.uname().nodename != "fixture.test":
+        sys.exit("Run through scripts/test_root_podman.sh in the disposable container")
     setup_users_and_dirs()
+    Path("/bin/bash").symlink_to(os.environ["BASH_BIN"])
+    # Both servers listen on container loopback. No host configuration or
+    # credentials are available, even to the daemon running as container root.
+    for script, args in [
+        ("check_interactive_ssh2.py", [oxssh_bin]),
+        ("check_nested_history.py", [oxssh_bin, oxsshd_bin]),
+    ]:
+        subprocess.run(
+            [sys.executable, "-B", Path(__file__).with_name(script), *args],
+            user=ALICE_UID, group=ALICE_GID, extra_groups=[], cwd="/home/alice",
+            env={"PATH": os.environ["PATH"], "HOME": "/home/alice",
+                 "USER": "alice", "LOGNAME": "alice", "SHELL": "/bin/bash"},
+            timeout=120, check=True,
+        )
 
     work = Path(tempfile.mkdtemp(prefix="oxssh-root-", dir="/tmp"))
     os.chmod(work, 0o777)
     oxsshd_proc = None
-    wprs_proc = None
+    echo_proc = None
     oxsshd_log = work / "oxsshd.log"
 
     try:
@@ -125,30 +141,30 @@ AllowStreamLocalForwarding all
 """
         )
 
-        # Start alice's Unix echo server at /run/user/1000/wprs.sock (0700 dir, 0600 socket)
-        wprs_proc = subprocess.Popen(
-            [sys.executable, "-B", Path(__file__).with_name("check_root_podman.py"), "--echo-server", str(WPRS_SOCK), "0600"],
+        # Start alice's Unix echo server at /run/user/1000/echo.sock (0700 dir, 0600 socket)
+        echo_proc = subprocess.Popen(
+            [sys.executable, "-B", Path(__file__).with_name("check_root_podman.py"), "--echo-server", str(ECHO_SOCK), "0600"],
             user=ALICE_UID,
             group=ALICE_GID, extra_groups=[],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        assert wait_for_path(WPRS_SOCK, timeout=5.0, proc=wprs_proc), (
-            f"wprs echo server failed to create {WPRS_SOCK}"
+        assert wait_for_path(ECHO_SOCK, timeout=5.0, proc=echo_proc), (
+            f"echo echo server failed to create {ECHO_SOCK}"
         )
-        dir_st = os.lstat(WPRS_DIR)
-        sock_st = os.lstat(WPRS_SOCK)
+        dir_st = os.lstat(ECHO_DIR)
+        sock_st = os.lstat(ECHO_SOCK)
         assert (dir_st.st_uid, dir_st.st_gid, stat.S_IMODE(dir_st.st_mode)) == (
             ALICE_UID,
             ALICE_GID,
             0o700,
-        ), f"unexpected {WPRS_DIR} stat: {dir_st}"
+        ), f"unexpected {ECHO_DIR} stat: {dir_st}"
         assert stat.S_ISSOCK(sock_st.st_mode)
         assert (sock_st.st_uid, sock_st.st_gid, stat.S_IMODE(sock_st.st_mode)) == (
             ALICE_UID,
             ALICE_GID,
             0o600,
-        ), f"unexpected {WPRS_SOCK} stat: {sock_st}"
+        ), f"unexpected {ECHO_SOCK} stat: {sock_st}"
 
         # Start root oxsshd (UID 0) serving both TCP (SSHv2) and UDP (QUIC oxssh/1)
         with oxsshd_log.open("wb") as log_fp:
@@ -193,9 +209,9 @@ AllowStreamLocalForwarding all
         raise
     finally:
         terminate_proc(oxsshd_proc)
-        terminate_proc(wprs_proc)
+        terminate_proc(echo_proc)
         shutil.rmtree(work, ignore_errors=True)
-        for p in (WPRS_SOCK, REV_SOCK, EVIL_SOCK):
+        for p in (ECHO_SOCK, REV_SOCK, EVIL_SOCK):
             p.unlink(missing_ok=True)
 
 

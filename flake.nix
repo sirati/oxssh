@@ -65,6 +65,7 @@
         in
         {
           default = pkgs.mkShell {
+            OXSSH_TEST_BASH = "${pkgs.bashInteractive}/bin/bash";
             OXSSH_LIBPAM_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.lib.getLib pkgs.pam}/lib/libpam.so.0";
             packages = with pkgs; [
               cargo
