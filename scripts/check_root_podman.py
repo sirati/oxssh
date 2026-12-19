@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Root-UID Podman integration tests for oxsshd privilege drop & StreamLocal DAC.
+
+Intended to run inside a rootless Podman container as UID 0 (root), invoked by
+scripts/test_root_podman.sh. Verifies over both SSHv2 and QUIC (oxssh/1):
+  1. Exec privilege drop (alice -> 1000:1000, bob -> 1001:1001)
+  2. Direct StreamLocal connect (-L / direct-streamlocal@openssh.com):
+     - alice connects to /run/user/1000/wprs.sock (0700 dir, 0600 sock) -> succeeds
+     - bob attempts to connect to /run/user/1000/wprs.sock -> rejected (DAC)
+  3. Remote StreamLocal bind (-R / streamlocal-forward@openssh.com):
+     - alice binds /run/user/1000/rev.sock -> succeeds, owned by 1000:1000, echoes
+     - bob attempts to bind /run/user/1000/evil.sock -> rejected, file not created
+"""
+
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from root_podman_fixture import (
+    ALICE_UID,
+    ALICE_GID,
+    BOB_UID,
+    BOB_GID,
+    WPRS_DIR,
+    WPRS_SOCK,
+    REV_SOCK,
+    EVIL_SOCK,
+    run_echo_server,
+    run_echo_probe,
+    setup_users_and_dirs,
+    pick_dual_stack_loopback_port,
+    wait_for_path,
+    wait_for_tcp_port,
+    terminate_proc,
+)
+from root_podman_forwarding import verify_transport
+
+
+def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--echo-server":
+        run_echo_server(Path(sys.argv[2]), int(sys.argv[3], 8))
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "--echo-probe":
+        run_echo_probe(Path(sys.argv[2]), sys.argv[3].encode())
+        return 0
+
+    if os.getuid() != 0:
+        sys.exit(f"check_root_podman.py must run as UID 0 inside the container (got UID {os.getuid()})")
+
+    oxssh_bin = os.environ.get("OXSSH_BIN", "/opt/oxssh/bin/oxssh")
+    oxsshd_bin = os.environ.get("OXSSHD_BIN", "/opt/oxssh/bin/oxsshd")
+    ssh_keygen_bin = os.environ.get("SSH_KEYGEN_BIN", "ssh-keygen")
+
+    setup_users_and_dirs()
+
+    work = Path(tempfile.mkdtemp(prefix="oxssh-root-", dir="/tmp"))
+    os.chmod(work, 0o777)
+    oxsshd_proc = None
+    wprs_proc = None
+    oxsshd_log = work / "oxsshd.log"
+
+    try:
+        # Generate host and user Ed25519 keys
+        host_key = work / "host_ed25519"
+        alice_key = Path("/home/alice/.ssh/id_ed25519")
+        bob_key = Path("/home/bob/.ssh/id_ed25519")
+
+        for ssh_dir, uid, gid in (
+            (Path("/home/alice/.ssh"), ALICE_UID, ALICE_GID),
+            (Path("/home/bob/.ssh"), BOB_UID, BOB_GID),
+        ):
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            os.chown(ssh_dir, uid, gid)
+            os.chmod(ssh_dir, 0o700)
+
+        for key_path in (host_key, alice_key, bob_key):
+            subprocess.run(
+                [ssh_keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(key_path)],
+                check=True,
+                capture_output=True,
+                timeout=15,
+            )
+
+        os.chmod(host_key, 0o600)
+        for key_path, ssh_dir, uid, gid in (
+            (alice_key, Path("/home/alice/.ssh"), ALICE_UID, ALICE_GID),
+            (bob_key, Path("/home/bob/.ssh"), BOB_UID, BOB_GID),
+        ):
+            auth_keys = ssh_dir / "authorized_keys"
+            shutil.copyfile(f"{key_path}.pub", auth_keys)
+            for p in (key_path, Path(f"{key_path}.pub"), auth_keys):
+                os.chown(p, uid, gid)
+            os.chmod(key_path, 0o600)
+            os.chmod(auth_keys, 0o600)
+
+        port = pick_dual_stack_loopback_port()
+        known_hosts = work / "known_hosts"
+        host_pub = Path(f"{host_key}.pub").read_text().strip()
+        known_hosts.write_text(f"[127.0.0.1]:{port} {host_pub}\n")
+        os.chmod(known_hosts, 0o644)
+
+        data_dir = work / "data"
+        sessions_dir = work / "sessions"
+        data_dir.mkdir()
+        sessions_dir.mkdir()
+
+        sshd_config = work / "sshd_config"
+        sshd_config.write_text(
+            f"""ListenAddress 127.0.0.1
+Port {port}
+HostKey {host_key}
+AuthorizedKeysFile .ssh/authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+UsePAM no
+AllowUsers alice bob
+AllowTcpForwarding yes
+AllowStreamLocalForwarding all
+"""
+        )
+
+        # Start alice's Unix echo server at /run/user/1000/wprs.sock (0700 dir, 0600 socket)
+        wprs_proc = subprocess.Popen(
+            [sys.executable, "-B", Path(__file__).with_name("check_root_podman.py"), "--echo-server", str(WPRS_SOCK), "0600"],
+            user=ALICE_UID,
+            group=ALICE_GID, extra_groups=[],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert wait_for_path(WPRS_SOCK, timeout=5.0, proc=wprs_proc), (
+            f"wprs echo server failed to create {WPRS_SOCK}"
+        )
+        dir_st = os.lstat(WPRS_DIR)
+        sock_st = os.lstat(WPRS_SOCK)
+        assert (dir_st.st_uid, dir_st.st_gid, stat.S_IMODE(dir_st.st_mode)) == (
+            ALICE_UID,
+            ALICE_GID,
+            0o700,
+        ), f"unexpected {WPRS_DIR} stat: {dir_st}"
+        assert stat.S_ISSOCK(sock_st.st_mode)
+        assert (sock_st.st_uid, sock_st.st_gid, stat.S_IMODE(sock_st.st_mode)) == (
+            ALICE_UID,
+            ALICE_GID,
+            0o600,
+        ), f"unexpected {WPRS_SOCK} stat: {sock_st}"
+
+        # Start root oxsshd (UID 0) serving both TCP (SSHv2) and UDP (QUIC oxssh/1)
+        with oxsshd_log.open("wb") as log_fp:
+            oxsshd_proc = subprocess.Popen(
+                [
+                    oxsshd_bin,
+                    "-f",
+                    str(sshd_config),
+                    "-D",
+                    "-e",
+                    "--data-dir",
+                    str(data_dir),
+                    "--sessions-dir",
+                    str(sessions_dir),
+                ],
+                stdout=log_fp,
+                stderr=log_fp,
+            )
+            wait_for_tcp_port(port, timeout=10.0, proc=oxsshd_proc)
+            # Give UDP/QUIC listener a brief moment to settle alongside TCP
+            time.sleep(0.15)
+            print(f"Started root oxsshd (UID {os.getuid()}, PID {oxsshd_proc.pid}) on 127.0.0.1:{port}", flush=True)
+
+            for transport in ("ssh2", "quic"):
+                verify_transport(
+                    transport=transport,
+                    oxssh_bin=oxssh_bin,
+                    port=port,
+                    alice_key=alice_key,
+                    bob_key=bob_key,
+                    known_hosts=known_hosts,
+                    work=work,
+                )
+
+        print("ALL ROOT PODMAN TESTS PASSED (SSHv2 + QUIC)", flush=True)
+        return 0
+    except Exception:
+        if oxsshd_log.exists():
+            print("\n--- oxsshd.log ---", file=sys.stderr)
+            print(oxsshd_log.read_text(errors="replace"), file=sys.stderr)
+            print("--- end oxsshd.log ---", file=sys.stderr)
+        raise
+    finally:
+        terminate_proc(oxsshd_proc)
+        terminate_proc(wprs_proc)
+        shutil.rmtree(work, ignore_errors=True)
+        for p in (WPRS_SOCK, REV_SOCK, EVIL_SOCK):
+            p.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
