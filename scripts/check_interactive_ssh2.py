@@ -9,6 +9,7 @@ import select
 import socket
 import subprocess
 import sys
+import termios
 import tempfile
 import threading
 import time
@@ -49,6 +50,7 @@ def proxy(sock, port):
 
 def exercise(client, env):
     master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (24, 100))
 
     def expect(marker, timeout):
         start = time.monotonic()
@@ -64,6 +66,15 @@ def exercise(client, env):
         with subprocess.Popen(client, env=env, stdin=slave, stdout=slave, stderr=slave) as proc:
             try:
                 expect(b"oxprompt", 15)
+                # No SSH2 SRTT is available to the predictor. Once the first
+                # character is confirmed, the suffix should render before the
+                # delayed server echo, without appearing twice.
+                os.write(master, b"e")
+                expect(b"e", 2)
+                os.write(master, b"x")
+                print(f"Predicted second character in {expect(b'x', 0.30)} ms")
+                os.write(master, b"\x03")
+                expect(b"oxprompt", 3)
                 os.write(master, b"history -s 'echo AAAA'; history -s 'echo BBBB'\r")
                 expect(b"oxprompt", 3)
                 for key, result in [(b"\x1b[A", b"BBBB"), (b"\x1b[A", b"AAAA"),
@@ -101,7 +112,7 @@ PidFile {work}/pid
         threading.Thread(target=proxy, args=(sock, port), daemon=True).start()
         known = work / "known_hosts"
         known.write_text(f"[{HOST}]:{proxy_port} " + host.with_suffix(".pub").read_text())
-        exercise([sys.argv[1], "--transport", "ssh2", "-tt", "-F", "/dev/null",
+        exercise([sys.argv[1], "--transport", "ssh2", "--predict=auto", "-tt", "-F", "/dev/null",
                   "-oBatchMode=yes", "-oObscureKeystrokeTiming=yes", "-oIdentitiesOnly=yes",
                   "-oIdentityAgent=none", "-oGlobalKnownHostsFile=/dev/null", "-oStrictHostKeyChecking=yes", f"-oUserKnownHostsFile={known}",
                   "-p", str(proxy_port), "-i", key, f"{user}@{HOST}",

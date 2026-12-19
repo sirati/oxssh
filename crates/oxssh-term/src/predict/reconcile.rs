@@ -56,6 +56,14 @@ impl LocalEchoPredictor {
                 }
                 if matched.has_credit {
                     self.epoch_confirmed = true;
+                    // The first echoed byte can arrive while a whole word is
+                    // in flight. Its suffix must precede any newer predictions.
+                    self.activation
+                        .update_metrics(0.0, self.auto_rtt_threshold_ms, true);
+                    if self.last_active || self.is_active(0.0, 0.0) {
+                        self.last_active = true;
+                        self.pending.append(&mut self.unconfirmed_probes);
+                    }
                 }
                 return;
             }

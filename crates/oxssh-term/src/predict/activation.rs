@@ -17,6 +17,7 @@ pub(super) const UNDERLINE_GLITCH_MS: u64 = 5_000;
 #[derive(Debug, Clone, Default)]
 pub(super) struct ActivationState {
     srtt_active: bool,
+    echo_ms: u64,
     glitch_trigger: u32,
     last_glitch_repair_ms: Option<u64>,
     underline_srtt_active: bool,
@@ -26,6 +27,7 @@ impl ActivationState {
     pub(super) const fn new() -> Self {
         Self {
             srtt_active: false,
+            echo_ms: 0,
             glitch_trigger: 0,
             last_glitch_repair_ms: None,
             underline_srtt_active: false,
@@ -33,6 +35,7 @@ impl ActivationState {
     }
 
     pub(super) fn reset(&mut self) {
+        self.echo_ms = 0;
         self.srtt_active = false;
         self.glitch_trigger = 0;
         self.last_glitch_repair_ms = None;
@@ -46,6 +49,9 @@ impl ActivationState {
         high_threshold_ms: f64,
         has_pending: bool,
     ) {
+        // SSH2 has no QUIC SRTT. On a nested connection the outer hop's
+        // SRTT also excludes the trip from the jump host to the final shell.
+        let srtt_ms = srtt_ms.max(self.echo_ms as f64);
         let high = high_threshold_ms.max(0.0);
         let low = high * (2.0 / 3.0);
 
@@ -74,6 +80,7 @@ impl ActivationState {
     /// Record a confirmed prediction's echo latency to trigger or repair `glitch_trigger`.
     pub(super) fn on_confirmation(&mut self, sent_ms: u64, now_ms: u64) {
         let elapsed_ms = now_ms.saturating_sub(sent_ms);
+        self.echo_ms = elapsed_ms;
         if elapsed_ms >= GLITCH_THRESHOLD_MS {
             self.glitch_trigger = GLITCH_REPAIR_COUNT;
             self.last_glitch_repair_ms = Some(now_ms);
