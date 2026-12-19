@@ -207,8 +207,16 @@ impl ClientActor {
                     match self.handle.get_arc_handle() {
                         Ok(h) => {
                             tokio::spawn(async move {
-                                let res =
-                                    h.send_keepalive(want_reply).await.map_err(map_russh_error);
+                                // russh send_keepalive(false) still reserves a reply slot.
+                                // Use its generic request path for one-way cover traffic.
+                                let res = if want_reply {
+                                    h.send_keepalive(true).await
+                                } else {
+                                    h.send_global_request("keepalive@openssh.com", &[], false)
+                                        .await
+                                        .map(|_| ())
+                                }
+                                .map_err(map_russh_error);
                                 let _ = reply.send(res);
                             });
                         }

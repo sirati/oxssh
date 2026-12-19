@@ -178,7 +178,8 @@ pub(super) async fn run_ssh2_session(
                             }
                         }
                         ChaffFrame::Chaff { .. } => {
-                            let _ = client.send_ping().await;
+                            // Cover traffic must never wait for a round trip.
+                            let _ = client.send_keepalive(false).await;
                         }
                     }
                 }
