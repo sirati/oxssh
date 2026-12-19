@@ -69,6 +69,7 @@
             packages = with pkgs; [
               cargo
               cargo-audit
+              crate2nix
               rustc
               rustfmt
               clippy

@@ -1,79 +1,104 @@
 {
   lib,
+  pkgs,
   stdenv,
-  rustPlatform,
+  stdenvNoCC,
   installShellFiles,
   cmake,
-  pkg-config,
   perl,
-  zstd,
   pam ? null,
-  udev ? null,
+  defaultCrateOverrides,
+  buildRustCrateForPkgs ? pkgs: pkgs.buildRustCrate,
+  extraCrateOverrides ? { },
+  completionsHostBin ? null,
 }:
 let
   workspaceToml = lib.importTOML ../Cargo.toml;
-in
-rustPlatform.buildRustPackage {
-  pname = "oxssh";
   version = workspaceToml.workspace.package.version;
 
-  # Only ship workspace inputs to builders. Local keys, logs and build
-  # artifacts in a checkout must stay out of the world-readable Nix store.
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../README.md
-      ../vendor/russh/Cargo.toml
-      ../vendor/russh/src
-      (lib.fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs" || file.hasExt "tmpl") ../crates)
-    ];
+  crateOverrides =
+    defaultCrateOverrides
+    // {
+      # Parallelize the large final binaries, keeping dependency outputs reusable.
+      oxssh = _: { codegenUnits = 16; };
+      oxsshd = _: { codegenUnits = 16; };
+
+      # Build the vendored aws-lc-sys matching Cargo.lock instead of probing for system AWS-LC.
+      aws-lc-sys = _attrs: {
+        nativeBuildInputs = [
+          cmake
+          perl
+        ];
+        dontUseCmakeConfigure = true;
+        env.AWS_LC_SYS_CMAKE_BUILDER = 1;
+      };
+
+      # Pin the dynamically loaded Linux-PAM runtime to the system closure.
+      oxssh-platform =
+        _attrs:
+        lib.optionalAttrs stdenv.hostPlatform.isLinux {
+          OXSSH_LIBPAM_PATH = "${lib.getLib pam}/lib/libpam.so.0";
+        };
+    }
+    // extraCrateOverrides;
+
+  cargoNix = import ../Cargo.nix {
+    inherit
+      pkgs
+      stdenv
+      lib
+      buildRustCrateForPkgs
+      ;
+    defaultCrateOverrides = crateOverrides;
+    # x86_64 rustc enables sse2 by default; declare it so cfg(target_feature = "sse2") deps (ml-kem -> cpufeatures) resolve.
+    targetFeatures = lib.optionals stdenv.hostPlatform.isx86_64 [ "sse2" ];
   };
 
-  cargoLock.lockFile = ../Cargo.lock;
+  oxsshBin = cargoNix.workspaceMembers.oxssh.build;
+  oxsshdBin = cargoNix.workspaceMembers.oxsshd.build;
+in
+stdenvNoCC.mkDerivation {
+  pname = "oxssh";
+  inherit version;
 
-  # Pin the dynamically loaded Linux-PAM runtime to the system closure.
-  env = lib.optionalAttrs stdenv.hostPlatform.isLinux {
-    OXSSH_LIBPAM_PATH = "${lib.getLib pam}/lib/libpam.so.0";
+  dontUnpack = true;
+  dontConfigure = true;
+  dontBuild = true;
+
+  nativeBuildInputs = [ installShellFiles ];
+
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin"
+    cp "${oxsshBin}/bin/oxssh" "$out/bin/oxssh"
+    cp "${oxsshdBin}/bin/oxsshd" "$out/bin/oxsshd"
+    runHook postInstall
+  '';
+
+  postInstall =
+    let
+      completionBinDir =
+        if completionsHostBin != null then
+          "${completionsHostBin}/bin"
+        else if stdenv.buildPlatform.canExecute stdenv.hostPlatform then
+          "$out/bin"
+        else
+          null;
+    in
+    lib.optionalString (completionBinDir != null) ''
+      installShellCompletion --cmd oxssh \
+        --bash <("${completionBinDir}/oxssh" --completions bash) \
+        --zsh <("${completionBinDir}/oxssh" --completions zsh) \
+        --fish <("${completionBinDir}/oxssh" --completions fish)
+      installShellCompletion --cmd oxsshd \
+        --bash <("${completionBinDir}/oxsshd" --completions bash) \
+        --zsh <("${completionBinDir}/oxsshd" --completions zsh) \
+        --fish <("${completionBinDir}/oxsshd" --completions fish)
+    '';
+
+  passthru = {
+    inherit cargoNix oxsshBin oxsshdBin;
   };
-
-  nativeBuildInputs = [
-    installShellFiles
-    cmake
-    pkg-config
-    perl
-  ];
-
-  buildInputs = [
-    zstd
-  ] ++ lib.optionals stdenv.hostPlatform.isLinux [ udev ];
-
-  # Build the vendored aws-lc-sys matching Cargo.lock instead of probing for system AWS-LC.
-  preBuild = ''
-    unset AWS_LC_SYS_USE_SYSTEM
-  '';
-
-  cargoBuildFlags = [
-    "-p"
-    "oxssh"
-    "-p"
-    "oxsshd"
-  ];
-
-  # Sandboxed Nix builds lack PTYs, loopback/UDP integration sockets, and real UIDs.
-  doCheck = false;
-
-  postInstall = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
-    installShellCompletion --cmd oxssh \
-      --bash <("$out/bin/oxssh" --completions bash) \
-      --zsh <("$out/bin/oxssh" --completions zsh) \
-      --fish <("$out/bin/oxssh" --completions fish)
-    installShellCompletion --cmd oxsshd \
-      --bash <("$out/bin/oxsshd" --completions bash) \
-      --zsh <("$out/bin/oxsshd" --completions zsh) \
-      --fish <("$out/bin/oxsshd" --completions fish)
-  '';
 
   meta = {
     description = "Post-quantum QUIC + SSHv2 drop-in client and server with flaky-link resilience";
