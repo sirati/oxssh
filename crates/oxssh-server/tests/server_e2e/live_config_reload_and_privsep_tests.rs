@@ -129,6 +129,28 @@ async fn test7_live_config_reload_and_privsep_child_without_host_key() {
     assert_eq!(p_out, b"privsep-child-ok");
     assert_eq!(p_code, 0);
 
+    // Privsep child with default PasswordAuthentication=no must NOT trigger a password prompt.
+    let pw_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pw_calls_c = Arc::clone(&pw_calls);
+    let mut no_key_auth = UnifiedAuthConfig::new("alice");
+    no_key_auth.try_agent = false;
+    no_key_auth.identities_only = true;
+    no_key_auth.password_auth = true;
+    no_key_auth.password_provider = Some(Arc::new(move |_, _| {
+        pw_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Some(zeroize::Zeroizing::new("never".into())) })
+    }));
+    let mut no_key_params = ConnectParams::new("localhost", privsep_addr.port(), no_key_auth);
+    no_key_params.connect_host = Some("127.0.0.1".into());
+    no_key_params.transport_mode = TransportMode::Quic;
+    no_key_params.host_key_policy = HostKeyPolicy::AcceptNew;
+    no_key_params.connect_timeout = Duration::from_secs(5);
+    let err = HandshakeRacer::connect(no_key_params)
+        .await
+        .expect_err("privsep child must reject unauthenticated client");
+    assert_eq!(pw_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(err.to_string().contains("Permission denied (publickey)"));
+
     p_client.close();
     let _ = stop_tx.send(true);
     let _ = child_task.await;

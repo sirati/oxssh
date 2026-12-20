@@ -41,8 +41,9 @@ use oxssh_platform::{
     check_nologin_in_paths, spawn_system_notice_monitor,
 };
 use oxssh_proto::{
-    AuthMethodPayload, Capabilities, DedupOutcome, OXSSH_PROTO_VERSION, OxMessage, SessionSummary,
-    read_message, write_message,
+    AuthFrame, AuthMethodPayload, AuthMethodsReply, Capabilities, DedupOutcome,
+    OXSSH_PROTO_VERSION, OxMessage, SessionSummary, read_auth_frame, read_message,
+    write_auth_methods_reply, write_message,
 };
 use oxssh_session::{
     DirectSurvivalEndpoint, InternalSftpServer, SessionAttachment, SessionEvent,

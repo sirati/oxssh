@@ -1,6 +1,22 @@
 use super::*;
 
 impl ConnectParams {
+    pub(super) fn ox_auth_config(&self) -> OxAuthConfig {
+        let mut auth = self.auth.to_ox_auth_config();
+        if let Some(provider) = auth.password_provider.take() {
+            let fallback_host = self.host.clone();
+            auth.password_provider = Some(Arc::new(move |user, host| {
+                let host = if host.is_empty() {
+                    fallback_host.clone()
+                } else {
+                    host
+                };
+                provider(user, host)
+            }));
+        }
+        auth
+    }
+
     /// Construct default [`ConnectParams`] targeting `(host, port)` with `auth`.
     pub fn new(host: impl Into<String>, port: u16, auth: UnifiedAuthConfig) -> Self {
         Self {

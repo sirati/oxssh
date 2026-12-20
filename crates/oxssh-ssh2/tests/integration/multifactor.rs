@@ -249,3 +249,30 @@ async fn explicit_client_order_is_honored_when_multiple_methods_can_succeed() {
     assert_eq!(fx.checked.load(Ordering::SeqCst), 1);
     c.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn empty_server_methods_fails_closed_without_prompting_for_password() {
+    let host = HostKeyPair::generate_ed25519("empty-methods").unwrap();
+    let mut cfg = Ssh2ServerConfig::from_host_key_pair(&host, Ssh2ServerAuth::default());
+    cfg.auth_rejection_time = Duration::ZERO;
+    let (server, _rx) = Ssh2Server::new(cfg).unwrap();
+    let (c_stream, s_stream) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let _ = server.serve_stream(s_stream, None).await;
+    });
+    let mut c_cfg = Ssh2ClientConfig::new("fixture.example", 22);
+    c_cfg.host_key_policy = HostKeyPolicy::AcceptNew;
+    let client = Ssh2Client::connect_stream(c_stream, c_cfg).await.unwrap();
+    let pw_calls = Arc::new(AtomicUsize::new(0));
+    let pw_calls_c = Arc::clone(&pw_calls);
+    let mut auth = Ssh2AuthConfig::new("alice");
+    auth.try_agent = false;
+    auth.password_auth = true;
+    auth.password_provider = Some(Arc::new(move |_, _| {
+        pw_calls_c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Some(Zeroizing::new("never".into())) })
+    }));
+    let err = client.authenticate(&auth).await.expect_err("must reject");
+    assert_eq!(pw_calls.load(Ordering::SeqCst), 0);
+    assert!(err.to_string().contains("Permission denied"));
+}

@@ -49,6 +49,8 @@ struct EnumAccess<'a, 'de> {
     de: &'a mut BinaryDeserializer<'de>,
 }
 
+mod auth_frame;
+pub use auth_frame::*;
 mod decode_payload;
 pub use decode_payload::*;
 

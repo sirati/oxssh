@@ -187,6 +187,7 @@ impl OxMultipathHub {
             bulk_registry: BulkSidecarRegistry::spawn(),
             relay_registry: crate::trusted_relay::RelayRegistry::spawn(),
             next_conn_id: Arc::new(AtomicU64::new(1)),
+            auth_methods_handler: watch::channel(None).0,
         }
     }
 

@@ -26,7 +26,7 @@ impl Ssh2ServerHandler {
                 tokio::time::sleep_until(started + delay).await;
             }
             return Ok(Auth::Reject {
-                proceed_with_methods: Some(self.next_methods(eff.as_ref())),
+                proceed_with_methods: Some(self.next_methods(user, eff.as_ref())),
                 partial_success: false,
             });
         }
@@ -39,7 +39,7 @@ impl Ssh2ServerHandler {
         if let Some(ref e) = eff
             && (!e.login_allowed || (user == "root" && e.permit_root_login != PermitRootLogin::Yes))
         {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         self.complete_factor(
             user,
@@ -63,18 +63,18 @@ impl Ssh2ServerHandler {
             return Err(russh::Error::Disconnect);
         }
         if self.check_nologin(user).is_some() {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         if !self.can_attempt(user, eff.as_ref(), MethodKind::Password) {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         let Some(ref verifier) = self.auth.password else {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         };
         if let Some(ref e) = eff
             && (!e.login_allowed || !e.allows_password_for(user))
         {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
 
         let pw = Zeroizing::new(password.to_owned());
@@ -83,10 +83,10 @@ impl Ssh2ServerHandler {
                 self.complete_factor(user, eff, MethodKind::Password, perms, None, started)
                     .await
             }
-            Ok(None) => self.record_auth_failure(started, eff.as_ref()).await,
+            Ok(None) => self.record_auth_failure(user, started, eff.as_ref()).await,
             Err(_) => {
                 warn!(conn = %self.conn_id, user, "password verifier error");
-                self.record_auth_failure(started, eff.as_ref()).await
+                self.record_auth_failure(user, started, eff.as_ref()).await
             }
         }
     }
@@ -103,24 +103,24 @@ impl Ssh2ServerHandler {
             return Err(russh::Error::Disconnect);
         }
         if self.check_nologin(user).is_some() {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         if !self.can_attempt(user, eff.as_ref(), MethodKind::KeyboardInteractive)
             || (eff.as_ref().is_some_and(|e| e.use_pam)
                 && !submethods.is_empty()
                 && !submethods.split(',').any(|s| s == "pam"))
         {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         let Some(ref verifier) = self.auth.kbd_interactive else {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         };
         if let Some(ref e) = eff
             && (!e.login_allowed
                 || !e.kbd_interactive_authentication
                 || (user == "root" && e.permit_root_login != PermitRootLogin::Yes))
         {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
 
         // Never normalize distinct invalid byte sequences to the same credential.
@@ -132,7 +132,7 @@ impl Ssh2ServerHandler {
             .transpose()
         {
             Ok(answers) => answers,
-            Err(_) => return self.record_auth_failure(started, eff.as_ref()).await,
+            Err(_) => return self.record_auth_failure(user, started, eff.as_ref()).await,
         };
 
         match verifier(
@@ -154,7 +154,7 @@ impl Ssh2ServerHandler {
                 )
                 .await
             }
-            Ok(KbdInteractiveStep::Reject) => self.record_auth_failure(started, eff.as_ref()).await,
+            Ok(KbdInteractiveStep::Reject) => self.record_auth_failure(user, started, eff.as_ref()).await,
             Ok(KbdInteractiveStep::Prompt {
                 name,
                 instructions,
@@ -172,7 +172,7 @@ impl Ssh2ServerHandler {
             }
             Err(_) => {
                 warn!(conn = %self.conn_id, user, "keyboard-interactive verifier error");
-                self.record_auth_failure(started, eff.as_ref()).await
+                self.record_auth_failure(user, started, eff.as_ref()).await
             }
         }
     }

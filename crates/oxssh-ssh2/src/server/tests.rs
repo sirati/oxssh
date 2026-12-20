@@ -35,6 +35,14 @@ async fn root_policy_applies_to_none_and_keyboard_interactive() {
             .unwrap();
         assert_eq!(matches!(none, Auth::Accept), policy == PermitRootLogin::Yes);
         assert_eq!(matches!(kbd, Auth::Accept), policy == PermitRootLogin::Yes);
+        if policy != PermitRootLogin::Yes {
+            assert!(matches!(
+                none,
+                Auth::Reject { proceed_with_methods: Some(ref m), .. }
+                    if !m.contains(&MethodKind::Password)
+                        && !m.contains(&MethodKind::KeyboardInteractive)
+            ));
+        }
     }
 }
 
@@ -188,7 +196,7 @@ async fn rejected_offer_budget_obeys_zero_and_threshold() {
         for _ in 0..max {
             assert!(matches!(
                 handler
-                    .reject_pubkey_probe(now, eff.as_ref())
+                    .reject_pubkey_probe("alice", now, eff.as_ref())
                     .await
                     .unwrap(),
                 Auth::Reject { .. }
@@ -196,7 +204,7 @@ async fn rejected_offer_budget_obeys_zero_and_threshold() {
             assert_eq!(handler.failed_auth_attempts, 0);
         }
         assert!(matches!(
-            handler.reject_pubkey_probe(now, eff.as_ref()).await,
+            handler.reject_pubkey_probe("alice", now, eff.as_ref()).await,
             Err(russh::Error::Disconnect)
         ));
     }

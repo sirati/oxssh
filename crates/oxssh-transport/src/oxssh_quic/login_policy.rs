@@ -75,7 +75,59 @@ impl OxLoginMethod {
     }
 }
 
+impl OxMultipathHub {
+    /// Register a lock-free actor answering per-`(user, peer_ip)` `oxssh/1` auth method queries.
+    pub fn set_auth_methods_handler(&self, tx: mpsc::Sender<AuthMethodsQueryRequest>) {
+        self.auth_methods_handler.send_replace(Some(tx));
+    }
+}
+
 impl OxQuicServer {
+    pub(super) async fn allowed_auth_methods(&self, username: &str, peer_ip: IpAddr) -> Vec<String> {
+        let auth = &self.config.auth;
+        let has_pubkey = !matches!(auth.pubkey, OxPubkeyAuthSource::Disabled);
+        let has_kbd = auth.kbd_interactive_factory.is_some() || auth.kbd_interactive.is_some();
+        let has_password = auth.password.is_some();
+
+        let handler = self.multipath_hub.auth_methods_handler.borrow().clone();
+        if let Some(tx) = handler {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(AuthMethodsQueryRequest {
+                    username: username.to_owned(),
+                    peer_ip,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+                && let Ok(methods) = reply_rx.await
+            {
+                return methods
+                    .into_iter()
+                    .filter(|m| match m.as_str() {
+                        "publickey" => has_pubkey,
+                        "keyboard-interactive" => has_kbd,
+                        "password" => has_password,
+                        _ => false,
+                    })
+                    .collect();
+            }
+            return Vec::new();
+        }
+
+        let mut methods = Vec::new();
+        if has_pubkey {
+            methods.push("publickey".to_owned());
+        }
+        if has_kbd {
+            methods.push("keyboard-interactive".to_owned());
+        }
+        if has_password {
+            methods.push("password".to_owned());
+        }
+        methods
+    }
+
     pub(super) async fn permits_challenge_key(
         &self,
         key: &PublicKey,

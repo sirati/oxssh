@@ -57,6 +57,7 @@ impl Ssh2ServerHandler {
 
     pub(super) async fn reject_pubkey_probe(
         &mut self,
+        user: &str,
         started: tokio::time::Instant,
         eff: Option<&EffectiveServerConfig>,
     ) -> std::result::Result<Auth, russh::Error> {
@@ -68,7 +69,7 @@ impl Ssh2ServerHandler {
             .and_then(|e| e.key_policy.max_pk_ok())
             .is_some_and(|limit| prior >= limit)
         {
-            return self.record_auth_failure(started, eff).await;
+            return self.record_auth_failure(user, started, eff).await;
         }
         let floor = self.auth_rejection_time.min(Duration::from_millis(20));
         if !floor.is_zero() {
@@ -145,6 +146,7 @@ impl Ssh2ServerHandler {
     /// is reached. Rejected probes count after an explicit max-pk-ok budget.
     pub(super) async fn record_auth_failure(
         &mut self,
+        user: &str,
         started: tokio::time::Instant,
         eff: Option<&EffectiveServerConfig>,
     ) -> std::result::Result<Auth, russh::Error> {
@@ -163,7 +165,7 @@ impl Ssh2ServerHandler {
             return Err(russh::Error::Disconnect);
         }
         Ok(Auth::Reject {
-            proceed_with_methods: Some(self.next_methods(eff)),
+            proceed_with_methods: Some(self.next_methods(user, eff)),
             partial_success: false,
         })
     }

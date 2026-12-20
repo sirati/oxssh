@@ -26,7 +26,7 @@ pub(super) fn build_connect_params(
     if !resolved.batch_mode {
         params.quic_host_key_prompt = Some(make_quic_host_key_prompt());
         params.ssh2_host_key_prompt = Some(make_ssh2_host_key_prompt());
-        params.auth.password_provider = Some(make_password_callback());
+        params.auth.password_provider = Some(make_password_callback(resolved.hostname.clone()));
         params.auth.passphrase_provider = Some(make_passphrase_callback());
         params.auth.kbd_interactive_handler = Some(make_kbd_interactive_callback());
     }

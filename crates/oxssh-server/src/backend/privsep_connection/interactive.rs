@@ -16,6 +16,7 @@ impl AuthContext<'_> {
             ddos,
             peer_addr,
             host_info,
+            config_rx,
         } = *self;
         let peer_ip = peer_addr.ip();
         let auth_failure_floor = DEFAULT_AUTH_FAILURE_FLOOR;
@@ -24,13 +25,32 @@ impl AuthContext<'_> {
         let interactive_id = generate_resume_secret()?;
         let mut failed = 0usize;
         let mut probe_count = 0usize;
+        let mut query_count = 0usize;
         loop {
-            let OxMessage::AuthRequest {
-                username: req_user,
-                method,
-            } = read_message(ctrl_recv).await?
-            else {
-                return Err(OxError::Protocol("expected AuthRequest".into()));
+            let (req_user, method) = match read_auth_frame(ctrl_recv).await? {
+                AuthFrame::MethodsQuery(q) => {
+                    query_count = query_count.saturating_add(1);
+                    if query_count > MAX_PUBKEY_PROBES_PER_CONN {
+                        conn.close(
+                            quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                            b"too many auth method queries",
+                        );
+                        return Err(OxError::Protocol("too many auth method queries".into()));
+                    }
+                    let q_user = if q.username.is_empty() {
+                        username.as_str()
+                    } else {
+                        q.username.as_str()
+                    };
+                    let methods =
+                        login_policy::allowed_ox_auth_methods(&config_rx.borrow(), q_user, peer_ip, false);
+                    write_auth_methods_reply(ctrl_send, &AuthMethodsReply { methods }).await?;
+                    continue;
+                }
+                AuthFrame::Message(OxMessage::AuthRequest { username, method }) => {
+                    (username, method)
+                }
+                _ => return Err(OxError::Protocol("expected AuthRequest".into())),
             };
             let started = tokio::time::Instant::now();
             let user = if req_user.is_empty() {

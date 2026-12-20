@@ -124,3 +124,38 @@ async fn negotiated_forward_lease_keeps_its_stream_tag() {
     assert_eq!(decoded, request);
     assert!(!format!("{decoded:?}").contains("99"));
 }
+
+#[tokio::test]
+async fn auth_methods_query_and_reply_roundtrip_without_colliding_with_ox_message() {
+    let query = crate::AuthMethodsQuery {
+        username: "alice".into(),
+    };
+    let mut q_buf = Vec::new();
+    crate::write_auth_methods_query(&mut q_buf, &query)
+        .await
+        .unwrap();
+    assert_eq!(q_buf[4], 77);
+    assert!(crate::read_message(&mut &q_buf[..]).await.is_err());
+    let crate::AuthFrame::MethodsQuery(decoded_q) =
+        crate::read_auth_frame(&mut &q_buf[..]).await.unwrap()
+    else {
+        panic!("expected MethodsQuery");
+    };
+    assert_eq!(decoded_q, query);
+
+    let reply = crate::AuthMethodsReply {
+        methods: vec!["publickey".into()],
+    };
+    let mut r_buf = Vec::new();
+    crate::write_auth_methods_reply(&mut r_buf, &reply)
+        .await
+        .unwrap();
+    assert_eq!(r_buf[4], 78);
+    assert!(crate::read_message(&mut &r_buf[..]).await.is_err());
+    let crate::AuthFrame::MethodsReply(decoded_r) =
+        crate::read_auth_frame(&mut &r_buf[..]).await.unwrap()
+    else {
+        panic!("expected MethodsReply");
+    };
+    assert_eq!(decoded_r, reply);
+}

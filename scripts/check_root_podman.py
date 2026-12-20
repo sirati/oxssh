@@ -14,6 +14,8 @@ scripts/test_root_podman.sh. Verifies over both SSHv2 and QUIC (oxssh/1):
 
 import os
 from pathlib import Path
+import pty
+import select
 import shutil
 import stat
 import subprocess
@@ -201,7 +203,97 @@ AllowStreamLocalForwarding all
                     work=work,
                 )
 
-        print("ALL ROOT PODMAN TESTS PASSED (SSHv2 + QUIC)", flush=True)
+            # Verify interactive PTY clients NEVER prompt for a password when
+            # PasswordAuthentication=no / KbdInteractiveAuthentication=no in sshd_config.
+            for mode in ("auto", "quic", "udpmux", "ssh2"):
+                master_fd, slave_fd = pty.openpty()
+                try:
+                    proc = subprocess.Popen(
+                        [
+                            oxssh_bin,
+                            "--transport",
+                            mode,
+                            "-p",
+                            str(port),
+                            "-F",
+                            "/dev/null",
+                            "-o",
+                            f"UserKnownHostsFile={known_hosts}",
+                            "-o",
+                            "StrictHostKeyChecking=yes",
+                            "-o",
+                            "IdentityAgent=none",
+                            "-o",
+                            "IdentitiesOnly=yes",
+                            "-i",
+                            "/nonexistent-identity",
+                            "alice@127.0.0.1",
+                        ],
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        user=ALICE_UID,
+                        group=ALICE_GID,
+                        extra_groups=[],
+                        start_new_session=True,
+                        env={"PATH": os.environ["PATH"], "HOME": "/home/alice", "USER": "alice"},
+                    )
+                    os.close(slave_fd)
+                    slave_fd = -1
+                    captured = bytearray()
+                    deadline = time.monotonic() + 8.0
+                    eof = False
+                    while time.monotonic() < deadline:
+                        r, _, _ = select.select([master_fd], [], [], 0.1)
+                        if r:
+                            try:
+                                chunk = os.read(master_fd, 4096)
+                            except OSError:
+                                eof = True
+                                break
+                            if not chunk:
+                                eof = True
+                                break
+                            captured.extend(chunk)
+                        if proc.poll() is not None:
+                            while True:
+                                r2, _, _ = select.select([master_fd], [], [], 0.05)
+                                if not r2:
+                                    break
+                                try:
+                                    chunk = os.read(master_fd, 4096)
+                                except OSError:
+                                    break
+                                if not chunk:
+                                    break
+                                captured.extend(chunk)
+                            break
+                    if eof and proc.poll() is None:
+                        try:
+                            proc.wait(timeout=max(0.5, deadline - time.monotonic()))
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                        raise AssertionError(
+                            f"({mode}) interactive oxssh hung (likely prompted for password): {captured.decode(errors='replace')!r}"
+                        )
+                    text = captured.decode(errors="replace")
+                    assert proc.returncode != 0, f"({mode}) unexpectedly succeeded: {text!r}"
+                    assert "password:" not in text.lower(), (
+                        f"({mode}) prompted for password despite PasswordAuthentication no: {text!r}"
+                    )
+                    assert "Permission denied (publickey)" in text, (
+                        f"({mode}) expected Permission denied (publickey), got: {text!r}"
+                    )
+                    print(f"  [PASS] ({mode}) interactive PTY never prompts for password when disabled", flush=True)
+                finally:
+                    if slave_fd >= 0:
+                        os.close(slave_fd)
+                    os.close(master_fd)
+
+        print("ALL ROOT PODMAN TESTS PASSED (SSHv2 + QUIC + NO-PASSWORD-PROMPT)", flush=True)
         return 0
     except Exception:
         if oxsshd_log.exists():

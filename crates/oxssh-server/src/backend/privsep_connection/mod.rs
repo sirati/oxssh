@@ -9,6 +9,7 @@ struct AuthContext<'a> {
     ddos: &'a DdosHandle,
     peer_addr: SocketAddr,
     host_info: &'a crate::privsep_ipc::HostPublicInfo,
+    config_rx: &'a watch::Receiver<Arc<ServerConfig>>,
 }
 
 struct Login {
@@ -50,6 +51,7 @@ pub(super) async fn handle_privsep_ox_connection(
     banner: Option<String>,
     max_auth_tries: usize,
     login_grace: Duration,
+    config_rx: watch::Receiver<Arc<ServerConfig>>,
     event_tx: mpsc::Sender<OxServerEvent>,
 ) -> Result<()> {
     let peer_addr = conn.remote_address();
@@ -92,6 +94,7 @@ pub(super) async fn handle_privsep_ox_connection(
             ddos: &ddos,
             peer_addr,
             host_info: &host_info,
+            config_rx: &config_rx,
         };
         if let Some(env) = zero_rtt {
             let hello = early::Hello {

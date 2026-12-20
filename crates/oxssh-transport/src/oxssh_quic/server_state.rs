@@ -81,6 +81,14 @@ pub(super) enum ServerMultipathCmd {
     },
 }
 
+/// Lock-free query asking the server backend which authentication methods are
+/// currently permitted for `(username, peer_ip)` on `oxssh/1`.
+pub struct AuthMethodsQueryRequest {
+    pub username: String,
+    pub peer_ip: IpAddr,
+    pub reply: oneshot::Sender<Vec<String>>,
+}
+
 /// Cloneable, lock-free server-side multipath group registry and stripe bond coordinator.
 ///
 /// Can be shared across multiple [`crate::dual_listener::DualServer`] / [`OxQuicServer`] listeners (for example,
@@ -93,6 +101,7 @@ pub struct OxMultipathHub {
     pub(super) next_conn_id: Arc<AtomicU64>,
     pub(super) groups: MultipathGroupHandle,
     pub(super) cmd_tx: mpsc::Sender<ServerMultipathCmd>,
+    pub(super) auth_methods_handler: watch::Sender<Option<mpsc::Sender<AuthMethodsQueryRequest>>>,
 }
 
 /// Callback checking whether a username should be denied login due to `/run/nologin`

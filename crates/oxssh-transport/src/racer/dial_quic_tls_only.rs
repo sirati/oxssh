@@ -109,7 +109,7 @@ pub(super) async fn complete_quic_primary(
                 attempt_idx: 0,
                 capabilities: params.effective_capabilities(),
                 multipath_policy: split_policy_from_multipath_mode(params.multipath_mode),
-                auth: params.auth.to_ox_auth_config(),
+                auth: params.ox_auth_config(),
                 zero_rtt: params.zero_rtt.clone(),
                 prebuilt_zero_rtt_envelope: params.prebuilt_zero_rtt_envelope.clone(),
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),

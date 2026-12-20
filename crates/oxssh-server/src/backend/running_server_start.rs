@@ -69,6 +69,10 @@ impl RunningServer {
         // ONE shared lock-free multipath hub across all `listen_addrs` listeners so dual-stack
         // IPv6 + IPv4 sibling connections bond into the exact same multipath group table.
         let multipath_hub = OxMultipathHub::spawn_default();
+        multipath_hub.set_auth_methods_handler(login_policy::spawn_auth_methods_actor(
+            config_rx.clone(),
+            options.auth_overrides.kbd_interactive_verifier.is_some(),
+        ));
 
         // RAM-only forward-secret single-use 0-RTT challenge pool so `server_eph_sk` and
         // `challenge_secret` never hit CoW APFS/Btrfs/ZFS SSD blocks or snapshots.

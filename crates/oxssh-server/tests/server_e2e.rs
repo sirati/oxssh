@@ -212,6 +212,8 @@ fn sftp_read_bytes(buf: &[u8], pos: &mut usize) -> Vec<u8> {
 
 #[path = "server_e2e/all_forwarding_modes_and_policy_tests.rs"]
 mod all_forwarding_modes_and_policy_tests;
+#[path = "server_e2e/auth_policy_no_password_prompt_tests.rs"]
+mod auth_policy_no_password_prompt_tests;
 #[path = "server_e2e/cli_test_mode_and_dump_tests.rs"]
 mod cli_test_mode_and_dump_tests;
 #[cfg(unix)]

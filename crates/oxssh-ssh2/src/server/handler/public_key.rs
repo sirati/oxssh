@@ -39,7 +39,7 @@ impl Ssh2ServerHandler {
                 .as_ref()
                 .is_some_and(|e| rsa_too_small(e, offer.public_key.key_data()))
         {
-            return self.reject_pubkey_probe(started, eff.as_ref()).await;
+            return self.reject_pubkey_probe(user, started, eff.as_ref()).await;
         }
         if validate_ssh2_sig_algorithm(offer.algorithm).is_err() {
             debug!(
@@ -48,11 +48,11 @@ impl Ssh2ServerHandler {
                 alg = %offer.algorithm,
                 "rejecting weak offered publickey algorithm"
             );
-            return self.reject_pubkey_probe(started, eff.as_ref()).await;
+            return self.reject_pubkey_probe(user, started, eff.as_ref()).await;
         }
         if validate_public_key(offer.public_key).is_err() {
             debug!(conn = %self.conn_id, user, "rejecting weak offered public key");
-            return self.reject_pubkey_probe(started, eff.as_ref()).await;
+            return self.reject_pubkey_probe(user, started, eff.as_ref()).await;
         }
 
         // Eliminate the CA-presence username oracle: when global `TrustedUserCAKeys` (or a
@@ -69,16 +69,16 @@ impl Ssh2ServerHandler {
         }
 
         if self.check_nologin(user).is_some() {
-            return self.reject_pubkey_probe(started, eff.as_ref()).await;
+            return self.reject_pubkey_probe(user, started, eff.as_ref()).await;
         }
         if let Some(ref e) = eff
             && (!e.login_allowed || !e.pubkey_authentication)
         {
-            return self.reject_pubkey_probe(started, eff.as_ref()).await;
+            return self.reject_pubkey_probe(user, started, eff.as_ref()).await;
         }
 
         let Some((verifier, may_have_cas)) = self.resolve_pubkey_verifier(user).await else {
-            return self.reject_pubkey_probe(started, eff.as_ref()).await;
+            return self.reject_pubkey_probe(user, started, eff.as_ref()).await;
         };
 
         // Pre-check public keys against `authorized_keys` whenever no trusted user CAs are
@@ -94,7 +94,7 @@ impl Ssh2ServerHandler {
                 Ok(perms) if Self::check_pubkey_policy(eff.as_ref(), user, &perms) => {
                     Ok(Auth::Accept)
                 }
-                _ => self.reject_pubkey_probe(started, eff.as_ref()).await,
+                _ => self.reject_pubkey_probe(user, started, eff.as_ref()).await,
             }
         } else {
             Ok(Auth::Accept)
@@ -112,7 +112,7 @@ impl Ssh2ServerHandler {
             return Err(russh::Error::Disconnect);
         }
         if self.check_nologin(user).is_some() {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         self.offered_signature = None;
         if validate_ssh2_sig_algorithm(key.algorithm).is_err()
@@ -121,21 +121,21 @@ impl Ssh2ServerHandler {
                     || !e.key_policy.permits_user_signature(key.algorithm.as_str())
             })
         {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         if validate_public_key(key.public_key).is_err() {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
 
         let Some((verifier, _)) = self.resolve_pubkey_verifier(user).await else {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         };
 
         match verifier.authorize(user, key.public_key, self.peer_ip()) {
             Ok(perms) => {
                 if !Self::check_pubkey_policy(eff.as_ref(), user, &perms) {
                     debug!(conn = %self.conn_id, user, "pubkey login denied by server policy");
-                    return self.record_auth_failure(started, eff.as_ref()).await;
+                    return self.record_auth_failure(user, started, eff.as_ref()).await;
                 }
                 self.complete_factor(
                     user,
@@ -149,7 +149,7 @@ impl Ssh2ServerHandler {
             }
             Err(e) => {
                 debug!(conn = %self.conn_id, user, error = %e, "publickey auth rejected");
-                self.record_auth_failure(started, eff.as_ref()).await
+                self.record_auth_failure(user, started, eff.as_ref()).await
             }
         }
     }
@@ -165,10 +165,10 @@ impl Ssh2ServerHandler {
             return Err(russh::Error::Disconnect);
         }
         if self.check_nologin(user).is_some() {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         let Some((subject, signature)) = self.offered_signature.take() else {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         };
         if &subject != certificate.public_key()
             || validate_ssh2_sig_algorithm(&signature).is_err()
@@ -183,18 +183,18 @@ impl Ssh2ServerHandler {
                         .permits_user_signature(&signature.to_certificate_type())
             })
         {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         // Reject certificates signed with weak SHA-1 RSA or DSA CA signatures.
         if matches!(
             certificate.signature().algorithm(),
             Algorithm::Dsa | Algorithm::Rsa { hash: None }
         ) {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
 
         let Some((verifier, _)) = self.resolve_pubkey_verifier(user).await else {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         };
 
         let cert_pubkey = PublicKey::new(
@@ -205,7 +205,7 @@ impl Ssh2ServerHandler {
             Ok(perms) => {
                 if !Self::check_pubkey_policy(eff.as_ref(), user, &perms) {
                     debug!(conn = %self.conn_id, user, "cert login denied by server policy");
-                    return self.record_auth_failure(started, eff.as_ref()).await;
+                    return self.record_auth_failure(user, started, eff.as_ref()).await;
                 }
                 self.complete_factor(
                     user,
@@ -219,7 +219,7 @@ impl Ssh2ServerHandler {
             }
             Err(e) => {
                 debug!(conn = %self.conn_id, user, error = %e, "OpenSSH certificate auth rejected");
-                self.record_auth_failure(started, eff.as_ref()).await
+                self.record_auth_failure(user, started, eff.as_ref()).await
             }
         }
     }

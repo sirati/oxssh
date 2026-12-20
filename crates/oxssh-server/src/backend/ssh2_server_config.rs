@@ -111,15 +111,17 @@ pub(super) fn build_ox_quic_server_config(
             })
         });
 
-    let auth = OxServerAuth::dynamic_authorized_keys(resolver)
-        .with_password_verifier(pass_verifier)
-        .with_kbd_interactive_verifier(kbd_verifier)
+    let mut auth = OxServerAuth::dynamic_authorized_keys(resolver)
         .with_login_verifier(login_policy::quic_verifier(privsep.clone()));
-    let auth = if cfg.use_pam {
-        auth.with_kbd_interactive_factory(login_policy::quic_interactive(privsep))
-    } else {
-        auth
-    };
+    if login_policy::allows_any_password(cfg) {
+        auth = auth.with_password_verifier(pass_verifier);
+    }
+    if login_policy::allows_any_kbd(cfg) {
+        auth = auth.with_kbd_interactive_verifier(kbd_verifier);
+        if cfg.use_pam {
+            auth = auth.with_kbd_interactive_factory(login_policy::quic_interactive(privsep));
+        }
+    }
 
     let mut ox_cfg = OxQuicServerConfig::new(host_key, auth)
         .with_multipath_hub(multipath_hub)
@@ -159,12 +161,7 @@ pub(super) fn build_ssh2_server_config(
         allow_none: false,
     };
 
-    if cfg.password_authentication
-        || cfg
-            .match_blocks
-            .iter()
-            .any(|m| m.password_authentication == Some(true))
-    {
+    if login_policy::allows_any_password(cfg) {
         let p_pass = privsep.clone();
         auth = auth.with_password_verifier(Arc::new(move |user, password, peer_ip| {
             let p = p_pass.clone();
@@ -191,12 +188,7 @@ pub(super) fn build_ssh2_server_config(
         }));
     }
 
-    if cfg.kbd_interactive_authentication
-        || cfg
-            .match_blocks
-            .iter()
-            .any(|m| m.kbd_interactive_authentication == Some(true))
-    {
+    if login_policy::allows_any_kbd(cfg) {
         let p_kbd = privsep.clone();
         auth = auth.with_kbd_interactive_verifier(Arc::new(
             move |user, _submethods, peer_ip, responses| {

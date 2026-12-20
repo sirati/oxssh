@@ -68,17 +68,23 @@ impl Factors {
 }
 
 impl Ssh2ServerHandler {
-    pub(super) fn next_methods(&self, eff: Option<&EffectiveServerConfig>) -> MethodSet {
+    pub(super) fn next_methods(
+        &self,
+        user: &str,
+        eff: Option<&EffectiveServerConfig>,
+    ) -> MethodSet {
         let mut enabled = self.auth.advertised_methods();
         let Some(e) = eff else {
             return enabled;
         };
         // A per-connection verifier may also serve other Match blocks. Do not
         // ask this user for a password or OTP the effective policy disables.
-        if !e.password_authentication {
+        if !e.allows_password_for(user) {
             enabled.remove(MethodKind::Password);
         }
-        if !e.kbd_interactive_authentication {
+        if !e.kbd_interactive_authentication
+            || (user == "root" && e.permit_root_login != PermitRootLogin::Yes)
+        {
             enabled.remove(MethodKind::KeyboardInteractive);
         }
         if !e.pubkey_authentication {
@@ -95,7 +101,7 @@ impl Ssh2ServerHandler {
         eff: Option<&EffectiveServerConfig>,
         kind: MethodKind,
     ) -> bool {
-        self.factors.accepts_user(user, eff) && self.next_methods(eff).contains(&kind)
+        self.factors.accepts_user(user, eff) && self.next_methods(user, eff).contains(&kind)
     }
 
     pub(super) async fn complete_factor(
@@ -113,10 +119,10 @@ impl Ssh2ServerHandler {
                 self.factors.used_key(k) || !security_key_allowed(k, &permissions, eff.as_ref(), flags)
             })
         {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         }
         let Some(permissions) = intersect(self.factors.permissions.clone(), permissions) else {
-            return self.record_auth_failure(started, eff.as_ref()).await;
+            return self.record_auth_failure(user, started, eff.as_ref()).await;
         };
         self.factors.completed.push(kind);
         if let Some(policy) = &eff

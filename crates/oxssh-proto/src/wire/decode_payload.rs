@@ -21,7 +21,9 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<OxMess
     decode_payload(&read_frame_bytes(reader).await?)
 }
 
-async fn read_frame_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) async fn read_frame_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     reader.read_exact(&mut hdr).await?;
     let len = u32::from_be_bytes(hdr) as usize;

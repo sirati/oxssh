@@ -23,16 +23,43 @@ impl OxQuicServer {
         let host_fp = self.config.host_key.fingerprint_sha256();
         let mut failed_tries = 0usize;
         let mut probe_count = 0usize;
+        let mut query_count = 0usize;
         let mut interactive = InteractiveLogin::default();
 
         loop {
-            let req = match read_message(&mut ctrl_recv).await {
+            let frame = match read_auth_frame(&mut ctrl_recv).await {
                 Ok(m) => m,
                 Err(e) => {
                     if failed_tries == 0 {
                         let _ = ddos.record_no_auth(peer_ip).await;
                     }
                     return Err(e);
+                }
+            };
+
+            let req = match frame {
+                AuthFrame::MethodsQuery(q) => {
+                    query_count = query_count.saturating_add(1);
+                    if query_count > MAX_PUBKEY_PROBES_PER_CONN {
+                        conn.close(
+                            quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                            b"too many auth method queries",
+                        );
+                        return Err(OxError::Protocol("too many auth method queries".into()));
+                    }
+                    let effective_user = if q.username.is_empty() {
+                        username.as_str()
+                    } else {
+                        q.username.as_str()
+                    };
+                    let methods = self.allowed_auth_methods(effective_user, peer_ip).await;
+                    write_auth_methods_reply(&mut ctrl_send, &AuthMethodsReply { methods }).await?;
+                    continue;
+                }
+                AuthFrame::Message(m) => m,
+                _ => {
+                    let _ = ddos.record_no_auth(peer_ip).await;
+                    return Err(OxError::Protocol("expected AuthRequest".into()));
                 }
             };
 

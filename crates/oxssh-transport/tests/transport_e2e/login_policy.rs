@@ -169,6 +169,90 @@ async fn account_denial_precedes_success_for_signed_logins_and_resumption() {
     assert!(backends.ox_quic_rx.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn legacy_oxssh1_server_without_auth_methods_query_fails_closed_without_prompting() {
+    let host = Arc::new(HostKeyPair::generate_ed25519("legacy-oxssh1").unwrap());
+    let server_tls = oxssh_crypto::build_server_tls_config_with_pq(
+        &host,
+        &oxssh_crypto::ServerTlsOptions {
+            alpn_protocols: vec![oxssh_core::ALPN_OXSSH_V1.to_vec()],
+            server_names: vec!["localhost".into()],
+            enable_zero_rtt: false,
+        },
+        false,
+    )
+    .unwrap();
+    let transport = Arc::new(oxssh_transport::oxssh_transport_config(true, 30, 10));
+    let server_cfg = quinn_flaky::build_server_config(server_tls, transport).unwrap();
+    let srv_sock = quinn_flaky::AdaptiveRedundancySocket::bind(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        quinn_flaky::RedundancyConfig::server(),
+    )
+    .unwrap();
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn_flaky::flaky_endpoint_config(),
+        Some(server_cfg),
+        Arc::clone(&srv_sock) as Arc<dyn quinn::AsyncUdpSocket>,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+
+    // Simulate a pre-0.5.2 oxsshd that only decodes `OxMessage` (rejecting wire tag 77).
+    let srv = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let OxMessage::ClientHello { capabilities, .. } = read_message(&mut recv).await.unwrap()
+        else {
+            panic!("expected ClientHello");
+        };
+        write_message(
+            &mut send,
+            &OxMessage::ServerHello {
+                version: oxssh_proto::OXSSH_PROTO_VERSION,
+                accepted: true,
+                duplicate_winner: false,
+                capabilities: capabilities.intersect(Capabilities::all()),
+                server_time_ms: now_unix_ms(),
+                banner: None,
+                resumed_session: None,
+            },
+        )
+        .await
+        .unwrap();
+        // Legacy server calls read_message -> fails on wire tag 77 and closes the connection.
+        assert!(read_message(&mut recv).await.is_err());
+        conn.close(oxssh_transport::OXSSH_APP_ERR_PROTOCOL.into(), b"unknown tag");
+    });
+
+    let pw_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pw_calls_c = Arc::clone(&pw_calls);
+    let mut auth = oxssh_transport::OxAuthConfig::new("alice");
+    auth.try_agent = false;
+    auth.identities_only = true;
+    auth.password_auth = true;
+    auth.password_provider = Some(Arc::new(move |_, _| {
+        pw_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Some(zeroize::Zeroizing::new("never-prompt".into())) })
+    }));
+    let (conn, _ep, _sock) = dial_raw_quic_for_test(addr).await;
+    let mut opts = oxssh_transport::OxHandshakeOptions::new(auth);
+    opts.timeout = Duration::from_secs(5);
+
+    assert!(
+        oxssh_transport::OxQuicClient::handshake_and_auth(conn, None, None, opts)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        pw_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "client must fail closed without prompting on legacy oxssh/1 servers"
+    );
+    srv.await.unwrap();
+}
+
 async fn deny_challenge(addr: SocketAddr, envelope: Vec<u8>) {
     let (conn, _endpoint, _socket) = dial_raw_quic_for_test(addr).await;
     let (mut send, mut recv) = conn.open_bi().await.unwrap();

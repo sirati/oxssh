@@ -120,13 +120,35 @@ pub(super) async fn authenticate(
     .await?;
 
     let mut failed = 0usize;
+    let mut query_count = 0usize;
     loop {
-        let OxMessage::AuthRequest { method, .. } = read_message(&mut ctrl_recv).await? else {
-            conn.close(
-                quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
-                b"expected AuthRequest",
-            );
-            return Err(OxError::Protocol("expected AuthRequest".into()));
+        let method = match oxssh_proto::read_auth_frame(&mut ctrl_recv).await? {
+            oxssh_proto::AuthFrame::MethodsQuery(_) => {
+                query_count = query_count.saturating_add(1);
+                if query_count > oxssh_transport::MAX_PUBKEY_PROBES_PER_CONN {
+                    conn.close(
+                        quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                        b"too many auth method queries",
+                    );
+                    return Err(OxError::Protocol("too many auth method queries".into()));
+                }
+                oxssh_proto::write_auth_methods_reply(
+                    &mut ctrl_send,
+                    &oxssh_proto::AuthMethodsReply {
+                        methods: Vec::new(),
+                    },
+                )
+                .await?;
+                continue;
+            }
+            oxssh_proto::AuthFrame::Message(OxMessage::AuthRequest { method, .. }) => method,
+            _ => {
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                    b"expected AuthRequest",
+                );
+                return Err(OxError::Protocol("expected AuthRequest".into()));
+            }
         };
 
         let accepted = match method {

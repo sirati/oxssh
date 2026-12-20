@@ -175,14 +175,19 @@ pub(super) fn make_ssh2_host_key_prompt() -> HostKeyPromptFn {
     })
 }
 
-pub(super) fn make_password_callback() -> PasswordCallback {
-    std::sync::Arc::new(|user, host| {
+pub(super) fn make_password_callback(default_host: String) -> PasswordCallback {
+    std::sync::Arc::new(move |user, host| {
+        let display_host = if host.is_empty() {
+            default_host.clone()
+        } else {
+            host
+        };
         Box::pin(async move {
             Prompt::run(move |prompt| {
                 prompt.secret(&format!(
                     "{}@{}'s password: ",
                     visible(&user),
-                    visible(&host)
+                    visible(&display_host)
                 ))
             })
             .await

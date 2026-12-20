@@ -53,10 +53,12 @@ use oxssh_multipath::{
     StripeAck, StripeFrame, TrafficClass, derive_group_secret,
 };
 use oxssh_proto::{
-    AuthMethodPayload, BulkSidecarGrantWire, Capabilities, DedupOutcome, IssuedChallengeWire,
-    OXSSH_PROTO_VERSION, OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind,
-    ZeroRttEnvelope, ZeroRttIntent, ZeroRttPlaintext, decode_payload, encode_payload,
-    open_zero_rtt, read_message, seal_zero_rtt, write_message,
+    AuthFrame, AuthMethodPayload, AuthMethodsQuery, AuthMethodsReply, BulkSidecarGrantWire,
+    Capabilities, DedupOutcome, IssuedChallengeWire, OXSSH_PROTO_VERSION, OxMessage,
+    SessionSummary, SystemNoticeEvent, SystemNoticeKind, ZeroRttEnvelope, ZeroRttIntent,
+    ZeroRttPlaintext, decode_payload, encode_payload, open_zero_rtt, read_auth_frame,
+    read_message, seal_zero_rtt, write_auth_methods_query, write_auth_methods_reply,
+    write_message,
 };
 use oxssh_ssh2::{
     AgentConnectSpec, InMemoryIdentity, KbdInteractiveCallback, KbdInteractiveChallenge,

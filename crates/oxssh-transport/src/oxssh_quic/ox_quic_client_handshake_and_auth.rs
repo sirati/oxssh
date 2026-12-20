@@ -107,12 +107,14 @@ impl OxQuicClient {
         }
 
         if !authenticated {
-            let auth_out = tokio::time::timeout(
+            let auth_out = run_client_auth_sequence(
+                &conn,
+                &mut ctrl_send,
+                &mut ctrl_recv,
+                &options.auth,
                 timeout,
-                run_client_auth_sequence(&conn, &mut ctrl_send, &mut ctrl_recv, &options.auth),
             )
-            .await
-            .map_err(|_| OxError::Timeout("oxssh/1 authentication timed out".into()))??;
+            .await?;
             server_x25519_pub = auth_out.server_x25519_pub.or(server_x25519_pub);
             auth_method = auth_out.method;
             auth_key_fingerprint = auth_out.key_fingerprint;

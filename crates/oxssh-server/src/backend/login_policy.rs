@@ -14,6 +14,67 @@ pub(crate) fn keyboard_enabled(eff: &EffectiveServerConfig, user: &str) -> bool 
         && (user != "root" || eff.permit_root_login == PermitRootLogin::Yes)
 }
 
+pub(super) fn allows_any_password(cfg: &ServerConfig) -> bool {
+    cfg.password_authentication
+        || cfg
+            .match_blocks
+            .iter()
+            .any(|m| m.password_authentication == Some(true))
+}
+
+pub(super) fn allows_any_kbd(cfg: &ServerConfig) -> bool {
+    cfg.kbd_interactive_authentication
+        || cfg
+            .match_blocks
+            .iter()
+            .any(|m| m.kbd_interactive_authentication == Some(true))
+}
+
+/// Compute the `oxssh/1` authentication methods advertised to `(username, peer_ip)`.
+/// Deliberately ignores `eff.login_allowed` and OS user existence so pre-auth
+/// queries cannot act as a username-enumeration oracle (matching OpenSSH `auth_none`).
+pub(crate) fn allowed_ox_auth_methods(
+    cfg: &ServerConfig,
+    username: &str,
+    peer_ip: IpAddr,
+    has_kbd_override: bool,
+) -> Vec<String> {
+    let groups = lookup_user_group_names(username);
+    let group_refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+    let eff = cfg.resolve_for_login(username, &group_refs, peer_ip);
+    let mut methods = Vec::new();
+    if eff.pubkey_authentication && eff.allows_single_auth_method("publickey") {
+        methods.push("publickey".to_owned());
+    }
+    if eff.kbd_interactive_authentication
+        && (eff.use_pam || has_kbd_override)
+        && (username != "root" || eff.permit_root_login == PermitRootLogin::Yes)
+        && eff.allows_single_auth_method("keyboard-interactive")
+    {
+        methods.push("keyboard-interactive".to_owned());
+    }
+    if eff.allows_password_for(username) && eff.allows_single_auth_method("password") {
+        methods.push("password".to_owned());
+    }
+    methods
+}
+
+pub(super) fn spawn_auth_methods_actor(
+    config_rx: watch::Receiver<Arc<ServerConfig>>,
+    has_kbd_override: bool,
+) -> mpsc::Sender<oxssh_transport::AuthMethodsQueryRequest> {
+    let (tx, mut rx) = mpsc::channel::<oxssh_transport::AuthMethodsQueryRequest>(128);
+    tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            let cfg = config_rx.borrow().clone();
+            let methods =
+                allowed_ox_auth_methods(&cfg, &req.username, req.peer_ip, has_kbd_override);
+            let _ = req.reply.send(methods);
+        }
+    });
+    tx
+}
+
 pub(crate) async fn permitted_account(user: String, peer: IpAddr) -> bool {
     tokio::task::spawn_blocking(move || crate::pam::account(&user, peer).is_ok())
         .await

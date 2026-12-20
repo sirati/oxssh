@@ -129,6 +129,7 @@ impl HandleOwner {
 
 pub(super) struct ClientActor {
     handle: HandleOwner,
+    target_host: String,
     cached_rsa_hash: Option<Option<HashAlg>>,
     min_rsa_bits: u32,
     auth_policy: ClientPolicy,
@@ -138,12 +139,14 @@ pub(super) struct ClientActor {
 impl ClientActor {
     pub(super) fn spawn(
         handle: client::Handle<OxClientHandler>,
+        target_host: String,
         auth_summary_tx: watch::Sender<Option<AuthSummary>>,
         store: &KnownHostsStore,
     ) -> mpsc::Sender<ClientCmd> {
         let (tx, rx) = mpsc::channel(128);
         let actor = Self {
             handle: HandleOwner::Unauthenticated(handle),
+            target_host,
             cached_rsa_hash: None,
             min_rsa_bits: store.required_rsa_size(),
             auth_policy: ClientPolicy::new(store.ssh2_algorithms()),

@@ -7,8 +7,7 @@ impl ClientActor {
         let user = &cfg.username;
 
         // 1. Initial "none" probe to discover server-supported methods (matches OpenSSH).
-        let mut allowed_methods: Option<Vec<MethodKind>> = None;
-        match self.do_auth_none(user).await? {
+        let mut allowed_methods: Option<Vec<MethodKind>> = match self.do_auth_none(user).await? {
             AuthOutcome::Success => {
                 return Ok(AuthSummary {
                     username: user.clone(),
@@ -18,16 +17,14 @@ impl ClientActor {
             }
             AuthOutcome::PartialSuccess { remaining_methods }
             | AuthOutcome::Rejected { remaining_methods } => {
-                if !remaining_methods.is_empty() {
-                    debug!(
-                        target: "oxssh_diag::d1",
-                        "Authentications that can continue: {}",
-                        format_method_kinds(&remaining_methods)
-                    );
-                    allowed_methods = Some(remaining_methods);
-                }
+                debug!(
+                    target: "oxssh_diag::d1",
+                    "Authentications that can continue: {}",
+                    format_method_kinds(&remaining_methods)
+                );
+                Some(remaining_methods)
             }
-        }
+        };
 
         // A successful factor can make any method eligible, including a
         // second distinct public key. Bound the number of authentication
@@ -77,7 +74,7 @@ impl ClientActor {
                         } else if !cfg.batch_mode
                             && let Some(provider) = &cfg.password_provider
                         {
-                            provider(user.clone(), String::new()).await
+                            provider(user.clone(), self.target_host.clone()).await
                         } else {
                             None
                         };
@@ -109,8 +106,13 @@ impl ClientActor {
             }
             break;
         }
-        Err(OxError::AuthFailed(format!(
-            "all configured SSH authentication methods failed for user '{user}'"
-        )))
+        let msg = match allowed_methods {
+            Some(ref methods) if !methods.is_empty() => {
+                format!("Permission denied ({}).", format_method_kinds(methods))
+            }
+            Some(_) => "Permission denied (no supported authentication methods).".to_owned(),
+            None => format!("all configured SSH authentication methods failed for user '{user}'"),
+        };
+        Err(OxError::AuthFailed(msg))
     }
 }

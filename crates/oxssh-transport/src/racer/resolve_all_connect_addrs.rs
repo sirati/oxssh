@@ -202,8 +202,9 @@ pub(super) fn map_quinn_connect_err(e: quinn::ConnectionError) -> OxError {
 
 pub(super) fn error_priority(err: &OxError) -> u8 {
     match err {
-        OxError::HostKeyMismatch(_) => 5,
-        OxError::ReplayRejected(_) => 4,
+        OxError::HostKeyMismatch(_) => 6,
+        OxError::ReplayRejected(_) => 5,
+        OxError::AuthFailed(msg) if msg.starts_with("Permission denied (") => 4,
         OxError::AuthFailed(_) => 3,
         OxError::RateLimited(_) => 2,
         OxError::DuplicateHandshake => 0,

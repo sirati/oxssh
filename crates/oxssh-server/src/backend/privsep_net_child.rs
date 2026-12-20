@@ -140,7 +140,7 @@ pub async fn run_privsep_net_child(
     let nologin_paths = sys_notice_cfg.nologin_paths.clone();
     let sys_notice_rx = spawn_system_notice_monitor(sys_notice_cfg);
     let runtime = OxServerRuntime::new(
-        config_rx,
+        config_rx.clone(),
         privsep.clone(),
         sessions.clone(),
         sessions_dir,
@@ -174,6 +174,7 @@ pub async fn run_privsep_net_child(
         let ssh3_h = ssh3_handler.clone();
         let conn_ids = Arc::clone(&next_conn_id);
         let banner_c = banner.clone();
+        let cfg_rx_c = config_rx.clone();
         let max_auth = config.max_auth_tries;
         let grace = login_grace(config.login_grace_time_secs);
         let mut stop_rx = shutdown_rx.clone();
@@ -217,6 +218,7 @@ pub async fn run_privsep_net_child(
                         let ssh3_hi = ssh3_h.clone();
                         let cid = OxConnectionId(conn_ids.fetch_add(1, Ordering::Relaxed));
                         let b_i = banner_c.clone();
+                        let cfg_rx_i = cfg_rx_c.clone();
 
                         tokio::spawn(async move {
                             let Ok(connecting) = incoming.accept() else { return; };
@@ -233,7 +235,7 @@ pub async fn run_privsep_net_child(
                                     };
                                     let _ = privsep_connection::handle_privsep_ox_connection(
                                         cid, conn, ddos_i, permit, privsep_i, sessions_i, host_i,
-                                        b_i, max_auth, remaining, ox_i,
+                                        b_i, max_auth, remaining, cfg_rx_i, ox_i,
                                     )
                                     .await;
                                 }

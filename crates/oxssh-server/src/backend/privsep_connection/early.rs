@@ -63,6 +63,7 @@ impl AuthContext<'_> {
             ddos,
             peer_addr,
             host_info,
+            config_rx: _,
         } = *self;
         let peer_ip = peer_addr.ip();
         let auth_failure_floor = DEFAULT_AUTH_FAILURE_FLOOR;
