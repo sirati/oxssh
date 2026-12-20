@@ -7319,7 +7319,7 @@ rec {
       };
       "oxssh" = rec {
         crateName = "oxssh";
-        version = "0.5.1";
+        version = "0.5.2";
         edition = "2024";
         crateBin = [
           {
@@ -7969,7 +7969,7 @@ rec {
       };
       "oxssh-proto" = rec {
         crateName = "oxssh-proto";
-        version = "0.4.1";
+        version = "0.4.2";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-proto; };
         libName = "oxssh_proto";
@@ -8569,7 +8569,7 @@ rec {
       };
       "oxssh-ssh2" = rec {
         crateName = "oxssh-ssh2";
-        version = "0.4.1";
+        version = "0.4.2";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-ssh2; };
         libName = "oxssh_ssh2";
@@ -8775,7 +8775,7 @@ rec {
       };
       "oxssh-transport" = rec {
         crateName = "oxssh-transport";
-        version = "0.5.1";
+        version = "0.5.2";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-transport; };
         libName = "oxssh_transport";
@@ -8953,7 +8953,7 @@ rec {
       };
       "oxsshd" = rec {
         crateName = "oxsshd";
-        version = "0.5.1";
+        version = "0.5.2";
         edition = "2024";
         crateBin = [
           {
