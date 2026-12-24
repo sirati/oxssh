@@ -20,61 +20,7 @@ pub(super) async fn run_ipc_client_bridge(
                 }
                 IpcServerMsg::Reply { request_id, result } => {
                     if let Some(waiter) = pending.remove(&request_id) {
-                        match (waiter, result) {
-                            (PendingIpcReply::Unit(tx), IpcReplyPayload::Ok) => {
-                                let _ = tx.send(Ok(()));
-                            }
-                            (PendingIpcReply::Bool(tx), IpcReplyPayload::InputAccepted(acc)) => {
-                                let _ = tx.send(Ok(acc));
-                            }
-                            (PendingIpcReply::Snapshot(tx), IpcReplyPayload::Snapshot(snap)) => {
-                                let _ = tx.send(Ok(snap));
-                            }
-                            (
-                                PendingIpcReply::ForegroundProcess(tx),
-                                IpcReplyPayload::ForegroundProcess(info),
-                            ) => {
-                                let _ = tx.send(Ok(info));
-                            }
-                            (PendingIpcReply::Unit(tx), IpcReplyPayload::Err { kind, message }) => {
-                                let _ = tx.send(Err(ipc_to_ox_error(kind, message)));
-                            }
-                            (PendingIpcReply::Bool(tx), IpcReplyPayload::Err { kind, message }) => {
-                                let _ = tx.send(Err(ipc_to_ox_error(kind, message)));
-                            }
-                            (
-                                PendingIpcReply::Snapshot(tx),
-                                IpcReplyPayload::Err { kind, message },
-                            ) => {
-                                let _ = tx.send(Err(ipc_to_ox_error(kind, message)));
-                            }
-                            (
-                                PendingIpcReply::ForegroundProcess(tx),
-                                IpcReplyPayload::Err { kind, message },
-                            ) => {
-                                let _ = tx.send(Err(ipc_to_ox_error(kind, message)));
-                            }
-                            (PendingIpcReply::Unit(tx), _) => {
-                                let _ = tx.send(Err(OxError::Protocol(
-                                    "mismatched IPC reply type".to_owned(),
-                                )));
-                            }
-                            (PendingIpcReply::Bool(tx), _) => {
-                                let _ = tx.send(Err(OxError::Protocol(
-                                    "mismatched IPC reply type".to_owned(),
-                                )));
-                            }
-                            (PendingIpcReply::Snapshot(tx), _) => {
-                                let _ = tx.send(Err(OxError::Protocol(
-                                    "mismatched IPC reply type".to_owned(),
-                                )));
-                            }
-                            (PendingIpcReply::ForegroundProcess(tx), _) => {
-                                let _ = tx.send(Err(OxError::Protocol(
-                                    "mismatched IPC reply type".to_owned(),
-                                )));
-                            }
-                        }
+                        complete_pending_ipc_reply(waiter, result);
                     }
                 }
                 IpcServerMsg::Error { .. }
@@ -222,6 +168,13 @@ pub(super) async fn run_ipc_client_bridge(
                         pending.insert(id, PendingIpcReply::Unit(reply));
                         let _ = write_ipc_msg(&mut stream, &IpcClientMsg::Terminate { request_id: id }).await;
                     }
+                    other => {
+                        if !send_ipc_nested_cmd(other, &mut next_req_id, &mut pending, &mut stream)
+                            .await
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -229,20 +182,9 @@ pub(super) async fn run_ipc_client_bridge(
 
     // Complete any in-flight callers cleanly if the IPC link closed.
     for (_, waiter) in pending {
-        let err = OxError::ActorClosed("session IPC connection closed".to_owned());
-        match waiter {
-            PendingIpcReply::Unit(tx) => {
-                let _ = tx.send(Err(err));
-            }
-            PendingIpcReply::Bool(tx) => {
-                let _ = tx.send(Err(err));
-            }
-            PendingIpcReply::Snapshot(tx) => {
-                let _ = tx.send(Err(err));
-            }
-            PendingIpcReply::ForegroundProcess(tx) => {
-                let _ = tx.send(Err(err));
-            }
-        }
+        fail_pending_ipc_reply(
+            waiter,
+            OxError::ActorClosed("session IPC connection closed".to_owned()),
+        );
     }
 }

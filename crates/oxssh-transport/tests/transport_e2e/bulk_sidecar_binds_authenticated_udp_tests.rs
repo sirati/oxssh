@@ -71,7 +71,7 @@ async fn bulk_sidecar_binds_authenticated_udp_and_qmux_paths_and_rejects_replay(
         key,
         TransportMode::Auto,
     );
-    params.tcp_companion = oxssh_config::TcpCompanionMode::Auto;
+    params.tcp_companion = oxssh_config::TcpCompanionMode::Yes;
     let client = HandshakeRacer::connect(params)
         .await
         .unwrap()

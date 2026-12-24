@@ -26,7 +26,6 @@ pub(super) fn denied() -> OxError {
 }
 
 pub(in super::super) fn registry() -> mpsc::Sender<Action> {
-    let started_ms = oxssh_transport::now_unix_ms();
     let (tx, mut rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut active = HashMap::<[u8; 32], (Instant, Box<Login>)>::new();
@@ -63,7 +62,6 @@ pub(in super::super) fn registry() -> mpsc::Sender<Action> {
                         || !login.proof.claim(
                             &mut early,
                             &mut tls,
-                            started_ms,
                             oxssh_transport::now_unix_ms(),
                         )
                     {

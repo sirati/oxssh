@@ -154,6 +154,41 @@ impl OxQuicClient {
 
         tokio::spawn(async move {
             let (mut sib_in_rx, sib_reader_task) = spawn_ox_message_reader(recv);
+            let (pong_tx, mut pong_rx) = mpsc::channel::<(u64, u64)>(16);
+            let (writer_done_tx, mut writer_done_rx) = watch::channel(false);
+            let mut writer_shutdown = shutdown_rx.clone();
+            let writer_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = writer_shutdown.changed() => {
+                            if res.is_err() || *writer_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        Some((id, sent_ms)) = pong_rx.recv() => {
+                            if write_message(&mut send, &OxMessage::Pong { id, sent_ms }).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe_out = path_out_rx.recv() => {
+                            let Some(frame) = maybe_out else { break; };
+                            let wire = OxMessage::MultipathStripe {
+                                group_id: group_id.0,
+                                stripe_seq: frame.stripe_seq,
+                                stream_id: frame.stream_id,
+                                flags: frame.flags,
+                                payload: frame.payload.to_vec(),
+                            };
+                            if write_message(&mut send, &wire).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = send.finish();
+                let _ = writer_done_tx.send(true);
+            });
             loop {
                 tokio::select! {
                     biased;
@@ -162,16 +197,8 @@ impl OxQuicClient {
                             break;
                         }
                     }
-                    maybe_out = path_out_rx.recv() => {
-                        let Some(frame) = maybe_out else { break; };
-                        let wire = OxMessage::MultipathStripe {
-                            group_id: group_id.0,
-                            stripe_seq: frame.stripe_seq,
-                            stream_id: frame.stream_id,
-                            flags: frame.flags,
-                            payload: frame.payload.to_vec(),
-                        };
-                        if write_message(&mut send, &wire).await.is_err() {
+                    res = writer_done_rx.changed() => {
+                        if res.is_err() || *writer_done_rx.borrow() {
                             break;
                         }
                     }
@@ -199,20 +226,14 @@ impl OxQuicClient {
                                 group_id: msg_gid,
                                 acked_seq,
                                 missing_seqs,
-                                path_id: ack_pid,
                                 ..
                             }) if msg_gid == group_id.0 => {
                                 let frame =
                                     stripe_control_frame_from_wire_ack(acked_seq, missing_seqs);
-                                let _ = inbound_tx.try_send((PathId(ack_pid), frame));
+                                let _ = inbound_tx.try_send((path_id, frame));
                             }
                             Ok(OxMessage::Ping { id, sent_ms }) => {
-                                if write_message(&mut send, &OxMessage::Pong { id, sent_ms })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                                let _ = pong_tx.try_send((id, sent_ms));
                             }
                             Ok(_) => {}
                             Err(_) => break,
@@ -220,17 +241,19 @@ impl OxQuicClient {
                     }
                 }
             }
+            writer_task.abort();
             sib_reader_task.abort();
             metrics_task.abort();
             if let Some(feeder) = loss_feeder {
                 feeder.abort();
             }
-            let _ = send.finish();
             conn.close(
                 quinn::VarInt::from_u32(OXSSH_APP_ERR_OK),
                 b"sibling path closed",
             );
-            let _ = ctrl_tx.try_send(ClientControlCmd::SiblingClosed { path_id });
+            let _ = ctrl_tx
+                .send(ClientControlCmd::SiblingClosed { path_id })
+                .await;
         });
 
         Ok(active_paths)

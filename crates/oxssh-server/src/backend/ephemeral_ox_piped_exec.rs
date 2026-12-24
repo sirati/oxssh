@@ -1,5 +1,56 @@
 use super::*;
 
+const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const STDIN_WRITER_QUEUE_DEPTH: usize = 32;
+
+/// Wait for the client to acknowledge all buffered `SessionData` + `ExitStatus` + `FIN`
+/// (or stop/close the stream) before dropping `recv` and triggering QUIC `STOP_SENDING(0)`.
+/// Continues draining inbound client frames while waiting so the stream never backpressures.
+pub(super) async fn drain_send_before_drop_recv(
+    send: quinn::SendStream,
+    mut in_rx: mpsc::Receiver<OxMessage>,
+    reader_task: JoinHandle<()>,
+    mut stdin_eof: bool,
+) {
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let deadline = tokio::time::sleep(SEND_DRAIN_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopped => break,
+            _ = &mut deadline => break,
+            maybe_in = in_rx.recv(), if !stdin_eof => {
+                if maybe_in.is_none() {
+                    stdin_eof = true;
+                }
+            }
+        }
+    }
+    reader_task.abort();
+}
+
+fn spawn_child_stdin_writer(
+    child_stdin: Option<tokio::process::ChildStdin>,
+) -> (Option<mpsc::Sender<Vec<u8>>>, Option<JoinHandle<()>>) {
+    let Some(mut sin) = child_stdin else {
+        return (None, None);
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(STDIN_WRITER_QUEUE_DEPTH);
+    let task = tokio::spawn(async move {
+        while let Some(payload) = rx.recv().await {
+            if sin.write_all(&payload).await.is_err() {
+                return;
+            }
+            let _ = sin.flush().await;
+        }
+        let _ = sin.shutdown().await;
+    });
+    (Some(tx), Some(task))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ephemeral_ox_piped_exec(
     login: Option<crate::pam_exec::Login>,
@@ -46,11 +97,13 @@ pub(super) async fn run_ephemeral_ox_piped_exec(
             )
             .await;
             let _ = send.finish();
+            let _ = tokio::time::timeout(SEND_DRAIN_TIMEOUT, send.stopped()).await;
+            drop(recv);
             return;
         }
     };
 
-    let mut child_stdin = child.stdin.take();
+    let (mut stdin_tx, stdin_task) = spawn_child_stdin_writer(child.stdin.take());
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
@@ -86,23 +139,43 @@ pub(super) async fn run_ephemeral_ox_piped_exec(
     drop(out_tx);
 
     let (in_tx, mut in_rx) = mpsc::channel::<OxMessage>(128);
+    let (signal_tx, mut signal_rx) = mpsc::channel::<String>(16);
     let reader_task = tokio::spawn(async move {
         while let Ok(msg) = read_message(&mut recv).await {
-            if in_tx.send(msg).await.is_err() {
-                break;
+            match msg {
+                OxMessage::SignalRequest { signal } => {
+                    let _ = signal_tx.try_send(signal);
+                }
+                other => {
+                    if in_tx.send(other).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
     let mut offset = 0u64;
     let mut last_seq: Option<u64> = None;
+    let mut pending_stdin: Option<Vec<u8>> = None;
     let mut stdin_eof = false;
+    let mut signal_closed = false;
     let mut out_eof = false;
     let mut exit_code: Option<i32> = None;
+    let mut send_failed = false;
 
     while !out_eof || exit_code.is_none() {
+        let mut close_stdin = false;
         tokio::select! {
             biased;
+            maybe_sig = signal_rx.recv(), if !signal_closed => {
+                match maybe_sig {
+                    Some(_) => {
+                        crate::pam_exec::stop(&mut child, login.is_some()).await;
+                    }
+                    None => signal_closed = true,
+                }
+            }
             maybe_out = out_rx.recv(), if !out_eof => {
                 match maybe_out {
                     Some((is_stderr, data)) => {
@@ -115,37 +188,52 @@ pub(super) async fn run_ephemeral_ox_piped_exec(
                         offset += len;
                         let msg = chunk.to_ox_message(enable_zstd, ZSTD_MIN_COMPRESS_BYTES);
                         if write_message(&mut send, &msg).await.is_err() {
-                            crate::pam_exec::stop(&mut child,login.is_some()).await;
+                            send_failed = true;
+                            crate::pam_exec::stop(&mut child, login.is_some()).await;
                             break;
                         }
                     }
                     None => out_eof = true,
                 }
             }
-            maybe_in = in_rx.recv(), if !stdin_eof => {
+            permit = async {
+                stdin_tx.as_ref().expect("stdin_tx checked by guard").reserve().await
+            }, if pending_stdin.is_some() && stdin_tx.is_some() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(payload) = pending_stdin.take() {
+                            permit.send(payload);
+                        }
+                    }
+                    Err(_) => {
+                        pending_stdin = None;
+                        close_stdin = true;
+                    }
+                }
+            }
+            maybe_in = in_rx.recv(), if !stdin_eof && pending_stdin.is_none() => {
                 match maybe_in {
                     Some(OxMessage::SessionInput { seq, payload }) => {
                         if last_seq.is_some_and(|l| seq <= l) {
                             continue;
                         }
                         last_seq = Some(seq);
-                        if let Some(ref mut sin) = child_stdin {
-                            if sin.write_all(&payload).await.is_err() {
-                                child_stdin = None;
-                            } else {
-                                let _ = sin.flush().await;
+                        if let Some(ref tx) = stdin_tx {
+                            match tx.try_send(payload) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(payload)) => {
+                                    pending_stdin = Some(payload);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    close_stdin = true;
+                                }
                             }
                         }
-                    }
-                    Some(OxMessage::SignalRequest { .. }) => {
-                        crate::pam_exec::stop(&mut child,login.is_some()).await;
                     }
                     Some(_) => {}
                     None => {
                         stdin_eof = true;
-                        if let Some(mut sin) = child_stdin.take() {
-                            let _ = sin.shutdown().await;
-                        }
+                        close_stdin = true;
                     }
                 }
             }
@@ -153,15 +241,34 @@ pub(super) async fn run_ephemeral_ox_piped_exec(
                 exit_code = Some(status.ok().and_then(|s| s.code()).unwrap_or(-1));
             }
         }
+        if close_stdin {
+            stdin_tx = None;
+        }
     }
 
-    reader_task.abort();
-    let _ = write_message(
+    drop(stdin_tx);
+    if let Some(task) = stdin_task {
+        task.abort();
+    }
+
+    if send_failed {
+        reader_task.abort();
+        let _ = send.finish();
+        return;
+    }
+
+    let exit_sent = write_message(
         &mut send,
         &OxMessage::ExitStatus {
             code: exit_code.unwrap_or(0),
         },
     )
-    .await;
+    .await
+    .is_ok();
     let _ = send.finish();
+    if exit_sent {
+        drain_send_before_drop_recv(send, in_rx, reader_task, stdin_eof).await;
+    } else {
+        reader_task.abort();
+    }
 }

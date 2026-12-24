@@ -1,9 +1,9 @@
 use super::*;
 
 impl ClientScreenDecoder {
-    pub(super) fn scroll_with_overlay(
+    pub(in crate::motion) fn scroll_with_overlay(
         &mut self,
-        frame: &MotionDiffFrame,
+        passthrough_ansi: &[u8],
         placement: OverlayPlacement,
         before: ScreenSnapshot,
         effects: FrameEffects,
@@ -122,9 +122,7 @@ impl ClientScreenDecoder {
         if self.synchronized_output {
             out.extend_from_slice(SYNC_OUTPUT_END);
         }
-        if !frame.passthrough_ansi.is_empty() {
-            out.extend_from_slice(&frame.passthrough_ansi);
-        }
+        self.append_sanitized_passthrough(&mut out, passthrough_ansi);
 
         out
     }

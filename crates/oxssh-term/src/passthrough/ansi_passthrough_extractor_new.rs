@@ -15,6 +15,7 @@ impl AnsiPassthroughExtractor {
             seq_buf: Vec::new(),
             seq_overflow: false,
             pending: Vec::new(),
+            oxssh_ext_frames: Vec::new(),
             active_private_modes: BTreeMap::new(),
             active_ansi_modes: BTreeMap::new(),
             modify_other_keys: None,
@@ -252,6 +253,16 @@ impl AnsiPassthroughExtractor {
                     }
                     self.seq_overflow = false;
                     self.state = ParserState::Ground;
+                } else if kind == StringKind::Dcs && b == 0x1b && self.seq_buf.starts_with(b"tmux;")
+                {
+                    // Tmux DCS passthrough doubles ESC (`\x1b\x1b`) inside its payload.
+                    if self.seq_buf.len() + 2 <= MAX_STRING_SEQ_BYTES {
+                        self.seq_buf.push(0x1b);
+                        self.seq_buf.push(0x1b);
+                    } else {
+                        self.seq_overflow = true;
+                    }
+                    self.state = ParserState::StringSeq(kind);
                 } else {
                     self.seq_buf.clear();
                     self.seq_overflow = false;

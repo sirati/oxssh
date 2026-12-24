@@ -22,7 +22,9 @@ impl Listener {
 
 pub(super) async fn prepare(
     open: &mut Open,
-    hub: mpsc::WeakSender<Open>,
+    hub: mpsc::WeakSender<HubCmd>,
+    grant_rx: watch::Receiver<Option<SessionId>>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(Endpoint, Option<u16>)> {
     if let Some(stream) = open.accepted.take() {
         return Ok((stream, None));
@@ -80,6 +82,7 @@ pub(super) async fn prepare(
         loop {
             let socket = tokio::select! {
                 biased;
+                _ = cancel_rx.wait_for(|v| *v) => return,
                 _ = control.read(&mut cancel) => return,
                 res = listener.accept() => match res { Ok(s) => s, Err(_) => return }
             };
@@ -98,10 +101,14 @@ pub(super) async fn prepare(
                 user: user.clone(),
                 req: req.clone(),
                 auth: auth.clone(),
+                grant_id: *grant_rx.borrow(),
                 wire: None,
                 accepted: Some(socket),
             };
-            if tx.send(msg).await.is_err()
+            if *cancel_rx.borrow() {
+                return;
+            }
+            if tx.send(HubCmd::Open(msg)).await.is_err()
                 || control.write_all(&req.id.0).await.is_err()
                 || control.write_all(&req.secret.0).await.is_err()
             {

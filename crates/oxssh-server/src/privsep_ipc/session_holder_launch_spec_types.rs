@@ -25,6 +25,10 @@ pub struct SessionHolderLaunchSpec {
     pub survival_bind_ip: Option<IpAddr>,
     #[serde(default)]
     pub require_post_quantum: bool,
+    #[serde(default)]
+    pub nested_sock_path: Option<PathBuf>,
+    #[serde(default)]
+    pub nested_sock_dir: Option<PathBuf>,
 }
 
 /// Ready acknowledgment written back on stdout by `oxsshd --session-holder`.

@@ -44,6 +44,7 @@ pub enum PrivsepAuthMethod {
         attempt_idx: u8,
         timestamp_ms: u64,
         client_nonce: [u8; 16],
+        auth_secret: [u8; 32],
     },
     Password {
         password: String,
@@ -112,6 +113,12 @@ pub struct SpawnSessionRequest {
     /// Enforce post-quantum-only TLS 1.3 on the direct survival listener when `true`.
     #[serde(default)]
     pub require_post_quantum: bool,
+    /// Optional per-session `0600` local Unix socket path exported as `OXSSH_NESTED_SOCK`.
+    #[serde(default)]
+    pub nested_sock_path: Option<PathBuf>,
+    /// Optional private `0700` parent directory created for `nested_sock_path`.
+    #[serde(default)]
+    pub nested_sock_dir: Option<PathBuf>,
 }
 
 /// Result returned when a session has been spawned and is ready to attach.

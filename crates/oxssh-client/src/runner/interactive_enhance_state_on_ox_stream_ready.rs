@@ -12,76 +12,27 @@ impl InteractiveEnhanceState {
             return;
         }
         let caps = client.capabilities();
+        let sz = local_window_size().unwrap_or_default();
+        self.prepare_nested_host_before_launch(client, opts, sz)
+            .await;
 
-        // 1. Opt-in double-sided terminal ScreenDiff negotiation (honoring live user toggles!).
-        if self.screen_diff_mode != ScreenDiffMode::No {
-            let should_enable = match self.screen_diff_mode {
-                ScreenDiffMode::No => false,
-                ScreenDiffMode::Yes => true,
-                ScreenDiffMode::Auto => {
-                    if self.screen_diff_active {
-                        true
-                    } else {
-                        let m = *client.flaky_metrics().borrow();
-                        m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
-                            || m.raw_loss_rate >= SCREEN_DIFF_AUTO_LOSS_RATE
-                    }
-                }
-            };
-            if should_enable {
-                if self.screen_decoder.is_none() {
-                    self.screen_decoder = Some(ClientScreenDecoder::new(
-                        local_window_size().unwrap_or_default(),
-                    ));
-                }
-                if stream
-                    .send_screen_diff_control(true, is_reconnect_or_resume)
-                    .await
-                    .is_ok()
-                {
-                    self.screen_diff_active = true;
-                    if let Some(ref mut rl) = self.local_readline {
-                        rl.set_screen_diff_active(true);
-                    }
-                }
-            }
-        } else {
-            self.screen_diff_active = false;
-        }
-
-        // 2. Opt-in Bash/Zsh ShellAssist & NestedTerminalPassthrough configuration
-        //    (honoring live user toggles across reconnects!).
-        if self.shell_assist_enabled || self.nested_passthrough_enabled {
-            let max_history = self.shell_assist_max_history.min(u32::MAX as usize) as u32;
-            let _ = stream
-                .send_shell_assist_config(
-                    self.shell_assist_enabled,
-                    self.nested_passthrough_enabled,
-                    max_history,
-                )
+        if is_reconnect_or_resume || !self.initial_stream_configured {
+            self.send_stream_controls(client, stream, opts, is_reconnect_or_resume)
                 .await;
-
-            if let Some(ref mut rl) = self.local_readline {
-                rl.set_server_confirmed(true);
-            }
         }
 
-        // 3. Emit nested `ClientBeacon` once when explicitly opted into NestedTerminalPassthrough
-        //    on an interactive stdout TTY.
-        if self.nested_passthrough_enabled && !self.beacon_sent && io::stdout().is_terminal() {
-            let sz = local_window_size().unwrap_or_default();
-            let beacon = AnsiExtMessage::ClientBeacon {
-                protocol_version: ANSI_EXT_PROTOCOL_VERSION,
-                session_nonce: self.nested_session_nonce,
-                advertised_cols: sz.cols.clamp(1, u32::from(u16::MAX)) as u16,
-                advertised_rows: sz.rows.clamp(1, u32::from(u16::MAX)) as u16,
-                shell_assist_opt_in: self.shell_assist_enabled,
-                nested_passthrough_opt_in: true,
-                hop_depth: 1,
-            };
-            if let Ok(frame) = encode_nested_frame(&beacon, self.is_tmux) {
+        // Fallback APC beacon (strictly when OXSSH_NESTED_SOCK is absent and --nested-passthrough is on).
+        if self.nested_client.is_probe_enabled()
+            && !self.nested_client.has_socket()
+            && io::stdout().is_terminal()
+        {
+            let frame = self.nested_client.emit_beacon_frame(
+                sz,
+                self.shell_assist_enabled && caps.shell_assist,
+                self.nested_passthrough_enabled,
+            );
+            if !frame.is_empty() {
                 let _ = write_local_stdout(&frame);
-                self.beacon_sent = true;
             }
         }
 
@@ -108,8 +59,12 @@ impl InteractiveEnhanceState {
     }
 
     pub(super) fn on_resize(&mut self, size: WindowSize) {
-        if let Some(ref mut dec) = self.screen_decoder {
-            dec.resize(size);
+        let telemetry = self.nested_client.on_resize(size);
+        if !telemetry.is_empty() {
+            let _ = write_local_stdout(&telemetry);
+        }
+        if let Some(ref mut mirror) = self.local_viewport_mirror {
+            mirror.resize(size);
         }
         if let Some(ref mut pred) = self.predictor {
             pred.on_resize(size);
@@ -120,32 +75,117 @@ impl InteractiveEnhanceState {
         if let Some(ref mut mirror) = self.shell_mirror {
             mirror.resize(size);
         }
+        self.overlay_drag.reset();
+        let had_active_overlay = self.has_active_overlay();
+        if !self.screen_diff_active {
+            if let Some(ref mirror) = self.local_viewport_mirror {
+                if had_active_overlay && let Some(ref mut dec) = self.screen_decoder {
+                    let ansi = dec.apply_local_snapshot_update(
+                        mirror.snapshot(),
+                        Vec::new(),
+                        false,
+                        false,
+                        !mirror.primary_relative_mode(),
+                        &[],
+                    );
+                    let _ = self.write_overlay_ansi(&ansi);
+                } else if self.screen_decoder.is_some() {
+                    self.screen_decoder = Some(mirror.to_screen_decoder());
+                }
+            } else if let Some(ref mut dec) = self.screen_decoder {
+                dec.resize(size);
+            }
+        } else if let Some(ref mut dec) = self.screen_decoder {
+            dec.resize(size);
+        }
+        if had_active_overlay && !self.has_active_overlay() {
+            self.clear_dropped_overlay_state();
+        }
+        self.sync_overlay_cleanup_flags();
     }
 
     pub(super) fn on_remote_stdout(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
+        let clean_owned;
+        let clean: &[u8] = if let Some(ref mut sanitizer) = self.stdout_sanitizer {
+            let (stripped, _spoofed) = sanitizer.feed(bytes);
+            clean_owned = stripped;
+            &clean_owned
+        } else {
+            bytes
+        };
+        if clean.is_empty() {
+            return Ok(());
+        }
         if let Some(ref mut mirror) = self.shell_mirror {
-            mirror.feed(bytes);
+            mirror.feed(clean);
             self.shell_mirror_has_output = true;
             if let Some(ref mut rl) = self.local_readline {
                 let snap = mirror.snapshot();
                 rl.sync_from_snapshot(&snap);
             }
         }
-        if let Some(ref mut pred) = self.predictor {
-            let out = pred.on_server_output(bytes);
-            if !out.is_empty() {
-                write_local_stdout(&out)?;
+        if !self.screen_diff_active && self.has_active_overlay() {
+            let ansi = if let (Some(mirror), Some(dec)) = (
+                self.local_viewport_mirror.as_mut(),
+                self.screen_decoder.as_mut(),
+            ) {
+                mirror.feed_with_overlay(clean, dec)
+            } else {
+                Vec::new()
+            };
+            if let Some(ref mut pred) = self.predictor {
+                let out = pred.on_server_output_with_overlay(clean, &ansi);
+                if !out.is_empty() {
+                    write_local_stdout(&out)?;
+                }
+            } else if !ansi.is_empty() {
+                write_local_stdout(&ansi)?;
             }
+            if !self.has_active_overlay() {
+                self.clear_dropped_overlay_state();
+            }
+            self.sync_overlay_cleanup_flags();
         } else {
-            write_local_stdout(bytes)?;
+            if let Some(ref mut mirror) = self.local_viewport_mirror {
+                mirror.feed(clean);
+            }
+            if let Some(ref mut pred) = self.predictor {
+                let out = pred.on_server_output(clean);
+                if !out.is_empty() {
+                    write_local_stdout(&out)?;
+                }
+            } else {
+                write_local_stdout(clean)?;
+            }
+        }
+        let telemetry = self.nested_client.on_target_output(clean);
+        if !telemetry.is_empty() {
+            write_local_stdout(&telemetry)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sanitize_remote_stderr(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if let Some(ref mut sanitizer) = self.stderr_sanitizer {
+            sanitizer.feed(bytes).0
+        } else {
+            bytes.to_vec()
+        }
+    }
+
+    pub(super) fn on_remote_stderr(&mut self, bytes: &[u8]) -> Result<()> {
+        let clean = self.sanitize_remote_stderr(bytes);
+        if !clean.is_empty() {
+            write_local_stderr(&clean)?;
         }
         Ok(())
     }
 
     pub(super) fn on_screen_diff_bytes(&mut self, raw: &[u8]) -> Result<bool> {
+        let overlay_was_active = self.has_active_overlay();
         let dec = self.screen_decoder.get_or_insert_with(|| {
             ClientScreenDecoder::new(local_window_size().unwrap_or_default())
         });
@@ -156,6 +196,8 @@ impl InteractiveEnhanceState {
                 return Ok(false);
             }
         };
+        let overlay_active = overlay_was_active || dec.has_active_overlay();
+        let clean_snap = overlay_active.then(|| dec.snapshot().clone());
         let re_overlay = if let Some(ref mut rl) = self.local_readline {
             rl.sync_from_snapshot(dec.snapshot());
             if !rendered.is_empty() {
@@ -166,17 +208,33 @@ impl InteractiveEnhanceState {
         } else {
             Vec::new()
         };
-        if !rendered.is_empty() {
-            if let Some(ref mut pred) = self.predictor {
-                let out = pred.on_server_output(&rendered);
-                if !out.is_empty() {
-                    write_local_stdout(&out)?;
-                }
+        if let Some(ref mut pred) = self.predictor {
+            let out = if let Some(ref snap) = clean_snap {
+                pred.on_server_snapshot_with_overlay(snap, &rendered)
+            } else if !rendered.is_empty() {
+                pred.on_server_output(&rendered)
             } else {
-                write_local_stdout(&rendered)?;
+                Vec::new()
+            };
+            if !out.is_empty() {
+                write_local_stdout(&out)?;
+            }
+        } else if !rendered.is_empty() {
+            write_local_stdout(&rendered)?;
+        }
+        if self.nested_client.is_hosted()
+            && let Some(ref dec) = self.screen_decoder
+            && dec.is_initialized()
+        {
+            let telemetry = self.nested_client.on_target_snapshot(dec.snapshot());
+            if !telemetry.is_empty() {
+                write_local_stdout(&telemetry)?;
             }
         }
-        if self.has_active_overlay() {
+        if overlay_was_active && !self.has_active_overlay() {
+            self.clear_dropped_overlay_state();
+            self.sync_overlay_cleanup_flags();
+        } else if self.has_active_overlay() {
             self.sync_overlay_cleanup_flags();
         }
         if !re_overlay.is_empty() {
@@ -223,27 +281,13 @@ impl InteractiveEnhanceState {
                 mirror.feed(&to_write);
                 self.shell_mirror_has_output = true;
             }
+            if let Some(ref mut mirror) = self.local_viewport_mirror {
+                mirror.feed(&to_write);
+            }
             write_local_stderr(&to_write)?;
         } else {
             write_local_stderr(notice_bytes)?;
         }
         Ok(())
-    }
-
-    pub(super) fn has_pending_tab(&self) -> bool {
-        self.local_readline
-            .as_ref()
-            .is_some_and(LocalReadline::has_pending_tab)
-    }
-
-    pub(super) fn fallback_pending_tab_to_remote(&mut self) -> Result<Vec<u8>> {
-        let Some(ref mut rl) = self.local_readline else {
-            return Ok(Vec::new());
-        };
-        let action = rl.fallback_pending_tab_to_remote(!self.screen_diff_active);
-        if !action.local_render.is_empty() {
-            self.write_local_readline_render(&action.local_render)?;
-        }
-        Ok(action.wire_bytes)
     }
 }

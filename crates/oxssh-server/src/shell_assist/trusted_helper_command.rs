@@ -1,13 +1,39 @@
 use super::*;
 
-pub(super) fn apply_nested_relay_action(action: NestedRelayAction, out: &mut ShellAssistOutputs) {
-    for reply in action.reply_to_inner {
-        match encode_apc_frame(&reply) {
-            Ok(frame) => out.pty_writes.push(frame),
-            Err(err) => warn!(error = %err, "failed encoding nested APC reply"),
+pub(super) fn apply_nested_relay_action(
+    action: NestedRelayAction,
+    socket_conn_id: Option<u64>,
+    suppress_pty_replies: bool,
+    out: &mut ShellAssistOutputs,
+) {
+    if let Some(conn_id) = socket_conn_id {
+        for reply in action.reply_to_inner {
+            out.nested_socket_replies.push((conn_id, reply));
+        }
+    } else if !suppress_pty_replies {
+        for reply in action.reply_to_inner {
+            match encode_apc_frame(&reply) {
+                Ok(frame) => out.pty_writes.push(frame),
+                Err(err) => warn!(error = %err, "failed encoding nested APC reply"),
+            }
         }
     }
     out.upstream_messages.extend(action.forward_upstream);
+}
+
+/// Returns `true` when the PTY's live foreground process is `tmux` or `screen`, in which case
+/// raw APC replies MUST NEVER be injected into PTY stdin.
+pub(super) async fn fg_is_tmux_or_screen(att: &SessionAttachment) -> bool {
+    let Ok(Some(fg)) = att.foreground_process_info().await else {
+        return false;
+    };
+    let Some(name) = fg.exe.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("tmux")
+        || name.starts_with("tmux:")
+        || name.eq_ignore_ascii_case("screen")
+        || name.starts_with("screen-")
 }
 
 pub(super) fn clamp_u16(v: u32) -> u16 {

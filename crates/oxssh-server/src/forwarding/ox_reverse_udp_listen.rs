@@ -21,6 +21,7 @@ pub(crate) fn spawn_ox_direct_tcp_owned(
     target_port: u16,
     recv: quinn::RecvStream,
     responder: OxChannelResponder,
+    cancel: Option<watch::Receiver<bool>>,
 ) {
     if let Err(err) = policy.check_local_tcp(&target_host, target_port) {
         let msg = err.to_string();
@@ -29,10 +30,11 @@ pub(crate) fn spawn_ox_direct_tcp_owned(
         });
         return;
     }
-    legacy_api::spawn_forward(
+    legacy_api::spawn_forward_cancellable(
         owner,
         oxssh_platform::inventory::Service::Tcp,
         format!("incoming stream {target_host}:{target_port}"),
+        cancel,
         async move {
             if let Err(err) =
                 serve_direct_tcp_relay(&target_host, target_port, recv, responder).await
@@ -98,7 +100,12 @@ pub(crate) async fn handle_ox_reverse_tcp_listen_owned(
                         let _ = tcp.set_nodelay(true);
                         let conn_c = conn.clone();
                         let host_c = advertised_host.clone();
-                        legacy_api::spawn_forward(owner,oxssh_platform::inventory::Service::Tcp,format!("incoming reverse-stream from {peer}"),async move {
+                        legacy_api::spawn_forward_cancellable(
+                            owner,
+                            oxssh_platform::inventory::Service::Tcp,
+                            format!("incoming reverse-stream from {peer}"),
+                            Some(stop_rx.clone()),
+                            async move {
                             match conn_c
                                 .open_reverse_tcp_channel(
                                     &host_c,
@@ -153,6 +160,7 @@ pub(crate) fn spawn_ox_direct_udp_owned(
     target_host: String,
     target_port: u16,
     responder: OxUdpChannelResponder,
+    cancel: Option<watch::Receiver<bool>>,
 ) {
     if let Err(err) = policy.check_local_udp(&target_host, target_port) {
         let msg = err.to_string();
@@ -161,10 +169,11 @@ pub(crate) fn spawn_ox_direct_udp_owned(
         });
         return;
     }
-    legacy_api::spawn_forward(
+    legacy_api::spawn_forward_cancellable(
         owner,
         oxssh_platform::inventory::Service::Udp,
         format!("incoming stream udp/{target_host}:{target_port}"),
+        cancel,
         async move {
             if let Err(err) = serve_udp_relay(&target_host, target_port, responder).await {
                 debug!(%target_host, target_port, error = %err, "UDP relay ended");

@@ -9,6 +9,18 @@ pub fn spawn_ox_streamlocal_open(
     recv: quinn::RecvStream,
     responder: OxChannelResponder,
 ) {
+    spawn_ox_streamlocal_open_cancellable(policy, socket_path, uid, gid, recv, responder, None);
+}
+
+pub(crate) fn spawn_ox_streamlocal_open_cancellable(
+    policy: ForwardingPolicy<'_>,
+    socket_path: String,
+    uid: u32,
+    gid: u32,
+    recv: quinn::RecvStream,
+    responder: OxChannelResponder,
+    cancel: Option<watch::Receiver<bool>>,
+) {
     if let Err(err) = policy.check_local_streamlocal() {
         let msg = err.to_string();
         tokio::spawn(async move {
@@ -26,10 +38,11 @@ pub fn spawn_ox_streamlocal_open(
             });
             return;
         }
-        legacy_api::spawn_forward(
+        legacy_api::spawn_forward_cancellable(
             Some(uid),
             oxssh_platform::inventory::Service::Socket,
             format!("incoming stream {socket_path}"),
+            cancel,
             async move {
                 match tokio::net::UnixStream::connect(&socket_path).await {
                     Ok(mut uds) => {
@@ -56,7 +69,7 @@ pub fn spawn_ox_streamlocal_open(
 
     #[cfg(not(unix))]
     {
-        let _ = (socket_path, recv);
+        let _ = (socket_path, recv, cancel);
         tokio::spawn(async move {
             responder
                 .reject("Unix streamlocal forwarding is not supported on this platform")
@@ -123,7 +136,7 @@ pub fn handle_ox_streamlocal_listen(
                         };
                         let conn_c = conn.clone();
                         let sp = path_str.clone();
-                        legacy_api::spawn_forward(Some(uid),oxssh_platform::inventory::Service::Socket,format!("incoming reverse-stream {}",path_str),async move {
+                        legacy_api::spawn_forward_cancellable(Some(uid),oxssh_platform::inventory::Service::Socket,format!("incoming reverse-stream {}",path_str),Some(stop_rx.clone()),async move {
                             if let Ok(mut ch) = conn_c.open_streamlocal_channel(&sp).await {
                                 let _ = tokio::io::copy_bidirectional_with_sizes(
                                     &mut uds,

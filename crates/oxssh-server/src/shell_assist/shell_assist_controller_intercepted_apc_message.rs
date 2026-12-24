@@ -1,12 +1,15 @@
 use super::*;
 
 impl ShellAssistController {
-    pub(super) async fn handle_intercepted_apc_message(
+    pub(super) async fn handle_intercepted_message(
         &mut self,
         msg: AnsiExtMessage,
+        socket_conn_id: Option<u64>,
+        was_tmux_wrapped: bool,
         att: &SessionAttachment,
         out: &mut ShellAssistOutputs,
     ) {
+        let from_socket = socket_conn_id.is_some();
         match msg {
             AnsiExtMessage::ShellHookHello {
                 shell,
@@ -16,6 +19,7 @@ impl ShellAssistController {
                 recent_history,
             } => {
                 if !self.shell_assist_enabled
+                    || self.nested_relay.has_active_session()
                     || !self
                         .resolve_trusted_host_shell(att)
                         .await
@@ -112,9 +116,59 @@ impl ShellAssistController {
                     }
                 }
             }
-            AnsiExtMessage::ClientBeacon { .. } => {
-                let action = self.nested_relay.handle_inner_message(msg, None);
-                apply_nested_relay_action(action, out);
+            AnsiExtMessage::ClientBeacon {
+                advertised_cols,
+                advertised_rows,
+                ..
+            } => {
+                if !from_socket {
+                    if (att.has_nested_socket() || self.nested_relay.nested_sock_bound())
+                        && !self.nested_passthrough_enabled
+                    {
+                        // Trusted inner hops coordinate over OXSSH_NESTED_SOCK; reject raw PTY
+                        // ClientBeacon frames unless outer explicitly enabled --nested-passthrough.
+                        return;
+                    }
+                    let outer_cols = clamp_u16(u32::from(self.mirror.cols()));
+                    let outer_rows = clamp_u16(u32::from(self.mirror.rows()));
+                    if was_tmux_wrapped
+                        || is_tmux_or_pane_suspected(
+                            advertised_cols,
+                            advertised_rows,
+                            outer_cols,
+                            outer_rows,
+                        )
+                        || fg_is_tmux_or_screen(att).await
+                    {
+                        // Never inject raw ServerAck APC bytes into tmux/screen PTY stdin.
+                        return;
+                    }
+                }
+                self.nested_fg_was_non_shell = self.resolve_trusted_host_shell(att).await.is_none();
+                self.last_fg_check_ms = self.now_ms();
+                let action = self
+                    .nested_relay
+                    .handle_inner_message_from(msg, None, from_socket);
+                if from_socket && self.nested_relay.has_socket_direct_hop() {
+                    self.active_socket_conn_id = socket_conn_id;
+                }
+                apply_nested_relay_action(action, socket_conn_id, false, out);
+                if self.nested_relay.has_active_session() {
+                    out.persist_nested_hops = Some(self.persist_hops_snapshot());
+                    self.sync_parser_intercept_state(out);
+                }
+                if self.shell_assist_enabled
+                    && !(self.nested_relay.is_relay_active()
+                        && self.nested_relay.active_hop_shell_assist_opt_in())
+                    && self.last_host_shell_active != Some(false)
+                {
+                    self.last_host_shell_active = Some(false);
+                    out.upstream_messages
+                        .push(AnsiExtMessage::ShellAssistStatus {
+                            active: false,
+                            shell: ShellKind::Unknown,
+                        });
+                }
             }
             AnsiExtMessage::GridProbeBegin {
                 session_nonce,
@@ -122,9 +176,15 @@ impl ShellAssistController {
                 cols,
                 rows,
             } => {
-                self.pending_grid_probe = Some((session_nonce, probe_id, cols, rows));
-                let action = self.nested_relay.handle_inner_message(msg, None);
-                apply_nested_relay_action(action, out);
+                if self.nested_relay.direct_session_nonce() == Some(session_nonce)
+                    && (from_socket || !self.nested_relay.has_socket_direct_hop())
+                {
+                    self.pending_grid_probe = Some((session_nonce, probe_id, cols, rows));
+                }
+                let action = self
+                    .nested_relay
+                    .handle_inner_message_from(msg, None, from_socket);
+                apply_nested_relay_action(action, socket_conn_id, false, out);
             }
             AnsiExtMessage::GridProbeEnd {
                 session_nonce,
@@ -141,20 +201,27 @@ impl ShellAssistController {
                 } else {
                     None
                 };
+                let suppress_pty = !from_socket
+                    && (was_tmux_wrapped
+                        || self.nested_relay.is_tmux_suspected()
+                        || fg_is_tmux_or_screen(att).await);
                 let mirror_ref = snap_mirror.as_ref().unwrap_or(&self.mirror);
-                let action = self
-                    .nested_relay
-                    .handle_inner_message(msg, Some(mirror_ref));
-                apply_nested_relay_action(action, out);
+                let action =
+                    self.nested_relay
+                        .handle_inner_message_from(msg, Some(mirror_ref), from_socket);
+                apply_nested_relay_action(action, socket_conn_id, suppress_pty, out);
             }
             AnsiExtMessage::HistorySync { .. }
             | AnsiExtMessage::HistoryPage { .. }
             | AnsiExtMessage::CompletionCacheUpdate { .. } => {
-                if self.nested_relay.hop_depth() > 0 {
+                if self.nested_relay.has_active_session() {
                     // Nested OxSSH session: strictly obey the dual opt-in gate!
-                    let action = self.nested_relay.handle_inner_message(msg, None);
-                    apply_nested_relay_action(action, out);
-                } else if self.shell_assist_enabled
+                    let action = self
+                        .nested_relay
+                        .handle_inner_message_from(msg, None, from_socket);
+                    apply_nested_relay_action(action, socket_conn_id, false, out);
+                } else if !from_socket
+                    && self.shell_assist_enabled
                     && self.prober.is_hook_active()
                     && self.resolve_trusted_host_shell(att).await.is_some()
                 {
@@ -162,48 +229,71 @@ impl ShellAssistController {
                     out.upstream_messages.push(msg);
                 }
             }
-            AnsiExtMessage::NestedScreenDiff { .. } | AnsiExtMessage::LinkMetricsHint { .. } => {
-                let action = self.nested_relay.handle_inner_message(msg, None);
-                apply_nested_relay_action(action, out);
+            AnsiExtMessage::NestedScreenDiff { .. }
+            | AnsiExtMessage::LinkMetricsHint { .. }
+            | AnsiExtMessage::NestedSessionBegin { .. }
+            | AnsiExtMessage::NestedTermState { .. } => {
+                let action = self
+                    .nested_relay
+                    .handle_inner_message_from(msg, None, from_socket);
+                let changed = !action.forward_upstream.is_empty();
+                apply_nested_relay_action(action, socket_conn_id, false, out);
+                if changed && self.nested_relay.has_active_session() {
+                    out.persist_nested_hops = Some(self.persist_hops_snapshot());
+                }
+            }
+            AnsiExtMessage::NestedSessionEnd { session_nonce } => {
+                let was_direct = self.nested_relay.direct_session_nonce() == Some(session_nonce);
+                let action = self.nested_relay.handle_inner_message_from(msg, None, from_socket);
+                if was_direct && !self.nested_relay.has_active_session() {
+                    self.nested_fg_was_non_shell = false;
+                    self.last_host_shell_active = None;
+                    if from_socket {
+                        self.active_socket_conn_id = None;
+                    }
+                    self.sync_parser_intercept_state(out);
+                    if self.shell_assist_enabled {
+                        out.arm_fg_check_timer = Some(Duration::from_millis(25));
+                    }
+                }
+                let changed = !action.forward_upstream.is_empty();
+                apply_nested_relay_action(action, socket_conn_id, false, out);
+                if changed {
+                    out.persist_nested_hops = Some(self.persist_hops_snapshot());
+                }
+            }
+            AnsiExtMessage::NestedAlert { .. } => {
+                let action = self
+                    .nested_relay
+                    .handle_inner_message_from(msg, None, from_socket);
+                apply_nested_relay_action(action, socket_conn_id, false, out);
+            }
+            AnsiExtMessage::NestedFeatureQuery { .. } => {
+                let action = self
+                    .nested_relay
+                    .handle_inner_message_from(msg, None, from_socket);
+                apply_nested_relay_action(action, socket_conn_id, false, out);
+                if from_socket && self.nested_relay.has_active_session() {
+                    out.persist_nested_hops = Some(self.persist_hops_snapshot());
+                }
+            }
+            AnsiExtMessage::ShellAssistStatus { .. } => {
+                if self.nested_relay.is_relay_active()
+                    && self.nested_relay.active_hop_shell_assist_opt_in()
+                    && (from_socket || !self.nested_relay.has_socket_direct_hop())
+                {
+                    self.last_host_shell_active = Some(true);
+                    out.upstream_messages.push(msg);
+                }
             }
             AnsiExtMessage::ServerAck { .. }
             | AnsiExtMessage::ViewportResolved { .. }
             | AnsiExtMessage::ShellHookRequestFull { .. }
             | AnsiExtMessage::HistoryPageRequest { .. }
-            | AnsiExtMessage::ShellAssistStatus { .. } => {
-                // Server-to-inner messages are not forwarded upstream.
+            | AnsiExtMessage::NestedHostConfig { .. }
+            | _ => {
+                // Server-to-inner or client-to-server messages are not forwarded from PTY output.
             }
         }
-    }
-
-    pub(super) fn apply_probe_actions(
-        &self,
-        actions: Vec<ProbeAction>,
-        out: &mut ShellAssistOutputs,
-    ) {
-        for act in actions {
-            match act {
-                ProbeAction::WritePty(bytes) => {
-                    out.pty_writes.push(bytes);
-                    out.arm_settle_timer = Some(self.settle_timeout);
-                }
-                ProbeAction::EmitMessage(msg) => {
-                    out.upstream_messages.push(msg);
-                }
-                ProbeAction::ProbeAbortedSlow { rtt_ms } => {
-                    debug!(
-                        rtt_ms,
-                        "opt-in PTY history probe aborted due to high latency"
-                    );
-                }
-                ProbeAction::YieldedToUser => {
-                    out.cancel_settle_timer = true;
-                }
-            }
-        }
-    }
-
-    pub(super) fn now_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis() as u64
     }
 }

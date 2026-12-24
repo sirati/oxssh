@@ -38,6 +38,39 @@ impl AnsiExtStreamParser {
         }
     }
 
+    /// Returns `true` when incomplete candidate escape bytes are buffered inside the parser.
+    #[must_use]
+    pub fn has_pending_bytes(&self) -> bool {
+        !self.pending_raw.is_empty()
+    }
+
+    /// Returns `true` when the parser is actively receiving a confirmed `OXSSH1` frame
+    /// (rather than buffering an ambiguous short prefix such as lone `0x1b`, `\x1b_`, or `\x1bP`).
+    #[must_use]
+    pub const fn is_in_confirmed_frame(&self) -> bool {
+        matches!(
+            self.state,
+            ParserState::ApcPayload
+                | ParserState::ApcEsc
+                | ParserState::ApcOversizedDrain
+                | ParserState::ApcOversizedDrainEsc
+                | ParserState::DcsOversizedDrain
+                | ParserState::DcsOversizedDrainEsc
+                | ParserState::DcsOversizedDrainAfterEsc
+        ) || (matches!(self.state, ParserState::DcsBody | ParserState::DcsEsc)
+            && self.dcs_confirmed_oxssh)
+    }
+
+    /// Flush buffered candidate bytes ONLY if the parser has not yet confirmed an `OXSSH1`
+    /// frame (used by short interactive stdin flush timers so lone `Esc` / `Alt-_` / `Alt-P`
+    /// never stall during an APC probe window).
+    pub fn flush_pending_if_unconfirmed(&mut self) -> Vec<u8> {
+        if self.pending_raw.is_empty() || self.is_in_confirmed_frame() {
+            return Vec::new();
+        }
+        self.flush_pending()
+    }
+
     /// Flush any incomplete buffered candidate bytes as clean terminal output
     /// and reset the parser to `ParserState::Ground`.
     pub fn flush_pending(&mut self) -> Vec<u8> {
@@ -63,6 +96,14 @@ impl AnsiExtStreamParser {
     ///
     /// When `intercept_enabled == false`, returns `(input.to_vec(), Vec::new())` untouched.
     pub fn feed(&mut self, input: &[u8]) -> (Vec<u8>, Vec<AnsiExtMessage>) {
+        let (clean, tagged) = self.feed_tagged(input);
+        (clean, tagged.into_iter().map(|(m, _)| m).collect())
+    }
+
+    /// Feed a chunk of terminal bytes, returning `(clean_terminal_bytes, decoded_messages_with_tmux_flag)`.
+    ///
+    /// Each tuple's `bool` is `true` when the message arrived wrapped inside a `\x1bPtmux;` DCS envelope.
+    pub fn feed_tagged(&mut self, input: &[u8]) -> (Vec<u8>, Vec<(AnsiExtMessage, bool)>) {
         if !self.intercept_enabled {
             if self.pending_raw.is_empty() {
                 return (input.to_vec(), Vec::new());
@@ -92,5 +133,13 @@ impl AnsiExtStreamParser {
     pub(super) fn flush_to_clean(&mut self, clean: &mut Vec<u8>) {
         clean.extend_from_slice(&self.pending_raw);
         self.reset_discard();
+    }
+
+    pub(super) fn enter_dcs_passthrough(&mut self, clean: &mut Vec<u8>) {
+        clean.extend_from_slice(&self.pending_raw);
+        self.pending_raw.clear();
+        self.dcs_inner.clear();
+        self.dcs_confirmed_oxssh = false;
+        self.state = ParserState::DcsPassthrough;
     }
 }

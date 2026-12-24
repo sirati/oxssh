@@ -95,3 +95,64 @@ fn captures_all_queries_osc_dcs_apc_bel_and_custom_modes_across_byte_splits() {
     assert!(resync_text.contains("\x1b[?2048h"));
     assert!(resync_text.contains("\x1b[>4;2m"));
 }
+
+#[test]
+fn extracts_raw_and_tmux_wrapped_oxssh_ext_frames_without_breaking_other_dcs() {
+    use crate::diff::ScreenDiffEngine;
+    use oxssh_core::WindowSize;
+
+    let raw_oxssh = b"\x1b_OXSSH1;abc;12345678\x1b\\";
+    let tmux_oxssh = b"\x1bPtmux;\x1b\x1b_OXSSH1;def;87654321\x1b\x1b\\\x1b\\";
+    let tmux_osc52 = b"\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\";
+    let kitty_apc = b"\x1b_Ga=T,f=24;AAAA\x1b\\";
+
+    let mut ex = AnsiPassthroughExtractor::new();
+    let mut stream = Vec::new();
+    stream.extend_from_slice(b"hello ");
+    stream.extend_from_slice(raw_oxssh);
+    stream.extend_from_slice(tmux_osc52);
+    stream.extend_from_slice(tmux_oxssh);
+    stream.extend_from_slice(kitty_apc);
+    stream.extend_from_slice(b"world");
+
+    // Feed 1 byte at a time to test boundary handling across doubled ESC inside tmux DCS.
+    for b in &stream {
+        ex.feed(std::slice::from_ref(b));
+    }
+
+    let oxssh_ext = ex.take_oxssh_ext_bytes();
+    let mut expected_ext = Vec::new();
+    expected_ext.extend_from_slice(raw_oxssh);
+    expected_ext.extend_from_slice(tmux_oxssh);
+    assert_eq!(oxssh_ext, expected_ext);
+    assert!(ex.take_oxssh_ext_bytes().is_empty());
+
+    let passthrough = ex.take_pending();
+    assert!(
+        passthrough
+            .windows(tmux_osc52.len())
+            .any(|w| w == tmux_osc52),
+        "tmux-wrapped OSC 52 must pass through intact"
+    );
+    assert!(
+        passthrough
+            .windows(kitty_apc.len())
+            .any(|w| w == kitty_apc),
+        "Kitty APC must pass through intact"
+    );
+    assert!(
+        !String::from_utf8_lossy(&passthrough).contains("OXSSH1;"),
+        "OXSSH1 frames must never leak into passthrough bytes"
+    );
+
+    // Also verify ScreenDiffEngine surfaces OXSSH1 frames via take_oxssh_ext_bytes().
+    let mut engine = ScreenDiffEngine::new(WindowSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+    engine.feed_pty_output(&stream);
+    assert_eq!(engine.take_oxssh_ext_bytes(), expected_ext);
+    assert!(engine.take_oxssh_ext_bytes().is_empty());
+}

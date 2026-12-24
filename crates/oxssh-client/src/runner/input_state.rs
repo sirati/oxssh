@@ -21,6 +21,14 @@ pub(super) struct EscapePauseGuard<'a> {
     pub(super) ctrl: &'a StdinEscapeControl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OxApcSkipState {
+    None,
+    Prefix(u8),
+    Body,
+    BodyEsc,
+}
+
 /// Minimal byte-exact OpenSSH start-of-line `<newline><esc>.` scanner executed directly in the
 /// dedicated OS stdin reader thread so `Enter ~.` NEVER waits on Tokio scheduling, `select!`,
 /// network writes, reconnect timeouts, or `mpsc` backpressure.
@@ -29,6 +37,7 @@ pub(super) struct EmergencyDisconnectScanner {
     pub(super) esc: u8,
     pub(super) at_line_start: bool,
     pub(super) pending_esc: bool,
+    pub(super) ox_apc_state: OxApcSkipState,
 }
 
 /// Handle returned by [`spawn_stdin_reader`]: normal stdin chunks plus an out-of-band,

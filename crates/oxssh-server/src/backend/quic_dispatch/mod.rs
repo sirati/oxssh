@@ -1,7 +1,9 @@
 use super::*;
 
+mod attach_state;
 mod connection;
 mod forwarding;
+mod grants;
 mod network;
 mod resume;
 mod sessions;
@@ -12,13 +14,18 @@ impl OxServerRuntime {
             return;
         };
         let conn = &entry.conn;
-        let allowed = if conn.scoped_session_id.is_none()
-            && conn.connection().stable_id() == open.transport_id
-        {
-            let policy = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+        let forward_allowed = conn.scoped_session_id.is_none() || entry.forward_grant_bound.is_some();
+        let allowed = if forward_allowed && conn.connection().stable_id() == open.transport_id {
+            let perms = entry.bound_permissions.as_ref().unwrap_or(&conn.permissions);
+            let policy = ForwardingPolicy::new(&entry.effective, perms);
             crate::forwarding::leases::authorize(policy, &open.request, &entry.account).ok()
         } else {
             None
+        };
+        let grant_id = match conn.connection_scope() {
+            oxssh_transport::oxssh_quic::ConnectionScope::ForwardGrant(gid) => Some(gid),
+            oxssh_transport::oxssh_quic::ConnectionScope::SessionResume(_) => entry.forward_grant_bound,
+            _ => None,
         };
         self.leases.open(
             conn.username.clone(),
@@ -26,6 +33,7 @@ impl OxServerRuntime {
             open.request,
             open.stream,
             allowed,
+            grant_id,
         );
     }
 
@@ -91,7 +99,7 @@ impl OxServerRuntime {
             } => {
                 let mut limit = 0;
                 if let Some(entry) = self.ox_conns.get(&conn.conn_id)
-                    && conn.scoped_session_id.is_none()
+                    && conn.connection_scope() == oxssh_transport::oxssh_quic::ConnectionScope::FullAccount
                     && entry.effective.permit_bulk_relay
                 {
                     let policy = ForwardingPolicy::new(&entry.effective, &conn.permissions);
@@ -110,9 +118,23 @@ impl OxServerRuntime {
                 conn,
                 name,
                 persist,
-                send,
+                mut send,
                 recv,
             } => {
+                if conn.is_forward_grant_only() {
+                    tokio::spawn(async move {
+                        let _ = write_message(
+                            &mut send,
+                            &OxMessage::ErrorNotice {
+                                code: 403,
+                                message: "forward-grant connection cannot open sessions".into(),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                    });
+                    return;
+                }
                 self.quic_session_open(conn, name, persist, send, recv)
                     .await
             }
@@ -121,9 +143,23 @@ impl OxServerRuntime {
                 session_id,
                 resume_secret,
                 last_acked_offset,
-                send,
+                mut send,
                 recv,
             } => {
+                if conn.is_forward_grant_only() {
+                    tokio::spawn(async move {
+                        let _ = write_message(
+                            &mut send,
+                            &OxMessage::ErrorNotice {
+                                code: 403,
+                                message: "forward-grant connection cannot resume sessions".into(),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                    });
+                    return;
+                }
                 self.quic_session_resume(
                     conn,
                     session_id,
@@ -134,9 +170,18 @@ impl OxServerRuntime {
                 )
                 .await
             }
-            OxServerEvent::SessionList { conn, reply } => self.quic_session_list(conn, reply),
+            OxServerEvent::SessionList { conn, reply } => {
+                if conn.is_forward_grant_only() {
+                    let _ = reply.send(Vec::new());
+                    return;
+                }
+                self.quic_session_list(conn, reply);
+            }
             OxServerEvent::SessionEnd { conn, session_id } => {
-                self.quic_session_end(conn, session_id)
+                if conn.is_forward_grant_only() {
+                    return;
+                }
+                self.quic_session_end(conn, session_id);
             }
             OxServerEvent::DirectTcpOpen {
                 conn,
@@ -244,7 +289,7 @@ impl OxServerRuntime {
                 responder,
             } => self.quic_tunnel_open(conn, mode, unit, recv, responder),
             OxServerEvent::Disconnected { conn_id, .. } => {
-                self.ox_conns.remove(&conn_id);
+                self.quic_disconnected(conn_id).await;
             }
         }
     }

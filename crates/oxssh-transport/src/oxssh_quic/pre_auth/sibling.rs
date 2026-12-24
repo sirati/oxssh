@@ -14,6 +14,8 @@ impl OxQuicServer {
         let group_id = packet.group_id.0;
         let pid = packet.path_id;
         let path_id = pid.0;
+        let failover_active = packet.attempt_idx == TCP_COMPANION_ACTIVE_FAILOVER_ATTEMPT_IDX;
+        let standby = packet.attempt_idx == TCP_COMPANION_ATTEMPT_IDX || failover_active;
         let identity = PathIdentity::new(pid, peer_addr, "quic");
         let outcome = self
             .multipath_hub
@@ -41,6 +43,8 @@ impl OxQuicServer {
                 Ok(PreAuthOutcome::MultipathSibling {
                     group_id: joined_gid,
                     path_id: joined_pid,
+                    standby,
+                    failover_active,
                     ctrl_send,
                     ctrl_recv,
                 })

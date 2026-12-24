@@ -146,6 +146,7 @@ impl OxServerRuntime {
         let owner = (!self.single_user).then(|| conn.username.clone());
         let sessions = self.sessions.clone();
         let challenge_pool = self.challenge_pool.clone();
+        let runtime_ctrl_tx = self.runtime_ctrl_tx.clone();
         tokio::spawn(async move {
             if sessions
                 .terminate_for(session_id, owner.as_deref())
@@ -157,6 +158,9 @@ impl OxServerRuntime {
             if let Some(pool) = challenge_pool {
                 let _ = pool.revoke_session(session_id).await;
             }
+            let _ = runtime_ctrl_tx
+                .send(RuntimeControlCmd::SessionEnded { session_id })
+                .await;
         });
     }
 }

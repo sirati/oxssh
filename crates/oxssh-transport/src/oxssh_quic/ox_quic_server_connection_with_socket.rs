@@ -58,6 +58,8 @@ impl OxQuicServer {
             Ok(Ok(PreAuthOutcome::MultipathSibling {
                 group_id,
                 path_id,
+                standby,
+                failover_active,
                 ctrl_send,
                 ctrl_recv,
             })) => {
@@ -67,7 +69,8 @@ impl OxQuicServer {
                     p.release();
                 }
                 self.drive_multipath_sibling(
-                    conn, peer_addr, group_id, path_id, ctrl_send, ctrl_recv,
+                    conn, peer_addr, group_id, path_id, standby, failover_active, ctrl_send,
+                    ctrl_recv,
                 )
                 .await;
                 return Ok(());
@@ -107,7 +110,9 @@ impl OxQuicServer {
             .and_then(|s| s.split_whitespace().next())
             .map(str::to_owned);
         let conn_handle = OxServerConnectionHandle {
-            lease_handler: watch::channel(None).0,
+            lease_handler: watch::channel(LeaseHandlerState::Pending).0,
+            bound_permissions: watch::channel(None).0,
+            forward_cancel: watch::channel(Arc::new(watch::channel(false).0)).0,
             relay_bytes: Arc::new(AtomicU64::new(0)),
             relay_registry: self.relay_registry.clone(),
             conn_id,
@@ -116,6 +121,8 @@ impl OxQuicServer {
             capabilities: auth_ok.capabilities,
             permissions: auth_ok.permissions,
             scoped_session_id: auth_ok.scoped_session_id,
+            forward_grant_id: auth_ok.forward_grant_id,
+            authed_pubkey_openssh: auth_ok.authed_pubkey_openssh.clone(),
             auth_key_algorithm,
             conn: conn.clone(),
             ctrl_out_tx: ctrl_out_tx.clone(),
@@ -178,6 +185,7 @@ impl OxQuicServer {
         let mut primary_mp: Option<PrimaryServerMultipath> = None;
         let max_channels = self.config.max_channels_per_conn;
         let active_channels = Arc::new(AtomicU32::new(0));
+        let grant_failures = Arc::new(GrantFailureBudget::new());
 
         loop {
             tokio::select! {
@@ -187,9 +195,10 @@ impl OxQuicServer {
                     let Some(ctrl_msg) = maybe_ctrl else { break; };
                     match ctrl_msg {
                         Ok(msg) => {
+                            let effective_conn = conn_handle.with_effective_permissions();
                             self.dispatch_control_msg(
                                 msg,
-                                &conn_handle,
+                                &effective_conn,
                                 primary_handshake_id,
                                 primary_attempt_idx,
                                 authed_pubkey_openssh.as_deref(),
@@ -205,7 +214,7 @@ impl OxQuicServer {
                 }
 
                 bi = conn.accept_bi() => {
-                    let (mut send, mut recv) = match bi {
+                    let (mut send, recv) = match bi {
                         Ok(pair) => pair,
                         Err(_) => break,
                     };
@@ -219,65 +228,51 @@ impl OxQuicServer {
                         continue;
                     }
                     let this = self.clone();
-                    let conn_h = conn_handle.clone();
+                    let conn_h = conn_handle.with_effective_permissions();
                     let bulk_shutdown = shutdown_tx.subscribe();
                     let ev_tx = event_tx.clone();
                     let demux_c = demux.clone();
                     let conn_c = conn.clone();
                     let active_c = Arc::clone(&active_channels);
                     let sock_rx_c = sock_rx_opt.clone();
+                    let ddos_c = ddos.clone();
+                    let grant_failures_c = Arc::clone(&grant_failures);
                     active_c.fetch_add(1, Ordering::Relaxed);
 
                     tokio::spawn(async move {
-                        use oxssh_proto::StreamHeader::{Lease, Message};
-                        let res = tokio::time::timeout(
-                            Duration::from_secs(10),
-                            oxssh_proto::read_stream_header(&mut recv),
-                        ).await;
-                        match res {
-                            Ok(Ok(Message(OxMessage::ZeroRttSessionChallengeRequest {
-                                session_id,
-                                resume_secret,
-                                client_device_binding,
-                                requested_count,
-                            }))) => {
-                                this.handle_session_zero_rtt_challenge_request(
-                                    &conn_h, session_id, resume_secret,
-                                    client_device_binding, requested_count, send, &ev_tx,
-                                )
-                                .await;
-                            }
-                            Ok(Ok(Message(OxMessage::ExtensionNegotiate { extensions }))) => {
-                                this.negotiate_stream_extensions(
-                                    &conn_h,
-                                    &conn_c,
-                                    primary_handshake_id,
-                                    bulk_shutdown,
-                                    &ev_tx,
-                                    extensions,
-                                    send,
-                                ).await;
-                            }
-                            Ok(Ok(Lease(request))) => {
-                                set_stream_priority(&send, StreamPriority::Forward);
-                                conn_h.dispatch_lease(request, OxByteStream::new(send, recv)).await;
-                            }
-                            Ok(Ok(Message(hdr))) => {
-                                dispatch_stream_open(
-                                    hdr, conn_h, conn_c, demux_c, send, recv, ev_tx, sock_rx_c,
-                                )
-                                .await;
-                            }
-                            _ => {
-                                let _ = send.reset(quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL));
-                            }
-                        }
+                        this.handle_accepted_bi_stream(
+                            conn_h,
+                            conn_c,
+                            primary_handshake_id,
+                            bulk_shutdown,
+                            ev_tx,
+                            demux_c,
+                            sock_rx_c,
+                            ddos_c,
+                            grant_failures_c,
+                            send,
+                            recv,
+                        )
+                        .await;
                         active_c.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
             }
         }
 
+        match conn.close_reason() {
+            Some(ref reason @ quinn::ConnectionError::ApplicationClosed(ref close))
+                if close.error_code.into_inner() == 0 =>
+            {
+                debug!(peer = %peer_addr, user = %auth_ok.username, %reason, "oxssh/1 QUIC connection closed");
+            }
+            Some(reason) => {
+                tracing::warn!(peer = %peer_addr, user = %auth_ok.username, %reason, "oxssh/1 QUIC connection closed abnormally");
+            }
+            None => {
+                debug!(peer = %peer_addr, user = %auth_ok.username, "oxssh/1 QUIC control loop ended");
+            }
+        }
         ctrl_reader_task.abort();
         let _ = shutdown_tx.send(true);
         self.bulk_registry.revoke_connection(conn_id).await;

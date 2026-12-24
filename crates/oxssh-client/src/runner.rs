@@ -40,8 +40,7 @@ use oxssh_core::{
 };
 use oxssh_crypto::{
     ChaffConfig, ChaffFrame, ClientChallengeVault, DEFAULT_CHAFF_INTERVAL, HostKeyPromptCallback,
-    IssuedChallenge, KeystrokeChaffScheduler, SealedSpearheadBatch, load_private_key,
-    ssh_fingerprint_sha256, zero_rtt_challenge_agent_sign_data,
+    KeystrokeChaffScheduler, ssh_fingerprint_sha256,
 };
 use oxssh_multipath::SplitPolicy;
 use oxssh_mux::{
@@ -58,7 +57,6 @@ use oxssh_platform::privsep::{check_private_key_modes, detach_daemon_session};
 use oxssh_platform::pty::{StdinPollOutcome, local_window_size, poll_stdin_readable};
 use oxssh_proto::{
     IssuedChallengeWire, OxMessage, SessionSummary, SystemNoticeEvent, SystemNoticeKind,
-    ZeroRttIntent,
 };
 use oxssh_session::{decompress_output, parse_session_id_hex};
 use oxssh_shell::{
@@ -68,9 +66,8 @@ use oxssh_shell::{
     render_discovery_grid_restore,
 };
 use oxssh_ssh2::{
-    AgentConnectSpec, DEFAULT_CLIENT_ID, HostKeyPromptFn, KbdInteractiveCallback,
-    PassphraseCallback, PasswordCallback, SessionChannelEvent, Ssh2Client, Ssh2ClientConfig,
-    connect_agent_client,
+    DEFAULT_CLIENT_ID, HostKeyPromptFn, KbdInteractiveCallback, PassphraseCallback,
+    PasswordCallback, SessionChannelEvent, Ssh2Client, Ssh2ClientConfig,
     kex::{OXSSH_CIPHER_ORDER, OXSSH_KEX_ORDER, OXSSH_KEY_ORDER, OXSSH_MAC_ORDER},
 };
 use oxssh_ssh3::{Ssh3Client, Ssh3SessionEvent};
@@ -79,10 +76,12 @@ use oxssh_term::{
     TerminalMirror,
 };
 use oxssh_transport::{
-    BondedPathInfo, ConnectParams, DirectHolderConnectParams, HandshakeRacer, JumpConnectSpec,
-    OxQuicClient, OxSessionStream, OxSessionWriter, OxTransportKind, RacedConnection,
-    SessionHandoffInfo, SessionResumedInfo, ZeroRttClientIntent, ZeroRttClientSpec,
-    negotiated_alpn, peer_host_key_binding,
+    BondedPathInfo, ConnectParams, DirectHolderConnectParams, ForwardSecretZeroRttBuilder,
+    HandshakeRacer, JumpConnectSpec, OXSSH_CLOSE_REASON_CLIENT_REPLACE,
+    OXSSH_CLOSE_REASON_TRANSPORT_UPGRADE, OxQuicClient, OxSessionStream, OxSessionWriter,
+    OxTransportKind, RacedConnection, SealedBoundZeroRttEnvelope, SessionHandoffInfo,
+    SessionResumedInfo, ZeroRttClientIntent, ZeroRttClientSpec, negotiated_alpn,
+    peer_host_key_binding,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -173,11 +172,22 @@ mod log_established_connection;
 use log_established_connection::*;
 mod netmon_migration_task;
 use netmon_migration_task::*;
+mod interactive_enhance_state_controls;
 mod interactive_enhance_state_new;
 mod interactive_enhance_state_on_ox_stream_ready;
 mod interactive_enhance_state_on_shell_assist_message;
 mod interactive_enhance_state_predictor;
 use interactive_enhance_state_on_shell_assist_message::*;
+mod nested_client;
+use nested_client::*;
+mod nested_client_stdin;
+mod nested_client_telemetry;
+mod nested_downstream;
+use nested_downstream::*;
+mod nested_downstream_relay;
+use nested_downstream_relay::*;
+mod nested_sock;
+use nested_sock::*;
 mod session_writer;
 use session_writer::*;
 mod ox_quic_session_with_reconnect;
@@ -264,6 +274,8 @@ mod escape_command_line;
 use escape_command_line::*;
 mod seal_forward_secret_zero_rtt;
 use seal_forward_secret_zero_rtt::*;
+mod zero_rtt_vault;
+use zero_rtt_vault::*;
 mod select_saved_session;
 use select_saved_session::*;
 mod proxy_command;
@@ -271,3 +283,4 @@ pub use proxy_command::*;
 mod query_option;
 use query_option::*;
 mod legacy_input;
+mod legacy_input_nested;

@@ -14,6 +14,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+mod permit_bracketed_ipv6_tests;
 mod refuse_connection;
 mod toml_roundtrip_ipv6_cidr_and_tests;
 mod toml_server_config_match_resolution_tests;

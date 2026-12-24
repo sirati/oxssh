@@ -156,20 +156,27 @@ pub struct LocalFileSealer {
     key_path: PathBuf,
 }
 
-/// Linux TPM 2.0 [`VaultSealer`] detector/wrapper with automatic fallback to [`LocalFileSealer`].
+/// Unimplemented TPM 2.0 disk-vault [`VaultSealer`] stub backed by [`LocalFileSealer`].
+///
+/// Not hardware-sealed; always reports `"local-file"`. Real Linux TPM 2.0 sealing for RAM-only
+/// session reconnect pools lives in `oxssh-client/src/session_reconnect/tpm2_linux.rs`.
 pub struct Tpm2Sealer {
     device_path: PathBuf,
     fallback: LocalFileSealer,
     active: bool,
 }
 
-/// macOS Keychain [`VaultSealer`] hook/detector with automatic fallback to [`LocalFileSealer`].
+/// Unimplemented macOS Keychain disk-vault [`VaultSealer`] stub backed by [`LocalFileSealer`].
+///
+/// Not Keychain-sealed; always reports `"local-file"`.
 pub struct MacOsKeychainSealer {
     fallback: LocalFileSealer,
     active: bool,
 }
 
-/// Windows DPAPI [`VaultSealer`] hook/detector with automatic fallback to [`LocalFileSealer`].
+/// Unimplemented Windows DPAPI disk-vault [`VaultSealer`] stub backed by [`LocalFileSealer`].
+///
+/// Not DPAPI-sealed; always reports `"local-file"`.
 pub struct WindowsDpapiSealer {
     fallback: LocalFileSealer,
     active: bool,
@@ -243,6 +250,8 @@ impl From<&IssuedChallenge> for IssuedChallengeWire {
 
 mod seal_forward_secret_zero_rtt;
 pub use seal_forward_secret_zero_rtt::*;
+mod tls_bound;
+pub use tls_bound::*;
 mod challenge_verify_outcome_types;
 pub use challenge_verify_outcome_types::*;
 mod server_challenge_pool_enforce_global_cap;
@@ -256,14 +265,8 @@ mod mac_os_keychain_sealer;
 mod tpm2_sealer;
 mod windows_dpapi_sealer;
 
-#[cfg(target_os = "linux")]
-fn command_in_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
-}
-
 mod client_challenge_vault_open_or_create;
 pub use client_challenge_vault_open_or_create::*;
 mod client_challenge_vault_pop_and_seal_spearheads_with;
+use client_challenge_vault_pop_and_seal_spearheads_with::ClientVaultFileLock;
+mod client_challenge_vault_pop_bound;

@@ -78,11 +78,23 @@ impl AuthorizedKeysVerifier {
         presented_key: &PublicKey,
         peer_ip: IpAddr,
     ) -> Result<AuthorizedPermissions> {
+        self.authorize_with_constraints(username, presented_key, peer_ip)
+            .map(|(perms, _)| perms)
+    }
+
+    /// Authorize a presented public key or OpenSSH user certificate and also return its captured
+    /// [`AuthorizedGrantConstraints`] (`from="..."`, `source-address`, earliest expiry, identity).
+    pub fn authorize_with_constraints(
+        &self,
+        username: &str,
+        presented_key: &PublicKey,
+        peer_ip: IpAddr,
+    ) -> Result<(AuthorizedPermissions, AuthorizedGrantConstraints)> {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.authorize_at(username, presented_key, peer_ip, now_unix)
+        self.authorize_with_constraints_at(username, presented_key, peer_ip, now_unix)
     }
 
     /// Authorize a presented public key or OpenSSH user certificate for `username`
@@ -94,6 +106,19 @@ impl AuthorizedKeysVerifier {
         peer_ip: IpAddr,
         now_unix: u64,
     ) -> Result<AuthorizedPermissions> {
+        self.authorize_with_constraints_at(username, presented_key, peer_ip, now_unix)
+            .map(|(perms, _)| perms)
+    }
+
+    /// Authorize a presented public key or OpenSSH user certificate at explicit Unix timestamp
+    /// `now_unix`, returning both [`AuthorizedPermissions`] and [`AuthorizedGrantConstraints`].
+    pub fn authorize_with_constraints_at(
+        &self,
+        username: &str,
+        presented_key: &PublicKey,
+        peer_ip: IpAddr,
+        now_unix: u64,
+    ) -> Result<(AuthorizedPermissions, AuthorizedGrantConstraints)> {
         validate_public_key(presented_key)?;
 
         // Revocation always takes precedence.
@@ -104,7 +129,9 @@ impl AuthorizedKeysVerifier {
         }
 
         if let Some(cert) = presented_key.key_data().certificate() {
-            return self.authorize_certificate_at(username, cert, peer_ip, now_unix);
+            return self.authorize_certificate_with_constraints_at(
+                username, cert, peer_ip, now_unix,
+            );
         }
 
         if let Some(policy) = &self.policy {
@@ -114,7 +141,7 @@ impl AuthorizedKeysVerifier {
         // Plain public key authorization against non-CA `authorized_keys` entries.
         // Scan all entries without early `return` using constant-time 32-byte digest comparison.
         let presented_digest = compute_key_data_digest(presented_key.key_data());
-        let mut matched_perms: Option<AuthorizedPermissions> = None;
+        let mut matched: Option<(AuthorizedPermissions, AuthorizedGrantConstraints)> = None;
         let mut last_err: Option<OxError> = None;
         for entry in &self.entries {
             let is_non_ca = !entry.options.cert_authority;
@@ -122,8 +149,17 @@ impl AuthorizedKeysVerifier {
             if is_non_ca && digest_eq {
                 match check_entry_constraints(&entry.options, peer_ip, now_unix) {
                     Ok(()) => {
-                        if matched_perms.is_none() {
-                            matched_perms = Some(permissions_from_options(&entry.options));
+                        if matched.is_none() {
+                            let perms = permissions_from_options(&entry.options);
+                            let constraints = AuthorizedGrantConstraints {
+                                source_addresses: entry.options.from.clone(),
+                                expires_at: entry.options.expiry_time,
+                                key_fingerprint: Some(ssh_fingerprint_sha256(presented_key)),
+                                cert_ca_fingerprint: None,
+                                cert_serial: None,
+                                cert_key_id: None,
+                            };
+                            matched = Some((perms, constraints));
                         }
                     }
                     Err(e) => last_err = Some(e),
@@ -131,8 +167,8 @@ impl AuthorizedKeysVerifier {
             }
         }
 
-        if let Some(perms) = matched_perms {
-            return Ok(self.constrained(perms));
+        if let Some((perms, constraints)) = matched {
+            return Ok((self.constrained(perms), constraints));
         }
 
         Err(last_err.unwrap_or_else(|| {
@@ -148,6 +184,19 @@ impl AuthorizedKeysVerifier {
         peer_ip: IpAddr,
         now_unix: u64,
     ) -> Result<AuthorizedPermissions> {
+        self.authorize_certificate_with_constraints_at(username, cert, peer_ip, now_unix)
+            .map(|(perms, _)| perms)
+    }
+
+    /// Explicitly authorize an OpenSSH user [`Certificate`] at `now_unix`, returning both
+    /// [`AuthorizedPermissions`] and [`AuthorizedGrantConstraints`].
+    pub fn authorize_certificate_with_constraints_at(
+        &self,
+        username: &str,
+        cert: &Certificate,
+        peer_ip: IpAddr,
+        now_unix: u64,
+    ) -> Result<(AuthorizedPermissions, AuthorizedGrantConstraints)> {
         validate_certificate_keys(cert)?;
 
         if self.revoked_keys.is_certificate_revoked(cert) {
@@ -160,7 +209,7 @@ impl AuthorizedKeysVerifier {
 
         // 1. Check `cert-authority` lines in `authorized_keys` without early return.
         let ca_digest = compute_key_data_digest(cert.signature_key());
-        let mut matched_perms: Option<AuthorizedPermissions> = None;
+        let mut matched: Option<(AuthorizedPermissions, AuthorizedGrantConstraints)> = None;
         let mut last_err: Option<OxError> = None;
         for entry in &self.entries {
             let is_ca = entry.options.cert_authority;
@@ -169,7 +218,7 @@ impl AuthorizedKeysVerifier {
                 if let Err(e) = check_entry_constraints(&entry.options, peer_ip, now_unix) {
                     last_err = Some(e);
                 } else {
-                    match validate_user_certificate(
+                    match validate_user_certificate_with_constraints(
                         cert,
                         username,
                         peer_ip,
@@ -178,9 +227,9 @@ impl AuthorizedKeysVerifier {
                         entry.options.principals.as_deref(),
                         Some(&entry.options),
                     ) {
-                        Ok(perms) => {
-                            if matched_perms.is_none() {
-                                matched_perms = Some(perms);
+                        Ok(pair) => {
+                            if matched.is_none() {
+                                matched = Some(pair);
                             }
                         }
                         Err(e) => last_err = Some(e),
@@ -188,14 +237,14 @@ impl AuthorizedKeysVerifier {
                 }
             }
         }
-        if let Some(perms) = matched_perms {
-            return Ok(self.constrained(perms));
+        if let Some((perms, constraints)) = matched {
+            return Ok((self.constrained(perms), constraints));
         }
 
         // 2. Check global `TrustedUserCAKeys`.
         if !self.trusted_user_cas.is_empty() {
             let principal = self.global_principal(cert, username, peer_ip, now_unix)?;
-            match validate_user_certificate(
+            match validate_user_certificate_with_constraints(
                 cert,
                 username,
                 peer_ip,
@@ -206,7 +255,7 @@ impl AuthorizedKeysVerifier {
                     .map(|(name, _)| std::slice::from_ref(name)),
                 principal.as_ref().map(|(_, options)| options),
             ) {
-                Ok(perms) => return Ok(self.constrained(perms)),
+                Ok((perms, constraints)) => return Ok((self.constrained(perms), constraints)),
                 Err(e) => last_err = Some(e),
             }
         }

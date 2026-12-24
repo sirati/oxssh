@@ -8,6 +8,19 @@ pub(super) async fn run_two_process_privsep_parent(
     sessions_dir: std::path::PathBuf,
 ) -> Result<()> {
     let exe = std::env::current_exe()?;
+    // Pre-bind configured listener sockets while still root so the unprivileged
+    // privsep net child never needs CAP_NET_BIND_SERVICE or root privileges
+    // (fixes macOS / BSD / non-Linux privileged UDP port < 1024 EACCES).
+    #[cfg(unix)]
+    let prebound = {
+        let prebound = oxssh_server::privsep_ipc::prebind_configured_listeners(&cfg)?;
+        info!(
+            addrs = ?prebound.bound_addrs(),
+            "privsep parent pre-bound listener sockets"
+        );
+        prebound
+    };
+
     let (cfg_tx, cfg_rx) = watch::channel(Arc::new(cfg));
 
     let parent_authority = PrivsepAuthHandle::in_process(InProcessPrivsepConfig {
@@ -21,6 +34,15 @@ pub(super) async fn run_two_process_privsep_parent(
         overrides: ServerAuthOverrides::default(),
     });
 
+    #[cfg(unix)]
+    let (mut parent_ipc, child_stdin) = {
+        let (parent_std, child_std) = std::os::unix::net::UnixStream::pair()?;
+        parent_std.set_nonblocking(true)?;
+        let parent_ipc = tokio::net::UnixStream::from_std(parent_std)?;
+        let child_stdin = std::process::Stdio::from(std::os::fd::OwnedFd::from(child_std));
+        (parent_ipc, child_stdin)
+    };
+
     let mut cmd = Command::new(&exe);
     cmd.env_clear()
         .env("PATH", "/run/current-system/sw/bin:/usr/bin:/bin");
@@ -29,9 +51,12 @@ pub(super) async fn run_two_process_privsep_parent(
         .arg(&data_dir)
         .arg("--sessions-dir")
         .arg(&sessions_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
         .stderr(child_stderr()?);
+    #[cfg(unix)]
+    cmd.stdin(child_stdin).stdout(std::process::Stdio::null());
+    #[cfg(not(unix))]
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
     if cli.ipv4 {
         cmd.arg("-4");
     }
@@ -56,24 +81,62 @@ pub(super) async fn run_two_process_privsep_parent(
     if cli.udp_only {
         cmd.arg("--udp-only");
     }
+    if cli.tcp_only {
+        cmd.arg("--tcp-only");
+    }
 
     let mut child = cmd.spawn()?;
-    let child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| oxssh_core::OxError::Io(std::io::Error::other("child stdin missing")))?;
-    let child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| oxssh_core::OxError::Io(std::io::Error::other("child stdout missing")))?;
+    // Close parent's copy of child stdio descriptors immediately so an early child
+    // exit yields EOF instead of waiting for the bootstrap timeout.
+    drop(cmd);
 
-    let ipc_task = tokio::spawn(async move {
-        if let Err(err) =
-            PrivsepParentServer::serve(child_stdout, child_stdin, parent_authority).await
-        {
-            error!(error = %err, "privsep parent IPC loop ended with error");
+    #[cfg(unix)]
+    let ipc_task = {
+        let transfer = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            oxssh_server::privsep_ipc::send_prebound_listeners(&mut parent_ipc, prebound),
+        )
+        .await;
+        match transfer {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(oxssh_core::OxError::Timeout(
+                    "timed out sending pre-bound listener sockets to privsep net child".into(),
+                ));
+            }
         }
-    });
+        let (ipc_read, ipc_write) = parent_ipc.into_split();
+        tokio::spawn(async move {
+            if let Err(err) =
+                PrivsepParentServer::serve(ipc_read, ipc_write, parent_authority).await
+            {
+                error!(error = %err, "privsep parent IPC loop ended with error");
+            }
+        })
+    };
+
+    #[cfg(not(unix))]
+    let ipc_task = {
+        let child_stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| oxssh_core::OxError::Io(std::io::Error::other("child stdin missing")))?;
+        let child_stdout = child.stdout.take().ok_or_else(|| {
+            oxssh_core::OxError::Io(std::io::Error::other("child stdout missing"))
+        })?;
+        tokio::spawn(async move {
+            if let Err(err) =
+                PrivsepParentServer::serve(child_stdout, child_stdin, parent_authority).await
+            {
+                error!(error = %err, "privsep parent IPC loop ended with error");
+            }
+        })
+    };
 
     #[cfg(unix)]
     {

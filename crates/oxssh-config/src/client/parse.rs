@@ -206,18 +206,20 @@ pub fn parse_transport_mode(v: &str) -> Result<TransportMode> {
     }
 }
 
-/// Parses an OxSSH `RedundancyMode` string (`auto|1|2|3`).
+/// Parses an OxSSH `RedundancyMode` string (`auto|0|off|no|1|2|3`).
 pub fn parse_redundancy_mode(v: &str) -> Result<RedundancyMode> {
     let lower = v.trim().to_ascii_lowercase();
-    if lower == "auto" {
-        return Ok(RedundancyMode::Auto);
+    match lower.as_str() {
+        "auto" => return Ok(RedundancyMode::Auto),
+        "0" | "off" | "no" => return Ok(RedundancyMode::Fixed(0)),
+        _ => {}
     }
     let n: u8 = lower
         .parse()
         .map_err(|_| OxError::Config(format!("invalid RedundancyMode '{v}'")))?;
     if !(1..=MAX_REDUNDANCY_FACTOR).contains(&n) {
         return Err(OxError::Config(format!(
-            "RedundancyMode must be 'auto' or 1..={MAX_REDUNDANCY_FACTOR}, got {n}"
+            "RedundancyMode must be 'auto', '0'/'off'/'no', or 1..={MAX_REDUNDANCY_FACTOR}, got {n}"
         )));
     }
     Ok(RedundancyMode::Fixed(n))

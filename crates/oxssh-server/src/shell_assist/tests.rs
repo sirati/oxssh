@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "nested_audit5a_tests.rs"]
+mod nested_audit5a_tests;
+
 #[test]
 fn shell_assist_payload_roundtrip_plain_and_zstd() {
     let msg = AnsiExtMessage::HistorySync {
@@ -160,4 +163,101 @@ fn full_history_sync_preserves_recent_hook_commands_for_ranking() {
 
     let ranked = ctrl.rank_host_likely_commands("sys", 5);
     assert_eq!(ranked, vec!["systemctl".to_owned()]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disabled_local_screen_diff_and_shell_assist_still_relay_deepest_target_features() {
+    use oxssh_platform::PtyCommand;
+    use oxssh_session::{SessionCommand, SessionConfig, SessionRegistryHandle};
+
+    let cfg = SessionConfig::new("deepest-relay-test")
+        .unwrap()
+        .with_idle_timeout(Duration::from_secs(30));
+    let sid = cfg.session_id;
+    let secret = cfg.resume_secret.clone();
+    let registry = SessionRegistryHandle::spawn();
+    let (_info, _local) = registry
+        .create_session(
+            cfg,
+            SessionCommand::Pty {
+                command: PtyCommand::Command("exec sleep 10".into()),
+                size: WindowSize::default(),
+                env: vec![("TERM".into(), "xterm-256color".into())],
+                cwd: None,
+                user_drop: None,
+            },
+        )
+        .await
+        .unwrap();
+    let att = registry.resume(sid, secret, 0).await.unwrap();
+
+    // Jump1 server policy disables local ScreenDiff and local ShellAssist probing,
+    // while keeping nested_passthrough relay active for deeper capable servers.
+    let mut ctrl = ShellAssistController::new(ShellAssistSessionConfig {
+        is_pty: true,
+        shell_assist_enabled: false,
+        nested_passthrough_enabled: true,
+        ..ShellAssistSessionConfig::default()
+    });
+    let _ = ctrl.set_allow_local_shell_assist(false);
+    let _ = ctrl.set_local_screen_diff_active(false);
+    let _ = ctrl.handle_config(true, true, 500);
+    let _ = ctrl.handle_nested_host_config(true, true, true);
+    assert!(!ctrl.is_shell_assist_enabled(), "local probing must remain off");
+    assert!(ctrl.is_nested_passthrough_enabled());
+
+    let beacon = serde_json::to_vec(&AnsiExtMessage::ClientBeacon {
+        protocol_version: oxssh_shell::ANSI_EXT_PROTOCOL_VERSION,
+        session_nonce: 8001,
+        advertised_cols: 80,
+        advertised_rows: 24,
+        shell_assist_opt_in: true,
+        nested_passthrough_opt_in: true,
+        hop_depth: 0,
+    })
+    .unwrap();
+    let out_b = ctrl.handle_nested_socket_message(1, &beacon, &att).await;
+    assert!(matches!(
+        out_b.nested_socket_replies.as_slice(),
+        [(1, AnsiExtMessage::ServerAck { session_nonce: 8001, outer_opt_in: true, .. })]
+    ));
+
+    let query = serde_json::to_vec(&AnsiExtMessage::NestedFeatureQuery {
+        session_nonce: 8001,
+    })
+    .unwrap();
+    let out_q = ctrl.handle_nested_socket_message(1, &query, &att).await;
+    assert_eq!(
+        out_q.nested_socket_replies,
+        vec![(
+            1,
+            AnsiExtMessage::NestedOuterFeatures {
+                session_nonce: 8001,
+                outer_screen_diff_active: false,
+                outer_screen_diff_wanted: true,
+                outer_predict_active: true,
+                outer_shell_assist_active: false,
+                outer_shell_assist_wanted: true,
+                outer_opt_in: Some(true),
+            }
+        )]
+    );
+
+    // Target2's ShellAssistStatus + HistorySync relay straight upstream through disabled Jump1.
+    let status = serde_json::to_vec(&AnsiExtMessage::ShellAssistStatus {
+        active: true,
+        shell: ShellKind::Bash,
+    })
+    .unwrap();
+    let out_s = ctrl.handle_nested_socket_message(1, &status, &att).await;
+    assert_eq!(
+        out_s.upstream_messages,
+        vec![AnsiExtMessage::ShellAssistStatus {
+            active: true,
+            shell: ShellKind::Bash,
+        }]
+    );
+
+    registry.terminate(sid).await.unwrap();
 }

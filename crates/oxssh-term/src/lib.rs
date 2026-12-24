@@ -24,16 +24,17 @@ pub use frame::{
     SYNC_2026_BYTE_CAP, SYNC_2026_CUMULATIVE_CAP, SYNC_2026_WATCHDOG, StreamingSignalScanner,
 };
 pub use motion::{
-    BlockCopyOp, ClientScreenDecoder, MotionCodecError, MotionDiffFrame, MotionWorkspace,
-    apply_block_copies, decode_motion_frame, detect_block_copies,
+    BlockCopyOp, ClientScreenDecoder, LocalViewportMirror, MotionCodecError, MotionDiffFrame,
+    MotionWorkspace, apply_block_copies, decode_motion_frame, detect_block_copies,
     detect_block_copies_with_workspace, encode_motion_frame,
 };
 pub use overlay::{
-    FloatingOverlay, OverlayHit, OverlayKind, OverlayRect, compose_snapshot_with_overlay,
+    FloatingOverlay, MIN_OVERLAY_COLS, OverlayHit, OverlayKind, OverlayRect,
+    compose_snapshot_with_overlay,
 };
 pub use predict::{
     DEFAULT_AUTO_LOSS_THRESHOLD, DEFAULT_AUTO_RTT_THRESHOLD_MS, LocalEchoPredictor, PredictedOp,
-    PredictiveEchoMode,
+    PredictiveEchoMode, is_password_prompt_snapshot, is_password_prompt_text,
 };
 pub use snapshot::{
     CellStyle, CursorShape, CursorState, DEFAULT_SCROLLBACK_HISTORY, ScreenSnapshot, SnapshotCell,

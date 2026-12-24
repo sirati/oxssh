@@ -22,7 +22,7 @@ pub use ansi_proto::{
 };
 pub use nested::{
     BandwidthTier, CSI_REPORT_TEXT_AREA_SIZE, DISCOVERY_GRID_RESTORE, MAX_NESTED_HOP_DEPTH,
-    NestedRelayAction, NestedRelayState, NestedViewport, decode_nested_screen_diff,
+    NestedHopRecord, NestedRelayAction, NestedRelayState, NestedViewport, decode_nested_screen_diff,
     detect_viewport_in_mirror, detect_viewport_in_snapshot, effective_history_limit,
     encode_nested_screen_diff, format_csi_18t_response, is_tmux_or_pane_suspected,
     parse_csi_18t_response, render_discovery_grid, render_discovery_grid_restore,
@@ -30,8 +30,8 @@ pub use nested::{
 pub use probe::{
     CompletionCandidate, PrefetchHint, ProbeAction, ProbeConfig, ProberDriverCommand,
     PromptInspection, PtyShellProber, ShellKind, drive_pty_probe, inspect_prompt,
-    is_non_shell_repl_text, is_password_prompt_text, looks_like_filepath_list,
-    looks_like_filepath_token, parse_tab_completion_output,
+    is_non_shell_repl_text, is_password_prompt_snapshot, is_password_prompt_text,
+    looks_like_filepath_list, looks_like_filepath_token, parse_tab_completion_output,
 };
 pub use readline::{
     CachedCompletionEntry, CompletionCache, LocalReadline, LocalReadlineConfig, ReadlineAction,

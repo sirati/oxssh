@@ -47,14 +47,17 @@ const LEASE_TAG: u8 = 76;
 pub enum StreamHeader {
     Message(OxMessage),
     Lease(crate::ForwardLease),
+    ForwardGrantCtrl(crate::ForwardGrantCtrl),
+    ForwardGrantBind(crate::ForwardGrantBind),
 }
 
 pub async fn read_stream_header<R: AsyncRead + Unpin>(reader: &mut R) -> Result<StreamHeader> {
     let frame = read_frame_bytes(reader).await?;
-    if frame[0] == LEASE_TAG {
-        decode_payload(&frame[1..]).map(StreamHeader::Lease)
-    } else {
-        decode_payload(&frame).map(StreamHeader::Message)
+    match frame[0] {
+        LEASE_TAG => decode_payload(&frame[1..]).map(StreamHeader::Lease),
+        FORWARD_GRANT_CTRL_TAG => decode_payload(&frame[1..]).map(StreamHeader::ForwardGrantCtrl),
+        FORWARD_GRANT_BIND_TAG => decode_payload(&frame[1..]).map(StreamHeader::ForwardGrantBind),
+        _ => decode_payload(&frame).map(StreamHeader::Message),
     }
 }
 

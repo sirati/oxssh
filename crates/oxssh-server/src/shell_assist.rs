@@ -4,10 +4,12 @@
 //! - `#![forbid(unsafe_code)]` and **zero locks** (`Mutex`/`RwLock`): owned exclusively by
 //!   a single session bridge task; bounded background trusted-helper lookups report results
 //!   strictly back over an `mpsc` channel.
-//! - **Strictly dormant by default**: when `shell_assist_enabled == false` AND
-//!   `nested_passthrough_enabled == false`, performs zero APC interception, zero PTY probing,
-//!   and zero `TerminalMirror` / `snapshot_terminal()` work — preserving 100% raw byte-exact
-//!   PTY passthrough.
+//! - **Strictly dormant by default**: when `shell_assist_enabled == false`,
+//!   `nested_passthrough_enabled == false`, `nested_coordination_enabled == false`, and no
+//!   nested hop is active, performs zero APC interception, zero PTY probing, and zero
+//!   `TerminalMirror` / `snapshot_terminal()` work — preserving 100% raw byte-exact
+//!   PTY passthrough. Over `OXSSH_NESTED_SOCK`, dormant sessions still answer `ClientBeacon`
+//!   with an all-false `NestedHostConfig` out-of-band without touching PTY bytes.
 //! - **Dual opt-in gate for nested OxSSH/tmux relay**: `NestedRelayState` only activates
 //!   when BOTH the outer client (`nested_passthrough_enabled == true`) AND the inner
 //!   `ClientBeacon { nested_passthrough_opt_in: true }` explicitly opt in.
@@ -27,13 +29,14 @@ use std::time::{Duration, Instant};
 
 use oxssh_core::{OxError, Result, WindowSize};
 use oxssh_proto::OxMessage;
-use oxssh_session::{SessionAttachment, decompress_output, maybe_compress_output};
+use oxssh_session::{NestedHopEntry, SessionAttachment, decompress_output, maybe_compress_output};
 use oxssh_shell::{
     AnsiExtMessage, AnsiExtStreamParser, BandwidthTier, CompletionCandidate,
-    DEFAULT_HOOK_RECENT_HISTORY, MAX_ANSI_FRAME_BYTES, NestedRelayAction, NestedRelayState,
-    ProbeAction, ProbeConfig, PtyShellProber, ShellKind, TrustedShellCommand,
+    DEFAULT_HOOK_RECENT_HISTORY, MAX_ANSI_FRAME_BYTES, NestedHopRecord, NestedRelayAction,
+    NestedRelayState, ProbeAction, ProbeConfig, PtyShellProber, ShellKind, TrustedShellCommand,
     build_trusted_command_inventory_command, build_trusted_completion_command,
-    build_trusted_history_command, detect_viewport_in_snapshot, encode_apc_frame, inspect_prompt, looks_like_filepath_list, looks_like_filepath_token,
+    build_trusted_history_command, detect_viewport_in_snapshot, encode_apc_frame, inspect_prompt,
+    is_tmux_or_pane_suspected, looks_like_filepath_list, looks_like_filepath_token,
     parse_hook_completion_output, parse_hook_history_output, verify_trusted_shell_binary,
 };
 use oxssh_term::{ScreenSnapshot, TerminalMirror};
@@ -116,6 +119,13 @@ pub struct ShellAssistOutputs {
     pub cancel_fg_check_timer: bool,
     /// If `Some(active)`, toggle `SessionAttachment::set_probe_suppression(active)`.
     pub set_probe_suppression: Option<bool>,
+    /// Outbound `AnsiExtMessage` replies written directly over `OXSSH_NESTED_SOCK`
+    /// to `(conn_id, msg)` (never injected into PTY stdin).
+    pub nested_socket_replies: Vec<(u64, AnsiExtMessage)>,
+    /// If `Some(hops)`, persist the updated active nested hop stack in `SessionHolder`.
+    pub persist_nested_hops: Option<Vec<NestedHopEntry>>,
+    /// If `true`, ask `SessionHolder` to replay any live un-acknowledged socket beacons.
+    pub replay_unacked_nested_beacons: bool,
 }
 
 /// Internal async helper event delivered back to [`ShellAssistController`].
@@ -129,8 +139,12 @@ pub(super) enum AsyncAssistEvent {
 /// `NestedTerminalPassthrough` (`AnsiExtStreamParser` + `NestedRelayState`).
 pub struct ShellAssistController {
     is_pty: bool,
+    allow_screen_diff: bool,
+    allow_local_shell_assist: bool,
     shell_assist_enabled: bool,
     nested_passthrough_enabled: bool,
+    nested_coordination_enabled: bool,
+    nested_fg_was_non_shell: bool,
     max_history: usize,
     bandwidth_tier: BandwidthTier,
     enable_zstd: bool,
@@ -162,16 +176,23 @@ pub struct ShellAssistController {
     known_commands: Vec<String>,
     async_msg_tx: mpsc::Sender<AsyncAssistEvent>,
     async_msg_rx: mpsc::Receiver<AsyncAssistEvent>,
+    active_socket_conn_id: Option<u64>,
+    nested_state_synced: bool,
+    replay_sanitizer: AnsiExtStreamParser,
 }
 
+#[cfg(test)]
+mod nested_audit3a_tests;
 #[cfg(test)]
 mod tests;
 
 mod assist;
 pub use assist::*;
 mod shell_assist_controller_intercepted_apc_message;
+mod shell_assist_controller_nested;
 mod shell_assist_controller_new;
 mod shell_assist_controller_probe_settle;
 mod shell_assist_controller_rank_host_likely_commands;
+mod shell_assist_controller_socket;
 mod trusted_helper_command;
 use trusted_helper_command::*;

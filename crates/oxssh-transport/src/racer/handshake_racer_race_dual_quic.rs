@@ -9,18 +9,17 @@ impl HandshakeRacer {
         let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
         let alpns = vec![ALPN_OXSSH_V1.to_vec()];
         let enable_early_redundancy = !matches!(params.redundancy_mode, RedundancyMode::Fixed(0));
-        let run_second_udp = params
-            .forward_secret_zero_rtt_envelopes
-            .as_ref()
-            .is_none_or(|v| v.is_empty() || v.len() >= 2);
+        let run_second_udp = !params.uses_live_signed_zero_rtt()
+            && params
+                .forward_secret_zero_rtt_envelopes
+                .as_ref()
+                .is_none_or(|v| v.is_empty() || v.len() >= 2);
         debug!(
             target: "oxssh_diag::d2",
             "Racing dual UDP/QUIC ({}x -> {}).",
             if run_second_udp { 2 } else { 1 },
             quic_addr
         );
-        let companion_tcp_addr = SocketAddr::new(quic_addr.ip(), params.port);
-        let companion_params = params.clone();
 
         let mut udp0 = Box::pin(dial_quic_attempt(
             quic_addr,
@@ -56,13 +55,6 @@ impl HandshakeRacer {
                                 quic_addr,
                                 ms
                             );
-                            if let RacedConnection::OxQuic(ref client) = conn {
-                                Self::spawn_tcp_companion(
-                                    client.clone(),
-                                    companion_tcp_addr,
-                                    companion_params,
-                                );
-                            }
                             return Ok(conn);
                         }
                         Err(e) => {
@@ -73,7 +65,14 @@ impl HandshakeRacer {
                                 ms,
                                 e
                             );
+                            let fatal = matches!(
+                                e,
+                                OxError::HostKeyMismatch(_) | OxError::ReplayRejected(_)
+                            );
                             best_err = merge_race_error(best_err, e);
+                            if fatal {
+                                return Err(best_err.unwrap());
+                            }
                         }
                     }
                 }
@@ -88,13 +87,6 @@ impl HandshakeRacer {
                                 quic_addr,
                                 ms
                             );
-                            if let RacedConnection::OxQuic(ref client) = conn {
-                                Self::spawn_tcp_companion(
-                                    client.clone(),
-                                    companion_tcp_addr,
-                                    companion_params,
-                                );
-                            }
                             return Ok(conn);
                         }
                         Err(e) => {
@@ -105,7 +97,14 @@ impl HandshakeRacer {
                                 ms,
                                 e
                             );
+                            let fatal = matches!(
+                                e,
+                                OxError::HostKeyMismatch(_) | OxError::ReplayRejected(_)
+                            );
                             best_err = merge_race_error(best_err, e);
+                            if fatal {
+                                return Err(best_err.unwrap());
+                            }
                         }
                     }
                 }

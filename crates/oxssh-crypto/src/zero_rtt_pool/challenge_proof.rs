@@ -11,7 +11,6 @@ pub fn sign_zero_rtt_challenge_proof(
     username: &str,
     intent: &ZeroRttIntent,
 ) -> Result<Vec<u8>> {
-    validate_private_key(privkey)?;
     let transcript = zero_rtt_challenge_sign_transcript(
         challenge_id,
         handshake_id,
@@ -19,18 +18,25 @@ pub fn sign_zero_rtt_challenge_proof(
         username,
         intent,
     )?;
+    sign_challenge_proof_with_domain(privkey, ZERO_RTT_PROOF_DOMAIN, &transcript)
+}
 
+pub(super) fn sign_challenge_proof_with_domain(
+    privkey: &PrivateKey,
+    domain: &str,
+    transcript: &[u8],
+) -> Result<Vec<u8>> {
+    validate_private_key(privkey)?;
     match privkey.key_data() {
         KeypairData::Ecdsa(ecdsa_kp) => {
-            let signed_data =
-                SshSig::signed_data(ZERO_RTT_PROOF_DOMAIN, HashAlg::Sha512, &transcript)
-                    .map_err(|e| OxError::Crypto(format!("SSHSIG envelope failed: {e}")))?;
+            let signed_data = SshSig::signed_data(domain, HashAlg::Sha512, transcript)
+                .map_err(|e| OxError::Crypto(format!("SSHSIG envelope failed: {e}")))?;
             let sig = sign_ecdsa_aws_lc(ecdsa_kp, &signed_data)?;
             Ok(sig.as_bytes().to_vec())
         }
         _ => {
             let sshsig = privkey
-                .sign(ZERO_RTT_PROOF_DOMAIN, HashAlg::Sha512, &transcript)
+                .sign(domain, HashAlg::Sha512, transcript)
                 .map_err(|e| OxError::Crypto(format!("0-RTT SSH proof signing failed: {e}")))?;
             Ok(sshsig.signature().as_bytes().to_vec())
         }
@@ -75,13 +81,6 @@ pub fn verified_challenge_algorithm(
     intent: &ZeroRttIntent,
     sig_bytes: &[u8],
 ) -> Result<Algorithm> {
-    validate_public_key(pubkey)?;
-    if sig_bytes.is_empty() {
-        return Err(OxError::AuthFailed(
-            "missing mandatory live SSH signature in 0-RTT payload".into(),
-        ));
-    }
-
     let transcript = zero_rtt_challenge_sign_transcript(
         challenge_id,
         handshake_id,
@@ -89,6 +88,22 @@ pub fn verified_challenge_algorithm(
         username,
         intent,
     )?;
+    verify_challenge_proof_with_domain(pubkey, ZERO_RTT_PROOF_DOMAIN, &transcript, sig_bytes)
+}
+
+pub(super) fn verify_challenge_proof_with_domain(
+    pubkey: &PublicKey,
+    domain: &str,
+    transcript: &[u8],
+    sig_bytes: &[u8],
+) -> Result<Algorithm> {
+    validate_public_key(pubkey)?;
+    if sig_bytes.is_empty() {
+        return Err(OxError::AuthFailed(
+            "missing mandatory live SSH signature in 0-RTT payload".into(),
+        ));
+    }
+
     let subject_key_data = match pubkey.key_data().certificate() {
         Some(cert) => cert.public_key(),
         None => pubkey.key_data(),
@@ -96,9 +111,8 @@ pub fn verified_challenge_algorithm(
 
     match subject_key_data {
         KeyData::Ecdsa(ecdsa_pub) => {
-            let signed_data =
-                SshSig::signed_data(ZERO_RTT_PROOF_DOMAIN, HashAlg::Sha512, &transcript)
-                    .map_err(|e| OxError::AuthFailed(format!("SSHSIG envelope failed: {e}")))?;
+            let signed_data = SshSig::signed_data(domain, HashAlg::Sha512, transcript)
+                .map_err(|e| OxError::AuthFailed(format!("SSHSIG envelope failed: {e}")))?;
             let sig = Signature::new(ecdsa_pub.algorithm(), sig_bytes.to_vec())
                 .map_err(|_| OxError::AuthFailed("malformed ECDSA 0-RTT signature".into()))?;
             verify_ecdsa_aws_lc(ecdsa_pub, &signed_data, &sig)?;
@@ -114,14 +128,9 @@ pub fn verified_challenge_algorithm(
                         hash: Some(rsa_hash),
                     },
                     sig_bytes.to_vec(),
-                ) && let Ok(sshsig) = SshSig::new(
-                    subject_key_data.clone(),
-                    ZERO_RTT_PROOF_DOMAIN,
-                    HashAlg::Sha512,
-                    sig,
-                ) && subject_pk
-                    .verify(ZERO_RTT_PROOF_DOMAIN, &transcript, &sshsig)
-                    .is_ok()
+                ) && let Ok(sshsig) =
+                    SshSig::new(subject_key_data.clone(), domain, HashAlg::Sha512, sig)
+                    && subject_pk.verify(domain, transcript, &sshsig).is_ok()
                 {
                     return Ok(Algorithm::Rsa {
                         hash: Some(rsa_hash),
@@ -139,19 +148,12 @@ pub fn verified_challenge_algorithm(
             }
             let sig = Signature::new(alg, sig_bytes.to_vec())
                 .map_err(|_| OxError::AuthFailed("malformed 0-RTT SSH signature".into()))?;
-            let sshsig = SshSig::new(
-                subject_key_data.clone(),
-                ZERO_RTT_PROOF_DOMAIN,
-                HashAlg::Sha512,
-                sig,
-            )
-            .map_err(|_| OxError::AuthFailed("invalid 0-RTT SSHSIG reconstruction".into()))?;
+            let sshsig = SshSig::new(subject_key_data.clone(), domain, HashAlg::Sha512, sig)
+                .map_err(|_| OxError::AuthFailed("invalid 0-RTT SSHSIG reconstruction".into()))?;
             let subject_pk = PublicKey::from(subject_key_data.clone());
-            subject_pk
-                .verify(ZERO_RTT_PROOF_DOMAIN, &transcript, &sshsig)
-                .map_err(|_| {
-                    OxError::AuthFailed("0-RTT SSH signature verification failed".into())
-                })?;
+            subject_pk.verify(domain, transcript, &sshsig).map_err(|_| {
+                OxError::AuthFailed("0-RTT SSH signature verification failed".into())
+            })?;
             Ok(sshsig.algorithm())
         }
     }

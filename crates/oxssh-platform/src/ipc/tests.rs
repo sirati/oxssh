@@ -151,3 +151,26 @@ async fn inherited_unix_stream_fd_roundtrip_and_validation() {
     let n = parent.read(&mut buf).await.expect("read back");
     assert_eq!(&buf[..n], b"rich-fd-pong");
 }
+
+#[cfg(unix)]
+#[test]
+fn check_socket_directory_rejects_symlink_parent() {
+    use rand::TryRngCore;
+    use rand::rngs::OsRng;
+
+    let mut rnd = [0u8; 8];
+    OsRng.try_fill_bytes(&mut rnd).expect("OsRng");
+    let base = std::env::temp_dir().join(format!("oxssh-ipc-sym-{}", hex::encode(rnd)));
+    let real_dir = base.join("real");
+    let link_dir = base.join("link");
+    privsep::create_private_dir(&real_dir).expect("create_private_dir");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink");
+
+    assert!(check_socket_directory(&real_dir).is_ok());
+    let err = check_socket_directory(&link_dir).expect_err("symlink parent must be rejected");
+    assert!(matches!(err, OxError::PermissionDenied(_)), "got: {err:?}");
+    let sock_in_link = link_dir.join("ctl.sock");
+    assert!(LocalIpcListener::bind(&sock_in_link, None).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

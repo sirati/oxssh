@@ -89,6 +89,7 @@ pub(super) async fn drive_ssh3_session(
         pty_spec.as_ref().map(|p| p.term.as_str()),
         &client_env,
         if forced.is_some() { original_cmd } else { None },
+        None,
     );
     let cwd = default_cwd(&account);
     let effective_cmd = match (forced, launch) {

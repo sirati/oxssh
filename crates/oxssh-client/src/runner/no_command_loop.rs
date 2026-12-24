@@ -1,4 +1,5 @@
 use super::*;
+use crate::forwards::ClientNotice;
 
 // ============================================================================
 // `-N` No-Command Forwarding Mode Loop (with OxQuic auto-reconnect)
@@ -19,15 +20,35 @@ pub(super) async fn run_no_command_loop(
     for hop in &mut jump_specs {
         forward_recovery::account_params(&mut hop.params);
     }
+    let force_tcp = base_params.transport_mode == TransportMode::QuicOverUdpMux;
+    let allow_tcp_fallback =
+        should_failover_to_tcp_qmux(base_params.transport_mode, base_params.tcp_companion);
 
     loop {
         let current = transport_watch_tx.borrow().clone();
         match current {
             ClientTransport::OxQuic(ox) => {
+                let pin = peer_host_key_binding(ox.connection())
+                    .ok()
+                    .map(|b| b.fingerprint_sha256);
                 let mut restart_rx = ox.graceful_restart_rx();
                 let mut restart_open = true;
                 let mut system_notice_rx = ox.system_notice_rx();
                 let mut notice_open = true;
+                let (_probe_stop_tx, probe_stop_rx) = watch::channel(false);
+                let mut udp_upgrade_rx = if ox.is_tcp_qmux()
+                    && base_params.transport_mode == TransportMode::Auto
+                    && jump_specs.is_empty()
+                {
+                    Some(forward_recovery::spawn_forward_udp_upgrade_prober(
+                        base_params.clone(),
+                        pin.clone(),
+                        forward_registry.clone(),
+                        probe_stop_rx,
+                    ))
+                } else {
+                    None
+                };
                 let conn_closed = forward_recovery::wait_for_loss(&ox);
                 tokio::pin!(conn_closed);
 
@@ -41,6 +62,24 @@ pub(super) async fn run_no_command_loop(
                                 None => std::future::pending::<()>().await,
                             }
                         } => return Ok(0),
+                        Some(udp_client) = async {
+                            match udp_upgrade_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            forward_recovery::maybe_spawn_standby_tcp_companion(
+                                &udp_client,
+                                &base_params,
+                            );
+                            let new_t = ClientTransport::OxQuic(udp_client);
+                            transport_watch_tx.send_replace(new_t.clone()).close();
+                            if let Err(e) = forward_registry.replace_transport(new_t).await {
+                                warn!(error = %e, "forwarding transport upgrade replace failed");
+                            }
+                            info!("upgraded -N forwarding link seamlessly back to direct UDP QUIC");
+                            break None;
+                        }
                         res = system_notice_rx.recv(), if notice_open => {
                             match res {
                                 Ok(notice) => {
@@ -75,23 +114,19 @@ pub(super) async fn run_no_command_loop(
                                 Err(broadcast::error::RecvError::Closed) => notice_open = false,
                             }
                         }
-                        res = restart_rx.changed(), if restart_open => {
-                            match res {
-                                Ok(()) => {
-                                    if let Some(ms) = *restart_rx.borrow() {
-                                        break Some(Duration::from_millis(u64::from(ms)));
-                                    }
-                                }
-                                Err(_) => {
-                                    restart_open = false;
-                                }
-                            }
+                        res = restart_rx.changed(), if restart_open => match res {
+                            Ok(()) => if let Some(ms) = *restart_rx.borrow() {
+                                break Some((Duration::from_millis(u64::from(ms)), false));
+                            },
+                            Err(_) => restart_open = false,
+                        },
+                        was_udp_stall = &mut conn_closed => {
+                            break Some((Duration::from_millis(250), was_udp_stall));
                         }
-                        _ = &mut conn_closed => break Some(Duration::from_millis(250)),
                     }
                 };
 
-                let Some(mut backoff) = reconnect_delay else {
+                let Some((mut backoff, was_udp_stall)) = reconnect_delay else {
                     continue;
                 };
                 let effective_persist_n = if resolved.persist_session_explicit {
@@ -111,48 +146,38 @@ pub(super) async fn run_no_command_loop(
                 forward_registry
                     .reconnecting
                     .store(true, std::sync::atomic::Ordering::Release);
-                let mut via_tcp = ox.is_tcp_qmux();
-                let pin = peer_host_key_binding(ox.connection())
-                    .ok()
-                    .map(|b| b.fingerprint_sha256);
-                // Auto-reconnect in `-N` forwarding mode and re-establish all forwards.
+                let mut via_tcp = forward_recovery::initial_reconnect_via_tcp(force_tcp, allow_tcp_fallback, was_udp_stall);
+                let mut auth_notice_emitted = false;
+                // Auto-reconnect in `-N` mode (skip dead UDP immediately if UDP stall triggered).
                 loop {
                     tokio::select! {
                         biased;
                         _ = &mut ctrl_c => return Ok(0),
                         _ = tokio::time::sleep(backoff) => {}
                     }
-                    let mut reconnect_params = base_params.clone();
-                    forward_recovery::account_params(&mut reconnect_params);
-                    reconnect_params
-                        .auth
-                        .resume_host_fingerprint
-                        .clone_from(&pin);
-                    reconnect_params.transport_mode = if via_tcp {
-                        TransportMode::QuicOverUdpMux
-                    } else {
-                        TransportMode::Quic
-                    };
-                    let dial = async {
-                        if jump_specs.is_empty() {
-                            HandshakeRacer::connect(reconnect_params).await
-                        } else {
-                            HandshakeRacer::connect_with_proxy_jump(&jump_specs, reconnect_params)
-                                .await
-                        }
-                    };
+                    let dial = forward_recovery::dial_forwarding_transport(
+                        &base_params,
+                        &jump_specs,
+                        via_tcp,
+                        pin.as_deref(),
+                        &forward_registry,
+                        Duration::from_secs(20),
+                    );
                     let res = tokio::select! {
                         biased;
                         _ = &mut ctrl_c => return Ok(0),
                         res = dial => res,
                     };
                     match res {
-                        Ok(raced) => {
-                            let new_t = ClientTransport::from(raced);
+                        Ok(new_client) => {
+                            forward_recovery::maybe_spawn_standby_tcp_companion(
+                                &new_client,
+                                &base_params,
+                            );
+                            let new_t = ClientTransport::OxQuic(new_client);
                             transport_watch_tx.send_replace(new_t.clone()).close();
                             if let Err(e) = forward_registry.replace_transport(new_t).await {
-                                let _ =
-                                    write_local_stderr(format!("\r\noxssh: {e}\r\n").as_bytes());
+                                warn!(error = %e, "forwarding transport replace failed");
                             }
                             forward_registry
                                 .reconnecting
@@ -160,9 +185,16 @@ pub(super) async fn run_no_command_loop(
                             break;
                         }
                         Err(e) => {
-                            if base_params.tcp_companion != TcpCompanionMode::No
-                                && base_params.transport_mode != TransportMode::QuicOverUdpMux
+                            if matches!(e, OxError::AuthFailed(_) | OxError::PermissionDenied(_))
+                                && !auth_notice_emitted
                             {
+                                forward_registry.emit_notice(ClientNotice::error(
+                                    "Forwarding reauthentication failed",
+                                    e.to_string(),
+                                ));
+                                auth_notice_emitted = true;
+                            }
+                            if allow_tcp_fallback {
                                 via_tcp = !via_tcp;
                             }
                             warn!(error = %e, "forwarding reconnect failed; retrying");
@@ -223,6 +255,9 @@ pub(super) fn spawn_transport_mux_backend(
                     let fwds = forwards.clone();
                     tokio::spawn(async move {
                         let res = fwds.add_forward(spec).await.map(|e| e.bound_addr);
+                        if res.is_ok() {
+                            forward_recovery::ensure_forward_grant_for_dynamic_forward(&fwds).await;
+                        }
                         let _ = reply.send(res);
                     });
                 }
@@ -250,9 +285,9 @@ async fn forwarding_shutdown() {
             signal(SignalKind::hangup()),
         ) {
             tokio::select! {
-                _=tokio::signal::ctrl_c()=>{},
-                _=term.recv()=>{},
-                _=hup.recv()=>{},
+                _ = tokio::signal::ctrl_c() => {},
+                _ = term.recv() => {},
+                _ = hup.recv() => {},
             }
             return;
         }

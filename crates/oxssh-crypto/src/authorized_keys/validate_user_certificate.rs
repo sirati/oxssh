@@ -11,7 +11,10 @@ use super::*;
 /// - Extensions (`permit-pty`, `permit-port-forwarding`, `permit-agent-forwarding`,
 ///   `permit-X11-forwarding`, `permit-user-rc`, `no-touch-required`)
 /// - Intersection with optional `authorized_keys` `cert-authority` line options.
-pub fn validate_user_certificate(
+///
+/// Validate an OpenSSH user certificate and return both [`AuthorizedPermissions`] and its
+/// captured [`AuthorizedGrantConstraints`] (`source-address` + `from`, earliest expiry, CA/serial).
+pub fn validate_user_certificate_with_constraints(
     cert: &Certificate,
     username: &str,
     peer_ip: IpAddr,
@@ -19,7 +22,7 @@ pub fn validate_user_certificate(
     trusted_cas: &[PublicKey],
     allowed_principals: Option<&[String]>,
     ak_options: Option<&AuthorizedKeyOptions>,
-) -> Result<AuthorizedPermissions> {
+) -> Result<(AuthorizedPermissions, AuthorizedGrantConstraints)> {
     if cert.cert_type() != CertType::User {
         return Err(OxError::AuthFailed(
             "expected OpenSSH user certificate, got host certificate".into(),
@@ -59,6 +62,8 @@ pub fn validate_user_certificate(
     // Critical options (fail-closed: ANY unknown critical option rejects the certificate!).
     let mut cert_force_command: Option<String> = None;
     let mut cert_verify_required = false;
+    let mut source_addresses: Vec<SourceAddressList> =
+        ak_options.map(|o| o.from.clone()).unwrap_or_default();
 
     for (name, value) in cert.critical_options().iter() {
         match name.as_str() {
@@ -81,6 +86,7 @@ pub fn validate_user_certificate(
                         "peer IP {peer_ip} denied by certificate source-address={value:?}"
                     )));
                 }
+                source_addresses.push(list);
             }
             "verify-required" => {
                 cert_verify_required = true;
@@ -156,61 +162,34 @@ pub fn validate_user_certificate(
         ),
     };
 
-    Ok(AuthorizedPermissions {
-        force_command,
-        allow_pty,
-        allow_port_forwarding,
-        allow_agent_forwarding,
-        allow_x11_forwarding,
-        allow_user_rc,
-        permit_open,
-        permit_listen,
-        environment,
-        no_touch_required,
-        verify_required,
-        cert_key_id: Some(cert.key_id().to_owned()),
+    let cert_expiry = (cert.valid_before() < u64::MAX).then_some(cert.valid_before());
+    let expires_at = earliest_expiry(ak_options.and_then(|o| o.expiry_time), cert_expiry);
+    let constraints = AuthorizedGrantConstraints {
+        source_addresses,
+        expires_at,
+        key_fingerprint: Some(key_data_fingerprint_sha256(cert.public_key())),
+        cert_ca_fingerprint: Some(key_data_fingerprint_sha256(cert.signature_key())),
         cert_serial: Some(cert.serial()),
-    })
-}
-
-pub(super) fn check_entry_constraints(
-    options: &AuthorizedKeyOptions,
-    peer_ip: IpAddr,
-    now_unix: u64,
-) -> Result<()> {
-    if let Some(expiry) = options.expiry_time
-        && now_unix >= expiry
-    {
-        return Err(OxError::AuthFailed(format!(
-            "authorized_keys entry expired at unix={expiry} (now={now_unix})"
-        )));
-    }
-    for from_list in &options.from {
-        if !from_list.matches(peer_ip) {
-            return Err(OxError::AuthFailed(format!(
-                "peer IP {peer_ip} denied by authorized_keys from= restriction"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn permissions_from_options(opts: &AuthorizedKeyOptions) -> AuthorizedPermissions {
-    AuthorizedPermissions {
-        force_command: opts.command.clone(),
-        allow_pty: opts.allow_pty,
-        allow_port_forwarding: opts.allow_port_forwarding,
-        allow_agent_forwarding: opts.allow_agent_forwarding,
-        allow_x11_forwarding: opts.allow_x11_forwarding,
-        allow_user_rc: opts.allow_user_rc,
-        permit_open: opts.permit_open.clone(),
-        permit_listen: opts.permit_listen.clone(),
-        environment: opts.environment.clone(),
-        no_touch_required: opts.no_touch_required,
-        verify_required: opts.verify_required,
-        cert_key_id: None,
-        cert_serial: None,
-    }
+        cert_key_id: Some(cert.key_id().to_owned()),
+    };
+    Ok((
+        AuthorizedPermissions {
+            force_command,
+            allow_pty,
+            allow_port_forwarding,
+            allow_agent_forwarding,
+            allow_x11_forwarding,
+            allow_user_rc,
+            permit_open,
+            permit_listen,
+            environment,
+            no_touch_required,
+            verify_required,
+            cert_key_id: Some(cert.key_id().to_owned()),
+            cert_serial: Some(cert.serial()),
+        },
+        constraints,
+    ))
 }
 
 // ============================================================================

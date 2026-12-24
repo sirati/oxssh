@@ -90,6 +90,11 @@ impl OxQuicClient {
 
     /// Terminate a persistent session on the server.
     pub async fn end_session(&self, session_id: SessionId) -> Result<()> {
+        if self.auth_method == "forward-resume" {
+            return Err(OxError::PermissionDenied(
+                "forward-grant connection cannot end sessions".into(),
+            ));
+        }
         ask(&self.ctrl_tx, |reply| ClientControlCmd::EndSession {
             session_id,
             reply,

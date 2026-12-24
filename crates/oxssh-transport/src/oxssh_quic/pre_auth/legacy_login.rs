@@ -86,6 +86,7 @@ impl OxQuicServer {
                         zero_rtt_fresh: None,
                         resumed_session: Some(session_id),
                         scoped_session_id: Some(session_id),
+                        forward_grant_id: None,
                         authed_pubkey_openssh: None,
                         authed_pubkey_fingerprint: None,
                     })));
@@ -129,6 +130,7 @@ impl OxQuicServer {
                 initial_command,
                 pty,
             } => {
+                let tls_auth_secret = export_oxssh_auth_secret(conn)?;
                 let verified = self
                     .verify_zero_rtt_fresh_intent(
                         &username,
@@ -137,6 +139,7 @@ impl OxQuicServer {
                         pt.attempt_idx,
                         pt.timestamp_ms,
                         &pt.client_nonce,
+                        &tls_auth_secret,
                         &public_key_openssh,
                         &signature_blob,
                     )
@@ -185,6 +188,7 @@ impl OxQuicServer {
                             }),
                             resumed_session: None,
                             scoped_session_id: None,
+                            forward_grant_id: None,
                             authed_pubkey_openssh: Some(pk_str),
                             authed_pubkey_fingerprint: Some(pk_fp),
                         })));

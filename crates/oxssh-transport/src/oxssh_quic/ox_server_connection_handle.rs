@@ -164,6 +164,12 @@ impl OxServerConnectionHandle {
             .close(quinn::VarInt::from_u32(OXSSH_APP_ERR_OK), reason);
     }
 
+    /// Returns `true` when the remote client explicitly closed this QUIC connection with a clean
+    /// exit (`ApplicationClosed(0, OXSSH_CLOSE_REASON_CLIENT_EXIT)`).
+    pub fn closed_by_clean_client_exit(&self) -> bool {
+        is_clean_client_exit_close(self.conn.close_reason().as_ref())
+    }
+
     /// Return the multipath group ID created by this connection, if any.
     pub async fn multipath_group_id(&self) -> Option<MultipathGroupId> {
         self.multipath_hub.group_for_connection(self.conn_id).await

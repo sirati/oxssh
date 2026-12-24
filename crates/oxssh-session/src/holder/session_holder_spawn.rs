@@ -7,8 +7,9 @@ impl SessionHolder {
             SessionCommand::Pty { size, .. } => Some(*size),
             SessionCommand::Piped { .. } | SessionCommand::PipedShell { .. } => None,
         };
+        let bound_nested = bind_nested_socket(&config)?;
         let process = spawn_session_process(command)?;
-        Self::spawn_inner(config, process, initial_pty_size)
+        Self::spawn_inner(config, process, initial_pty_size, bound_nested)
     }
 
     /// Spawn a new persistent session actor owning an already-spawned [`SessionProcess`].
@@ -20,7 +21,8 @@ impl SessionHolder {
             SessionProcess::Pty(_) => Some(WindowSize::default()),
             SessionProcess::Piped(_) => None,
         };
-        Self::spawn_inner(config, process, initial_pty_size)
+        let bound_nested = bind_nested_socket(&config)?;
+        Self::spawn_inner(config, process, initial_pty_size, bound_nested)
     }
 
     /// Spawn a new persistent session actor owning an already-spawned [`SessionProcess`]
@@ -30,17 +32,30 @@ impl SessionHolder {
         process: SessionProcess,
         pty_size: Option<WindowSize>,
     ) -> Result<SessionHolderHandle> {
+        let bound_nested = bind_nested_socket(&config)?;
+        Self::spawn_with_process_size_and_nested(config, process, pty_size, bound_nested)
+    }
+
+    /// Spawn a new persistent session actor with a pre-bound `OXSSH_NESTED_SOCK` listener
+    /// (used when the child process must be spawned before creating the holder, e.g. PAM).
+    pub fn spawn_with_process_size_and_nested(
+        config: SessionConfig,
+        process: SessionProcess,
+        pty_size: Option<WindowSize>,
+        bound_nested: Option<BoundNestedSocket>,
+    ) -> Result<SessionHolderHandle> {
         let initial_pty_size = match &process {
             SessionProcess::Pty(_) => Some(pty_size.unwrap_or_default()),
             SessionProcess::Piped(_) => None,
         };
-        Self::spawn_inner(config, process, initial_pty_size)
+        Self::spawn_inner(config, process, initial_pty_size, bound_nested)
     }
 
     pub(super) fn spawn_inner(
         config: SessionConfig,
         process: SessionProcess,
         initial_pty_size: Option<WindowSize>,
+        bound_nested: Option<BoundNestedSocket>,
     ) -> Result<SessionHolderHandle> {
         let proc_io = ProcessIo::from_process(process);
 
@@ -67,8 +82,9 @@ impl SessionHolder {
             let marker_dir = ipc_dir.clone();
             let sid = config.session_id;
 
+            let ipc_shutdown = ipc_shutdown_rx.clone();
             tokio::spawn(async move {
-                run_ipc_server(listener, ipc_handle, ipc_shutdown_rx).await;
+                run_ipc_server(listener, ipc_handle, ipc_shutdown).await;
                 #[cfg(windows)]
                 {
                     let _ = std::fs::remove_file(session_marker_path(&marker_dir, sid));
@@ -80,6 +96,13 @@ impl SessionHolder {
         } else {
             None
         };
+
+        let nested_sock_bound = bound_nested.is_some();
+        if let Some(bound) = bound_nested {
+            let nested_tx = cmd_tx.clone();
+            let nested_shutdown = ipc_shutdown_rx.clone();
+            tokio::spawn(run_nested_ipc_server(bound, nested_tx, nested_shutdown));
+        }
 
         let (screen_engine, frame_coalescer) = match initial_pty_size {
             Some(size) => {
@@ -108,6 +131,9 @@ impl SessionHolder {
             child_exit_code: None,
             output_eof: false,
             exit_announced: false,
+            nested_conns: HashMap::new(),
+            nested_hops: Vec::new(),
+            nested_sock_bound,
         };
 
         tokio::spawn(holder.run(proc_io, cmd_rx, ipc_shutdown_tx));

@@ -55,6 +55,7 @@ fn live_escape_toggles_disable_and_reenable_features_and_emit_control_frames() {
         writer_rx.try_recv(),
         Ok(SessionWriteCmd::ScreenDiffControl { enabled: false, .. })
     ));
+    expect_nested_host_config(&mut writer_rx, true, false, true);
 
     // `~P`: disable predictive echo live.
     let msg = enhance.apply_live_feature_toggle(
@@ -69,6 +70,7 @@ fn live_escape_toggles_disable_and_reenable_features_and_emit_control_frames() {
     assert!(msg.contains("OFF"));
     assert!(enhance.predictor.is_none());
     assert_eq!(enhance.predict_mode, PredictiveEchoConfigMode::No);
+    expect_nested_host_config(&mut writer_rx, false, false, true);
 
     // `~H`: disable shell-assist history/completion live.
     let msg = enhance.apply_live_feature_toggle(
@@ -87,6 +89,7 @@ fn live_escape_toggles_disable_and_reenable_features_and_emit_control_frames() {
         writer_rx.try_recv(),
         Ok(SessionWriteCmd::ShellAssistConfig { enabled: false, .. })
     ));
+    expect_nested_host_config(&mut writer_rx, false, false, false);
 
     // Re-enable all three via `~D`, `~P`, `~H`, then kill all at once with `~0`!
     let _ = enhance.apply_live_feature_toggle(
@@ -144,6 +147,7 @@ fn live_escape_toggles_disable_and_reenable_features_and_emit_control_frames() {
         writer_rx.try_recv(),
         Ok(SessionWriteCmd::ShellAssistConfig { enabled: false, .. })
     ));
+    expect_nested_host_config(&mut writer_rx, false, false, false);
 }
 
 #[test]
@@ -214,51 +218,60 @@ async fn race_with_user_disconnect_aborts_stalled_future_immediately() {
 }
 
 #[test]
-fn live_toggles_enable_screen_diff_and_shell_assist_even_with_client_default_caps() {
-    let opts = PrimarySessionOptions {
-        command: None,
-        is_subsystem: false,
-        allocate_pty: true,
-        stdin_null: false,
-        escape_char: EscapeChar::default(),
-        obscure_keystroke_timing: ObscureKeystrokeTiming::No,
-        env_vars: Vec::new(),
-        forward_agent: false,
-        x11: None,
-        persist_session: true,
-        attach_name: None,
-        saved_attach: None,
-        zero_rtt: false,
-        host: "test".into(),
-        quic_port: 22,
-        screen_diff: ScreenDiffMode::No,
-        predictive_echo: PredictiveEchoConfigMode::No,
-        predict_underline: false,
-        predict_threshold_ms: 40,
-        shell_assist: false,
-        shell_assist_max_history: 1000,
-        nested_terminal_passthrough: false,
-        tcp_companion: TcpCompanionMode::No,
-    };
+fn live_toggles_respect_server_capabilities_and_enable_when_permitted() {
+    let opts = super::audit_regressions::make_audit_opts(
+        ScreenDiffMode::No,
+        PredictiveEchoConfigMode::No,
+        false,
+        false,
+    );
     let mut enhance = InteractiveEnhanceState::new(&opts, WindowSize::default());
-    let caps = oxssh_proto::Capabilities::client_default();
-    assert!(!caps.screen_diff);
-    assert!(!caps.shell_assist);
+    let disabled_caps = oxssh_proto::Capabilities::client_default();
+    assert!(!disabled_caps.screen_diff);
+    assert!(!disabled_caps.shell_assist);
     let (writer_tx, mut writer_rx) = mpsc::channel::<SessionWriteCmd>(16);
     let mut pending_writes = VecDeque::new();
     let mut pending_tab_gen = 0u64;
 
+    // 1. Server disabled screen_diff & shell_assist -> ~D / ~H must NOT force-enable them.
     let msg_d = enhance.apply_live_feature_toggle(
         EscapeFeature::ScreenDiff,
         None,
-        caps,
+        disabled_caps,
         &writer_tx,
         &mut pending_writes,
         &mut pending_tab_gen,
         false,
     );
-    assert!(msg_d.contains("ON"), "unexpected ~D message: {msg_d}");
-    assert!(enhance.screen_diff_active);
+    assert!(msg_d.contains("disabled by server"), "unexpected ~D message: {msg_d}");
+    assert!(!enhance.screen_diff_active && writer_rx.try_recv().is_err());
+
+    let msg_h = enhance.apply_live_feature_toggle(
+        EscapeFeature::ShellAssist,
+        None,
+        disabled_caps,
+        &writer_tx,
+        &mut pending_writes,
+        &mut pending_tab_gen,
+        false,
+    );
+    assert!(msg_h.contains("disabled by server"), "unexpected ~H message: {msg_h}");
+    assert!(!enhance.shell_assist_enabled && writer_rx.try_recv().is_err());
+
+    // 2. When server capabilities permit them, a default-off client CAN toggle ~D / ~H ON live.
+    let enabled_caps = oxssh_proto::Capabilities::all();
+    enhance.server_screen_diff_disabled = false;
+    enhance.server_shell_assist_disabled = false;
+    let msg_d_ok = enhance.apply_live_feature_toggle(
+        EscapeFeature::ScreenDiff,
+        None,
+        enabled_caps,
+        &writer_tx,
+        &mut pending_writes,
+        &mut pending_tab_gen,
+        false,
+    );
+    assert!(msg_d_ok.contains("ON") && enhance.screen_diff_active);
     assert!(matches!(
         writer_rx.try_recv(),
         Ok(SessionWriteCmd::ScreenDiffControl {
@@ -266,20 +279,21 @@ fn live_toggles_enable_screen_diff_and_shell_assist_even_with_client_default_cap
             request_full_resync: true,
         })
     ));
+    expect_nested_host_config(&mut writer_rx, false, true, false);
 
-    let msg_h = enhance.apply_live_feature_toggle(
+    let msg_h_ok = enhance.apply_live_feature_toggle(
         EscapeFeature::ShellAssist,
         None,
-        caps,
+        enabled_caps,
         &writer_tx,
         &mut pending_writes,
         &mut pending_tab_gen,
         false,
     );
-    assert!(msg_h.contains("ON"), "unexpected ~H message: {msg_h}");
-    assert!(enhance.shell_assist_enabled);
+    assert!(msg_h_ok.contains("ON") && enhance.shell_assist_enabled);
     assert!(matches!(
         writer_rx.try_recv(),
         Ok(SessionWriteCmd::ShellAssistConfig { enabled: true, .. })
     ));
+    expect_nested_host_config(&mut writer_rx, false, true, true);
 }

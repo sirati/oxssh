@@ -236,6 +236,7 @@ async fn unknown_vs_valid_user_auth_failure_timing_and_generic_wire_error() {
                 attempt_idx: 0,
                 timestamp_ms: 1,
                 client_nonce: [2; 16],
+                auth_secret: [0x11; 32],
             },
         )
         .await
@@ -251,6 +252,7 @@ async fn unknown_vs_valid_user_auth_failure_timing_and_generic_wire_error() {
                 attempt_idx: 0,
                 timestamp_ms: 1,
                 client_nonce: [2; 16],
+                auth_secret: [0x11; 32],
             },
         )
         .await

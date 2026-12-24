@@ -20,6 +20,7 @@ impl LocalEchoPredictor {
             predicted_cursor: None,
             last_active: false,
             overlay_mouse_only: false,
+            external_suppress: false,
             activation: activation::ActivationState::new(),
             input_decoder: input_parser::InputDecoder::new(),
             clock_origin: Instant::now(),
@@ -141,6 +142,35 @@ impl LocalEchoPredictor {
     /// floating overlay (not by the remote app), so predictive echo is not falsely suspended.
     pub fn set_overlay_mouse_only(&mut self, active: bool) {
         self.overlay_mouse_only = active;
+    }
+
+    /// Enable or disable external prediction suppression (for example when a nested hop
+    /// reports a target password prompt, alt-screen, hidden cursor, or mouse mode).
+    ///
+    /// Returns any ANSI restore bytes needed to erase currently displayed speculative glyphs.
+    pub fn set_external_suppress(&mut self, suppressed: bool) -> Vec<u8> {
+        if self.external_suppress == suppressed {
+            return Vec::new();
+        }
+        self.external_suppress = suppressed;
+        self.clear_predictions()
+    }
+
+    /// Returns whether external prediction suppression is currently active.
+    #[must_use]
+    pub const fn external_suppress(&self) -> bool {
+        self.external_suppress
+    }
+
+    /// Reset speculative state and RTT/echo hysteresis on a nested session boundary
+    /// (entering or exiting an inner hop) so latency measurements from one hop do not
+    /// carry stale activation or underline state into another hop.
+    pub fn on_nested_session_transition(&mut self) -> Vec<u8> {
+        self.external_suppress = false;
+        let out = self.clear_predictions();
+        self.last_active = false;
+        self.activation.reset();
+        out
     }
 
     /// Wrap client-only floating overlay ANSI output so any currently rendered predictive echo

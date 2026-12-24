@@ -114,6 +114,10 @@ impl MultipathBond {
         };
 
         self.scheduler.mark_path_dead(dead_pid);
+        if self.auto_standby_on_inbound && self.scheduler.healthy_paths().is_empty() {
+            self.apply_non_standby_stalled(false, now_ms);
+        }
+        self.publish_standby_active();
 
         if newly_dead {
             self.failover_count += 1;
@@ -197,6 +201,19 @@ impl MultipathBond {
         }
         if let Some(m) = self.scheduler.get_metrics_mut(path_id) {
             m.last_seen_ms = now_ms;
+        }
+        if self.auto_standby_on_inbound {
+            if self.scheduler.is_path_standby(path_id) {
+                if !self.scheduler.is_standby_failover_active() {
+                    self.apply_non_standby_stalled(true, now_ms);
+                }
+            } else if self
+                .paths
+                .get(&path_id)
+                .is_some_and(|path| path.state == PathState::Degraded)
+            {
+                let _ = self.apply_path_stalled(path_id, false, now_ms);
+            }
         }
 
         if frame.is_ack() {

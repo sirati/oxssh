@@ -100,23 +100,32 @@ pub(super) async fn attach_via_ipc(
     .await?;
 
     let mut reader = CancelSafeFrameBuf::new();
-    let (session_id, replay_from_offset, truncated, last_input_seq, replay_count, already_exited) =
-        match reader.read_next::<IpcServerMsg>(&mut stream).await? {
-            Some(IpcServerMsg::AttachedHeader {
-                session_id,
-                replay_from_offset,
-                truncated,
-                last_input_seq,
-                replay_chunk_count,
-                already_exited,
-            }) => (
-                session_id,
-                replay_from_offset,
-                truncated,
-                last_input_seq,
-                replay_chunk_count as usize,
-                already_exited,
-            ),
+    let (
+        session_id,
+        replay_from_offset,
+        truncated,
+        last_input_seq,
+        replay_count,
+        already_exited,
+        nested_sock_bound,
+    ) = match reader.read_next::<IpcServerMsg>(&mut stream).await? {
+        Some(IpcServerMsg::AttachedHeader {
+            session_id,
+            replay_from_offset,
+            truncated,
+            last_input_seq,
+            replay_chunk_count,
+            already_exited,
+            nested_sock_bound,
+        }) => (
+            session_id,
+            replay_from_offset,
+            truncated,
+            last_input_seq,
+            replay_chunk_count as usize,
+            already_exited,
+            nested_sock_bound,
+        ),
             Some(IpcServerMsg::Error { kind, message }) => {
                 return Err(ipc_to_ox_error(kind, message));
             }
@@ -158,5 +167,6 @@ pub(super) async fn attach_via_ipc(
         events_rx,
         backend: AttachmentBackend::Ipc { cmd_tx },
         detached: false,
+        nested_sock_bound,
     })
 }

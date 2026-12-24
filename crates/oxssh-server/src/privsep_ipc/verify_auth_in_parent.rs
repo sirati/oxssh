@@ -176,10 +176,11 @@ pub(super) async fn verify_auth_in_parent(
             attempt_idx,
             timestamp_ms,
             client_nonce,
+            auth_secret,
         } => {
             // Always resolve verifier, parse presented key, check authorization & root policy,
-            // AND execute `verify_zero_rtt_fresh` (using fixed dummy Ed25519 key + dummy
-            // transcript if key parsing fails) without early returns.
+            // AND execute `verify_zero_rtt_fresh_bound` (strictly bound to `auth_secret` from
+            // the live TLS 1.3 handshake, using dummy key+sig on parse error) with no early returns.
             let verifier_res = resolve_authorized_keys_verifier(
                 server_cfg,
                 &cfg.overrides,
@@ -211,7 +212,7 @@ pub(super) async fn verify_auth_in_parent(
             };
 
             let sig_res = match &parsed_res {
-                Ok(presented) => verify_zero_rtt_fresh(
+                Ok(presented) => verify_zero_rtt_fresh_bound(
                     presented,
                     handshake_id,
                     attempt_idx,
@@ -219,12 +220,13 @@ pub(super) async fn verify_auth_in_parent(
                     &client_nonce,
                     &cfg.host_key.x25519_public_bytes(),
                     username,
+                    &auth_secret,
                     &signature_blob,
                 ),
                 Err(_) => {
                     let dummy_pk = dummy_ed25519_public_key();
-                    let dummy_sig = dummy_zero_rtt_fresh_signature();
-                    let _ = std::hint::black_box(verify_zero_rtt_fresh(
+                    let dummy_sig = dummy_zero_rtt_fresh_bound_signature();
+                    let _ = std::hint::black_box(verify_zero_rtt_fresh_bound(
                         &dummy_pk,
                         HandshakeId([0u8; 16]),
                         0,
@@ -232,6 +234,7 @@ pub(super) async fn verify_auth_in_parent(
                         &[0u8; 16],
                         &[0u8; 32],
                         "dummy",
+                        &[0u8; 32],
                         &dummy_sig,
                     ));
                     Err(OxError::AuthFailed("invalid public key".into()))
@@ -240,9 +243,12 @@ pub(super) async fn verify_auth_in_parent(
 
             let key_ok = parsed_res.is_ok();
             let authz_ok = authz_res.is_ok();
-            let sig_ok = sig_res.is_ok() && parsed_res.as_ref().is_ok_and(|key| {
-                authz_res.as_ref().is_ok_and(|p| p.accepts_verified_sshsig(key, &signature_blob))
-            });
+            let sig_ok = sig_res.is_ok()
+                && parsed_res.as_ref().is_ok_and(|key| {
+                    authz_res
+                        .as_ref()
+                        .is_ok_and(|p| p.accepts_verified_sshsig(key, &signature_blob))
+                });
             let all_ok = policy_ok & key_ok & authz_ok & sig_ok;
 
             if all_ok {

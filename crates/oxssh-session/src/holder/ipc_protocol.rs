@@ -53,6 +53,21 @@ pub(super) enum IpcClientMsg {
     Terminate {
         request_id: u64,
     },
+    GetNestedState {
+        request_id: u64,
+    },
+    SetNestedState {
+        request_id: u64,
+        hops: Vec<NestedHopEntry>,
+    },
+    SendNestedReply {
+        request_id: u64,
+        conn_id: u64,
+        payload: Vec<u8>,
+    },
+    ReplayUnackedNestedBeacons {
+        request_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -71,6 +86,7 @@ pub(super) enum IpcReplyPayload {
     InputAccepted(bool),
     Snapshot(Option<ScreenSnapshot>),
     ForegroundProcess(Option<ForegroundProcessInfo>),
+    NestedState(Vec<NestedHopEntry>),
     Err { kind: IpcErrorKind, message: String },
 }
 
@@ -86,6 +102,8 @@ pub(super) enum IpcServerMsg {
         last_input_seq: Option<u64>,
         replay_chunk_count: u32,
         already_exited: Option<i32>,
+        #[serde(default)]
+        nested_sock_bound: bool,
     },
     ReplayChunk(SessionDataChunk),
     Event(SessionEvent),
@@ -154,6 +172,21 @@ pub(super) enum IpcAttachmentCmd {
     Terminate {
         reply: oneshot::Sender<Result<()>>,
     },
+    GetNestedState {
+        reply: oneshot::Sender<Result<Vec<NestedHopEntry>>>,
+    },
+    SetNestedState {
+        hops: Vec<NestedHopEntry>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SendNestedReply {
+        conn_id: u64,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ReplayUnackedNestedBeacons {
+        reply: oneshot::Sender<Result<()>>,
+    },
     DropDetach,
 }
 
@@ -162,6 +195,7 @@ pub(super) enum PendingIpcReply {
     Bool(oneshot::Sender<Result<bool>>),
     Snapshot(oneshot::Sender<Result<Option<ScreenSnapshot>>>),
     ForegroundProcess(oneshot::Sender<Result<Option<ForegroundProcessInfo>>>),
+    NestedState(oneshot::Sender<Result<Vec<NestedHopEntry>>>),
 }
 
 pub(super) async fn send_replay(
@@ -179,6 +213,7 @@ pub(super) async fn send_replay(
             last_input_seq: attachment.last_input_seq(),
             replay_chunk_count: replay_chunks.len() as u32,
             already_exited: attachment.already_exited(),
+            nested_sock_bound: attachment.has_nested_socket(),
         },
     )
     .await?;

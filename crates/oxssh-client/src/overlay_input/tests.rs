@@ -202,3 +202,58 @@ fn stats_hud_drag_close_and_click_through_routing() {
         HudMouseAction::Consume
     );
 }
+
+#[test]
+fn audit4a_7_legacy_alert_clears_ghost_state_when_overlay_missing_on_timer_or_narrow_open() {
+    let sz = |c, r| oxssh_core::WindowSize {
+        cols: c,
+        rows: r,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let cleanup = std::sync::Arc::new(OverlayCleanupFlags::new());
+    let mut legacy = LegacyAlertState::new(sz(80, 24), std::sync::Arc::clone(&cleanup));
+    let _ = legacy.on_stdout(b"user@host:~$ ", None);
+    let t0 = std::time::Instant::now();
+    let open_ansi = legacy.open_alert("Alert", "Disk near full", false, t0, None);
+    assert!(!open_ansi.is_empty());
+    assert!(legacy.has_active_overlay() && legacy.is_alert_active());
+    assert!(legacy.next_deadline().is_some());
+
+    // Simulate overlay dropped out from under decoder before idle timer fires UpdateOverlay:
+    // poll_timers() MUST clear ghost alert state, deadlines, decoder, and revert screen flash!
+    let _ = legacy.decoder.as_mut().unwrap().dismiss_overlay();
+    assert!(!legacy.has_active_overlay() && legacy.is_alert_active());
+    let (timer_ansi, _) = legacy.poll_timers(t0 + std::time::Duration::from_secs(2), None);
+    assert!(
+        timer_ansi.windows(b"\x1b[?5l".len()).any(|w| w == b"\x1b[?5l"),
+        "dropped alert during idle UpdateOverlay must revert flash"
+    );
+    assert!(!legacy.is_alert_active());
+    assert!(legacy.next_deadline().is_none());
+    assert!(legacy.decoder.is_none());
+
+    // Opening on a narrow < 12 col terminal also clears ghost alert state immediately.
+    let mut narrow = LegacyAlertState::new(sz(10, 3), std::sync::Arc::new(OverlayCleanupFlags::new()));
+    let _ = narrow.on_stdout(b"$ ", None);
+    let _ = narrow.open_alert("Alert", "Too narrow", false, t0, None);
+    assert!(!narrow.has_active_overlay() && !narrow.is_alert_active());
+    assert!(narrow.next_deadline().is_none());
+    assert!(narrow.decoder.is_none());
+
+    // Dragging an active legacy alert via MoveTo keeps state consistent and updates anchor.
+    let mut drag_alert = LegacyAlertState::new(sz(80, 24), std::sync::Arc::new(OverlayCleanupFlags::new()));
+    let _ = drag_alert.on_stdout(b"\x1b[?1000h\x1b[?1006huser@host:~$ ", None);
+    let _ = drag_alert.open_alert("Alert", "Draggable", false, t0, None);
+    let rect = drag_alert
+        .decoder
+        .as_ref()
+        .unwrap()
+        .active_overlay_rect_screen()
+        .unwrap();
+    let press = format!("\x1b[<0;{};{}M", rect.col + 2, rect.row + 1);
+    let _ = drag_alert.filter_input(press.as_bytes(), t0, None);
+    let drag = format!("\x1b[<32;{};{}M", rect.col + 5, rect.row + 2);
+    let _ = drag_alert.filter_input(drag.as_bytes(), t0, None);
+    assert!(drag_alert.has_active_overlay() && drag_alert.is_alert_active());
+}

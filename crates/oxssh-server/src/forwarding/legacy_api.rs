@@ -8,17 +8,40 @@ pub(super) fn spawn_forward(
     detail: String,
     task: impl Future<Output = ()> + Send + 'static,
 ) {
+    spawn_forward_cancellable(uid, service, detail, None, task);
+}
+
+pub(super) fn spawn_forward_cancellable(
+    uid: Option<u32>,
+    service: oxssh_platform::inventory::Service,
+    detail: String,
+    cancel: Option<watch::Receiver<bool>>,
+    task: impl Future<Output = ()> + Send + 'static,
+) {
     tokio::spawn(async move {
+        let cancel_fut = async {
+            match cancel {
+                Some(mut rx) => {
+                    let _ = rx.wait_for(|v| *v).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         if let Some(uid) = uid {
             let mut handle =
                 oxssh_platform::inventory::Registration::track_as(uid, detail, false, service);
             tokio::select! {
                 biased;
-                _=handle.cancelled()=>{},
-                _=task=>{},
+                _ = handle.cancelled() => {}
+                _ = cancel_fut => {}
+                _ = task => {}
             }
         } else {
-            task.await;
+            tokio::select! {
+                biased;
+                _ = cancel_fut => {}
+                _ = task => {}
+            }
         }
     });
 }
@@ -30,7 +53,7 @@ pub fn spawn_ox_direct_tcp(
     recv: quinn::RecvStream,
     responder: OxChannelResponder,
 ) {
-    spawn_ox_direct_tcp_owned(None, policy, target_host, target_port, recv, responder)
+    spawn_ox_direct_tcp_owned(None, policy, target_host, target_port, recv, responder, None)
 }
 
 pub fn spawn_ox_direct_udp(
@@ -39,7 +62,7 @@ pub fn spawn_ox_direct_udp(
     target_port: u16,
     responder: OxUdpChannelResponder,
 ) {
-    spawn_ox_direct_udp_owned(None, policy, target_host, target_port, responder)
+    spawn_ox_direct_udp_owned(None, policy, target_host, target_port, responder, None)
 }
 
 pub async fn handle_ox_reverse_tcp_listen(

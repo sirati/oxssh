@@ -29,6 +29,7 @@ impl MultipathBond {
         let (delivered_tx, delivered_rx) =
             mpsc::channel::<DeliveredFrame>(cfg.delivered_channel_capacity.max(64));
         let (closed_path_tx, closed_path_rx) = mpsc::channel::<PathId>(128);
+        let (standby_active_tx, standby_active_rx) = watch::channel(false);
 
         let actor = Self {
             scheduler: MultipathScheduler::new(cfg.policy.clone()),
@@ -54,6 +55,8 @@ impl MultipathBond {
             redundant_copies_sent: 0,
             retransmits_sent: 0,
             failover_count: 0,
+            standby_active_tx,
+            auto_standby_on_inbound: false,
         };
 
         tokio::spawn(actor.run(cmd_rx, inbound_rx, closed_path_rx, delivered_tx));
@@ -62,8 +65,75 @@ impl MultipathBond {
             cmd_tx,
             inbound_tx,
             closed_path_tx,
+            standby_active_rx,
         };
         (handle, delivered_rx)
+    }
+
+    pub(super) fn publish_standby_active(&self) {
+        let active = self.scheduler.is_standby_failover_active();
+        if *self.standby_active_tx.borrow() != active {
+            self.standby_active_tx.send_replace(active);
+        }
+    }
+
+    pub(super) fn apply_path_stalled(
+        &mut self,
+        path_id: PathId,
+        stalled: bool,
+        now_ms: u64,
+    ) -> Result<()> {
+        let Some(path) = self.paths.get_mut(&path_id) else {
+            return Err(OxError::Transport(format!("unknown path {path_id}")));
+        };
+        if path.state == PathState::Dead || path.tx.is_none() {
+            return Ok(());
+        }
+        if stalled {
+            if path.state != PathState::Degraded {
+                path.state = PathState::Degraded;
+                path.outbound_queue.clear();
+                self.failover_count += 1;
+            }
+            self.scheduler.set_path_healthy(path_id, false);
+            self.publish_standby_active();
+            self.retransmit_orphaned_inflight(now_ms);
+        } else if path.state == PathState::Degraded {
+            let had_healthy = !self.scheduler.healthy_paths().is_empty();
+            path.state = if self.scheduler.is_path_standby(path_id) {
+                PathState::Standby
+            } else {
+                PathState::Active
+            };
+            self.scheduler.set_path_healthy(path_id, true);
+            self.publish_standby_active();
+            if !had_healthy {
+                self.retransmit_orphaned_inflight(now_ms);
+            }
+            self.drain_deferred_sends();
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_non_standby_stalled(&mut self, stalled: bool, now_ms: u64) {
+        let targets: Vec<PathId> = self
+            .paths
+            .iter()
+            .filter(|(pid, path)| {
+                !self.scheduler.is_path_standby(**pid)
+                    && path.state != PathState::Dead
+                    && path.tx.is_some()
+                    && if stalled {
+                        path.state != PathState::Degraded
+                    } else {
+                        path.state == PathState::Degraded
+                    }
+            })
+            .map(|(&pid, _)| pid)
+            .collect();
+        for pid in targets {
+            let _ = self.apply_path_stalled(pid, stalled, now_ms);
+        }
     }
 
     pub(super) fn now_us(&self) -> u64 {

@@ -59,6 +59,7 @@ pub(super) enum ServerMultipathCmd {
         group_id: MultipathGroupId,
         path_id: PathId,
         metrics: PathMetrics,
+        standby: bool,
         out_tx: mpsc::Sender<StripeFrame>,
         reply: oneshot::Sender<SiblingBondAttachResult>,
     },
@@ -102,6 +103,10 @@ pub struct OxMultipathHub {
     pub(super) groups: MultipathGroupHandle,
     pub(super) cmd_tx: mpsc::Sender<ServerMultipathCmd>,
     pub(super) auth_methods_handler: watch::Sender<Option<mpsc::Sender<AuthMethodsQueryRequest>>>,
+    pub(super) forward_resume_handler:
+        watch::Sender<Option<mpsc::Sender<ForwardResumeAuthRequest>>>,
+    pub(super) forward_grant_handler:
+        watch::Sender<Option<mpsc::Sender<ForwardGrantStreamRequest>>>,
 }
 
 /// Callback checking whether a username should be denied login due to `/run/nologin`
@@ -148,7 +153,9 @@ pub struct OxControlReply {
 /// Cloneable server-side handle for an authenticated `oxssh/1` connection.
 #[derive(Clone)]
 pub struct OxServerConnectionHandle {
-    pub(super) lease_handler: watch::Sender<Option<mpsc::Sender<LeaseOpen>>>,
+    pub(super) lease_handler: watch::Sender<LeaseHandlerState>,
+    pub(super) bound_permissions: watch::Sender<Option<AuthorizedPermissions>>,
+    pub(super) forward_cancel: watch::Sender<Arc<watch::Sender<bool>>>,
     pub(crate) relay_bytes: Arc<AtomicU64>,
     pub(crate) relay_registry: crate::trusted_relay::RelayRegistry,
     pub conn_id: OxConnectionId,
@@ -160,6 +167,11 @@ pub struct OxServerConnectionHandle {
     /// (`SessionReconnect` 0-RTT or `SessionResume` 1-RTT/0-RTT) and is strictly restricted
     /// to resuming/managing ONLY `sid` (never opening new sessions or touching other sessions).
     pub scoped_session_id: Option<SessionId>,
+    /// When `Some(grant_id)`, this connection authenticated via `AuthFrame::ForwardResume`
+    /// and is strictly restricted to forwarding (cannot open/resume/list/end sessions or
+    /// register 0-RTT challenges).
+    pub(super) forward_grant_id: Option<SessionId>,
+    pub(super) authed_pubkey_openssh: Option<String>,
     pub(super) auth_key_algorithm: Option<String>,
     pub(super) conn: quinn::Connection,
     pub(super) ctrl_out_tx: mpsc::Sender<OxMessage>,

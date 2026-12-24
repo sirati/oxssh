@@ -23,7 +23,7 @@ async fn test1_default_client_raw_pty_passthrough_zero_screendiff_zero_probing()
     let port = server.local_addr().port();
 
     // Explicitly verify default client capabilities have opt-in features OFF.
-    let params = make_connect_params(port, "alice", user_key);
+    let params = make_connect_params(port, "alice", user_key.clone());
     assert!(!params.capabilities.screen_diff);
     assert!(!params.capabilities.shell_assist);
     assert!(!params.capabilities.nested_passthrough);
@@ -127,5 +127,66 @@ async fn test1_default_client_raw_pty_passthrough_zero_screendiff_zero_probing()
     );
 
     client.close();
+
+    // Audit 3A #1: advertising client capability support (`screen_diff=true, shell_assist=true`)
+    // WITHOUT explicit `ScreenDiffControl(true)` / `ShellAssistConfig(true)` MUST remain 100%
+    // raw byte-exact passthrough (zero ScreenDiffFrame, zero ShellAssistPayload, zero probing)!
+    let mut cap_params = make_connect_params(port, "alice", user_key);
+    cap_params.capabilities.screen_diff = true;
+    cap_params.capabilities.shell_assist = true;
+    let cap_client = HandshakeRacer::connect(cap_params)
+        .await
+        .expect("connect with support capabilities")
+        .into_ox_quic()
+        .unwrap();
+    assert!(cap_client.capabilities().screen_diff);
+    assert!(cap_client.capabilities().shell_assist);
+
+    let (_sid2, _sec2, mut cap_sess) = cap_client.open_session(None, false).await.unwrap();
+    cap_sess
+        .request_pty("xterm-256color", WindowSize::default(), Vec::new())
+        .await
+        .unwrap();
+    cap_sess.request_exec(&script).await.unwrap();
+
+    let mut cap_raw = Vec::new();
+    let mut cap_exit = -1;
+    timeout(Duration::from_secs(10), async {
+        while let Some(msg) = cap_sess.recv_message().await.expect("recv") {
+            match msg {
+                OxMessage::SessionData {
+                    compressed_zstd,
+                    payload,
+                    ..
+                } => {
+                    let bytes = if compressed_zstd {
+                        oxssh_session::decompress_output(&payload, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                            .unwrap()
+                    } else {
+                        payload
+                    };
+                    cap_raw.extend_from_slice(&bytes);
+                }
+                OxMessage::ScreenDiffFrame { .. } => {
+                    panic!("capability support alone must NEVER auto-activate ScreenDiff!");
+                }
+                OxMessage::ShellAssistPayload { .. } => {
+                    panic!("capability support alone must NEVER auto-activate ShellAssist!");
+                }
+                OxMessage::ExitStatus { code } => {
+                    cap_exit = code;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("capability-support raw PTY session timed out");
+    assert_eq!(cap_exit, 0);
+    assert!(String::from_utf8_lossy(&cap_raw).contains("PROBE_CHECK=CLEAN"));
+    assert!(cap_raw.windows(raw_apc.len()).any(|w| w == raw_apc.as_slice()));
+
+    cap_client.close();
     server.shutdown().await;
 }

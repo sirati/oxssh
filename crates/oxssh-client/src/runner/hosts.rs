@@ -4,16 +4,21 @@ use super::*;
 // Connection Establishment (Direct, ProxyJump, ProxyCommand)
 // ============================================================================
 
+pub(super) fn is_fatal_connect_error(err: &OxError) -> bool {
+    matches!(
+        err,
+        OxError::HostKeyMismatch(_) | OxError::ReplayRejected(_) | OxError::Config(_)
+    )
+}
+
 pub(super) async fn connect_with_config(
     args: &CliArgs,
     resolved: &ResolvedHostConfig,
     zero_rtt: Option<ZeroRttClientSpec>,
-    forward_secret_batch: Option<&SealedSpearheadBatch>,
+    forward_secret_builder: Option<ForwardSecretZeroRttBuilder>,
 ) -> Result<(RacedConnection, ConnectParams, Vec<JumpConnectSpec>)> {
     let mut params = build_connect_params(resolved, zero_rtt)?;
-    if let Some(batch) = forward_secret_batch {
-        params.set_forward_secret_zero_rtt(batch);
-    }
+    params.forward_secret_zero_rtt_builder = forward_secret_builder;
 
     // Resolve ProxyJump hops via `ClientConfigLoader` if configured.
     let mut jump_specs = Vec::new();
@@ -131,7 +136,7 @@ pub(super) async fn connect_with_config(
                 return Ok((conn, params, jump_specs));
             }
             Err(e) => {
-                if matches!(e, OxError::HostKeyMismatch(_) | OxError::Config(_)) {
+                if is_fatal_connect_error(&e) {
                     return Err(e);
                 }
                 if args.wait_for_network {
@@ -154,6 +159,7 @@ pub(super) async fn connect_with_config(
                     debug!(attempt, error = %e, "waiting for network/auth during terminal session restore");
                     params.prebuilt_zero_rtt_envelope = None;
                     params.forward_secret_zero_rtt_envelopes = None;
+                    params.forward_secret_zero_rtt_builder = None;
                     params.handshake_id = None;
                     tokio::select! {
                         biased;
@@ -183,6 +189,7 @@ pub(super) async fn connect_with_config(
                 // Clear any single-use 0-RTT override on retry so a burned challenge is never reused.
                 params.prebuilt_zero_rtt_envelope = None;
                 params.forward_secret_zero_rtt_envelopes = None;
+                params.forward_secret_zero_rtt_builder = None;
                 params.handshake_id = None;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }

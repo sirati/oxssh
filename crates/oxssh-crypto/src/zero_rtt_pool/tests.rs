@@ -28,9 +28,11 @@ fn sample_resume_intent() -> ZeroRttIntent {
 }
 
 mod burns_and_zeroizes_after_sibling_tests;
+mod concurrent_vault_pop_tests;
 mod ed25519_resume_envelope_fits_well_tests;
 mod host_key_rotation_invalidates_all_tests;
 mod parallel_spearheads_unlinkable_replay_rejected_tests;
 mod session_scoped_challenges_strict_scoping_tests;
 mod sharded_blinded_tag_unlinkability_full_tests;
 mod ssh_agent_single_touch_across_tests;
+mod tls_bound_general_login_tests;

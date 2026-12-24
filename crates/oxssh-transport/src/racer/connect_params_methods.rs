@@ -41,6 +41,7 @@ impl ConnectParams {
             handshake_id: None,
             prebuilt_zero_rtt_envelope: None,
             forward_secret_zero_rtt_envelopes: None,
+            forward_secret_zero_rtt_builder: None,
             redundancy_mode: RedundancyMode::Auto,
             udpmux_links: DEFAULT_UDPMUX_LINKS,
             ssh3_url_path: DEFAULT_SSH3_URL_PATH.to_owned(),
@@ -119,8 +120,11 @@ impl ConnectParams {
                 .saturating_mul(2);
             params.idle_timeout_secs = params.idle_timeout_secs.max(alive_window);
         }
-        params.capabilities.screen_diff = resolved.screen_diff != ScreenDiffMode::No;
-        params.capabilities.shell_assist = resolved.shell_assist;
+        // Always advertise client *support* for ScreenDiff and ShellAssist so `Capabilities::intersect`
+        // reflects exact server policy even on default-off sessions and inner hops (activation still
+        // requires explicit `ScreenDiffControl(true)` / `ShellAssistConfig(true)`).
+        params.capabilities.screen_diff = true;
+        params.capabilities.shell_assist = true;
         params.capabilities.nested_passthrough = resolved.nested_terminal_passthrough;
         params.capabilities.multipath = resolved.multipath != MultipathMode::Off;
         params.require_post_quantum = resolved.require_post_quantum;
@@ -174,6 +178,20 @@ impl ConnectParams {
     pub fn set_forward_secret_zero_rtt(&mut self, batch: &SealedSpearheadBatch) {
         self.handshake_id = Some(batch.handshake_id);
         self.forward_secret_zero_rtt_envelopes = Some(batch.envelopes.clone());
+    }
+
+    /// Returns `true` when 0-RTT authentication requires live post-TLS SSH signing
+    /// (`GeneralLogin` challenge builder or v1 `FreshConnect`), so dual-UDP races run a single
+    /// primary attempt and never double-prompt `ssh-agent` / 1Password / FIDO2.
+    pub(super) fn uses_live_signed_zero_rtt(&self) -> bool {
+        self.forward_secret_zero_rtt_builder.is_some()
+            || matches!(
+                self.zero_rtt,
+                Some(ZeroRttClientSpec {
+                    intent: ZeroRttClientIntent::FreshConnect { .. },
+                    ..
+                })
+            )
     }
 
     pub(super) fn build_ssh2_client_config(&self) -> Ssh2ClientConfig {

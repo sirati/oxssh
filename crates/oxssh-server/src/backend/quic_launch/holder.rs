@@ -8,7 +8,10 @@ pub(super) struct CommandSetup {
     pub(super) cwd: Option<PathBuf>,
     pub(super) pre_screen_diff: Option<(bool, bool)>,
     pub(super) pre_shell_assist: Option<(bool, bool, u32)>,
+    pub(super) pre_nested_host_config: Option<(bool, bool, bool, bool)>,
     pub(super) is_interactive_shell: bool,
+    pub(super) nested_sock_path: Option<PathBuf>,
+    pub(super) nested_sock_dir: Option<PathBuf>,
 }
 
 pub(super) async fn start(
@@ -24,7 +27,10 @@ pub(super) async fn start(
         cwd,
         pre_screen_diff,
         pre_shell_assist,
+        pre_nested_host_config,
         is_interactive_shell,
+        nested_sock_path,
+        nested_sock_dir,
     } = command;
     let is_pty = pty_spec.is_some();
     let initial_size = pty_spec.as_ref().map(|p| p.size).unwrap_or_default();
@@ -50,6 +56,8 @@ pub(super) async fn start(
                 ring_capacity: DEFAULT_SESSION_RING_BYTES,
                 survival_bind_ip: Some(ctx.server_addr.ip()),
                 require_post_quantum: ctx.require_post_quantum,
+                nested_sock_path,
+                nested_sock_dir,
             },
             ctx.conn.peer_addr.ip(),
             &ctx.account,
@@ -111,6 +119,15 @@ pub(super) async fn start(
             return;
         }
     };
+    if ctx.persist {
+        let _ = ctx
+            .runtime_ctrl_tx
+            .send(RuntimeControlCmd::RegisterAttachedSession(
+                ctx.conn.conn_id,
+                spawned.session_id,
+            ))
+            .await;
+    }
 
     // Deliver the detached `--session-holder`'s direct survival endpoint over the authenticated
     // primary `oxssh/1` control stream right after attaching!
@@ -143,21 +160,20 @@ pub(super) async fn start(
             });
     }
 
-    // Opt-in double-sided ScreenDiff: strictly dormant when client leaves `screen_diff == false`.
+    // Opt-in double-sided ScreenDiff: strictly dormant until the client explicitly sends
+    // `ScreenDiffControl(true)` and always gated on server-negotiated `screen_diff` policy.
     let mut screen_diff_enabled = false;
-    if is_pty {
-        if let Some((enabled, full_resync)) = pre_screen_diff {
-            if enabled {
-                let _ = att.take_replay_chunks();
-            }
-            if att.set_screen_diff(enabled, full_resync).await.is_ok() {
-                screen_diff_enabled = enabled;
-            }
-        } else if ctx.conn.capabilities.screen_diff {
+    if is_pty && let Some((enabled, full_resync)) = pre_screen_diff {
+        let effective_enabled = enabled && ctx.conn.capabilities.screen_diff;
+        if effective_enabled {
             let _ = att.take_replay_chunks();
-            if att.set_screen_diff(true, false).await.is_ok() {
-                screen_diff_enabled = true;
-            }
+        }
+        if att
+            .set_screen_diff(effective_enabled, full_resync && effective_enabled)
+            .await
+            .is_ok()
+        {
+            screen_diff_enabled = effective_enabled;
         }
     }
 
@@ -198,13 +214,13 @@ pub(super) async fn start(
 
     let (shell_assist_enabled, nested_passthrough_enabled, max_history) =
         if let Some((enabled, nested, max_h)) = pre_shell_assist {
-            (enabled, nested, (max_h as usize).max(1))
-        } else {
             (
-                ctx.conn.capabilities.shell_assist,
-                ctx.conn.capabilities.nested_passthrough,
-                1000,
+                enabled && ctx.conn.capabilities.shell_assist,
+                nested,
+                (max_h as usize).max(1),
             )
+        } else {
+            (false, false, 1000)
         };
     let assist_cfg = ShellAssistSessionConfig {
         is_pty,
@@ -220,6 +236,22 @@ pub(super) async fn start(
         bandwidth_tier: connection_bandwidth_tier(&ctx.conn),
     };
 
+    let mut assist = ShellAssistController::new(assist_cfg);
+    assist.set_allow_screen_diff(ctx.conn.capabilities.screen_diff);
+    let _ = assist.set_allow_local_shell_assist(ctx.conn.capabilities.shell_assist);
+    let _ = assist.set_local_screen_diff_active(screen_diff_enabled);
+    if let Some((predict_active, sd_active, sa_active, upstream_sd_active)) = pre_nested_host_config
+    {
+        let _ = assist.handle_nested_host_config_with_upstream(
+            predict_active,
+            sd_active,
+            sa_active,
+            upstream_sd_active,
+        );
+    } else if is_pty && screen_diff_enabled {
+        let _ = assist.handle_nested_host_config(false, true, shell_assist_enabled);
+    }
+
     let ended = bridge_ox_session_attachment_shifted(
         att,
         send,
@@ -227,7 +259,9 @@ pub(super) async fn start(
         ctx.conn.capabilities.zstd_compression,
         ctx.persist,
         offset_shift,
-        ShellAssistController::new(assist_cfg),
+        assist,
+        false,
+        screen_diff_enabled,
     )
     .await;
     if ended {
@@ -237,8 +271,17 @@ pub(super) async fn start(
         }
         let _ = ctx
             .runtime_ctrl_tx
-            .try_send(RuntimeControlCmd::SessionEnded {
+            .send(RuntimeControlCmd::SessionEnded {
                 session_id: spawned.session_id,
-            });
+            })
+            .await;
+    } else if ctx.persist && ctx.conn.connection().close_reason().is_none() {
+        let _ = ctx
+            .runtime_ctrl_tx
+            .send(RuntimeControlCmd::UnregisterAttachedSession(
+                ctx.conn.conn_id,
+                spawned.session_id,
+            ))
+            .await;
     }
 }

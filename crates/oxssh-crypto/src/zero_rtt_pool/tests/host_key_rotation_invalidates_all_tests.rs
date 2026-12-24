@@ -160,19 +160,37 @@ fn pluggable_sealer_backends_and_fallback_never_fail() {
     let dir = unique_temp_dir("sealers");
 
     let default_sealer = default_vault_sealer(&dir).unwrap();
+    assert_eq!(
+        default_sealer.backend_name(),
+        "local-file",
+        "default_vault_sealer must report local-file and never falsely claim hardware/OS sealing"
+    );
     let ct = default_sealer.seal(b"secret-vault-data").unwrap();
     assert_ne!(ct, b"secret-vault-data");
     assert_eq!(default_sealer.unseal(&ct).unwrap(), b"secret-vault-data");
 
+    let vault = ClientChallengeVault::open_default(&dir).unwrap();
+    assert_eq!(vault.backend_name(), "local-file");
+
+    assert!(!Tpm2Sealer::is_available());
+    assert!(!Tpm2Sealer::is_available_at(Path::new("/dev/tpmrm0")));
     let tpm = Tpm2Sealer::open_or_fallback(&dir).unwrap();
+    assert!(!tpm.is_active());
+    assert_eq!(tpm.backend_name(), "local-file");
     let ct2 = tpm.seal(b"tpm-test").unwrap();
     assert_eq!(tpm.unseal(&ct2).unwrap(), b"tpm-test");
 
+    assert!(!MacOsKeychainSealer::is_available());
     let mac = MacOsKeychainSealer::open_or_fallback(&dir).unwrap();
+    assert!(!mac.is_active());
+    assert_eq!(mac.backend_name(), "local-file");
     let ct3 = mac.seal(b"mac-test").unwrap();
     assert_eq!(mac.unseal(&ct3).unwrap(), b"mac-test");
 
+    assert!(!WindowsDpapiSealer::is_available());
     let win = WindowsDpapiSealer::open_or_fallback(&dir).unwrap();
+    assert!(!win.is_active());
+    assert_eq!(win.backend_name(), "local-file");
     let ct4 = win.seal(b"win-test").unwrap();
     assert_eq!(win.unseal(&ct4).unwrap(), b"win-test");
 

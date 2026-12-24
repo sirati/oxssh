@@ -1,78 +1,147 @@
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
+fn notify_writer_stopped_by_peer(
+    stopped_flag: &AtomicBool,
+    event_tx: &mpsc::Sender<OxSessionEvent>,
+    code: quinn::VarInt,
+) {
+    diag_debug1!(
+        "OxQuic session send stream stopped by peer (error {code}); continuing read half."
+    );
+    debug!(
+        error_code = code.into_inner(),
+        "OxQuic session send stream stopped by peer"
+    );
+    stopped_flag.store(true, Ordering::Release);
+    if let Err(mpsc::error::TrySendError::Full(ev)) =
+        event_tx.try_send(OxSessionEvent::WriterStoppedByPeer)
+    {
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(ev).await;
+        });
+    }
+}
+
+enum StreamWriteOutcome {
+    Done(Result<()>),
+    EventChannelClosed,
+}
+
+async fn run_stream_write(
+    fut: impl std::future::Future<Output = Result<()>>,
+    conn: &quinn::Connection,
+    event_tx: &mpsc::Sender<OxSessionEvent>,
+) -> StreamWriteOutcome {
+    tokio::select! {
+        res = fut => StreamWriteOutcome::Done(res),
+        reason = conn.closed() => StreamWriteOutcome::Done(Err(OxError::Io(io::Error::from(
+            quinn::WriteError::ConnectionLost(reason),
+        )))),
+        _ = event_tx.closed() => StreamWriteOutcome::EventChannelClosed,
+    }
+}
+
 pub(super) fn spawn_session_writer(
-    mut writer: OxSessionWriter,
+    writer: OxSessionWriter,
+    conn: quinn::Connection,
     event_tx: mpsc::Sender<OxSessionEvent>,
-    write_timeout: Duration,
-) -> mpsc::Sender<SessionWriteCmd> {
+    _write_timeout: Duration,
+) -> (mpsc::Sender<SessionWriteCmd>, Arc<AtomicBool>) {
     let (write_tx, mut write_rx) = mpsc::channel::<SessionWriteCmd>(256);
+    let writer_stopped = Arc::new(AtomicBool::new(false));
+    let stopped_flag = Arc::clone(&writer_stopped);
     tokio::spawn(async move {
+        let mut writer = Some(writer);
         let mut finished = false;
-        while let Some(cmd) = write_rx.recv().await {
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                maybe_cmd = write_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break; };
+                    cmd
+                }
+                stopped_res = async {
+                    match writer.as_ref() {
+                        Some(w) => w.stopped().await,
+                        None => std::future::pending().await,
+                    }
+                }, if !finished && writer.is_some() => {
+                    match stopped_res {
+                        Ok(Some(code))
+                            if code.into_inner() == 0 && conn.close_reason().is_none() =>
+                        {
+                            notify_writer_stopped_by_peer(&stopped_flag, &event_tx, code);
+                            finished = true;
+                            writer = None;
+                        }
+                        Ok(Some(code)) => {
+                            let err = OxError::Io(io::Error::from(
+                                quinn::WriteError::Stopped(code),
+                            ));
+                            let _ = event_tx.send(OxSessionEvent::WriteFailed(err)).await;
+                            break;
+                        }
+                        Ok(None) => {
+                            finished = true;
+                            writer = None;
+                        }
+                        Err(err) => {
+                            let _ = event_tx
+                                .send(OxSessionEvent::WriteFailed(OxError::Io(io::Error::from(
+                                    err,
+                                ))))
+                                .await;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            };
             if finished {
-                // Once local stdin EOF finished the QUIC send stream, ignore trailing
-                // periodic `SessionAck` / control frames instead of triggering a bogus
-                // `ClosedStream` reconnect on a healthy half-closed session!
+                // Once local stdin EOF finished the QUIC send stream or the peer stopped
+                // only the send half (`STOP_SENDING(0)`), ignore trailing frames instead of
+                // triggering a bogus disconnect on a healthy half-closed session.
                 continue;
             }
-            let res: Result<()> = match cmd {
+            let Some(ref mut w) = writer else {
+                finished = true;
+                continue;
+            };
+            let outcome = match cmd {
                 SessionWriteCmd::Input { seq, payload } => {
-                    match tokio::time::timeout(write_timeout, writer.send_input(seq, payload)).await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(OxError::Timeout(
-                            "timed out writing session input to QUIC stream".into(),
-                        )),
-                    }
+                    run_stream_write(w.send_input(seq, payload), &conn, &event_tx).await
                 }
                 SessionWriteCmd::Ack(offset) => {
-                    match tokio::time::timeout(write_timeout, writer.send_ack(offset)).await {
-                        Ok(r) => r,
-                        Err(_) => Err(OxError::Timeout(
-                            "timed out writing session ack to QUIC stream".into(),
-                        )),
-                    }
+                    run_stream_write(w.send_ack(offset), &conn, &event_tx).await
                 }
                 SessionWriteCmd::WindowChange(size) => {
-                    match tokio::time::timeout(write_timeout, writer.window_change(size)).await {
-                        Ok(r) => r,
-                        Err(_) => Err(OxError::Timeout(
-                            "timed out writing window resize to QUIC stream".into(),
-                        )),
-                    }
+                    run_stream_write(w.window_change(size), &conn, &event_tx).await
                 }
                 SessionWriteCmd::ScreenDiffControl {
                     enabled,
                     request_full_resync,
                 } => {
-                    match tokio::time::timeout(
-                        write_timeout,
-                        writer.send_screen_diff_control(enabled, request_full_resync),
+                    run_stream_write(
+                        w.send_screen_diff_control(enabled, request_full_resync),
+                        &conn,
+                        &event_tx,
                     )
                     .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(OxError::Timeout(
-                            "timed out writing screen-diff control to QUIC stream".into(),
-                        )),
-                    }
                 }
                 SessionWriteCmd::ShellAssistConfig {
                     enabled,
                     nested_passthrough,
                     max_history,
                 } => {
-                    match tokio::time::timeout(
-                        write_timeout,
-                        writer.send_shell_assist_config(enabled, nested_passthrough, max_history),
+                    run_stream_write(
+                        w.send_shell_assist_config(enabled, nested_passthrough, max_history),
+                        &conn,
+                        &event_tx,
                     )
                     .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(OxError::Timeout(
-                            "timed out writing shell-assist config to QUIC stream".into(),
-                        )),
-                    }
                 }
                 SessionWriteCmd::ShellAssistPrefetch {
                     prefix,
@@ -80,52 +149,55 @@ pub(super) fn spawn_session_writer(
                     max_candidates,
                     max_depth,
                 } => {
-                    match tokio::time::timeout(
-                        write_timeout,
-                        writer.send_shell_assist_prefetch(
+                    run_stream_write(
+                        w.send_shell_assist_prefetch(
                             prefix,
                             is_filepath,
                             max_candidates,
                             max_depth,
                         ),
+                        &conn,
+                        &event_tx,
                     )
                     .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(OxError::Timeout(
-                            "timed out writing shell-assist prefetch to QUIC stream".into(),
-                        )),
-                    }
                 }
                 SessionWriteCmd::ShellAssistPayload {
                     compressed_zstd,
                     payload,
                 } => {
-                    match tokio::time::timeout(
-                        write_timeout,
-                        writer.send_shell_assist_payload(compressed_zstd, payload),
+                    run_stream_write(
+                        w.send_shell_assist_payload(compressed_zstd, payload),
+                        &conn,
+                        &event_tx,
                     )
                     .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(OxError::Timeout(
-                            "timed out writing shell-assist payload to QUIC stream".into(),
-                        )),
-                    }
                 }
                 SessionWriteCmd::Finish => {
                     finished = true;
-                    let _ = writer.finish();
-                    Ok(())
+                    let _ = w.finish();
+                    StreamWriteOutcome::Done(Ok(()))
                 }
             };
+            let res = match outcome {
+                StreamWriteOutcome::Done(res) => res,
+                StreamWriteOutcome::EventChannelClosed => break,
+            };
             if let Err(err) = res {
+                if let Some(code) = OxSessionWriter::stopped_by_peer_code(&err)
+                    && code.into_inner() == 0
+                    && conn.close_reason().is_none()
+                {
+                    notify_writer_stopped_by_peer(&stopped_flag, &event_tx, code);
+                    finished = true;
+                    writer = None;
+                    continue;
+                }
                 let _ = event_tx.send(OxSessionEvent::WriteFailed(err)).await;
                 break;
             }
         }
     });
-    write_tx
+    (write_tx, writer_stopped)
 }
 
 impl RecentInputBuffer {

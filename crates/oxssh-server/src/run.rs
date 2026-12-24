@@ -82,10 +82,42 @@ pub(super) async fn run(cli: OxsshdCli) -> Result<()> {
         let cfg = load_and_apply_config(&cli)?;
         let data_dir = resolve_data_dir(&cli);
         let sessions_dir = resolve_sessions_dir(&cli);
-        let privsep = PrivsepAuthHandle::over_ipc(tokio::io::stdin(), tokio::io::stdout());
         let (stop_tx, stop_rx) = watch::channel(false);
         let stop_signal = tokio::spawn(wait_for_shutdown_signal(stop_tx));
-        let res = run_privsep_net_child(cfg, data_dir, sessions_dir, privsep, stop_rx).await;
+        #[cfg(unix)]
+        let res = {
+            // Drop privileges to `privsep_user` FIRST, before receiving pre-bound sockets
+            // or processing any IPC / untrusted network traffic.
+            oxssh_server::drop_to_privsep_user(&cfg.privsep_user)?;
+            let mut ipc_stream =
+                oxssh_server::privsep_ipc::adopt_privsep_ipc_stream_from_stdin()?;
+            let prebound = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                oxssh_server::privsep_ipc::recv_prebound_listeners(&mut ipc_stream),
+            )
+            .await
+            .map_err(|_| {
+                oxssh_core::OxError::Timeout(
+                    "timed out receiving pre-bound listener sockets from privsep parent".into(),
+                )
+            })??;
+            let (ipc_read, ipc_write) = ipc_stream.into_split();
+            let privsep = PrivsepAuthHandle::over_ipc(ipc_read, ipc_write);
+            oxssh_server::backend::run_privsep_net_child_with_prebound(
+                cfg,
+                data_dir,
+                sessions_dir,
+                privsep,
+                Some(prebound),
+                stop_rx,
+            )
+            .await
+        };
+        #[cfg(not(unix))]
+        let res = {
+            let privsep = PrivsepAuthHandle::over_ipc(tokio::io::stdin(), tokio::io::stdout());
+            run_privsep_net_child(cfg, data_dir, sessions_dir, privsep, stop_rx).await
+        };
         stop_signal.abort();
         res?;
         return Ok(());

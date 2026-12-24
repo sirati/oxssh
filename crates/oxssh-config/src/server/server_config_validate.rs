@@ -221,6 +221,8 @@ impl ServerConfig {
             permit_tty: self.permit_tty,
             permit_open: self.permit_open.clone(),
             permit_listen: self.permit_listen.clone(),
+            extra_permit_open: Vec::new(),
+            extra_permit_listen: Vec::new(),
             disable_forwarding: self.disable_forwarding,
             force_command: self.force_command.clone(),
             chroot_directory: self.chroot_directory.clone(),

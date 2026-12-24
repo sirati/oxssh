@@ -22,8 +22,11 @@ async fn test2_opt_in_screen_diff_decodes_matching_pty_output() {
     .expect("start server");
     let port = server.local_addr().port();
 
-    // 2a. Dynamic opt-in via `OxMessage::ScreenDiffControl { enabled: true, request_full_resync: true }`.
-    let client = HandshakeRacer::connect(make_connect_params(port, "alice", user_key.clone()))
+    // 2a. Dynamic opt-in via `OxMessage::ScreenDiffControl { enabled: true, request_full_resync: true }`
+    //     when server-negotiated capability permits ScreenDiff.
+    let mut dyn_params = make_connect_params(port, "alice", user_key.clone());
+    dyn_params.capabilities.screen_diff = true;
+    let client = HandshakeRacer::connect(dyn_params)
         .await
         .expect("connect")
         .into_ox_quic()
@@ -145,6 +148,40 @@ async fn test2_opt_in_screen_diff_decodes_matching_pty_output() {
     );
     client.close();
 
+    // 2a-sec. When negotiated `capabilities.screen_diff == false`, ScreenDiffControl(true) is refused
+    //         and output stays raw `SessionData` (Audit 2A Finding #4).
+    let mut blocked_params = make_connect_params(port, "alice", user_key.clone());
+    blocked_params.capabilities.screen_diff = false;
+    let blocked_client = HandshakeRacer::connect(blocked_params)
+        .await
+        .expect("connect without screen_diff cap")
+        .into_ox_quic()
+        .unwrap();
+    let (_bsid, _bsec, mut bsess) = blocked_client.open_session(None, false).await.unwrap();
+    bsess
+        .request_pty("xterm-256color", win, Vec::new())
+        .await
+        .unwrap();
+    bsess.send_screen_diff_control(true, true).await.unwrap();
+    bsess.request_exec("printf 'RAW_ONLY_OK\\n'").await.unwrap();
+    let mut saw_raw = false;
+    timeout(Duration::from_secs(5), async {
+        while let Some(msg) = bsess.recv_message().await.expect("recv") {
+            match msg {
+                OxMessage::ScreenDiffFrame { .. } => {
+                    panic!("server must NOT emit ScreenDiffFrame when screen_diff capability is false");
+                }
+                OxMessage::SessionData { .. } => saw_raw = true,
+                OxMessage::ExitStatus { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("raw-only check timed out");
+    assert!(saw_raw, "expected raw SessionData when screen_diff capability is disabled");
+    blocked_client.close();
+
     // 2b. Capability-negotiated opt-in (`Capabilities.screen_diff = true`) across reconnect/resume!
     let mut cap_params = make_connect_params(port, "alice", user_key.clone());
     cap_params.capabilities.screen_diff = true;
@@ -162,6 +199,7 @@ async fn test2_opt_in_screen_diff_decodes_matching_pty_output() {
     s1.request_pty("xterm-256color", win, Vec::new())
         .await
         .unwrap();
+    s1.send_screen_diff_control(true, true).await.unwrap();
     s1.request_exec("printf '\\033[2J\\033[1;1HPERSIST_DIFF_BEFORE'; read x; printf '\\033[2;1HPERSIST_DIFF_AFTER=%s' \"$x\"; sleep 0.1")
         .await
         .unwrap();
@@ -197,6 +235,7 @@ async fn test2_opt_in_screen_diff_decodes_matching_pty_output() {
         .unwrap();
 
     let (_info, mut s2) = client3.resume_session(sid, sec, 0).await.expect("resume");
+    s2.send_screen_diff_control(true, true).await.unwrap();
     let mut dec3 = ClientScreenDecoder::new(win);
     let mut resumed_full_resync = false;
     timeout(Duration::from_secs(5), async {

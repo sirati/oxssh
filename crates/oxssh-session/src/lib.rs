@@ -30,11 +30,12 @@ pub use forward_buf::{
     StreamChunk, StreamFrame, StreamResumeState,
 };
 pub use holder::{
-    AttachAuth, DirectSurvivalEndpoint, MAX_SESSION_DATA_CHUNK, ScreenDiffChunk, SessionAttachment,
-    SessionCommand, SessionConfig, SessionDataChunk, SessionEvent, SessionHolder,
-    SessionHolderHandle, SessionInfo, SessionProcess, SessionRegistryActor, SessionRegistryHandle,
-    apply_linux_user_runtime_env, default_sessions_dir, generate_resume_secret,
-    generate_session_id, parse_session_id_hex, session_ipc_path,
+    AttachAuth, BoundNestedSocket, DirectSurvivalEndpoint, MAX_NESTED_IPC_FRAME_BYTES,
+    MAX_SESSION_DATA_CHUNK, NestedHopEntry, ScreenDiffChunk, SessionAttachment, SessionCommand,
+    SessionConfig, SessionDataChunk, SessionEvent, SessionHolder, SessionHolderHandle, SessionInfo,
+    SessionProcess, SessionRegistryActor, SessionRegistryHandle, apply_linux_user_runtime_env,
+    bind_nested_socket, default_sessions_dir, generate_resume_secret, generate_session_id,
+    parse_session_id_hex, prepare_nested_sock_path, session_ipc_path,
 };
 #[cfg(target_os = "linux")]
 pub use holder::apply_linux_user_runtime_env_with_base;

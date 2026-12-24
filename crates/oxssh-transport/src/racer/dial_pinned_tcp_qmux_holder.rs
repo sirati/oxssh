@@ -5,17 +5,23 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
     params: &DirectHolderConnectParams,
     handshake_id: HandshakeId,
     attempt_idx: u8,
-) -> Result<OxQuicClient> {
+) -> Result<(OxQuicClient, Arc<watch::Sender<bool>>)> {
     let num_links = params.tcp_companion_links.max(1);
     let token = random_session_token();
     let (pool, inbound_rx) = MuxPool::spawn(MuxPoolConfig {
         num_links,
         ..MuxPoolConfig::default()
     })?;
-    let connector = Arc::new(
-        TcpLinkConnector::new(tcp_addr, token, num_links as u16)
-            .with_connect_timeout(params.connect_timeout),
-    );
+    let (probe_confirmed_tx, probe_confirmed_rx) = watch::channel(false);
+    let (qmux_rejected_tx, mut qmux_rejected_rx) = watch::channel(false);
+    let connector = Arc::new(ProbeGatedTcpMuxConnector {
+        addr: tcp_addr,
+        session_token: token,
+        total_slots: num_links as u16,
+        connect_timeout: params.connect_timeout,
+        probe_confirmed_rx,
+        qmux_rejected_tx,
+    });
     let supervisors = spawn_link_supervisors_with_config(
         pool.clone(),
         connector,
@@ -26,7 +32,18 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
         },
     );
 
-    if pool.wait_for_links(1, params.connect_timeout).await == 0 {
+    let link_ready = tokio::select! {
+        biased;
+        res = qmux_rejected_rx.changed() => {
+            if res.is_ok() && *qmux_rejected_rx.borrow() {
+                false
+            } else {
+                pool.wait_for_links(1, params.connect_timeout).await >= 1
+            }
+        }
+        up = pool.wait_for_links(1, params.connect_timeout) => up >= 1,
+    };
+    if !link_ready || *qmux_rejected_rx.borrow() {
         supervisors.shutdown().await;
         let _ = pool.shutdown().await;
         return Err(OxError::Transport(format!(
@@ -59,14 +76,31 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
         let connecting = endpoint.connect(tcp_addr, sni).map_err(|e| {
             OxError::Transport(format!("direct holder QMUX connect setup failed: {e}"))
         })?;
-        let conn = tokio::time::timeout(params.connect_timeout, connecting)
-            .await
-            .map_err(|_| {
-                OxError::Timeout(format!(
-                    "direct holder QMUX handshake to {tcp_addr} timed out"
-                ))
-            })?
-            .map_err(map_quinn_connect_err)?;
+        let conn = tokio::select! {
+            biased;
+            () = async {
+                loop {
+                    if *qmux_rejected_rx.borrow() {
+                        return;
+                    }
+                    if qmux_rejected_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                return Err(OxError::Protocol(format!(
+                    "direct holder at {tcp_addr} rejected QMUX during QUIC handshake"
+                )));
+            }
+            r = tokio::time::timeout(params.connect_timeout, connecting) => {
+                r.map_err(|_| {
+                    OxError::Timeout(format!(
+                        "direct holder QMUX handshake to {tcp_addr} timed out"
+                    ))
+                })?
+                .map_err(map_quinn_connect_err)?
+            }
+        };
 
         let opts = OxHandshakeOptions {
             handshake_id,
@@ -77,6 +111,7 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
             zero_rtt: None,
             prebuilt_zero_rtt_envelope: None,
             forward_secret_zero_rtt_envelopes: None,
+            forward_secret_zero_rtt_builder: None,
             timeout: params.connect_timeout,
         };
         OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts).await
@@ -85,13 +120,14 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
 
     match connect_res {
         Ok(client) => {
+            let expand_links_tx = Arc::new(probe_confirmed_tx);
             let guard: Arc<dyn Any + Send + Sync> = Arc::new(UdpMuxGuard {
                 pool,
                 supervisors,
-                _upstream: None,
+                _upstream: Some(Arc::clone(&expand_links_tx) as Arc<dyn Any + Send + Sync>),
             });
             client.attach_keep_alive(guard).await;
-            Ok(client)
+            Ok((client, expand_links_tx))
         }
         Err(e) => {
             supervisors.shutdown().await;

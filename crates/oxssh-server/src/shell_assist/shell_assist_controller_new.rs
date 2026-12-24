@@ -9,6 +9,7 @@ impl ShellAssistController {
         let is_pty = cfg.is_pty;
         let shell_assist_enabled = is_pty && cfg.shell_assist_enabled;
         let nested_passthrough_enabled = is_pty && cfg.nested_passthrough_enabled;
+        let nested_coordination_enabled = shell_assist_enabled || nested_passthrough_enabled;
         let max_history = cfg.max_history.clamp(1, 50_000);
         let probe_cfg = ProbeConfig {
             max_history,
@@ -23,6 +24,8 @@ impl ShellAssistController {
             clamp_u16(cfg.initial_size.rows),
             max_history,
         );
+        nested_relay.set_outer_coordination(nested_coordination_enabled);
+        nested_relay.set_local_shell_assist_active(shell_assist_enabled);
         match cfg.bandwidth_tier {
             BandwidthTier::Fast => {
                 nested_relay.update_link_metrics(10, 0);
@@ -37,8 +40,12 @@ impl ShellAssistController {
         let (async_msg_tx, async_msg_rx) = mpsc::channel(64);
         Self {
             is_pty,
+            allow_screen_diff: true,
+            allow_local_shell_assist: true,
             shell_assist_enabled,
             nested_passthrough_enabled,
+            nested_coordination_enabled,
+            nested_fg_was_non_shell: false,
             max_history,
             bandwidth_tier: cfg.bandwidth_tier,
             enable_zstd: cfg.enable_zstd,
@@ -68,13 +75,36 @@ impl ShellAssistController {
             known_commands: Vec::new(),
             async_msg_tx,
             async_msg_rx,
+            active_socket_conn_id: None,
+            nested_state_synced: false,
+            replay_sanitizer: AnsiExtStreamParser::new(true),
         }
     }
 
-    /// Returns `true` when either `ShellAssist` or `NestedTerminalPassthrough` is opted in on a PTY.
+    /// Returns `true` when this controller manages a PTY session.
+    #[must_use]
+    pub const fn is_pty(&self) -> bool {
+        self.is_pty
+    }
+
+    /// Returns `true` when outer coordination/assist flags are enabled (excluding active-hop retention).
+    #[must_use]
+    pub(super) const fn is_outer_coordination_enabled(&self) -> bool {
+        self.is_pty
+            && (self.shell_assist_enabled
+                || self.nested_passthrough_enabled
+                || self.nested_coordination_enabled)
+    }
+
+    /// Returns `true` when `ShellAssist`, `NestedTerminalPassthrough`, nested coordination,
+    /// or an already-active nested hop requires APC interception / state tracking.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.is_pty && (self.shell_assist_enabled || self.nested_passthrough_enabled)
+        self.is_pty
+            && (self.shell_assist_enabled
+                || self.nested_passthrough_enabled
+                || self.nested_coordination_enabled
+                || self.nested_relay.has_active_session())
     }
 
     /// Returns `true` when `ShellAssist` is currently enabled on this PTY session.
@@ -91,7 +121,7 @@ impl ShellAssistController {
 
     /// Returns `true` when BOTH outer and inner nested sessions have opted into relay.
     #[must_use]
-    pub const fn is_nested_relay_active(&self) -> bool {
+    pub fn is_nested_relay_active(&self) -> bool {
         self.nested_relay.is_relay_active()
     }
 
@@ -162,13 +192,14 @@ impl ShellAssistController {
         }
 
         let prev_assist = self.shell_assist_enabled;
-        self.shell_assist_enabled = enabled;
+        let prev_coord = self.is_outer_coordination_enabled();
+        self.shell_assist_enabled = enabled && self.allow_local_shell_assist;
         self.nested_passthrough_enabled = nested_passthrough;
         if max_history > 0 {
             self.max_history = (max_history as usize).clamp(1, 50_000);
         }
 
-        let intercept = self.shell_assist_enabled || self.nested_passthrough_enabled;
+        let intercept = self.is_active();
         let flushed = self.parser.set_intercept_enabled(intercept);
         if !flushed.is_empty() {
             out.clean_pty_bytes.extend_from_slice(&flushed);
@@ -176,6 +207,13 @@ impl ShellAssistController {
 
         self.nested_relay
             .set_outer_opt_in(self.nested_passthrough_enabled);
+        self.nested_relay
+            .set_local_shell_assist_active(self.shell_assist_enabled);
+        self.nested_relay.set_outer_coordination(intercept);
+        if !prev_coord && self.is_outer_coordination_enabled() {
+            out.replay_unacked_nested_beacons = true;
+        }
+        self.push_outer_features_if_subscribed(&mut out);
 
         let probe_actions = self.prober.set_enabled(self.shell_assist_enabled);
         self.apply_probe_actions(probe_actions, &mut out);
@@ -187,7 +225,9 @@ impl ShellAssistController {
             self.last_host_shell_active = None;
             self.prefetched_keys.clear();
             out.cancel_settle_timer = true;
-            out.cancel_fg_check_timer = true;
+            if !(self.nested_relay.has_active_session() && self.nested_fg_was_non_shell) {
+                out.cancel_fg_check_timer = true;
+            }
         }
         out
     }
@@ -241,11 +281,7 @@ impl ShellAssistController {
     }
 
     /// Resolve a root-verified host shell binary (`bash` or `zsh`) and its live working
-    /// directory either from an explicit `.bashrc`/`.zshrc` hook or by inspecting the
-    /// PTY's live foreground process group in the same mount/PID namespace.
-    ///
-    /// Returns `None` whenever the foreground process is NOT a trusted host shell
-    /// (e.g. `vim`, `htop`, `ssh`, `docker`, or a shell inside a container/namespace).
+    /// directory by inspecting the PTY's live foreground process group in the same namespace.
     pub(super) async fn resolve_trusted_host_shell(
         &self,
         att: &SessionAttachment,
@@ -253,37 +289,5 @@ impl ShellAssistController {
         self.resolve_trusted_host_shell_with_histfile(att)
             .await
             .map(|(shell, bin, cwd, _)| (shell, bin, cwd))
-    }
-
-    pub(super) async fn resolve_trusted_host_shell_with_histfile(
-        &self,
-        att: &SessionAttachment,
-    ) -> Option<(ShellKind, PathBuf, Option<PathBuf>, Option<PathBuf>)> {
-        // A hook authenticates a binary path, not continued ownership of the PTY.
-        // In particular, a nested ssh client may now own the same terminal.
-        let fg = att.foreground_process_info().await.ok().flatten()?;
-        if !fg.same_namespace {
-            return None;
-        }
-        let fname = fg.exe.file_name().and_then(|s| s.to_str())?;
-        let shell = if fname.eq_ignore_ascii_case("bash") {
-            ShellKind::Bash
-        } else if fname.eq_ignore_ascii_case("zsh") {
-            ShellKind::Zsh
-        } else {
-            return None;
-        };
-        let canonical = verify_trusted_shell_binary(&fg.exe).ok()?;
-        let histfile = read_process_histfile(fg.pid);
-        let cwd = fg
-            .cwd
-            .or_else(|| {
-                self.verified_hook_binary
-                    .as_ref()
-                    .filter(|(kind, path)| *kind == shell && *path == canonical)
-                    .and(self.hook_cwd.clone())
-            })
-            .or_else(|| self.default_cwd.clone());
-        Some((shell, canonical, cwd, histfile))
     }
 }

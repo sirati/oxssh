@@ -38,10 +38,7 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     let require_post_quantum = spec.require_post_quantum;
 
     let mut spec_env = spec.env;
-    let target_uid = user_drop
-        .as_ref()
-        .map(|id| id.uid)
-        .unwrap_or_else(current_euid);
+    let target_uid = user_drop.as_ref().map_or_else(current_euid, |id| id.uid);
     apply_linux_user_runtime_env(&mut spec_env, target_uid);
 
     let cmd = build_session_command(
@@ -62,6 +59,10 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
         idle_timeout: effective_session_idle_timeout(spec.idle_timeout_secs),
         ipc_dir: Some(sessions_dir.to_path_buf()),
         expected_peer_uid: spec.expected_peer_uid,
+        nested_sock_path: spec.nested_sock_path,
+        nested_sock_dir: spec.nested_sock_dir,
+        nested_peer_uid: Some(spec.account.uid),
+        nested_peer_gid: Some(spec.account.gid),
     };
 
     let pam = pam_peer.map(|ip| crate::pam_exec::Login::new(&spec.account, ip));
@@ -142,34 +143,25 @@ pub async fn run_session_holder_subprocess(sessions_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// Privilege Drop Helper for `--privsep-net-child`
-// ============================================================================
-
-/// Close all inherited file descriptors above stdio (`0`, `1`, `2`).
-///
-/// MUST ONLY be called in standalone child subprocesses (`--privsep-net-child`,
-/// `--session-holder`) BEFORE creating the Tokio runtime so Tokio's internal
-/// reactor/signal file descriptors are never closed.
+/// Close all inherited FDs above stdio (`0`, `1`, `2`) in child subprocesses
+/// BEFORE starting the Tokio runtime so reactor/signal FDs stay open.
 pub fn close_child_extra_fds() {
     close_extra_fds(&[0, 1, 2]);
 }
 
-/// Drop the unprivileged network parser child to `privsep_user` (falling back to `"sshd"`
-/// then `"nobody"`) BEFORE binding/parsing packets.
-///
-/// Safe to invoke both in standalone `--privsep-net-child` processes and in-process tests
-/// (no-op when already running unprivileged).
-pub fn drop_to_privsep_user(privsep_user: &str) -> Result<()> {
-    if current_euid() != 0 {
-        return Ok(());
-    }
-    let identity = UserIdentity::lookup(privsep_user)
-        .or_else(|_| UserIdentity::lookup("sshd"))
-        .or_else(|_| UserIdentity::lookup("nobody"))
+/// Resolve the unprivileged privsep account in priority order:
+/// `privsep_user`, `"sshd"`, `"_sshd"` (macOS/BSD), then `"nobody"`.
+pub fn resolve_privsep_identity_with<F>(privsep_user: &str, mut lookup: F) -> Result<UserIdentity>
+where
+    F: FnMut(&str) -> Result<UserIdentity>,
+{
+    let identity = lookup(privsep_user)
+        .or_else(|_| lookup("sshd"))
+        .or_else(|_| lookup("_sshd"))
+        .or_else(|_| lookup("nobody"))
         .map_err(|e| {
             OxError::PermissionDenied(format!(
-                "unable to locate privsep user '{privsep_user}' (or fallback 'sshd'/'nobody'): {e}"
+                "unable to locate privsep user '{privsep_user}' (or fallback 'sshd'/'_sshd'/'nobody'): {e}"
             ))
         })?;
     if identity.uid == 0 {
@@ -177,20 +169,22 @@ pub fn drop_to_privsep_user(privsep_user: &str) -> Result<()> {
             "privsep requires a non-root account".into(),
         ));
     }
+    Ok(identity)
+}
+
+/// Drop the unprivileged network parser child to `privsep_user` (falling back to `"sshd"`,
+/// `"_sshd"`, then `"nobody"`) before binding/parsing packets. No-op when non-root.
+pub fn drop_to_privsep_user(privsep_user: &str) -> Result<()> {
+    if current_euid() != 0 {
+        return Ok(());
+    }
+    let identity = resolve_privsep_identity_with(privsep_user, UserIdentity::lookup)?;
     drop_privileges(&identity)
 }
 
-// ============================================================================
-// Host-Key-Bound TLS 1.3 Certificate Signed by Privileged Parent via IPC
-// (Unprivileged Network Child NEVER holds the SSH host private key!)
-// ============================================================================
-
 /// Generate an ephemeral Ed25519 TLS certificate in the unprivileged child whose SPKI hash
-/// is signed by the privileged parent via `PrivsepRequest::SignHostTranscript`.
-///
-/// The resulting certificate passes [`oxssh_crypto::extract_and_verify_host_key_binding`]
-/// and `OxsshServerCertVerifier` (`known_hosts`) identically to an in-process cert while
-/// keeping the SSH host private key strictly isolated in the privileged parent process.
+/// is signed by the privileged parent via `PrivsepRequest::SignHostTranscript`, keeping
+/// the SSH host private key isolated in the privileged parent process.
 pub async fn build_privsep_host_bound_tls_cert(
     privsep: &PrivsepAuthHandle,
     server_names: &[String],
@@ -239,11 +233,8 @@ pub async fn build_privsep_host_bound_tls_cert(
     Ok((cert.der().clone(), key_der))
 }
 
-/// Build a post-quantum TLS 1.3 [`rustls::ServerConfig`] inside the unprivileged network child
+/// Build a post-quantum TLS 1.3 [`rustls::ServerConfig`] inside the unprivileged child
 /// using [`build_privsep_host_bound_tls_cert`] (zero SSH host private key exposure).
-///
-/// Enforces post-quantum-only hybrid key exchange (`pq_only_crypto_provider`) when
-/// `require_post_quantum` is `true`.
 pub async fn build_privsep_server_tls_config(
     privsep: &PrivsepAuthHandle,
     options: &ServerTlsOptions,
@@ -274,13 +265,12 @@ pub(super) fn encode_host_binding_payload(
     host_key_fp: &str,
     binding_sig: &[u8],
 ) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(
-        HOST_BINDING_MAGIC.len()
-            + 12
-            + host_key_openssh.len()
-            + host_key_fp.len()
-            + binding_sig.len(),
-    );
+    let cap = HOST_BINDING_MAGIC.len()
+        + 12
+        + host_key_openssh.len()
+        + host_key_fp.len()
+        + binding_sig.len();
+    let mut buf = Vec::with_capacity(cap);
     buf.extend_from_slice(HOST_BINDING_MAGIC);
     for field in [
         host_key_openssh.as_bytes(),

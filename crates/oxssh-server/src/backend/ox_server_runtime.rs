@@ -32,10 +32,23 @@ impl OxServerRuntime {
             degraded_config: false,
             leases: crate::forwarding::leases::Hub::spawn(),
             lease_events: mpsc::channel(128),
+            forward_grants: crate::forwarding::grants::ForwardGrantStore::spawn(),
+            grant_events: mpsc::channel(128),
             ox_conns: HashMap::new(),
+            next_attach_gen: 0,
+            pending_clean_detach_revocations: HashMap::new(),
             ssh2_conns: HashMap::new(),
             ssh3_conns: HashMap::new(),
         }
+    }
+
+    pub(super) fn register_forward_grant_handlers(&self, hub: &OxMultipathHub) {
+        hub.set_forward_grant_handler(self.grant_events.0.clone());
+        hub.set_forward_resume_handler(crate::forwarding::grants::spawn_forward_resume_verifier(
+            self.forward_grants.clone(),
+            self.privsep.clone(),
+            self.nologin_paths.clone(),
+        ));
     }
 
     pub(super) async fn run(
@@ -64,7 +77,13 @@ impl OxServerRuntime {
                         Some(RuntimeControlCmd::BroadcastGracefulRestart { retry_after_ms, reply }) => {
                             let mut sent = 0usize;
                             for entry in self.ox_conns.values() {
-                                for (&sid, ep) in &entry.attached_sessions {
+                                for (&sid, state) in &entry.attached_sessions {
+                                    if state.active_streams == 0 {
+                                        continue;
+                                    }
+                                    let Some(ep) = state.handoff else {
+                                        continue;
+                                    };
                                     let _ = entry
                                         .conn
                                         .send_session_handoff(
@@ -90,15 +109,34 @@ impl OxServerRuntime {
                             session_id,
                             endpoint,
                         }) => {
-                            if let Some(entry) = self.ox_conns.get_mut(&conn_id) {
-                                entry.attached_sessions.insert(session_id, endpoint);
+                            if let Some(entry) = self.ox_conns.get_mut(&conn_id)
+                                && let Some(state) = entry.attached_sessions.get_mut(&session_id)
+                                && state.active_streams > 0
+                            {
+                                state.handoff = Some(endpoint);
                             }
                         }
+                        Some(RuntimeControlCmd::RegisterAttachedSession(conn_id, session_id)) => {
+                            self.handle_register_attached_session(conn_id, session_id)
+                                .await;
+                        }
+                        Some(RuntimeControlCmd::UnregisterAttachedSession(conn_id, session_id)) => {
+                            self.handle_unregister_attached_session(conn_id, session_id)
+                                .await;
+                        }
                         Some(RuntimeControlCmd::SessionEnded { session_id }) => {
+                            self.pending_clean_detach_revocations.remove(&session_id);
+                            for entry in self.ox_conns.values_mut() {
+                                entry.attached_sessions.remove(&session_id);
+                            }
                             if let Some(pool) = self.challenge_pool.clone() {
                                 tokio::spawn(async move {
                                     let _ = pool.revoke_session(session_id).await;
                                 });
+                            }
+                            let revoked = self.forward_grants.on_session_ended(session_id).await;
+                            for grant_id in revoked {
+                                self.revoke_active_grant_connections(grant_id, None);
                             }
                         }
                         Some(RuntimeControlCmd::ActiveOxConnCount { reply }) => {
@@ -131,6 +169,7 @@ impl OxServerRuntime {
                 }
 
                 Some(open) = self.lease_events.1.recv() => self.handle_lease(open),
+                Some(req) = self.grant_events.1.recv() => self.handle_forward_grant_request(req).await,
                 ev = ssh2_rx.recv(), if !ssh2_closed => {
                     match ev {
                         Some(event) => self.handle_ssh2_event(event).await,

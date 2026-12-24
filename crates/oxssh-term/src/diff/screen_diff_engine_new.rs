@@ -61,6 +61,12 @@ impl ScreenDiffEngine {
         self.raw_bytes_in = self.raw_bytes_in.saturating_add(bytes.len() as u64);
     }
 
+    /// Drain any raw OxSSH private APC / tmux-wrapped extension frames extracted
+    /// from PTY output since the last call.
+    pub fn take_oxssh_ext_bytes(&mut self) -> Vec<u8> {
+        self.passthrough.take_oxssh_ext_bytes()
+    }
+
     /// Resize the internal terminal mirror and schedule a clean repaint on the next diff.
     pub fn resize(&mut self, size: WindowSize) {
         let old_cols = self.mirror.cols();

@@ -62,10 +62,25 @@ impl ServerChallengePoolHandle {
     /// Decrypt, authenticate, verify the mandatory live SSH signature or session proof & device
     /// proof, and apply the single-use + sibling-window state machine to an incoming 0-RTT envelope.
     pub async fn verify_envelope(&self, envelope_bytes: Vec<u8>) -> Result<ChallengeVerifyOutcome> {
+        self.verify_envelope_bound(envelope_bytes, None).await
+    }
+
+    /// Variant of [`Self::verify_envelope`] enforcing TLS-exporter channel binding
+    /// (`tls_auth_secret`) on all `ChallengeScope::GeneralLogin` envelopes when `Some`.
+    ///
+    /// When `tls_auth_secret` is `Some(secret)`, `GeneralLogin` proofs are strictly verified
+    /// against the TLS-bound v3 transcript (`ZERO_RTT_PROOF_TLS_BOUND_DOMAIN`) and never fall
+    /// back to unbound v2 signatures. `SessionReconnect` challenges remain unchanged.
+    pub async fn verify_envelope_bound(
+        &self,
+        envelope_bytes: Vec<u8>,
+        tls_auth_secret: Option<[u8; 32]>,
+    ) -> Result<ChallengeVerifyOutcome> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(ServerPoolCmd::Verify {
                 envelope_bytes,
+                tls_auth_secret,
                 reply,
             })
             .await

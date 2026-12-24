@@ -72,6 +72,7 @@ pub(super) enum ServerPoolCmd {
     },
     Verify {
         envelope_bytes: Vec<u8>,
+        tls_auth_secret: Option<[u8; 32]>,
         reply: oneshot::Sender<Result<ChallengeVerifyOutcome>>,
     },
     RevokeUser {

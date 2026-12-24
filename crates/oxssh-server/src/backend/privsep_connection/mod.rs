@@ -251,6 +251,8 @@ pub(super) async fn handle_privsep_ox_connection(
                                     ring_capacity: DEFAULT_SESSION_RING_BYTES,
                                     survival_bind_ip: None,
                                     require_post_quantum: false,
+                                    nested_sock_path: None,
+                                    nested_sock_dir: None,
                                 })
                                 .await;
                             if let Ok(spawned) = res {

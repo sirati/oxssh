@@ -116,16 +116,19 @@ pub(super) async fn dial_quic_over_mux_tls_only(
 
     match tls_res {
         Ok((conn, endpoint, host_key_status)) => {
-            // Slot 0 proved server speaks QMUX + valid oxssh TLS -> unleash slots 1..N!
-            probe_confirmed_tx.send_replace(true);
+            // Keep extra slots 1..N gated (only 1 TCP link open on slot 0) until promoted to
+            // primary (`complete_mux_quic_primary`) or ~2s UDP failover activates!
+            let expand_links_tx = Arc::new(probe_confirmed_tx);
             let guard = Arc::new(UdpMuxGuard {
-                pool,
+                pool: pool.clone(),
                 supervisors,
-                _upstream: Some(Arc::new(probe_confirmed_tx)),
+                _upstream: Some(Arc::clone(&expand_links_tx) as Arc<dyn Any + Send + Sync>),
             });
             Ok(RawMuxQuicHandshake {
                 conn,
                 endpoint,
+                pool,
+                expand_links_tx,
                 guard,
                 host_key_status,
                 qmux_links: num_links,
@@ -210,7 +213,7 @@ pub(super) async fn dial_pinned_udp_holder(
         vec![ALPN_OXSSH_V1.to_vec()],
         params.require_post_quantum,
     )?;
-    let transport = Arc::new(flaky_transport_config(
+    let transport = Arc::new(crate::oxssh_transport_config(
         params.enable_bbr,
         params.idle_timeout_secs,
         params.keepalive_secs,
@@ -252,6 +255,7 @@ pub(super) async fn dial_pinned_udp_holder(
         zero_rtt: None,
         prebuilt_zero_rtt_envelope: None,
         forward_secret_zero_rtt_envelopes: None,
+        forward_secret_zero_rtt_builder: None,
         timeout: params.connect_timeout,
     };
     OxQuicClient::handshake_and_auth(conn, Some(endpoint), Some(sock), opts).await

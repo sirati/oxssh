@@ -41,6 +41,14 @@ pub struct EffectiveServerConfig {
     pub permit_tty: bool,
     pub permit_open: Vec<String>,
     pub permit_listen: Vec<String>,
+    /// Additional `PermitOpen` allowlists intersected with `permit_open` (e.g. from a snapshotted
+    /// `ForwardGrant` policy). Every non-empty list must permit the target endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_permit_open: Vec<Vec<String>>,
+    /// Additional `PermitListen` allowlists intersected with `permit_listen` (e.g. from a
+    /// snapshotted `ForwardGrant` policy). Every non-empty list must permit the listen endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_permit_listen: Vec<Vec<String>>,
     pub disable_forwarding: bool,
     pub force_command: Option<String>,
     pub chroot_directory: Option<PathBuf>,

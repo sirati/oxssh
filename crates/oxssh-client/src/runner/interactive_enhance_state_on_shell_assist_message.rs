@@ -1,7 +1,39 @@
 use super::*;
 
 impl InteractiveEnhanceState {
+    #[cfg(test)]
     pub(super) fn on_shell_assist_message(&mut self, msg: &AnsiExtMessage) -> Result<Vec<u8>> {
+        self.on_shell_assist_message_with_metrics(msg, 0.0, 0.0)
+    }
+
+    pub(super) fn on_shell_assist_message_with_metrics(
+        &mut self,
+        msg: &AnsiExtMessage,
+        outer_srtt_ms: f64,
+        outer_loss_rate: f64,
+    ) -> Result<Vec<u8>> {
+        if self.on_nested_downstream_message(msg, outer_srtt_ms, outer_loss_rate)? {
+            return Ok(Vec::new());
+        }
+        if self.nested_client.is_hosted() {
+            if self.nested_client.outer_opt_in()
+                && self.nested_passthrough_enabled
+                && matches!(
+                    msg,
+                    AnsiExtMessage::HistorySync { .. }
+                        | AnsiExtMessage::HistoryPage { .. }
+                        | AnsiExtMessage::CompletionCacheUpdate { .. }
+                        | AnsiExtMessage::ShellAssistStatus { .. }
+                        | AnsiExtMessage::NestedScreenDiff { .. }
+                )
+            {
+                let frame = self.nested_client.send_upstream_msg(msg);
+                if !frame.is_empty() {
+                    write_local_stdout(&frame)?;
+                }
+            }
+            return Ok(Vec::new());
+        }
         let clear_local_on_fallback = !self.screen_diff_active;
         let action = if let Some(ref mut rl) = self.local_readline {
             if matches!(
@@ -45,43 +77,28 @@ impl InteractiveEnhanceState {
         Ok(action.wire_bytes)
     }
 
-    pub(super) async fn handle_nested_server_ack(&mut self, msg: AnsiExtMessage) {
-        if let AnsiExtMessage::ServerAck {
-            session_nonce,
-            request_grid_probe: true,
-            ..
-        } = msg
-            && session_nonce == self.nested_session_nonce
-            && io::stdout().is_terminal()
+    pub(super) fn init_local_readline_for_shell_assist(&mut self, server_confirmed: bool) {
+        let size = local_window_size().unwrap_or_default();
+        let term_cols = size.cols.clamp(1, u32::from(u16::MAX)) as u16;
+        let mut rl = LocalReadline::new(LocalReadlineConfig {
+            enabled: true,
+            max_history: self.shell_assist_max_history,
+            term_cols,
+            ..LocalReadlineConfig::default()
+        });
+        rl.set_server_confirmed(server_confirmed);
+        rl.set_screen_diff_active(self.screen_diff_active);
+        if let Some(ref dec) = self.screen_decoder
+            && dec.is_initialized()
         {
-            let probe_id = self.next_probe_id;
-            self.next_probe_id = self.next_probe_id.wrapping_add(1).max(1);
-            let sz = local_window_size().unwrap_or_default();
-            let cols = sz.cols.clamp(1, u32::from(u16::MAX)) as u16;
-            let rows = sz.rows.clamp(1, u32::from(u16::MAX)) as u16;
-
-            let begin = AnsiExtMessage::GridProbeBegin {
-                session_nonce,
-                probe_id,
-                cols,
-                rows,
-            };
-            if let Ok(frame) = encode_nested_frame(&begin, self.is_tmux) {
-                let _ = write_local_stdout(&frame);
-            }
-            let grid = render_discovery_grid(probe_id, cols, rows);
-            if !grid.is_empty() {
-                let _ = write_local_stdout(&grid);
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            let end = AnsiExtMessage::GridProbeEnd {
-                session_nonce,
-                probe_id,
-            };
-            if let Ok(frame) = encode_nested_frame(&end, self.is_tmux) {
-                let _ = write_local_stdout(&frame);
-            }
-            let _ = write_local_stdout(render_discovery_grid_restore());
+            rl.sync_from_snapshot(dec.snapshot());
+        }
+        if self.nested_downstream.has_non_shell_assist_hop() {
+            rl.set_host_shell_active(false);
+        }
+        self.local_readline = Some(rl);
+        if !self.screen_diff_active && self.shell_mirror.is_none() {
+            self.shell_mirror = Some(TerminalMirror::new(size));
         }
     }
 }

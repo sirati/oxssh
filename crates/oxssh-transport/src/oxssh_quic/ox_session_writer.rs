@@ -137,7 +137,70 @@ impl OxSessionWriter {
             .map_err(|e| OxError::Transport(format!("session stream finish failed: {e}")))
     }
 
+    /// Wait until the peer stops reading (`Ok(Some(code))`), finishes acknowledging a closed
+    /// send half (`Ok(None)`), or the QUIC connection is lost (`Err(_)`).
+    pub async fn stopped(
+        &self,
+    ) -> std::result::Result<Option<quinn::VarInt>, quinn::StoppedError> {
+        self.send.stopped().await
+    }
+
+    /// Returns the peer's QUIC `STOP_SENDING` application error code when a stream
+    /// write failed specifically because the peer stopped reading the send half.
+    pub fn stopped_by_peer_code(err: &OxError) -> Option<quinn::VarInt> {
+        let OxError::Io(io_err) = err else {
+            return None;
+        };
+        match io_err
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<quinn::WriteError>())
+        {
+            Some(quinn::WriteError::Stopped(code)) => Some(*code),
+            _ => None,
+        }
+    }
+
     pub fn into_send_stream(self) -> quinn::SendStream {
         self.send
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_by_peer_code_matches_only_quinn_write_stopped() {
+        let stopped_zero = OxError::Io(io::Error::from(quinn::WriteError::Stopped(
+            quinn::VarInt::from_u32(0),
+        )));
+        assert_eq!(
+            OxSessionWriter::stopped_by_peer_code(&stopped_zero),
+            Some(quinn::VarInt::from_u32(0))
+        );
+
+        let stopped_seven = OxError::Io(io::Error::from(quinn::WriteError::Stopped(
+            quinn::VarInt::from_u32(7),
+        )));
+        assert_eq!(
+            OxSessionWriter::stopped_by_peer_code(&stopped_seven),
+            Some(quinn::VarInt::from_u32(7))
+        );
+
+        let closed = OxError::Io(io::Error::from(quinn::WriteError::ClosedStream));
+        assert_eq!(OxSessionWriter::stopped_by_peer_code(&closed), None);
+
+        let lost = OxError::Io(io::Error::from(quinn::WriteError::ConnectionLost(
+            quinn::ConnectionError::TimedOut,
+        )));
+        assert_eq!(OxSessionWriter::stopped_by_peer_code(&lost), None);
+
+        let zero_rtt = OxError::Io(io::Error::from(quinn::WriteError::ZeroRttRejected));
+        assert_eq!(OxSessionWriter::stopped_by_peer_code(&zero_rtt), None);
+
+        assert_eq!(
+            OxSessionWriter::stopped_by_peer_code(&OxError::Timeout("timeout".into())),
+            None
+        );
     }
 }

@@ -1,5 +1,27 @@
 use super::*;
 
+pub(super) struct PendingBulkGroup {
+    pub(super) paths: Vec<oxssh_transport::BulkSidecarServerHandle>,
+    pub(super) bytes: usize,
+}
+
+pub(super) struct AttachedSessionState {
+    pub(super) handoff: Option<DirectSurvivalEndpoint>,
+    pub(super) attach_gen: u64,
+    pub(super) active_streams: usize,
+}
+
+pub(super) struct OxConnEntry {
+    pub(super) bulk_groups: HashMap<[u8; 16], PendingBulkGroup>,
+    pub(super) conn: OxServerConnectionHandle,
+    pub(super) effective: EffectiveServerConfig,
+    pub(super) account: UserAccountSummary,
+    pub(super) forwards: ConnectionForwardState,
+    pub(super) attached_sessions: HashMap<SessionId, AttachedSessionState>,
+    pub(super) forward_grant_bound: Option<SessionId>,
+    pub(super) bound_permissions: Option<AuthorizedPermissions>,
+}
+
 impl OxConnEntry {
     pub(super) fn permits_extension(&self, ext: &str) -> bool {
         let forced = effective_force_command(&self.effective, &self.conn.permissions);

@@ -63,6 +63,7 @@ impl ForwardRegistryHandle {
             service,
         );
         self.auxiliary.push((service, stop.clone()));
+        let notice_tx = self.notice_tx.clone();
         tokio::spawn(async move {
             let mark = registration.activity();
             let reconnect = async {
@@ -92,17 +93,73 @@ impl ForwardRegistryHandle {
                     let ForwardConnector::Transport(t) = next else {
                         return;
                     };
-                    match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        config.start(&t, stop.clone()),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => mark(false),
-                        _ => eprintln!(
-                            "\r\n[oxssh: {} forwarding could not be restored]",
-                            service.label()
-                        ),
+                    let mut backoff = Duration::from_millis(250);
+                    while let Some(active_client) = t.as_ox_quic() {
+                        if active_client.connection().close_reason().is_some() {
+                            break;
+                        }
+                        let attempt = tokio::select! {
+                            biased;
+                            changed = links.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                            _ = active_client.connection().closed() => break,
+                            res = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                config.start(&t, stop.clone()),
+                            ) => res,
+                        };
+                        match attempt {
+                            Ok(Ok(_)) => {
+                                mark(false);
+                                break;
+                            }
+                            Ok(Err(OxError::PermissionDenied(reason))) => {
+                                debug!(
+                                    service = service.label(),
+                                    error = %reason,
+                                    "auxiliary forwarding restore denied by policy"
+                                );
+                                let _ = notice_tx.send(ClientNotice::warning(
+                                    format!("{} forwarding denied", service.label()),
+                                    format!(
+                                        "{} forwarding could not be restored: {reason}",
+                                        service.label()
+                                    ),
+                                ));
+                                break;
+                            }
+                            Ok(Err(err)) => {
+                                debug!(
+                                    service = service.label(),
+                                    error = %err,
+                                    backoff_ms = backoff.as_millis() as u64,
+                                    "auxiliary forwarding restore failed; retrying with backoff"
+                                );
+                            }
+                            Err(_) => {
+                                debug!(
+                                    service = service.label(),
+                                    backoff_ms = backoff.as_millis() as u64,
+                                    "auxiliary forwarding restore timed out; retrying with backoff"
+                                );
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            changed = links.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                            _ = active_client.connection().closed() => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(10));
                     }
                 }
             };

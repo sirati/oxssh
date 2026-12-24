@@ -129,6 +129,7 @@ impl ClientScreenDecoder {
         let mut rendered = if self.shadow.alt_screen {
             // Alternate screen (`btop`, `htop`, `vim`, `less`, `tmux`): full motion-compensated
             // viewport diffing and clean `\x1b[?1049h\x1b[2J\x1b[H` on full resync/resize.
+            self.pending_exit_alt_screen = false;
             let had_local = self.local_display.is_some();
             let rendered_from = if !before_alt && was_initialized {
                 let saved = self.local_display.take().unwrap_or_else(|| before.clone());
@@ -165,6 +166,9 @@ impl ClientScreenDecoder {
             }
         } else {
             // Primary screen: preserve pre-SSH screen content and negative-line scrollback!
+            let overlay_resize_repaint = std::mem::take(&mut self.pending_overlay_resize_repaint);
+            let pending_exit_alt = std::mem::take(&mut self.pending_exit_alt_screen);
+            let exit_alt = (before_alt && was_initialized) || pending_exit_alt;
             if before_alt && was_initialized {
                 self.primary_relative_mode = self.saved_primary_relative_mode;
             }
@@ -176,7 +180,17 @@ impl ClientScreenDecoder {
             }
 
             if self.primary_relative_mode {
-                if (dims_changed && self.ever_initialized_primary)
+                if overlay_resize_repaint || pending_exit_alt {
+                    self.ever_initialized_primary = true;
+                    self.clear_local_tracking();
+                    self.rendered_saved_primary = None;
+                    self.primary_local_max_line = usize::from(self.shadow.rows.saturating_sub(1));
+                    render_primary_viewport_repaint(
+                        &self.shadow,
+                        self.synchronized_output,
+                        exit_alt,
+                    )
+                } else if (dims_changed && self.ever_initialized_primary)
                     || (resize_resync && self.ever_initialized_primary && !was_initialized)
                 {
                     // Window resize on an active primary screen: local terminal already reflowed
@@ -196,12 +210,18 @@ impl ClientScreenDecoder {
                 // on primary screen): full 2D motion diffing, repainting in place via `CUP`+`\x1b[K`
                 // on resync/resize (never emitting `\x1b[2J` unless remote explicitly cleared).
                 self.ever_initialized_primary = true;
-                if frame.full_resync || dims_changed || !was_initialized {
+                if overlay_resize_repaint
+                    || pending_exit_alt
+                    || frame.full_resync
+                    || dims_changed
+                    || !was_initialized
+                {
                     self.clear_local_tracking();
+                    self.rendered_saved_primary = None;
                     render_primary_viewport_repaint(
                         &self.shadow,
                         self.synchronized_output,
-                        before_alt && was_initialized,
+                        exit_alt,
                     )
                 } else {
                     let had_local = self.local_display.is_some();
@@ -242,9 +262,7 @@ impl ClientScreenDecoder {
         // APC/Kitty graphics, BEL, modifyOtherKeys, custom private/ANSI modes) strictly
         // AFTER grid/cursor sync and outside Synchronized Output brackets so cursor
         // queries (e.g. CPR `CSI 6 n`) and graphics anchor at the exact updated cursor!
-        if !frame.passthrough_ansi.is_empty() {
-            rendered.extend_from_slice(&frame.passthrough_ansi);
-        }
+        self.append_sanitized_passthrough(&mut rendered, &frame.passthrough_ansi);
         rendered
     }
 }

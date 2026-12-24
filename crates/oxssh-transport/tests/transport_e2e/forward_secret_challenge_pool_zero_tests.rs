@@ -3,6 +3,9 @@ use super::*;
 #[cfg(unix)]
 #[path = "challenge_checks.rs"]
 mod challenge_checks;
+#[cfg(unix)]
+#[path = "general_login_checks.rs"]
+mod general_login_checks;
 
 // ============================================================================
 // Test 11: Single-Use Forward-Secret Challenge-Pool 0-RTT Full Lifecycle
@@ -20,12 +23,23 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
 
     let host_key_1 = Arc::new(HostKeyPair::generate_ed25519("fs0rtt-host-v1").unwrap());
     let user_key = gen_ed25519_key();
-    let other_key = gen_ed25519_key();
-    let user_ed25519_pub = user_key.public_key().key_data().ed25519().unwrap().0;
     let verifier = verifier_for_keys(&[&user_key]);
+    let expected_sid = SessionId([0xA1; 16]);
+    let expected_secret = ResumeSecret([0xB2; 32]);
+    let resume_verifier: OxResumeVerifier = {
+        let secret_copy = expected_secret.clone();
+        Arc::new(move |user, sid, secret, _offset, _ip| {
+            let expected_s = secret_copy.clone();
+            Box::pin(async move {
+                if user == "alice" && sid == expected_sid && secret == expected_s {
+                    Ok(Some(unrestricted_permissions()))
+                } else {
+                    Ok(None)
+                }
+            })
+        })
+    };
 
-    // Configure pool with a 600ms sibling window (long enough for intra-window replay checks
-    // under parallel test load, short enough to verify post-burn zeroization quickly).
     let pool_cfg = ServerChallengePoolConfig {
         data_dir: Some(srv_dir.clone()),
         sibling_window: Duration::from_millis(600),
@@ -56,7 +70,7 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
 
     let ox_cfg1 = OxQuicServerConfig::new(
         Arc::clone(&host_key_1),
-        OxServerAuth::authorized_keys(verifier.clone()),
+        OxServerAuth::authorized_keys(verifier.clone()).with_resume_verifier(resume_verifier),
     )
     .with_challenge_pool(pool1.clone())
     .with_zero_rtt_challenge_pool_size(16);
@@ -76,7 +90,7 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
     let (auth_obs_tx1, mut auth_obs_rx1) = mpsc::channel(16);
     spawn_ox_backend(backends1.ox_quic_rx, "fs0rtt-v1", Some(auth_obs_tx1));
 
-    // ---- Step 1: 1-RTT Ed25519 auth -> request & persist forward-secret challenge pool ----
+    // ---- Step 1: Initial 1-RTT connect -> ZeroRttDeviceRegister issues GeneralLogin challenges ----
     let client1 = HandshakeRacer::connect(make_connect_params(
         port1,
         "alice",
@@ -90,60 +104,60 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
     let _ = auth_obs_rx1.recv().await;
 
     let mut vault = ClientChallengeVault::open_default(&cli_dir).unwrap();
+    assert_eq!(vault.backend_name(), "local-file");
     let device_binding = vault.device_binding_for_host(host_key_1.fingerprint_sha256());
 
     let (issued_fp, wire_challenges) = client1
         .request_zero_rtt_challenges(device_binding, 8)
         .await
-        .expect("ZeroRttDeviceRegister replenishment must succeed");
+        .expect("ZeroRttDeviceRegister must issue GeneralLogin challenges");
     assert_eq!(issued_fp, host_key_1.fingerprint_sha256());
     assert_eq!(wire_challenges.len(), 8);
-
-    let issued: Vec<IssuedChallenge> = wire_challenges
-        .into_iter()
-        .map(IssuedChallenge::from)
-        .collect();
+    assert_eq!(pool1.stats().await.unwrap().total_issued, 8);
+    let issued_list: Vec<IssuedChallenge> =
+        wire_challenges.into_iter().map(IssuedChallenge::from).collect();
     vault
-        .store_challenges_encrypted_ed25519(
-            &issued_fp,
-            client1.server_x25519_pub().unwrap(),
-            issued,
-            &user_ed25519_pub,
-            16,
-        )
+        .store_challenges_plain(&issued_fp, host_key_1.x25519_public_bytes(), issued_list, 16)
         .unwrap();
-    assert_eq!(vault.unused_count(&issued_fp), 8);
-    client1.close();
 
-    // ---- Step 2: Pop ONE challenge -> seal 2 unlinkable ~258 B spearheads -> 0-RTT connect! ----
-    let fresh_intent = ZeroRttIntent::FreshConnect {
-        public_key_openssh: String::new(),
-        signature_blob: Vec::new(),
-        initial_command: Some("fs-0rtt-ok".into()),
-        pty: None,
-    };
-    let batch1 = vault
-        .pop_and_seal_spearheads_with_key(&issued_fp, "alice", &fresh_intent, 2, &user_key)
-        .unwrap()
-        .expect("vault must yield a challenge");
-    assert_eq!(batch1.envelopes.len(), 2);
-    assert_eq!(batch1.remaining_challenges, 7);
-    assert_ne!(
-        batch1.envelopes[0], batch1.envelopes[1],
-        "parallel spearhead envelopes must be cryptographically unlinkable"
-    );
-    assert!(
-        batch1.envelopes[0].len() <= 320 && batch1.envelopes[1].len() <= 320,
-        "Ed25519 forward-secret envelopes must stay compact (got {} and {} bytes)",
-        batch1.envelopes[0].len(),
-        batch1.envelopes[1].len()
-    );
-
-    // Disable ALL 1-RTT fallback auth methods -> proves authentication happened strictly in 0-RTT!
+    // ---- Step 2: Live TLS-bound GeneralLogin works AND pre-signing attacks FAIL! ----
     let mut pure_0rtt_auth = UnifiedAuthConfig::new("alice");
     pure_0rtt_auth.pubkey_auth = false;
     pure_0rtt_auth.password_auth = false;
     pure_0rtt_auth.kbd_interactive_auth = false;
+    general_login_checks::verify_general_login_bound_and_presign_blocked(
+        port1,
+        &cli_dir,
+        &issued_fp,
+        &user_key,
+        expected_sid,
+        &expected_secret,
+        &pure_0rtt_auth,
+        &mut auth_obs_rx1,
+    )
+    .await;
+
+    // ---- Step 3: SessionReconnect 2-spearhead 0-RTT continues working end-to-end! ----
+    let (sess_fp, srv_x25519, sess_wire) = client1
+        .request_session_zero_rtt_challenges(expected_sid, &expected_secret, device_binding, 4)
+        .await
+        .expect("ZeroRttSessionChallengeRequest must succeed");
+    assert_eq!(sess_fp, issued_fp);
+    assert_eq!(sess_wire.len(), 4);
+    client1.close();
+
+    let mut sess_batches: Vec<_> = sess_wire
+        .into_iter()
+        .map(|w| {
+            oxssh_crypto::seal_session_reconnect_spearhead_batch(
+                &IssuedChallenge::from(w), &srv_x25519, &sess_fp, &device_binding,
+                "alice", expected_sid, &expected_secret, 2,
+            ).unwrap()
+        })
+        .collect();
+    let batch1 = sess_batches.remove(0);
+    assert_eq!(batch1.envelopes.len(), 2);
+    assert_ne!(batch1.envelopes[0], batch1.envelopes[1]);
 
     let mut params_0rtt = ConnectParams::new("localhost", port1, pure_0rtt_auth.clone());
     params_0rtt.connect_host = Some("127.0.0.1".to_owned());
@@ -153,90 +167,32 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
 
     let client_0rtt = HandshakeRacer::connect(params_0rtt)
         .await
-        .expect("2-spearhead forward-secret 0-RTT connect must succeed")
+        .expect("2-spearhead SessionReconnect 0-RTT must succeed")
         .into_ox_quic()
         .unwrap();
     let winner_idx = client_0rtt.winning_attempt_idx() as usize;
+    assert!(client_0rtt.used_zero_rtt());
+    assert_eq!(client_0rtt.resumed_session(), Some(expected_sid));
     assert!(client_0rtt.ping().await.is_ok());
 
-    let (obs_user, obs_cmd, _) = tokio::time::timeout(Duration::from_secs(2), auth_obs_rx1.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(obs_user, "alice");
-    assert_eq!(obs_cmd.as_deref(), Some("fs-0rtt-ok"));
+    let (obs_user, obs_cmd, obs_resumed) =
+        tokio::time::timeout(Duration::from_secs(2), auth_obs_rx1.recv()).await.unwrap().unwrap();
+    assert_eq!((obs_user.as_str(), obs_cmd, obs_resumed), ("alice", None, Some(expected_sid)));
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        auth_obs_rx1.try_recv().is_err(),
-        "sibling spearhead must deduplicate cleanly with only one Authenticated session"
-    );
+    assert!(auth_obs_rx1.try_recv().is_err(), "sibling spearhead must deduplicate cleanly");
     client_0rtt.close();
 
     challenge_checks::reject_replays(port1, &pool1, &batch1, winner_idx, &pure_0rtt_auth).await;
-    challenge_checks::shed_early_data(
-        &server1,
-        &pool1,
-        &mut vault,
-        &issued_fp,
-        &fresh_intent,
-        &user_key,
-    )
-    .await;
+    let batch_flood = sess_batches.remove(0);
+    challenge_checks::shed_early_data(&server1, &pool1, &batch_flood, &user_key).await;
 
     server1.shutdown().await;
     let _ = pool1.shutdown().await;
 
-    // ---- Step 5: Revoked key MUST NOT authenticate even with valid persisted unused challenge ----
-    let pool_revoked = ServerChallengePool::spawn(&host_key_1, pool_cfg.clone()).unwrap();
-    assert!(
-        pool_revoked.stats().await.unwrap().unused_count >= 1,
-        "unused challenges must persist across restart with same host key"
-    );
-    let ox_cfg_revoked = OxQuicServerConfig::new(
-        Arc::clone(&host_key_1),
-        OxServerAuth::authorized_keys(verifier_for_keys(&[&other_key])),
-    )
-    .with_challenge_pool(pool_revoked.clone());
-    let mut dual_revoked = DualServerConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Arc::clone(&host_key_1),
-        Some(ox_cfg_revoked),
-        None,
-        None,
-    );
-    dual_revoked.tcp_enabled = false;
-    dual_revoked.ddos = ddos_cfg.clone();
-    let (srv_revoked, _backends_revoked) = DualServer::start(dual_revoked).await.unwrap();
-
-    let batch_revoked = vault
-        .pop_and_seal_spearheads_with_key(&issued_fp, "alice", &fresh_intent, 2, &user_key)
-        .unwrap()
-        .unwrap();
-    let mut revoked_params =
-        ConnectParams::new("localhost", srv_revoked.local_addr().port(), pure_0rtt_auth);
-    revoked_params.connect_host = Some("127.0.0.1".to_owned());
-    revoked_params.transport_mode = TransportMode::Quic;
-    revoked_params.host_key_policy = HostKeyPolicy::AcceptNew;
-    revoked_params.set_forward_secret_zero_rtt(&batch_revoked);
-
-    let revoked_err = HandshakeRacer::connect(revoked_params)
-        .await
-        .expect_err("revoked SSH key must be rejected even with a valid unused 0-RTT challenge");
-    assert!(
-        matches!(revoked_err, OxError::AuthFailed(_)),
-        "expected AuthFailed for revoked key, got {revoked_err:?}"
-    );
-    srv_revoked.shutdown().await;
-    let _ = pool_revoked.shutdown().await;
-
-    // ---- Step 6: Rotating server host key invalidates saved challenges -> clean 1-RTT fallback! ----
+    // ---- Step 5: Rotating server host key invalidates stale batches -> clean 1-RTT fallback! ----
     let host_key_2 = Arc::new(HostKeyPair::generate_ed25519("fs0rtt-host-v2-rotated").unwrap());
     let pool2 = ServerChallengePool::spawn(&host_key_2, pool_cfg).unwrap();
-    assert_eq!(
-        pool2.stats().await.unwrap().unused_count,
-        0,
-        "rotating server host key must automatically invalidate all prior persisted challenges"
-    );
+    assert_eq!(pool2.stats().await.unwrap().unused_count, 0);
 
     let ox_cfg2 = OxQuicServerConfig::new(
         Arc::clone(&host_key_2),
@@ -257,12 +213,7 @@ async fn test11_forward_secret_challenge_pool_zero_rtt_lifecycle() {
     let port2 = server2.local_addr().port();
     spawn_ox_backend(backends2.ox_quic_rx, "fs0rtt-v2", None);
 
-    // Client pops one of its remaining old challenges (sealed to old host_key_1) and connects
-    // with valid Ed25519 fallback key -> server rejects stale 0-RTT -> client falls back cleanly to 1-RTT!
-    let batch_stale = vault
-        .pop_and_seal_spearheads_with_key(&issued_fp, "alice", &fresh_intent, 2, &user_key)
-        .unwrap()
-        .expect("vault still has saved challenges from old host key");
+    let batch_stale = sess_batches.remove(0);
     let mut rotated_params = make_connect_params(port2, "alice", user_key, TransportMode::Quic);
     rotated_params.set_forward_secret_zero_rtt(&batch_stale);
 

@@ -7,15 +7,17 @@ impl MultipathBond {
             BondCmd::AddPath {
                 path_id,
                 metrics,
+                standby,
                 tx,
                 reply,
             } => {
                 let had_healthy = !self.scheduler.healthy_paths().is_empty();
-                let state = if metrics.healthy {
-                    PathState::Active
-                } else {
+                let state = if !metrics.healthy || standby {
                     PathState::Standby
+                } else {
+                    PathState::Active
                 };
+                self.scheduler.set_path_standby(path_id, standby);
                 self.scheduler.update_metrics(path_id, metrics);
                 self.paths.insert(
                     path_id,
@@ -31,6 +33,7 @@ impl MultipathBond {
                     },
                 );
                 // If we were in total blackout and a healthy path just arrived, kick inflight frames!
+                self.publish_standby_active();
                 if !had_healthy && metrics.healthy {
                     let now_ms = self.now_ms();
                     self.retransmit_orphaned_inflight(now_ms);
@@ -39,11 +42,59 @@ impl MultipathBond {
                 let _ = reply.send(Ok(()));
                 false
             }
+            BondCmd::SetPathStandby {
+                path_id,
+                standby,
+                reply,
+            } => {
+                let res = if let Some(path) = self.paths.get_mut(&path_id) {
+                    self.scheduler.set_path_standby(path_id, standby);
+                    if path.state != PathState::Dead && path.state != PathState::Degraded {
+                        path.state = if standby {
+                            PathState::Standby
+                        } else {
+                            PathState::Active
+                        };
+                    }
+                    self.publish_standby_active();
+                    Ok(())
+                } else {
+                    Err(OxError::Transport(format!("unknown path {path_id}")))
+                };
+                let _ = reply.send(res);
+                false
+            }
+            BondCmd::SetPathStalled { path_id, stalled, reply } => {
+                let now_ms = self.now_ms();
+                let _ = reply.send(self.apply_path_stalled(path_id, stalled, now_ms));
+                false
+            }
+            BondCmd::SetAutoStandbyOnInbound { enabled, reply } => {
+                self.auto_standby_on_inbound = enabled;
+                let _ = reply.send(());
+                false
+            }
+            BondCmd::SetNonStandbyStalled { stalled, reply } => {
+                let now_ms = self.now_ms();
+                self.apply_non_standby_stalled(stalled, now_ms);
+                let _ = reply.send(());
+                false
+            }
+            BondCmd::EmitAck { reply } => {
+                let now_ms = self.now_ms();
+                self.emit_ack(now_ms);
+                let _ = reply.send(());
+                false
+            }
             BondCmd::RemovePath { path_id, reply } => {
                 let now_ms = self.now_ms();
                 self.handle_path_failure(path_id, now_ms);
                 self.paths.remove(&path_id);
                 self.scheduler.remove_path(path_id);
+                if self.auto_standby_on_inbound && self.scheduler.healthy_paths().is_empty() {
+                    self.apply_non_standby_stalled(false, now_ms);
+                }
+                self.publish_standby_active();
                 let _ = reply.send(Ok(()));
                 false
             }
@@ -59,11 +110,23 @@ impl MultipathBond {
                 reply,
             } => {
                 let res = if let Some(path) = self.paths.get_mut(&path_id) {
-                    if !metrics.healthy {
+                    if path.tx.is_none() {
+                        Ok(())
+                    } else if path.state == PathState::Degraded {
+                        metrics.healthy = false;
+                        self.scheduler.update_metrics(path_id, metrics);
+                        Ok(())
+                    } else if !metrics.healthy {
                         let now_ms = self.now_ms();
                         self.handle_path_failure(path_id, now_ms);
+                        Ok(())
                     } else {
-                        path.state = PathState::Active;
+                        let had_healthy = !self.scheduler.healthy_paths().is_empty();
+                        path.state = if self.scheduler.is_path_standby(path_id) {
+                            PathState::Standby
+                        } else {
+                            PathState::Active
+                        };
                         // Count each outstanding stripe once per path, including
                         // retransmits. A QUIC sample cannot see this actor's ACKs.
                         metrics.inflight_bytes = self
@@ -73,8 +136,14 @@ impl MultipathBond {
                             .map(|entry| entry.frame.payload.len() as u64)
                             .sum();
                         self.scheduler.update_metrics(path_id, metrics);
+                        self.publish_standby_active();
+                        if !had_healthy {
+                            let now_ms = self.now_ms();
+                            self.retransmit_orphaned_inflight(now_ms);
+                            self.drain_deferred_sends();
+                        }
+                        Ok(())
                     }
-                    Ok(())
                 } else {
                     Err(OxError::Transport(format!("unknown path {path_id}")))
                 };

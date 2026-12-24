@@ -12,7 +12,11 @@ pub(super) async fn run_ssh2_session(
         "Opening SSHv2 session channel (pty={}).",
         if opts.allocate_pty { "yes" } else { "no" }
     );
+    let open_started = Instant::now();
     let channel = client.open_session().await?;
+    let initial_rtt_ms = opts
+        .allocate_pty
+        .then(|| open_started.elapsed().as_millis().min(10_000) as u32);
     diag_debug1!("Opened SSHv2 session channel {}.", channel.id());
 
     for (k, v) in &opts.env_vars {
@@ -84,6 +88,8 @@ pub(super) async fn run_ssh2_session(
         None
     };
 
+    let overlay_cleanup = Arc::new(OverlayCleanupFlags::new());
+    let nested_end_guard = Arc::new(NestedEndGuard::new(std::env::var_os("TMUX").is_some()));
     let close_client = client.clone();
     let race_outcome = race_with_user_disconnect(user_disconnect_rx, async {
         if opts.stdin_null {
@@ -100,37 +106,67 @@ pub(super) async fn run_ssh2_session(
 
         let mut keyboard = Keyboard::new(
             Channel::Ssh2(&client, &writer),
-            &opts, jump_specs, &forward_registry, escape_ctrl.as_ref(), chaff_tx,
+            &opts,
+            jump_specs,
+            &forward_registry,
+            escape_ctrl.as_ref(),
+            chaff_tx,
+            initial_rtt_ms,
+            Arc::clone(&nested_end_guard),
+            Arc::clone(&overlay_cleanup),
         );
+        keyboard.init_nested().await;
+        let mut notice_rx = forward_registry.subscribe_notices();
+        let mut notices_open = true;
         let mut exit_code: Option<i32> = None;
         let mut stdin_eof_sent = opts.stdin_null;
         let mut bytes_sent: u64 = 0;
         let mut bytes_received: u64 = 0;
 
         loop {
+            let nested_timer_dl = keyboard.next_nested_timer_deadline();
+            let has_nested_sock = keyboard.has_nested_socket();
             tokio::select! {
                 biased;
 
-                // Prioritize local stdin above remote output so `~?`/`~C`/`~P` never starve!
                 maybe_in = recv_opt(&mut stdin_rx), if stdin_rx.is_some() && !stdin_eof_sent => {
                     match maybe_in {
                         Some(StdinChunk::Data(bytes)) => {
-                            match keyboard.handle(bytes, &mut stdin_rx, &mut bytes_sent).await? {
-                                InputOutcome::Continue => {}
-                                InputOutcome::WriteFailed => return Ok(SessionExitOutcome::Exited {
-                                    code: exit_code.unwrap_or(EXIT_CODE_ERROR),
-                                    tx_total: bytes_sent,
-                                    rx_total: bytes_received,
-                                }),
-                                InputOutcome::Disconnect => return Ok(SessionExitOutcome::UserDisconnect {
-                                    already_printed: true,
-                                }),
+                            let res = keyboard.handle(bytes, &mut stdin_rx, &mut bytes_sent).await?;
+                            if !matches!(res, InputOutcome::Continue) {
+                                keyboard.finish_nested();
+                                return Ok(match res {
+                                    InputOutcome::Disconnect => SessionExitOutcome::UserDisconnect { already_printed: true },
+                                    _ => SessionExitOutcome::Exited { code: exit_code.unwrap_or(EXIT_CODE_ERROR), tx_total: bytes_sent, rx_total: bytes_received },
+                                });
                             }
                         }
                         Some(StdinChunk::Eof | StdinChunk::TtyRevoked) | None => {
                             stdin_eof_sent = true;
                             let _ = writer.eof().await;
                         }
+                    }
+                }
+
+                maybe_sock = keyboard.recv_nested_socket_msg(), if has_nested_sock => {
+                    if let Some(msg) = maybe_sock {
+                        keyboard.handle_nested_socket_msg(msg)?;
+                    }
+                }
+
+                _ = async {
+                    match nested_timer_dl {
+                        Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                        None => std::future::pending().await,
+                    }
+                }, if nested_timer_dl.is_some() => {
+                    let res = keyboard.poll_nested_timers(&mut stdin_rx, &mut bytes_sent).await?;
+                    if !matches!(res, InputOutcome::Continue) {
+                        keyboard.finish_nested();
+                        return Ok(match res {
+                            InputOutcome::Disconnect => SessionExitOutcome::UserDisconnect { already_printed: true },
+                            _ => SessionExitOutcome::Exited { code: exit_code.unwrap_or(EXIT_CODE_ERROR), tx_total: bytes_sent, rx_total: bytes_received },
+                        });
                     }
                 }
 
@@ -142,7 +178,7 @@ pub(super) async fn run_ssh2_session(
                         }
                         Some(SessionChannelEvent::Stderr(data)) => {
                             bytes_received = bytes_received.saturating_add(data.len() as u64);
-                            write_local_stderr(&data)?;
+                            keyboard.on_stderr(&data)?;
                         }
                         Some(SessionChannelEvent::ExitStatus(code)) => {
                             exit_code = Some(code as i32);
@@ -151,6 +187,7 @@ pub(super) async fn run_ssh2_session(
                             exit_code = Some(signal_exit_code(&russh_sig_name(&signal)));
                         }
                         Some(SessionChannelEvent::Closed) | None => {
+                            keyboard.finish_nested();
                             return Ok::<SessionExitOutcome, OxError>(SessionExitOutcome::Exited {
                                 code: exit_code.unwrap_or(0),
                                 tx_total: bytes_sent,
@@ -168,8 +205,10 @@ pub(super) async fn run_ssh2_session(
                     };
                     match frame {
                         ChaffFrame::Data { payload, .. } => {
+                            keyboard.on_wire_input_sent(&payload);
                             bytes_sent = bytes_sent.saturating_add(payload.len() as u64);
                             if writer.write_stdin(payload).await.is_err() {
+                                keyboard.finish_nested();
                                 return Ok(SessionExitOutcome::Exited {
                                     code: exit_code.unwrap_or(EXIT_CODE_ERROR),
                                     tx_total: bytes_sent,
@@ -192,10 +231,20 @@ pub(super) async fn run_ssh2_session(
                         resize_rx = None;
                     }
                 }
+
+                res = notice_rx.recv(), if notices_open => {
+                    match res {
+                        Ok(notice) => keyboard.on_client_alert(&notice)?,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => notices_open = false,
+                    }
+                }
             }
         }
     })
     .await;
+
+    flush_session_teardown(&overlay_cleanup, &nested_end_guard);
 
     match race_outcome {
         DisconnectRace::UserDisconnect => {

@@ -14,7 +14,8 @@ impl HandshakeRacer {
         let had_fs_zero_rtt = params
             .forward_secret_zero_rtt_envelopes
             .as_ref()
-            .is_some_and(|v| !v.is_empty());
+            .is_some_and(|v| !v.is_empty())
+            || params.forward_secret_zero_rtt_builder.is_some();
         let has_1rtt_fallback = unified_auth_has_1rtt_fallback(&params.auth);
 
         match Self::connect_inner(params.clone()).await {
@@ -35,6 +36,7 @@ impl HandshakeRacer {
                 );
                 let mut fallback = params;
                 fallback.forward_secret_zero_rtt_envelopes = None;
+                fallback.forward_secret_zero_rtt_builder = None;
                 fallback.handshake_id = None;
                 Self::connect_inner(fallback).await
             }
@@ -42,7 +44,7 @@ impl HandshakeRacer {
         }
     }
 
-    pub(super) async fn connect_inner(params: ConnectParams) -> Result<RacedConnection> {
+    pub(super) async fn connect_inner(mut params: ConnectParams) -> Result<RacedConnection> {
         let tcp_addrs = match resolve_all_connect_addrs(&params, params.port).await {
             Ok(addrs) => addrs,
             Err(e) => {
@@ -128,14 +130,23 @@ impl HandshakeRacer {
                 Ok(RacedConnection::Ssh2(ssh2))
             }
             TransportMode::QuicOverUdpMux if tcp_addrs.len() == 1 => {
-                Self::dial_quic_over_direct_udpmux(tcp_addrs[0], params).await
+                Self::dial_quic_over_direct_udpmux(tcp_addrs[0], &mut params).await
             }
             TransportMode::QuicOverUdpMux => {
                 let mut best_err = None;
                 for addr in tcp_addrs {
-                    match Self::dial_quic_over_direct_udpmux(addr, params.clone()).await {
+                    match Self::dial_quic_over_direct_udpmux(addr, &mut params).await {
                         Ok(conn) => return Ok(conn),
-                        Err(e) => best_err = merge_race_error(best_err, e),
+                        Err(e) => {
+                            let fatal = matches!(
+                                e,
+                                OxError::HostKeyMismatch(_) | OxError::ReplayRejected(_)
+                            );
+                            best_err = merge_race_error(best_err, e);
+                            if fatal {
+                                return Err(best_err.unwrap());
+                            }
+                        }
                     }
                 }
                 Err(best_err.unwrap_or_else(|| {

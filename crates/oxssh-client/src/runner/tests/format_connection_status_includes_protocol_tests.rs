@@ -85,6 +85,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
         )),
         PredictiveEchoConfigMode::Auto,
         true,
+        false,
     );
     assert!(ssh2_ox.contains("Protocol: SSHv2 over TCP"));
     assert!(ssh2_ox.contains("PQ=yes"));
@@ -98,6 +99,7 @@ fn format_connection_status_includes_protocol_paths_quic_support_and_drops() {
         Some("SSH-2.0-OpenSSH_9.9"),
         None,
         PredictiveEchoConfigMode::No,
+        false,
         false,
     );
     assert!(ssh2_open.contains("Server supports QuicOxSSH: no (banner: SSH-2.0-OpenSSH_9.9)"));

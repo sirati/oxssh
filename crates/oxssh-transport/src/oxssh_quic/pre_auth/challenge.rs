@@ -76,7 +76,10 @@ impl OxQuicServer {
             return Ok(FsZeroRttStep::FallbackToClientHello);
         };
 
-        let outcome = pool.verify_envelope(envelope).await?;
+        let tls_auth_secret = export_oxssh_auth_secret(conn)?;
+        let outcome = pool
+            .verify_envelope_bound(envelope, Some(tls_auth_secret))
+            .await?;
         let exchange = EarlyExchange {
             conn,
             peer_addr,
@@ -102,6 +105,7 @@ impl OxQuicServer {
                     client_ssh_pubkey_openssh,
                     ssh_pubkey_fingerprint,
                     challenge_id,
+                    tls_auth_secret,
                 )
                 .await
             }
@@ -127,9 +131,35 @@ impl OxQuicServer {
                 );
                 Err(OxError::DuplicateHandshake)
             }
-            ChallengeVerifyOutcome::ReplayRejected
-            | ChallengeVerifyOutcome::InvalidClientSignature
-            | ChallengeVerifyOutcome::InvalidEnvelope => {
+            ChallengeVerifyOutcome::InvalidClientSignature => {
+                // Unbound (legacy 0.5.2), pre-signed, or wrong-connection GeneralLogin proof:
+                // record auth fail, pace to uniform floor, reject with generic message, and keep
+                // the control stream open for seamless same-stream 1-RTT ClientHello fallback.
+                debug!(%peer_addr, "forward-secret 0-RTT signature rejected; allowing 1-RTT fallback");
+                let _ = ddos.record_auth_fail(peer_ip).await;
+                tokio::time::sleep_until(auth_failure_deadline(
+                    started,
+                    self.config
+                        .auth_failure_floor
+                        .max(ZERO_RTT_CHALLENGE_REJECT_FLOOR),
+                ))
+                .await;
+                write_message(
+                    ctrl_send,
+                    &OxMessage::ServerHello {
+                        version: OXSSH_PROTO_VERSION,
+                        accepted: false,
+                        duplicate_winner: false,
+                        capabilities: negotiated_caps,
+                        server_time_ms: now_ms,
+                        banner: Some(GENERIC_ZERO_RTT_REJECTED_MSG.into()),
+                        resumed_session: None,
+                    },
+                )
+                .await?;
+                Ok(FsZeroRttStep::FallbackToClientHello)
+            }
+            ChallengeVerifyOutcome::ReplayRejected | ChallengeVerifyOutcome::InvalidEnvelope => {
                 debug!(%peer_addr, ?outcome, "forward-secret 0-RTT challenge rejected");
                 let _ = ddos.record_auth_fail(peer_ip).await;
                 tokio::time::sleep_until(started + ZERO_RTT_CHALLENGE_REJECT_FLOOR).await;
@@ -196,6 +226,7 @@ impl FsZeroRttAuth {
             zero_rtt_fresh,
             resumed_session,
             scoped_session_id,
+            forward_grant_id: None,
             authed_pubkey_openssh,
             authed_pubkey_fingerprint,
         }))

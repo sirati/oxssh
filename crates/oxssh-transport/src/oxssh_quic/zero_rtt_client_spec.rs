@@ -9,6 +9,39 @@ impl ZeroRttClientSpec {
         username: &str,
         timestamp_ms: u64,
     ) -> Result<ZeroRttEnvelope> {
+        self.seal_inner(handshake_id, attempt_idx, username, timestamp_ms, None)
+    }
+
+    /// Build and AEAD-seal a single-use TLS-exporter-bound [`ZeroRttEnvelope`] for
+    /// `(handshake_id, attempt_idx)` using the live connection's `tls_auth_secret`.
+    ///
+    /// For `FreshConnect`, signs the v1 TLS-bound transcript (`ZERO_RTT_FRESH_TLS_BOUND_DOMAIN`)
+    /// so pre-signed envelopes from an earlier connection can never authenticate a new connection.
+    pub fn seal_for_attempt_bound(
+        &self,
+        handshake_id: HandshakeId,
+        attempt_idx: u8,
+        username: &str,
+        timestamp_ms: u64,
+        tls_auth_secret: &[u8; 32],
+    ) -> Result<ZeroRttEnvelope> {
+        self.seal_inner(
+            handshake_id,
+            attempt_idx,
+            username,
+            timestamp_ms,
+            Some(tls_auth_secret),
+        )
+    }
+
+    fn seal_inner(
+        &self,
+        handshake_id: HandshakeId,
+        attempt_idx: u8,
+        username: &str,
+        timestamp_ms: u64,
+        tls_auth_secret: Option<&[u8; 32]>,
+    ) -> Result<ZeroRttEnvelope> {
         let mut client_nonce = [0u8; 16];
         rand::rng().fill_bytes(&mut client_nonce);
 
@@ -28,15 +61,27 @@ impl ZeroRttClientSpec {
                 pty,
             } => {
                 let public_key_openssh = format_openssh_pubkey(private_key.public_key())?;
-                let signature_blob = sign_zero_rtt_fresh(
-                    private_key,
-                    handshake_id,
-                    attempt_idx,
-                    timestamp_ms,
-                    &client_nonce,
-                    &self.server_x25519_pub,
-                    username,
-                )?;
+                let signature_blob = match tls_auth_secret {
+                    Some(secret) => sign_zero_rtt_fresh_bound(
+                        private_key,
+                        handshake_id,
+                        attempt_idx,
+                        timestamp_ms,
+                        &client_nonce,
+                        &self.server_x25519_pub,
+                        username,
+                        secret,
+                    )?,
+                    None => sign_zero_rtt_fresh(
+                        private_key,
+                        handshake_id,
+                        attempt_idx,
+                        timestamp_ms,
+                        &client_nonce,
+                        &self.server_x25519_pub,
+                        username,
+                    )?,
+                };
                 ZeroRttIntent::FreshConnect {
                     public_key_openssh,
                     signature_blob,
@@ -58,6 +103,28 @@ impl ZeroRttClientSpec {
     }
 }
 
+/// Live TLS-exporter-bound forward-secret 0-RTT envelope produced inside `hello::negotiate`
+/// immediately after the 1-RTT anonymous PQ-QUIC TLS handshake completes.
+#[derive(Debug, Clone)]
+pub struct SealedBoundZeroRttEnvelope {
+    pub handshake_id: HandshakeId,
+    pub envelope: Vec<u8>,
+    pub auth_key_fingerprint: Option<String>,
+}
+
+/// Async factory invoked ONCE on the winning QUIC connection after TLS completes to sign and
+/// seal a single-use `ChallengeScope::GeneralLogin` 0-RTT envelope bound to `tls_auth_secret`.
+pub type ForwardSecretZeroRttBuilder = Arc<
+    dyn Fn(
+            String,
+            String,
+            u8,
+            [u8; 32],
+        ) -> Pin<Box<dyn Future<Output = Result<Option<SealedBoundZeroRttEnvelope>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Client authentication configuration for native `oxssh/1` connections.
 #[derive(Clone)]
 pub struct OxAuthConfig {
@@ -76,6 +143,8 @@ pub struct OxAuthConfig {
     pub kbd_interactive_auth: bool,
     pub kbd_interactive_handler: Option<KbdInteractiveCallback>,
     pub session_resume: Option<(SessionId, ResumeSecret)>,
+    /// RAM-only forwarding grant used for `AuthFrame::ForwardResume` forwarding-only reconnects.
+    pub forward_grant: Option<(SessionId, ResumeSecret)>,
     /// Additional SSH host identity pin for a live reconnect to the daemon.
     /// A direct holder uses its independently pinned TLS certificate instead.
     pub resume_host_fingerprint: Option<String>,
@@ -92,6 +161,7 @@ impl fmt::Debug for OxAuthConfig {
             .field("password_auth", &self.password_auth)
             .field("kbd_interactive_auth", &self.kbd_interactive_auth)
             .field("has_session_resume", &self.session_resume.is_some())
+            .field("has_forward_grant", &self.forward_grant.is_some())
             .finish()
     }
 }
@@ -114,6 +184,7 @@ impl OxAuthConfig {
             kbd_interactive_auth: true,
             kbd_interactive_handler: None,
             session_resume: None,
+            forward_grant: None,
             resume_host_fingerprint: None,
             batch_mode: false,
         }
@@ -164,6 +235,9 @@ pub struct OxHandshakeOptions {
     /// Optional pre-sealed forward-secret challenge-pool 0-RTT envelopes (`attempt_idx = 0..K`,
     /// each <= 768 B, all sharing one `handshake_id` from [`oxssh_crypto::ClientChallengeVault`]).
     pub forward_secret_zero_rtt_envelopes: Option<Vec<Vec<u8>>>,
+    /// Optional deferred post-TLS builder for live TLS-exporter-bound `ChallengeScope::GeneralLogin`
+    /// forward-secret 0-RTT envelopes (invoked ONCE after QUIC TLS completes).
+    pub forward_secret_zero_rtt_builder: Option<ForwardSecretZeroRttBuilder>,
     pub timeout: Duration,
 }
 
@@ -186,6 +260,10 @@ impl fmt::Debug for OxHandshakeOptions {
                     .as_ref()
                     .map_or(0, Vec::len),
             )
+            .field(
+                "has_forward_secret_zero_rtt_builder",
+                &self.forward_secret_zero_rtt_builder.is_some(),
+            )
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -204,6 +282,7 @@ impl OxHandshakeOptions {
             zero_rtt: None,
             prebuilt_zero_rtt_envelope: None,
             forward_secret_zero_rtt_envelopes: None,
+            forward_secret_zero_rtt_builder: None,
             timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }

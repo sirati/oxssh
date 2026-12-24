@@ -98,9 +98,14 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
     } else {
         WindowSize::default()
     };
+    let overlay_cleanup = Arc::new(OverlayCleanupFlags::new());
+    let nested_end_guard = Arc::new(NestedEndGuard::new(std::env::var_os("TMUX").is_some()));
+    let mut enhance =
+        InteractiveEnhanceState::new_with_end_guard(&opts, initial_size, Arc::clone(&nested_end_guard))
+            .with_overlay_cleanup(Arc::clone(&overlay_cleanup));
 
     if !is_resumed {
-        configure_ox_session_stream(&mut session_stream, &opts).await?;
+        configure_ox_session_stream(&mut session_stream, &opts, Some((&client, &mut enhance))).await?;
     } else if opts.allocate_pty {
         let _ = session_stream.window_change(initial_size).await;
     }
@@ -109,20 +114,7 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
         let _established = diag::SessionEstablishedGuard::enter();
         let ipc = crate::rich::connect(resolved.rich_transport_fd).await?;
         let (send, recv) = session_stream.into_raw_streams();
-        return crate::rich::run(ipc, send, recv, driver, |stderr, bytes| async move {
-            use tokio::io::AsyncWriteExt;
-            if stderr {
-                let mut out = tokio::io::stderr();
-                out.write_all(&bytes).await?;
-                out.flush().await?;
-            } else {
-                let mut out = tokio::io::stdout();
-                out.write_all(&bytes).await?;
-                out.flush().await?;
-            }
-            Ok(())
-        })
-        .await;
+        return run_rich_session_with_sanitized_stderr(ipc, send, recv, driver).await;
     }
     crate::rich::decline(resolved.rich_transport_fd).await;
 
@@ -182,8 +174,6 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
         None
     };
 
-    let overlay_cleanup = Arc::new(OverlayCleanupFlags::new());
-
     let active = ActiveOxSession {
         client,
         session_stream,
@@ -195,8 +185,8 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
         escape_ctrl,
         resize_rx,
         is_resumed,
-        initial_size,
         initial_last_input_seq,
+        enhance,
     };
     let (shell_tx, shell_rx) = watch::channel(ClientTransport::OxQuic(active.client.clone()));
     if opts.persist_session {
@@ -224,17 +214,13 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
             &opts,
             &forward_registry,
             &shell_tx,
-            &overlay_cleanup,
             persist_all_metadata,
         ),
     )
     .await;
-    let teardown_ansi = overlay_cleanup.take_teardown_ansi();
-    if !teardown_ansi.is_empty() {
-        let _ = write_local_stdout(&teardown_ansi);
-    }
+    flush_session_teardown(&overlay_cleanup, &nested_end_guard);
 
-    match race_outcome {
+    let exit_res = match race_outcome {
         DisconnectRace::UserDisconnect => {
             let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
             drop(raw_guard);
@@ -293,7 +279,9 @@ pub(super) async fn run_ox_quic_session_with_reconnect(
         DisconnectRace::Completed(Err(err)) => {
             drop(raw_guard);
             drop(established_guard);
-            Err(err)
+            return Err(err);
         }
-    }
+    };
+    close_diverged_shell_transport(&shell_tx, &transport_watch_tx).await;
+    exit_res
 }

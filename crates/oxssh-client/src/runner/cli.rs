@@ -33,11 +33,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
     if args.doctor {
         let report = run_doctor(&resolved).await;
         print!("{}", report.format_report());
-        return Ok(if report.tcp_reachable || report.udp_bind_ok {
-            0
-        } else {
-            1
-        });
+        return Ok(i32::from(!(report.tcp_reachable || report.udp_bind_ok)));
     }
 
     // Prevent proxy commands and local hooks from inheriting application IPC.
@@ -88,6 +84,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         base_params,
         jump_specs,
         saved_attach,
+        zero_rtt_replenish_task,
     }) = establish_primary_connection(&args, &resolved).await?
     else {
         return Ok(0);
@@ -104,16 +101,16 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         x11_config,
     } = prepare_session_forwards(&transport, &resolved).await?;
     let agent_enabled = agent_override.is_some();
-    // Transport watch channel shared by network-change migration and ControlMaster backend.
     let (transport_watch_tx, transport_watch_rx) = watch::channel(transport.clone());
+    forward_registry.set_account_transport_tx(transport_watch_tx.clone());
 
-    // Wire automatic QUIC socket migration on IP/interface changes via `oxssh_platform::netmon`.
-    let netmon_persist_enabled =
-        if resolved.session_type == SessionType::None || resolved.persist_session_explicit {
-            resolved.persist_session
-        } else {
-            allocate_pty
-        };
+    let netmon_persist_enabled = if resolved.persist_session_explicit {
+        resolved.persist_session
+    } else if resolved.session_type == SessionType::None {
+        true
+    } else {
+        allocate_pty
+    };
     if transport.as_ox_quic().is_some()
         && (resolved.session_type == SessionType::None || !netmon_persist_enabled)
     {
@@ -177,20 +174,28 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             }
         }
     }
+    forward_recovery::maybe_mint_initial_forward_grant(&transport, &resolved, &forward_registry, master_handle.is_some()).await;
 
-    // Execute LocalCommand if permitted.
-    if resolved.permit_local_command
-        && let Some(ref local_cmd) = resolved.local_command
-    {
+    if resolved.permit_local_command && let Some(ref local_cmd) = resolved.local_command {
         spawn_local_command(local_cmd);
     }
-
-    // Notify `-f` background supervisor that auth & forwards succeeded, then detach!
     notify_bg_ready_and_detach(resolved.fork_after_authentication);
-
-    // Run either `-N` (no remote command) or the primary remote session!
     let exit_code = if resolved.session_type == SessionType::None {
-        run_no_command_loop(
+        let mut notice_rx = forward_registry.subscribe_notices();
+        let notice_task = tokio::spawn(async move {
+            loop {
+                match notice_rx.recv().await {
+                    Ok(notice) => {
+                        if let Some(line) = forward_recovery::format_client_notice_stderr(&notice) {
+                            let _ = write_local_stderr(line.as_bytes());
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        let code = run_no_command_loop(
             &args,
             &resolved,
             base_params,
@@ -199,19 +204,13 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             forward_registry.clone(),
             master_handle.as_mut(),
         )
-        .await?
+        .await;
+        notice_task.abort();
+        code?
     } else {
         let env_vars = collect_forwarded_env(&resolved);
-        let effective_persist_session = if resolved.persist_session_explicit {
-            resolved.persist_session
-        } else {
-            allocate_pty
-        };
-        let effective_zero_rtt = if resolved.zero_rtt_explicit {
-            resolved.zero_rtt
-        } else {
-            effective_persist_session
-        };
+        let effective_persist_session = if resolved.persist_session_explicit { resolved.persist_session } else { allocate_pty };
+        let effective_zero_rtt = if resolved.zero_rtt_explicit { resolved.zero_rtt } else { effective_persist_session };
         let session_opts = PrimarySessionOptions {
             command: effective_command,
             is_subsystem: resolved.session_type == SessionType::Subsystem,
@@ -223,10 +222,7 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
             forward_agent: agent_enabled,
             x11: x11_config,
             persist_session: effective_persist_session,
-            attach_name: args
-                .attach
-                .clone()
-                .or_else(|| resolved.restore_session.clone()),
+            attach_name: effective_attach_name(&args, &resolved),
             saved_attach,
             zero_rtt: effective_zero_rtt,
             host: resolved.hostname.clone(),
@@ -280,7 +276,6 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
         }
     };
 
-    // If acting as ControlMaster, detach primary session and wait for ControlPersist / slaves.
     if let Some(mut handle) = master_handle {
         let _ = handle.detach_primary().await;
         if handle.is_running() {
@@ -294,6 +289,9 @@ pub async fn run_cli(args: CliArgs) -> Result<i32> {
 
     let _ = forward_registry.shutdown().await;
     let _ = aux_stop_tx.send(true);
-    transport_watch_rx.borrow().close();
+    finish_zero_rtt_vault_replenish(zero_rtt_replenish_task).await;
+    let active_transport = transport_watch_rx.borrow().clone();
+    forward_recovery::revoke_forward_grant_on_exit(&active_transport, &forward_registry).await;
+    active_transport.close_graceful().await;
     Ok(exit_code)
 }

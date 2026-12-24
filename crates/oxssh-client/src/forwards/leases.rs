@@ -1,11 +1,12 @@
 //! Per-flow attachments. The consumer sees one duplex stream for its entire life.
+use super::lease_attach::{Links, attach_initial, current};
 use super::*;
 use oxssh_core::{ResumeSecret, SessionId};
 use oxssh_proto::{ForwardLease, LeaseKind};
 use oxssh_transport::replay_stream::ReplayStream;
 use tokio::io::DuplexStream;
 
-type Links = watch::Receiver<ForwardConnector>;
+pub(super) use super::lease_attach::attach;
 
 fn request(endpoint: ForwardEndpoint, kind: LeaseKind) -> ForwardLease {
     ForwardLease {
@@ -17,50 +18,15 @@ fn request(endpoint: ForwardEndpoint, kind: LeaseKind) -> ForwardLease {
     }
 }
 
-pub(super) async fn attach(
-    client: &OxQuicClient,
-    req: &ForwardLease,
-) -> Result<(OxByteStream, Option<u16>)> {
-    let (send, recv) = client
-        .connection()
-        .open_bi()
-        .await
-        .map_err(|e| OxError::Transport(e.to_string()))?;
-    let mut wire = OxByteStream::new(send, recv);
-    wire.set_priority(oxssh_core::StreamPriority::Forward);
-    oxssh_proto::write_forward_lease(&mut wire, req).await?;
-    match read_message(&mut wire).await? {
-        OxMessage::ChannelResponse {
-            ok: true,
-            bound_port,
-            ..
-        } => Ok((wire, bound_port)),
-        OxMessage::ChannelResponse {
-            ok: false, message, ..
-        } => Err(OxError::PermissionDenied(message)),
-        _ => Err(OxError::Protocol(
-            "invalid forward attachment response".into(),
-        )),
-    }
-}
-
-fn current(links: &mut Links) -> Option<OxQuicClient> {
-    match &*links.borrow_and_update() {
-        ForwardConnector::Transport(t) => t.as_ox_quic().cloned(),
-        _ => None,
-    }
-}
-
 async fn start(
     mut links: Links,
     mut req: ForwardLease,
     mut shutdown: watch::Receiver<bool>,
     listener_stop: Option<watch::Sender<bool>>,
     socks: bool,
-) -> Result<(DuplexStream, Option<u16>)> {
-    let client = current(&mut links)
-        .ok_or_else(|| OxError::Transport("no native forwarding link".into()))?;
-    let (mut wire, port) = attach(&client, &req).await?;
+) -> Result<(DuplexStream, Option<u16>, ForwardLease)> {
+    let (mut wire, port, client) = attach_initial(&mut links, &mut req, &mut shutdown).await?;
+    let attached_req = req.clone();
     let (stream, mut socket) = tokio::io::duplex(256 * 1024);
     tokio::spawn(async move {
         let kind = if matches!(req.kind, LeaseKind::Accepted) {
@@ -117,7 +83,7 @@ async fn start(
                     if let Some(mark) = &mark {
                         mark(true);
                     }
-                    req.generation += 1;
+                    req.generation = req.generation.saturating_add(1).min(u64::MAX - 1);
                     let result = tokio::select! {
                         changed = links.changed() => {
                             if changed.is_err() { return; }
@@ -164,11 +130,11 @@ async fn start(
             _ = drive => {}
         }
     });
-    Ok((stream, port))
+    Ok((stream, port, attached_req))
 }
 
 pub(super) async fn direct(
-    mut links: Links,
+    links: Links,
     endpoint: ForwardEndpoint,
     origin: &str,
     port: u16,
@@ -176,13 +142,7 @@ pub(super) async fn direct(
     socks: bool,
 ) -> Result<RegistryStream> {
     if let Some(stop) = resumable {
-        while current(&mut links).is_some_and(|c| c.connection().close_reason().is_some()) {
-            links
-                .changed()
-                .await
-                .map_err(|_| OxError::Transport("forwarding stopped".into()))?;
-        }
-        let (stream, _) = start(
+        let (stream, _, _) = start(
             links,
             request(endpoint, LeaseKind::Connect),
             stop,
@@ -221,9 +181,9 @@ impl ForwardRegistryActor {
         );
         let shutdown = self.lease_stop.subscribe();
         let (stop_tx, mut stop) = watch::channel(false);
-        let (mut stream, port) = start(
+        let (mut stream, port, attached_lease) = start(
             links.clone(),
-            lease.clone(),
+            lease,
             shutdown.clone(),
             Some(stop_tx.clone()),
             target.is_none(),
@@ -264,7 +224,7 @@ impl ForwardRegistryActor {
                 let guard = ActiveConnGuard::enter(conns.clone());
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let Ok((socket, _)) = start(links, req, shutdown, None, target.is_none()).await
+                    let Ok((socket, _, _)) = start(links, req, shutdown, None, target.is_none()).await
                     else {
                         return;
                     };
@@ -287,7 +247,7 @@ impl ForwardRegistryActor {
             bound_addr,
             stop_tx,
             active_conns,
-            remote_cancel: RemoteCancelHook::Lease(lease),
+            remote_cancel: RemoteCancelHook::Lease(attached_lease),
             local_unix_cleanup: None,
         })
     }

@@ -15,6 +15,8 @@ pub struct DirectHolderConnectParams {
     pub session_id: SessionId,
     pub resume_secret: ResumeSecret,
     pub capabilities: Capabilities,
+    pub transport_mode: TransportMode,
+    pub tcp_companion: TcpCompanionMode,
     pub redundancy_mode: RedundancyMode,
     pub tcp_companion_links: usize,
     pub connect_timeout: Duration,
@@ -47,18 +49,26 @@ impl DirectHolderConnectParams {
         handoff: SessionHandoffInfo,
         resume_secret: ResumeSecret,
     ) -> Self {
+        let allow_tcp = base.transport_mode != TransportMode::Quic
+            && base.tcp_companion != TcpCompanionMode::No;
         Self {
             host: base.host.clone(),
             connect_host: base.connect_host.clone(),
             alt_targets: base.alt_targets.clone(),
             address_family: base.address_family,
             direct_udp_port: handoff.direct_udp_port,
-            direct_tcp_port: handoff.direct_tcp_port,
+            direct_tcp_port: if allow_tcp {
+                handoff.direct_tcp_port
+            } else {
+                0
+            },
             holder_cert_sha256: handoff.holder_cert_sha256,
             username: base.auth.username.clone(),
             session_id: handoff.session_id,
             resume_secret,
             capabilities: base.effective_capabilities(),
+            transport_mode: base.transport_mode,
+            tcp_companion: base.tcp_companion,
             redundancy_mode: base.redundancy_mode,
             tcp_companion_links: base.tcp_companion_links.max(1),
             connect_timeout: base.connect_timeout,

@@ -143,6 +143,8 @@ async fn privsep_ipc_sign_verify_auth_and_tls_binding_without_host_key_in_child(
         ring_capacity: 0,
         survival_bind_ip: None,
         require_post_quantum: false,
+        nested_sock_path: None,
+        nested_sock_dir: None,
     };
     assert!(child_client.spawn_session(request.clone()).await.is_err());
     request.exec_grant = Some(ticket.clone());
@@ -246,3 +248,5 @@ fn zero_session_timeout_stays_infinite_and_finite_clamps_to_minimum() {
         Duration::from_secs(3600)
     );
 }
+
+mod zero_rtt_fresh_tests;

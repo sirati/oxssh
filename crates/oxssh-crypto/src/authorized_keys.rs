@@ -124,6 +124,26 @@ pub struct AuthorizedPermissions {
     pub cert_serial: Option<u64>,
 }
 
+/// Source-IP, expiration, and key/certificate identity constraints captured alongside
+/// [`AuthorizedPermissions`] so long-lived grants (`ForwardGrant`) cannot bypass
+/// `authorized_keys` `from="..."`, `expiry-time="..."`, certificate `source-address` /
+/// `valid_before`, or `RevokedKeys`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuthorizedGrantConstraints {
+    /// Every `from="..."` and certificate `source-address` list that must match `peer_ip`.
+    pub source_addresses: Vec<SourceAddressList>,
+    /// Earliest Unix expiration timestamp (seconds) from `expiry-time` and/or cert `valid_before`.
+    pub expires_at: Option<u64>,
+    /// SHA-256 fingerprint (`SHA256:...`) of the authenticating public key (or cert subject key).
+    pub key_fingerprint: Option<String>,
+    /// SHA-256 fingerprint of the signing CA key when authenticated via an OpenSSH certificate.
+    pub cert_ca_fingerprint: Option<String>,
+    /// Certificate serial number when authenticated via an OpenSSH certificate.
+    pub cert_serial: Option<u64>,
+    /// Certificate key ID when authenticated via an OpenSSH certificate.
+    pub cert_key_id: Option<String>,
+}
+
 /// Revocation list (OpenSSH `RevokedKeys` plain-text or binary `SSHKRL`) checked before
 /// granting authentication to any public key or certificate.
 #[derive(Debug, Clone, Default)]
@@ -170,6 +190,7 @@ impl PermitTarget {
 
 mod authorized_permissions;
 mod source_address_list;
+pub use authorized_permissions::validate_user_certificate;
 use authorized_permissions::*;
 mod authorized_keys_verifier;
 mod user_key_policy;

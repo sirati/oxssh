@@ -70,6 +70,7 @@ impl OxMultipathHub {
                             Ok(JoinOutcome::Primary { .. }) => {
                                 let (bond, delivered_rx) =
                                     MultipathBond::spawn(MultipathBondConfig::default());
+                                let _ = bond.set_auto_standby_on_inbound(true).await;
                                 let Some(inbound_tx) = bond.inbound_sender() else {
                                     let _ = bond.shutdown().await;
                                     let _ = groups_actor.close_group(gid).await;
@@ -127,11 +128,17 @@ impl OxMultipathHub {
                         group_id,
                         path_id,
                         metrics,
+                        standby,
                         out_tx,
                         reply,
                     } => {
                         let res = if let Some(entry) = entries.get_mut(&group_id) {
-                            match entry.bond.add_path(path_id, metrics, out_tx).await {
+                            let add = if standby {
+                                entry.bond.add_standby_path(path_id, metrics, out_tx).await
+                            } else {
+                                entry.bond.add_path(path_id, metrics, out_tx).await
+                            };
+                            match add {
                                 Ok(()) => {
                                     entry.live_paths = entry.live_paths.saturating_add(1);
                                     Ok((entry.bond.clone(), entry.inbound_tx.clone()))
@@ -139,9 +146,7 @@ impl OxMultipathHub {
                                 Err(e) => Err(e),
                             }
                         } else {
-                            Err(OxError::Protocol(format!(
-                                "multipath group {group_id} not found for sibling bond"
-                            )))
+                            Err(OxError::Protocol(format!("multipath group {group_id} not found")))
                         };
                         let _ = reply.send(res);
                     }
@@ -152,7 +157,7 @@ impl OxMultipathHub {
                     } => {
                         let _ = groups_actor.remove_path(group_id, path_id).await;
                         let remove_group = if let Some(entry) = entries.get_mut(&group_id) {
-                            let _ = entry.bond.mark_path_dead(path_id).await;
+                            let _ = entry.bond.remove_path(path_id).await;
                             entry.live_paths = entry.live_paths.saturating_sub(1);
                             entry.live_paths == 0
                         } else {
@@ -188,6 +193,8 @@ impl OxMultipathHub {
             relay_registry: crate::trusted_relay::RelayRegistry::spawn(),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             auth_methods_handler: watch::channel(None).0,
+            forward_resume_handler: watch::channel(None).0,
+            forward_grant_handler: watch::channel(None).0,
         }
     }
 
@@ -269,16 +276,11 @@ impl OxMultipathHub {
         group_id: MultipathGroupId,
         path_id: PathId,
         metrics: PathMetrics,
+        standby: bool,
         out_tx: mpsc::Sender<StripeFrame>,
     ) -> Result<(MultipathBondHandle, mpsc::Sender<(PathId, StripeFrame)>)> {
-        ask(&self.cmd_tx, |reply| {
-            ServerMultipathCmd::AttachSiblingBond {
-                group_id,
-                path_id,
-                metrics,
-                out_tx,
-                reply,
-            }
+        ask(&self.cmd_tx, |reply| ServerMultipathCmd::AttachSiblingBond {
+            group_id, path_id, metrics, standby, out_tx, reply,
         })
         .await?
     }

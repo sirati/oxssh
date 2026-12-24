@@ -11,7 +11,7 @@
 //!
 //! Zero locks, `#![forbid(unsafe_code)]`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +101,9 @@ pub enum ScheduleDecision {
 pub struct MultipathScheduler {
     policy: SplitPolicy,
     paths: HashMap<PathId, PathMetrics>,
+    /// Failover-only paths (e.g. warm TCP `QMUX` companion) excluded whenever any
+    /// non-standby direct UDP path is healthy.
+    standby_paths: HashSet<PathId>,
     /// Smooth byte-weighted deficit round-robin credits (invariant: sum ≈ 0.0 across active paths).
     deficits: HashMap<PathId, f64>,
     redundancy_2x_loss_ppm: u32,

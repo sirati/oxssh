@@ -77,5 +77,7 @@ mod read_key_material;
 pub use read_key_material::*;
 mod verify_domain_message;
 pub use verify_domain_message::*;
+mod zero_rtt_bound;
+pub use zero_rtt_bound::*;
 mod atomic;
 pub(crate) use atomic::*;

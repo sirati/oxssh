@@ -73,6 +73,15 @@ mod cli_and_config_parse_tcp_tests;
 #[cfg(unix)]
 #[path = "client_tests/cli_bulk_half_duplex_stdin_tests.rs"]
 mod cli_bulk_half_duplex_stdin_tests;
+#[cfg(unix)]
+#[path = "client_tests/cli_forward_grant_policy_e2e_tests.rs"]
+mod cli_forward_grant_policy_e2e_tests;
+#[cfg(unix)]
+#[path = "client_tests/cli_graceful_close_e2e_tests.rs"]
+mod cli_graceful_close_e2e_tests;
+#[cfg(unix)]
+#[path = "client_tests/cli_half_close_e2e_tests.rs"]
+mod cli_half_close_e2e_tests;
 #[path = "client_tests/cli_parses_opt_in_interactive_tests.rs"]
 mod cli_parses_opt_in_interactive_tests;
 #[path = "client_tests/cli_tests.rs"]
@@ -80,6 +89,15 @@ mod cli_tests;
 #[cfg(unix)]
 #[path = "client_tests/cli_verbose_diagnostics_levels_trailing_tests.rs"]
 mod cli_verbose_diagnostics_levels_trailing_tests;
+#[cfg(unix)]
+#[path = "client_tests/cli_zero_rtt_bound_e2e_tests.rs"]
+mod cli_zero_rtt_bound_e2e_tests;
+#[cfg(unix)]
+#[path = "client_tests/cli_zero_rtt_multi_user_e2e_tests.rs"]
+mod cli_zero_rtt_multi_user_e2e_tests;
+#[cfg(unix)]
+#[path = "client_tests/cli_zero_rtt_attach_scope_e2e_tests.rs"]
+mod cli_zero_rtt_attach_scope_e2e_tests;
 #[path = "client_tests/control_master_o_check_forward_tests.rs"]
 mod control_master_o_check_forward_tests;
 #[path = "client_tests/diag_level_resolution_and_event_tests.rs"]

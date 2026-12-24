@@ -1,4 +1,5 @@
 use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl UdpBlackholeProxy {
     pub(super) async fn start(upstream_addr: SocketAddr, initial_drop_udp: bool) -> Self {
@@ -15,10 +16,12 @@ impl UdpBlackholeProxy {
         }
         let (tcp_listener, front_udp, proxy_port) = bound.expect("bind matched TCP+UDP proxy port");
         let drop_udp = Arc::new(AtomicBool::new(initial_drop_udp));
+        let qmux_tcp_accepts = Arc::new(AtomicUsize::new(0));
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        // TCP forwarder loop (always passes TCP transparently).
+        // TCP forwarder loop (always passes TCP transparently and counts `QMUX` connections).
         {
+            let qmux_tcp_accepts = Arc::clone(&qmux_tcp_accepts);
             let mut stop_tcp = stop_rx.clone();
             tokio::spawn(async move {
                 loop {
@@ -34,10 +37,29 @@ impl UdpBlackholeProxy {
                                 break;
                             };
                             let _ = inbound.set_nodelay(true);
+                            let qmux_accepts = Arc::clone(&qmux_tcp_accepts);
                             tokio::spawn(async move {
                                 if let Ok(mut outbound) = TcpStream::connect(upstream_addr).await {
                                     let _ = outbound.set_nodelay(true);
-                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                                    let (mut in_r, mut in_w) = inbound.split();
+                                    let (mut out_r, mut out_w) = outbound.split();
+                                    let c2s = async {
+                                        let mut magic = [0u8; 4];
+                                        if in_r.read_exact(&mut magic).await.is_ok() {
+                                            if &magic == TCP_MAGIC_QMUX {
+                                                qmux_accepts.fetch_add(1, Ordering::SeqCst);
+                                            }
+                                            if out_w.write_all(&magic).await.is_ok() {
+                                                let _ = tokio::io::copy(&mut in_r, &mut out_w).await;
+                                            }
+                                        }
+                                        let _ = out_w.shutdown().await;
+                                    };
+                                    let s2c = async {
+                                        let _ = tokio::io::copy(&mut out_r, &mut in_w).await;
+                                        let _ = in_w.shutdown().await;
+                                    };
+                                    let _ = tokio::join!(c2s, s2c);
                                 }
                             });
                         }
@@ -117,6 +139,7 @@ impl UdpBlackholeProxy {
         Self {
             proxy_port,
             drop_udp,
+            qmux_tcp_accepts,
             stop_tx,
         }
     }
@@ -127,6 +150,10 @@ impl UdpBlackholeProxy {
 
     pub(super) fn set_drop_udp(&self, drop_udp: bool) {
         self.drop_udp.store(drop_udp, Ordering::Relaxed);
+    }
+
+    pub(super) fn qmux_tcp_accepts(&self) -> usize {
+        self.qmux_tcp_accepts.load(Ordering::SeqCst)
     }
 }
 

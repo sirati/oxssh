@@ -24,9 +24,18 @@ impl ClientScreenDecoder {
             saved_primary_relative_mode: true,
             ever_initialized_primary: false,
             pending_primary_resize_resync: false,
+            pending_overlay_resize_repaint: false,
+            pending_exit_alt_screen: false,
             synchronized_output: true,
             initialized: false,
             active_overlay: None,
+            passthrough_sanitizer: OxsshExtStripper::new(),
+        }
+    }
+
+    pub(super) fn append_sanitized_passthrough(&mut self, out: &mut Vec<u8>, raw: &[u8]) {
+        if !raw.is_empty() {
+            self.passthrough_sanitizer.feed_into(raw, out);
         }
     }
 
@@ -64,6 +73,12 @@ impl ClientScreenDecoder {
     #[must_use]
     pub fn active_overlay_kind(&self) -> Option<OverlayKind> {
         self.active_overlay.as_ref().map(|st| st.overlay.kind)
+    }
+
+    /// Borrow the currently active [`FloatingOverlay`] definition, if any.
+    #[must_use]
+    pub fn active_overlay(&self) -> Option<&FloatingOverlay> {
+        self.active_overlay.as_ref().map(|st| &st.overlay)
     }
 
     /// Return the active overlay's 0-based rectangle in **real terminal viewport coordinates**.
@@ -124,6 +139,7 @@ impl ClientScreenDecoder {
     #[must_use]
     pub fn needs_cpr_for_overlay(&self) -> bool {
         self.initialized
+            && self.shadow.cols >= MIN_OVERLAY_COLS
             && !self.shadow.alt_screen
             && self.primary_relative_mode
             && (self.primary_local_max_line + 1 < usize::from(self.shadow.rows))
@@ -172,7 +188,22 @@ impl ClientScreenDecoder {
         synchronized_output: bool,
         force_unknown_style: bool,
     ) -> Vec<u8> {
-        if self.shadow.alt_screen || !self.primary_relative_mode {
+        if from_snap.cols != to_snap.cols || from_snap.rows != to_snap.rows {
+            let mut out = Vec::new();
+            emit_overlay_mode_teardown(&mut out, from_snap, to_snap);
+            if to_snap.alt_screen {
+                out.extend_from_slice(&render_full_clear_and_paint(to_snap, synchronized_output));
+                return out;
+            }
+            self.primary_local_max_line = usize::from(to_snap.rows.saturating_sub(1));
+            out.extend_from_slice(&render_primary_viewport_repaint(
+                to_snap,
+                synchronized_output,
+                from_snap.alt_screen,
+            ));
+            return out;
+        }
+        if to_snap.alt_screen || !self.primary_relative_mode {
             render_ansi_diff_between_opts(
                 from_snap,
                 to_snap,
@@ -183,7 +214,7 @@ impl ClientScreenDecoder {
                 force_unknown_style,
             )
         } else {
-            let rows = usize::from(self.shadow.rows);
+            let rows = usize::from(to_snap.rows);
             let prev_rows: Vec<&[SnapshotCell]> = (0..rows)
                 .map(|r| from_snap.row_cells(r as u16).expect("valid row"))
                 .collect();
@@ -220,5 +251,46 @@ impl ClientScreenDecoder {
             self.primary_local_max_line = new_max;
             bytes
         }
+    }
+
+    /// Exit a temporary `\x1b[?1049h` modal cleanly onto `self.shadow` without `\x1b[2J` on
+    /// primary screens, tearing down overlay mouse/cursor modes.
+    pub(super) fn dismiss_alt_modal_to_shadow(&mut self, displayed: &ScreenSnapshot) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.synchronized_output {
+            out.extend_from_slice(SYNC_OUTPUT_BEGIN);
+        }
+        emit_overlay_mode_teardown(&mut out, displayed, &self.shadow);
+        out.extend_from_slice(b"\x1b[?1049l");
+        self.pending_exit_alt_screen = false;
+        if self.shadow.alt_screen {
+            out.extend_from_slice(&render_full_clear_and_paint(&self.shadow, false));
+        } else {
+            self.clear_local_tracking();
+            self.primary_local_max_line = usize::from(self.shadow.rows.saturating_sub(1));
+            out.extend_from_slice(&render_primary_viewport_repaint(&self.shadow, false, false));
+        }
+        if self.synchronized_output {
+            out.extend_from_slice(SYNC_OUTPUT_END);
+        }
+        out
+    }
+}
+
+/// Tear down overlay-added mouse tracking (`?1002l`/`?1006l`) and hidden cursor (`?25h`)
+/// whenever an overlay snapshot is discarded (e.g. resize to `cols < 12` or dimension change).
+pub(super) fn emit_overlay_mode_teardown(
+    out: &mut Vec<u8>,
+    prev_displayed: &ScreenSnapshot,
+    target: &ScreenSnapshot,
+) {
+    if prev_displayed.modes.mouse_drag && !target.modes.mouse_drag {
+        out.extend_from_slice(b"\x1b[?1002l");
+    }
+    if prev_displayed.modes.sgr_mouse && !target.modes.sgr_mouse {
+        out.extend_from_slice(b"\x1b[?1006l");
+    }
+    if !prev_displayed.cursor.visible && target.cursor.visible {
+        out.extend_from_slice(b"\x1b[?25h");
     }
 }

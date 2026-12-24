@@ -53,6 +53,7 @@ pub(super) async fn dial_single_ox_attempt(
         zero_rtt: None,
         prebuilt_zero_rtt_envelope: prebuilt_env,
         forward_secret_zero_rtt_envelopes: None,
+        forward_secret_zero_rtt_builder: None,
         timeout: Duration::from_secs(5),
     };
     OxQuicClient::handshake_and_auth(conn, Some(ep), Some(sock), opts).await

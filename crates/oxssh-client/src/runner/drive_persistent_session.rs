@@ -9,7 +9,6 @@ pub(super) async fn drive_persistent_session(
     opts: &PrimarySessionOptions,
     forward_registry: &ForwardRegistryHandle,
     transport_watch_tx: &watch::Sender<ClientTransport>,
-    overlay_cleanup: &Arc<OverlayCleanupFlags>,
     persist_all_metadata: impl Fn(SessionId, &ResumeSecret, Option<[u8; 32]>, Option<&str>),
 ) -> Result<SessionExitOutcome> {
     let ActiveOxSession {
@@ -23,12 +22,9 @@ pub(super) async fn drive_persistent_session(
         escape_ctrl,
         mut resize_rx,
         is_resumed,
-        initial_size,
         initial_last_input_seq,
+        mut enhance,
     } = active;
-    // Opt-in interactive enhancements (strictly OFF / no-op unless explicitly enabled).
-    let mut enhance = InteractiveEnhanceState::new(opts, initial_size)
-        .with_overlay_cleanup(Arc::clone(overlay_cleanup));
     enhance
         .on_ox_stream_ready(&client, &mut session_stream, opts, is_resumed)
         .await;
@@ -105,6 +101,7 @@ pub(super) async fn drive_persistent_session(
 
         let (path, retry_after, prefer_tcp_qmux, upgrade) = match outcome {
             OxIoOutcome::Exited(code) => {
+                enhance.finish_nested_client();
                 let qstats = client.connection().stats();
                 let tx_total = bytes_sent.max(qstats.udp_tx.bytes);
                 let rx_total = bytes_received.max(qstats.udp_rx.bytes);
@@ -115,11 +112,13 @@ pub(super) async fn drive_persistent_session(
                 });
             }
             OxIoOutcome::UserDisconnect => {
+                enhance.finish_nested_client();
                 return Ok(SessionExitOutcome::UserDisconnect {
                     already_printed: true,
                 });
             }
             OxIoOutcome::LocalDetached => {
+                enhance.finish_nested_client();
                 return Ok(SessionExitOutcome::LocalDetached);
             }
             OxIoOutcome::UpgradeTransport(new_udp_client) => {
@@ -141,7 +140,7 @@ pub(super) async fn drive_persistent_session(
                     ),
                     Ok(Err(e)) => {
                         debug!(error = %e, "UDP upgrade resume failed; re-attaching session cleanly");
-                        new_udp_client.close();
+                        new_udp_client.close_with_reason(OXSSH_CLOSE_REASON_TRANSPORT_UPGRADE);
                         (
                             ResumePath::UpgradeFallback,
                             Some(Duration::ZERO),
@@ -151,7 +150,7 @@ pub(super) async fn drive_persistent_session(
                     }
                     Err(_) => {
                         debug!("UDP upgrade resume timed out; re-attaching session cleanly");
-                        new_udp_client.close();
+                        new_udp_client.close_with_reason(OXSSH_CLOSE_REASON_TRANSPORT_UPGRADE);
                         (
                             ResumePath::UpgradeFallback,
                             Some(Duration::ZERO),
@@ -219,8 +218,10 @@ pub(super) async fn drive_persistent_session(
         replay_session_input(&resumed_info, &mut recent_inputs, &mut new_stream, path).await;
         if path == ResumePath::Upgraded {
             info!("upgraded active TCP QMUX session seamlessly back to direct UDP QUIC");
+            client.close_with_reason(OXSSH_CLOSE_REASON_TRANSPORT_UPGRADE);
+        } else {
+            client.close_with_reason(OXSSH_CLOSE_REASON_CLIENT_REPLACE);
         }
-        client.close();
         client = new_client;
         let binding = peer_host_key_binding(client.connection()).ok();
         if path == ResumePath::Upgraded {
@@ -271,12 +272,13 @@ pub(super) async fn drive_persistent_session(
                 host_key_fingerprint.as_deref(),
             );
         }
-        restore_session_transport(
+        restore_session_transport_with_forwards(
             &client,
             &mut session_stream,
             opts,
             &mut enhance,
             transport_watch_tx,
+            forward_registry,
         )
         .await;
     }

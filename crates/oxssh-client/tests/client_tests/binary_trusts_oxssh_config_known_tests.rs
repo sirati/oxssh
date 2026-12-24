@@ -178,8 +178,10 @@ fn default_cli_and_config_keep_interactive_enhancements_strictly_off() {
     assert_eq!(resolved.multipath, MultipathMode::Auto);
 
     let params = oxssh_transport::ConnectParams::from_resolved(&resolved).expect("connect params");
-    assert!(!params.capabilities.screen_diff);
-    assert!(!params.capabilities.shell_assist);
+    // Client always advertises support for ScreenDiff and ShellAssist so `Capabilities::intersect`
+    // reflects exact server policy (activation still requires explicit control frames).
+    assert!(params.capabilities.screen_diff);
+    assert!(params.capabilities.shell_assist);
     assert!(!params.capabilities.nested_passthrough);
     assert!(params.capabilities.multipath);
 

@@ -19,6 +19,25 @@ fn rejects_duplicate_host_binding_extensions() {
 }
 
 #[test]
+fn missing_oxssh_extension_returns_protocol_error_not_host_key_mismatch() {
+    let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let params = CertificateParams::new(vec!["web.example".to_owned()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let oid = encode_oid_der(OXSSH_HOST_KEY_EXT_OID).unwrap();
+
+    let parse_err = parse_x509_spki_and_extension(cert.der(), &oid).unwrap_err();
+    assert!(
+        matches!(parse_err, OxError::Protocol(_)),
+        "missing OxSSH extension must return OxError::Protocol, got {parse_err:?}"
+    );
+    let extract_err = extract_and_verify_host_key_binding(cert.der()).unwrap_err();
+    assert!(
+        matches!(extract_err, OxError::Protocol(_)),
+        "extract_and_verify_host_key_binding must return OxError::Protocol, got {extract_err:?}"
+    );
+}
+
+#[test]
 fn pq_tls13_handshake_verifies_host_key_and_exporter_binding() {
     let host_key = HostKeyPair::generate_ed25519("srv.example").unwrap();
     let server_cfg =

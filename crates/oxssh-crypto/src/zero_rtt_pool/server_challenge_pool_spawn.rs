@@ -255,3 +255,15 @@ impl ServerChallengePool {
         write_challenge_vault(&path, &blob)
     }
 }
+
+#[cfg(unix)]
+impl Drop for ServerChallengePool {
+    fn drop(&mut self) {
+        if let Some(lock) = self._vault_lock.take() {
+            // Explicitly unlock before closing so a concurrently forked child process that has not
+            // yet reached `execve` (holding a pre-CLOEXEC duplicate FD to the same open file
+            // description) cannot briefly pin the `flock` past `shutdown()`.
+            let _ = rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock);
+        }
+    }
+}

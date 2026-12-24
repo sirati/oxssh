@@ -6,13 +6,19 @@
 
 use crate::snapshot::{CellStyle, ScreenSnapshot, SnapshotCell, TermColor};
 
+/// Minimum terminal width (in columns) required to render a floating overlay.
+pub const MIN_OVERLAY_COLS: u16 = 12;
+
 /// Kind of floating client-side overlay composited onto the terminal viewport.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     /// Centered modal help/status popup (`~?`), dismissed on any keystroke or `[x]` click.
     HelpModal,
     /// Persistent draggable live connection statistics HUD (`~S`), dismissed via `[x]` or `~S`.
     StatsHud,
+    /// Centered non-destructive alert popup rendered in-place with typing pass-through until idle.
+    AlertModal,
 }
 
 /// Concrete 0-based rectangle occupied by an active floating overlay.
@@ -91,6 +97,8 @@ impl OverlayRect {
     }
 }
 
+mod wrap;
+use wrap::*;
 mod floating_overlay;
 use floating_overlay::*;
 mod compose_snapshot_with_overlay;

@@ -94,30 +94,46 @@ impl ClientScreenDecoder {
         if next_overlay.anchor.is_none() {
             next_overlay.anchor = state.overlay.anchor;
         }
+        if !self.initialized {
+            state.overlay = next_overlay;
+            self.active_overlay = Some(state);
+            return Vec::new();
+        }
         match state.mode {
             OverlayRenderMode::InPlace {
-                min_row,
+                mut min_row,
                 mut max_row_excl,
-                screen_row_offset,
+                mut screen_row_offset,
                 rect: prev_rect,
                 prev_displayed,
             } => {
-                // Allow a compact badge on a fresh primary shell to auto-expand smoothly once
-                // enough SSH-owned rows have accumulated!
-                let owned_rows =
-                    (self.primary_local_max_line + 1).min(usize::from(self.shadow.rows)) as u16;
-                if self.shadow.alt_screen || !self.primary_relative_mode {
-                    max_row_excl = self.shadow.rows;
+                let dims_mismatch = prev_displayed.cols != self.shadow.cols
+                    || prev_displayed.rows != self.shadow.rows;
+                let base = if dims_mismatch {
+                    let (new_min, new_max, new_off) = self.compute_inplace_band(None);
+                    min_row = new_min;
+                    max_row_excl = new_max;
+                    screen_row_offset = new_off;
+                    self.shadow.clone()
                 } else {
-                    max_row_excl = max_row_excl.max(owned_rows).min(self.shadow.rows);
-                }
-                // Preserve any local-only cells/cursor outside `prev_rect` (e.g. live
-                // `LocalReadline` typing) while restoring `prev_rect` from `self.shadow` so
-                // 600 ms stats refreshes or HUD drags never erase what the user is typing!
-                let mut base = prev_displayed.clone();
-                restore_rect_from_shadow(&mut base, &self.shadow, prev_rect);
-                base.modes = self.shadow.modes;
-                base.cursor.visible = self.shadow.cursor.visible;
+                    // Allow a compact badge on a fresh primary shell to auto-expand smoothly once
+                    // enough SSH-owned rows have accumulated!
+                    let owned_rows =
+                        (self.primary_local_max_line + 1).min(usize::from(self.shadow.rows)) as u16;
+                    if self.shadow.alt_screen || !self.primary_relative_mode {
+                        max_row_excl = self.shadow.rows;
+                    } else {
+                        max_row_excl = max_row_excl.max(owned_rows).min(self.shadow.rows);
+                    }
+                    // Preserve any local-only cells/cursor outside `prev_rect` (e.g. live
+                    // `LocalReadline` typing) while restoring `prev_rect` from `self.shadow` so
+                    // 600 ms stats refreshes or HUD drags never erase what the user is typing!
+                    let mut base = prev_displayed.clone();
+                    restore_rect_from_shadow(&mut base, &self.shadow, prev_rect);
+                    base.modes = self.shadow.modes;
+                    base.cursor.visible = self.shadow.cursor.visible;
+                    base
+                };
                 let Some((composed, rect)) = compose_snapshot_with_overlay(
                     &base,
                     &next_overlay,
@@ -159,33 +175,21 @@ impl ClientScreenDecoder {
                 let Some((composed, rect)) =
                     compose_snapshot_with_overlay(&modal_base, &next_overlay, 0, self.shadow.rows)
                 else {
-                    self.active_overlay = Some(ActiveOverlayState {
-                        overlay: state.overlay,
-                        mode: OverlayRenderMode::AltScreenModal {
-                            rect: OverlayRect {
-                                col: 0,
-                                row: 0,
-                                width: 0,
-                                height: 0,
-                                close_col_start: 0,
-                                close_col_end: 0,
-                                compact_single_line: false,
-                            },
-                            displayed,
-                            saved_primary_before,
-                        },
-                    });
-                    return Vec::new();
+                    return self.dismiss_alt_modal_to_shadow(&displayed);
                 };
-                let bytes = render_ansi_diff_between_opts(
-                    &displayed,
-                    &composed,
-                    None,
-                    self.synchronized_output,
-                    false,
-                    true,
-                    false,
-                );
+                let bytes = if displayed.cols != composed.cols || displayed.rows != composed.rows {
+                    render_full_clear_and_paint(&composed, self.synchronized_output)
+                } else {
+                    render_ansi_diff_between_opts(
+                        &displayed,
+                        &composed,
+                        None,
+                        self.synchronized_output,
+                        false,
+                        true,
+                        false,
+                    )
+                };
                 self.active_overlay = Some(ActiveOverlayState {
                     overlay: next_overlay,
                     mode: OverlayRenderMode::AltScreenModal {

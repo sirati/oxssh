@@ -57,6 +57,7 @@ impl OxServerRuntime {
                     .map(|c| c.env.as_slice())
                     .unwrap_or(&[]),
                 Some(&name),
+                None,
             );
             let cwd = default_cwd(&entry.account);
             let user_drop = piped_user_drop(&entry.account);

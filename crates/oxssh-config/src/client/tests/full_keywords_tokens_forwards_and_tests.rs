@@ -268,3 +268,23 @@ Host app
         .unwrap();
     assert_eq!(res_always.hostname, "app.corp.local");
 }
+
+#[test]
+fn parse_redundancy_mode_accepts_zero_off_no_auto_and_fixed_factors() {
+    assert_eq!(parse_redundancy_mode("auto").unwrap(), RedundancyMode::Auto);
+    for off in ["0", "off", "no", " OFF ", "No"] {
+        assert_eq!(
+            parse_redundancy_mode(off).unwrap(),
+            RedundancyMode::Fixed(0),
+            "expected Fixed(0) for '{off}'"
+        );
+    }
+    assert_eq!(parse_redundancy_mode("1").unwrap(), RedundancyMode::Fixed(1));
+    assert_eq!(parse_redundancy_mode("2").unwrap(), RedundancyMode::Fixed(2));
+    assert_eq!(parse_redundancy_mode("3").unwrap(), RedundancyMode::Fixed(3));
+    assert!(parse_redundancy_mode("4").is_err());
+    assert!(parse_redundancy_mode("bogus").is_err());
+
+    let cfg = resolve_from_str("Host box\n  RedundancyMode off\n", "box").unwrap();
+    assert_eq!(cfg.redundancy_mode, RedundancyMode::Fixed(0));
+}

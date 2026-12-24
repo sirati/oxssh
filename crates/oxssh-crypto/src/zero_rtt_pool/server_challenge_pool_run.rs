@@ -44,8 +44,12 @@ impl ServerChallengePool {
                             );
                             let _ = reply.send(res);
                         }
-                        Some(ServerPoolCmd::Verify { envelope_bytes, reply }) => {
-                            let res = self.handle_verify(&envelope_bytes);
+                        Some(ServerPoolCmd::Verify {
+                            envelope_bytes,
+                            tls_auth_secret,
+                            reply,
+                        }) => {
+                            let res = self.handle_verify(&envelope_bytes, tls_auth_secret);
                             let _ = reply.send(res);
                         }
                         Some(ServerPoolCmd::RevokeUser { username, reply }) => {

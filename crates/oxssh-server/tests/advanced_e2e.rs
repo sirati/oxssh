@@ -171,6 +171,9 @@ mod default_client_raw_pty_passthrough_tests;
 #[path = "advanced_e2e/forward_secret_zero_rtt_challenge_tests.rs"]
 mod forward_secret_zero_rtt_challenge_tests;
 #[cfg(unix)]
+#[path = "advanced_e2e/nested_hop_screen_diff_tests.rs"]
+mod nested_hop_screen_diff_tests;
+#[cfg(unix)]
 #[path = "advanced_e2e/opt_in_screen_diff_decodes_tests.rs"]
 mod opt_in_screen_diff_decodes_tests;
 #[cfg(unix)]

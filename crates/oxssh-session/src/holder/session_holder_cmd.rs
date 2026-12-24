@@ -287,6 +287,10 @@ impl SessionHolder {
                 let _ = reply.send(res);
                 false
             }
+            other => {
+                self.handle_nested_cmd(other);
+                true
+            }
         }
     }
 }

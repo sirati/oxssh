@@ -6181,7 +6181,7 @@ rec {
           "default" = [ "std" "general" "errno" ];
           "rustc-dep-of-std" = [ "core" "no_std" ];
         };
-        resolvedDefaultFeatures = [ "auxvec" "elf" "errno" "general" "ioctl" "no_std" "prctl" ];
+        resolvedDefaultFeatures = [ "auxvec" "elf" "errno" "general" "if_ether" "ioctl" "net" "netlink" "no_std" "prctl" "xdp" ];
       };
       "litrs" = rec {
         crateName = "litrs";
@@ -7286,9 +7286,9 @@ rec {
       };
       "oxbulk-core" = rec {
         crateName = "oxbulk-core";
-        version = "0.1.0";
+        version = "0.1.1";
         edition = "2024";
-        sha256 = "07rxg364qi6a6pc88h617vv7hwfvb4mf8in8raqskcqcs9z25ayd";
+        sha256 = "01yzf50bdzlh2vc7q9wzs8wgg1hbr9bpkfx4a6x0f198svp7nflf";
         libName = "oxbulk_core";
         dependencies = [
           {
@@ -7319,7 +7319,7 @@ rec {
       };
       "oxssh" = rec {
         crateName = "oxssh";
-        version = "0.5.2";
+        version = "0.6.0";
         edition = "2024";
         crateBin = [
           {
@@ -7494,7 +7494,7 @@ rec {
       };
       "oxssh-config" = rec {
         crateName = "oxssh-config";
-        version = "0.4.1";
+        version = "0.5.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-config; };
         libName = "oxssh_config";
@@ -7541,7 +7541,7 @@ rec {
       };
       "oxssh-core" = rec {
         crateName = "oxssh-core";
-        version = "0.4.0";
+        version = "0.4.1";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-core; };
         libName = "oxssh_core";
@@ -7588,7 +7588,7 @@ rec {
       };
       "oxssh-crypto" = rec {
         crateName = "oxssh-crypto";
-        version = "0.4.0";
+        version = "0.4.1";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-crypto; };
         libName = "oxssh_crypto";
@@ -7784,7 +7784,7 @@ rec {
       };
       "oxssh-multipath" = rec {
         crateName = "oxssh-multipath";
-        version = "0.4.1";
+        version = "0.4.2";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-multipath; };
         libName = "oxssh_multipath";
@@ -7887,7 +7887,7 @@ rec {
       };
       "oxssh-platform" = rec {
         crateName = "oxssh-platform";
-        version = "0.4.2";
+        version = "0.4.3";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-platform; };
         libName = "oxssh_platform";
@@ -7969,7 +7969,7 @@ rec {
       };
       "oxssh-proto" = rec {
         crateName = "oxssh-proto";
-        version = "0.4.2";
+        version = "0.4.3";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-proto; };
         libName = "oxssh_proto";
@@ -8428,7 +8428,7 @@ rec {
       };
       "oxssh-session" = rec {
         crateName = "oxssh-session";
-        version = "0.4.1";
+        version = "0.5.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-session; };
         libName = "oxssh_session";
@@ -8522,7 +8522,7 @@ rec {
       };
       "oxssh-shell" = rec {
         crateName = "oxssh-shell";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-shell; };
         libName = "oxssh_shell";
@@ -8569,7 +8569,7 @@ rec {
       };
       "oxssh-ssh2" = rec {
         crateName = "oxssh-ssh2";
-        version = "0.4.2";
+        version = "0.5.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-ssh2; };
         libName = "oxssh_ssh2";
@@ -8742,7 +8742,7 @@ rec {
       };
       "oxssh-term" = rec {
         crateName = "oxssh-term";
-        version = "0.4.1";
+        version = "0.5.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-term; };
         libName = "oxssh_term";
@@ -8775,7 +8775,7 @@ rec {
       };
       "oxssh-transport" = rec {
         crateName = "oxssh-transport";
-        version = "0.5.2";
+        version = "0.6.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-transport; };
         libName = "oxssh_transport";
@@ -8953,7 +8953,7 @@ rec {
       };
       "oxsshd" = rec {
         crateName = "oxsshd";
-        version = "0.5.2";
+        version = "0.6.0";
         edition = "2024";
         crateBin = [
           {
@@ -9086,7 +9086,7 @@ rec {
             name = "rustix";
             packageId = "rustix";
             target = { target, features }: (target."unix" or false);
-            features = [ "fs" ];
+            features = [ "fs" "net" "stdio" ];
           }
           {
             name = "rustls";
@@ -10558,9 +10558,9 @@ rec {
       };
       "quinn-bulk" = rec {
         crateName = "quinn-bulk";
-        version = "0.1.0";
+        version = "0.1.2";
         edition = "2024";
-        sha256 = "1wgb6q1vzxfw0vylz1d4bfg85q19amx366xrikck57ysmy9jrnnm";
+        sha256 = "00h3ynrz59pm19hx8mshfxyg37g26ljfc9fqrx6rfa9l2301p3if";
         libName = "quinn_bulk";
         dependencies = [
           {
@@ -10585,13 +10585,13 @@ rec {
             name = "quinn";
             packageId = "quinn";
             usesDefaultFeatures = false;
-            features = [ "runtime-tokio" "rustls-aws-lc-rs" "bloom" ];
+            features = [ "runtime-tokio" "bloom" ];
           }
           {
             name = "quinn-proto";
             packageId = "quinn-proto";
             usesDefaultFeatures = false;
-            features = [ "rustls-aws-lc-rs" "bloom" ];
+            features = [ "bloom" ];
           }
           {
             name = "tempfile";
@@ -10617,16 +10617,18 @@ rec {
           }
         ];
         features = {
-          "default" = [ "zstd" ];
+          "default" = [ "zstd" "rustls-aws-lc-rs" ];
+          "rustls-aws-lc-rs" = [ "quinn/rustls-aws-lc-rs" "quinn-proto/rustls-aws-lc-rs" ];
+          "rustls-ring" = [ "quinn/rustls-ring" "quinn-proto/rustls-ring" ];
           "zstd" = [ "oxbulk-core/zstd" ];
         };
-        resolvedDefaultFeatures = [ "default" "zstd" ];
+        resolvedDefaultFeatures = [ "default" "rustls-aws-lc-rs" "zstd" ];
       };
       "quinn-flaky" = rec {
         crateName = "quinn-flaky";
-        version = "0.1.0";
+        version = "0.1.2";
         edition = "2024";
-        sha256 = "0z0q3znxfsiapans0xmpp6s0wp170xg2symjfy5dq6y9lr9vkzy6";
+        sha256 = "0mzipms3snpqpa18lv8x1rlg940rxl6ja46syx26z9y849b6rv2x";
         libName = "quinn_flaky";
         dependencies = [
           {
@@ -10634,14 +10636,14 @@ rec {
             packageId = "quinn";
             optional = true;
             usesDefaultFeatures = false;
-            features = [ "runtime-tokio" "rustls-aws-lc-rs" "bloom" ];
+            features = [ "runtime-tokio" "bloom" ];
           }
           {
             name = "rustls";
             packageId = "rustls";
             optional = true;
             usesDefaultFeatures = false;
-            features = [ "aws_lc_rs" "prefer-post-quantum" "std" "tls12" ];
+            features = [ "std" "tls12" ];
           }
           {
             name = "serde";
@@ -10668,8 +10670,10 @@ rec {
           }
         ];
         features = {
-          "default" = [ "runtime" ];
+          "default" = [ "runtime" "rustls-aws-lc-rs" ];
           "runtime" = [ "dep:tokio" "dep:quinn" "dep:rustls" "dep:socket2" "dep:tracing" ];
+          "rustls-aws-lc-rs" = [ "quinn?/rustls-aws-lc-rs" "rustls?/aws_lc_rs" "rustls?/prefer-post-quantum" ];
+          "rustls-ring" = [ "quinn?/rustls-ring" "rustls?/ring" ];
           "serde" = [ "dep:serde" ];
         };
         resolvedDefaultFeatures = [ "runtime" "serde" ];
@@ -11917,7 +11921,7 @@ rec {
           "thread" = [ "linux-raw-sys/prctl" ];
           "use-libc" = [ "libc_errno" "libc" ];
         };
-        resolvedDefaultFeatures = [ "alloc" "default" "event" "fs" "pipe" "process" "pty" "std" "stdio" "termios" "time" ];
+        resolvedDefaultFeatures = [ "alloc" "default" "event" "fs" "net" "pipe" "process" "pty" "std" "stdio" "termios" "time" ];
       };
       "rustix-openpty" = rec {
         crateName = "rustix-openpty";

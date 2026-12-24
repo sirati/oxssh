@@ -22,6 +22,7 @@ fn e2e_apc_protocol_streaming_tmux_and_disabled_passthrough() {
         recent_history: vec!["git status".into(), "cargo check".into()],
     };
     let metrics = AnsiExtMessage::LinkMetricsHint {
+        session_nonce: Some(0x1122_3344_5566_7788),
         rtt_ms: 14,
         loss_ppm: 200,
         bandwidth_tier: BandwidthTier::Fast,
@@ -124,7 +125,7 @@ fn e2e_tmux_size_mismatch_and_offset_grid_probe_viewport_recovery() {
         ack_action.reply_to_inner.as_slice(),
         [AnsiExtMessage::ServerAck {
             is_tmux_suspected: true,
-            request_grid_probe: true,
+            request_grid_probe: false,
             ..
         }]
     ));

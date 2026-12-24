@@ -129,7 +129,7 @@ pub(super) fn parse_x509_spki_and_extension(
     }
 
     let binding = binding.ok_or_else(|| {
-        OxError::HostKeyMismatch(
+        OxError::Protocol(
             "TLS certificate is missing required OxSSH host key binding extension".into(),
         )
     })?;

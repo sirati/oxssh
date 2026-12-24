@@ -16,11 +16,13 @@ use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches};
 use oxssh_core::Result;
+#[cfg(not(unix))]
+use oxssh_server::run_privsep_net_child;
 use oxssh_server::{
     InProcessPrivsepConfig, OxsshdCli, PrivsepAuthHandle, PrivsepParentServer, RunningServer,
     RunningServerOptions, ServerAuthOverrides, close_child_extra_fds, generate_server_completions,
     load_and_apply_config, load_host_keys, resolve_data_dir, resolve_sessions_dir,
-    run_dump_effective_mode, run_privsep_net_child, run_session_holder_subprocess, run_test_mode,
+    run_dump_effective_mode, run_session_holder_subprocess, run_test_mode,
 };
 use tokio::process::Command;
 use tokio::sync::watch;

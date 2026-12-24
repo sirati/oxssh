@@ -1,7 +1,8 @@
-//! Wire-compatible pre-auth method discovery frames (`oxssh/1` tags 77 and 78).
-//! Kept separate from the exhaustive `OxMessage` enum to preserve patch SemVer
-//! and strict backwards compatibility with older clients.
+//! Wire-compatible pre-auth discovery and grant-resume frames (`oxssh/1` tags 77, 78, 81).
+//! Kept separate from the exhaustive `OxMessage` and `AuthMethodPayload` enums to preserve
+//! patch SemVer and strict backwards compatibility with older clients.
 use super::*;
+use oxssh_core::{ResumeSecret, SessionId};
 use serde::Deserialize;
 
 const AUTH_METHODS_QUERY_TAG: u8 = 77;
@@ -27,9 +28,14 @@ pub enum AuthFrame {
     Message(OxMessage),
     MethodsQuery(AuthMethodsQuery),
     MethodsReply(AuthMethodsReply),
+    ForwardResume {
+        username: String,
+        grant_id: SessionId,
+        grant_secret: ResumeSecret,
+    },
 }
 
-async fn write_tagged_frame<W: AsyncWrite + Unpin, T: Serialize>(
+pub(super) async fn write_tagged_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     tag: u8,
     value: &T,
@@ -49,12 +55,21 @@ async fn write_tagged_frame<W: AsyncWrite + Unpin, T: Serialize>(
     Ok(())
 }
 
-/// Decode a pre-auth control frame (`OxMessage`, `AuthMethodsQuery`, or `AuthMethodsReply`).
+/// Decode a pre-auth control frame (`OxMessage`, `AuthMethodsQuery`, `AuthMethodsReply`,
+/// or `ForwardResume`).
 pub async fn read_auth_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AuthFrame> {
     let frame = read_frame_bytes(reader).await?;
     match frame[0] {
         AUTH_METHODS_QUERY_TAG => decode_payload(&frame[1..]).map(AuthFrame::MethodsQuery),
         AUTH_METHODS_REPLY_TAG => decode_payload(&frame[1..]).map(AuthFrame::MethodsReply),
+        FORWARD_RESUME_AUTH_TAG => {
+            let wire: ForwardResumeWire = decode_payload(&frame[1..])?;
+            Ok(AuthFrame::ForwardResume {
+                username: wire.username,
+                grant_id: wire.grant_id,
+                grant_secret: wire.grant_secret,
+            })
+        }
         _ => decode_payload(&frame).map(AuthFrame::Message),
     }
 }

@@ -227,6 +227,8 @@ mod ddos_penalties_ipv6_exempt_quic_tests;
 mod direct_udpmux_password_kbd_auth_tests;
 #[path = "transport_e2e/dual_endpoint_multipath_bonding_single_tests.rs"]
 mod dual_endpoint_multipath_bonding_single_tests;
+#[path = "transport_e2e/forward_grant_burst_tests.rs"]
+mod forward_grant_burst_tests;
 #[cfg(unix)]
 #[path = "transport_e2e/forward_secret_challenge_pool_zero_tests.rs"]
 mod forward_secret_challenge_pool_zero_tests;
@@ -241,3 +243,25 @@ mod zero_rtt_fresh_connect_and_tests;
 use relay_fixture::*;
 #[path = "transport_e2e/login_policy.rs"]
 mod login_policy;
+#[path = "transport_e2e/tcp_companion_policy_proxy.rs"]
+mod tcp_companion_policy_proxy;
+#[path = "transport_e2e/tcp_companion_policy_tests.rs"]
+mod tcp_companion_policy_tests;
+#[path = "transport_e2e/tcp_companion_resilience_tests.rs"]
+mod tcp_companion_resilience_tests;
+#[path = "transport_e2e/audit8a_racer_tests.rs"]
+mod audit8a_racer_tests;
+#[path = "transport_e2e/audit9a_racer_helpers.rs"]
+mod audit9a_racer_helpers;
+#[path = "transport_e2e/audit9a_racer_tests.rs"]
+mod audit9a_racer_tests;
+#[path = "transport_e2e/audit10_racer_helpers.rs"]
+mod audit10_racer_helpers;
+#[path = "transport_e2e/audit10_racer_tests.rs"]
+mod audit10_racer_tests;
+#[path = "transport_e2e/audit11_racer_helpers.rs"]
+mod audit11_racer_helpers;
+#[path = "transport_e2e/audit11_racer_tests.rs"]
+mod audit11_racer_tests;
+#[path = "transport_e2e/audit11_zero_rtt_and_hop_tests.rs"]
+mod audit11_zero_rtt_and_hop_tests;

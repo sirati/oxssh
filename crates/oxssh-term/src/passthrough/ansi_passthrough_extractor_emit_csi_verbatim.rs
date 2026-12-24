@@ -24,6 +24,19 @@ impl AnsiPassthroughExtractor {
         self.push_pending(&seq);
     }
 
+    /// Drain any extracted raw OxSSH private APC / tmux-wrapped extension frames.
+    pub fn take_oxssh_ext_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.oxssh_ext_frames)
+    }
+
+    fn push_oxssh_ext(&mut self, intro: &[u8], body: &[u8]) {
+        let mut seq = Vec::with_capacity(intro.len() + body.len() + 2);
+        seq.extend_from_slice(intro);
+        seq.extend_from_slice(body);
+        seq.extend_from_slice(b"\x1b\\");
+        append_capped(&mut self.oxssh_ext_frames, &seq);
+    }
+
     pub(super) fn handle_string_seq(&mut self, kind: StringKind, body: &[u8]) {
         match kind {
             StringKind::Dcs => {
@@ -31,10 +44,16 @@ impl AnsiPassthroughExtractor {
                 if body == b"=1s" || body == b"=2s" {
                     return;
                 }
+                if is_tmux_wrapped_oxssh_ext(body) {
+                    self.push_oxssh_ext(kind.introducer(), body);
+                    return;
+                }
             }
             StringKind::Apc => {
-                // Never re-emit OxSSH's own private APC protocol framing.
+                // Route OxSSH's private APC protocol frames to the extension tap
+                // rather than re-emitting them as visible passthrough bytes.
                 if body.starts_with(b"OXSSH1;") {
+                    self.push_oxssh_ext(kind.introducer(), body);
                     return;
                 }
             }
@@ -181,4 +200,37 @@ impl AnsiPassthroughExtractor {
             self.emit_csi_verbatim(params, fin);
         }
     }
+}
+
+fn is_tmux_wrapped_oxssh_ext(body: &[u8]) -> bool {
+    let mut cur = body;
+    let mut owned: Vec<u8>;
+    for _ in 0..8 {
+        let Some(rest) = cur.strip_prefix(b"tmux;") else {
+            return false;
+        };
+        let mut unwrapped = Vec::with_capacity(rest.len());
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == 0x1b && i + 1 < rest.len() && rest[i + 1] == 0x1b {
+                unwrapped.push(0x1b);
+                i += 2;
+            } else {
+                unwrapped.push(rest[i]);
+                i += 1;
+            }
+        }
+        if unwrapped.starts_with(b"\x1b_OXSSH1;") {
+            return true;
+        }
+        let Some(inner_dcs) = unwrapped
+            .strip_prefix(b"\x1bP")
+            .and_then(|s| s.strip_suffix(b"\x1b\\"))
+        else {
+            return false;
+        };
+        owned = inner_dcs.to_vec();
+        cur = &owned;
+    }
+    false
 }

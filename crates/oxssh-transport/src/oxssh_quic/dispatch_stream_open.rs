@@ -45,6 +45,11 @@ pub(super) async fn dispatch_stream_open(
     event_tx: mpsc::Sender<OxServerEvent>,
     adaptive_socket: Option<watch::Receiver<Option<Arc<AdaptiveRedundancySocket>>>>,
 ) {
+    let mut send = send;
+    if reject_if_forward_grant_forbidden(&conn_handle, &hdr, &mut send).await {
+        return;
+    }
+
     let ev = match hdr {
         OxMessage::SessionOpen { name, persist } => {
             set_stream_priority(&send, StreamPriority::Shell);

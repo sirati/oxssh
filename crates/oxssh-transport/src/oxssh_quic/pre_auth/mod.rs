@@ -196,6 +196,16 @@ impl OxQuicServer {
 
         // ---- Case 1: 0-RTT envelope attached inside ClientHello ----
         if let Some(env) = zero_rtt {
+            if used_zero_rtt_fallback {
+                let _ = ddos.record_auth_fail(peer_ip).await;
+                let _ = send_reject_hello(&mut ctrl_send, false, GENERIC_ZERO_RTT_REJECTED_MSG).await;
+                let _ = ctrl_send.finish();
+                conn.close(
+                    quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
+                    b"repeated 0-RTT attempt on fallback stream",
+                );
+                return Err(OxError::Protocol("0-RTT envelope disallowed after fallback".into()));
+            }
             let login = LegacyHello {
                 handshake_id,
                 attempt_idx,

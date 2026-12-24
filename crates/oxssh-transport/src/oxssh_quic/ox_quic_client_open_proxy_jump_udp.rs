@@ -83,12 +83,57 @@ impl OxQuicClient {
         })
     }
 
-    /// Close the connection and shut down background client actors cleanly.
-    pub fn close(&self) {
+    /// Close the connection with an explicit zero-code QUIC application close reason and shut
+    /// down background client actors.
+    pub fn close_with_reason(&self, reason: &[u8]) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.ctrl_tx.try_send(ClientControlCmd::Shutdown);
         self.conn
-            .close(quinn::VarInt::from_u32(OXSSH_APP_ERR_OK), b"client close");
+            .close(quinn::VarInt::from_u32(OXSSH_APP_ERR_OK), reason);
+    }
+
+    /// Close a superseded, probing, or stalled connection (`OXSSH_CLOSE_REASON_CLIENT_REPLACE`)
+    /// and shut down background client actors without signaling an explicit user detach.
+    pub fn close(&self) {
+        self.close_with_reason(OXSSH_CLOSE_REASON_CLIENT_REPLACE);
+    }
+
+    /// Close the connection with [`OXSSH_CLOSE_REASON_CLIENT_EXIT`] and briefly flush QUIC
+    /// `CONNECTION_CLOSE(0)` onto the socket before shutting down background actors (bounded at
+    /// <= 25 ms so CLI exit stays instant while delivering `ApplicationClosed(0, b"client close")`
+    /// cleanly to the peer).
+    pub async fn close_graceful(&self) {
+        let already_closed = self.conn.close_reason().is_some();
+        let tx_before = self.conn.stats().udp_tx.datagrams;
+        self.conn.close(
+            quinn::VarInt::from_u32(OXSSH_APP_ERR_OK),
+            OXSSH_CLOSE_REASON_CLIENT_EXIT,
+        );
+        if !already_closed {
+            tokio::task::yield_now().await;
+            let flush = async {
+                while self.conn.stats().udp_tx.datagrams == tx_before {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                // Give indirect relays (TCP QMUX / ProxyJump) or concurrent worker threads a brief
+                // scheduling slot to push the final datagram into the OS socket buffer.
+                let extra_ms = if self.is_tcp_qmux() { 5 } else { 2 };
+                tokio::time::sleep(Duration::from_millis(extra_ms)).await;
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(25), async {
+                if let Some(ref endpoint) = self.endpoint {
+                    tokio::select! {
+                        _ = endpoint.wait_idle() => {}
+                        _ = flush => {}
+                    }
+                } else {
+                    flush.await;
+                }
+            })
+            .await;
+        }
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.ctrl_tx.try_send(ClientControlCmd::Shutdown);
     }
 }
 
@@ -102,6 +147,7 @@ pub(super) fn ox_auth_has_1rtt_fallback(auth: &OxAuthConfig) -> bool {
         || (auth.password_auth && (auth.password.is_some() || auth.password_provider.is_some()))
         || (auth.kbd_interactive_auth && auth.kbd_interactive_handler.is_some())
         || auth.session_resume.is_some()
+        || auth.forward_grant.is_some()
 }
 
 pub(super) fn describe_ox_agent_spec(spec: &AgentConnectSpec) -> String {

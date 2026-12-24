@@ -53,7 +53,7 @@ pub(super) async fn hop_through_bastion(
 /// - `Auto`: races Topology 1 and Topology 2 simultaneously with UDP preference grace!
 pub(super) async fn hop_through_ox_quic(
     bastion: OxQuicClient,
-    target: ConnectParams,
+    mut target: ConnectParams,
 ) -> Result<RacedConnection> {
     let target_host = target.effective_dial_host().to_owned();
     let target_tcp_port = target.port;
@@ -129,7 +129,7 @@ pub(super) async fn hop_through_ox_quic(
                 pool.clone(),
                 inbound_rx,
                 logical_peer,
-                &target,
+                &mut target,
                 num_links,
             )
             .await
@@ -151,58 +151,67 @@ pub(super) async fn hop_through_ox_quic(
             }
         }
 
-        // Auto: Race Topology 1 (QUIC over UDP relay) and Topology 2 (SSH2 over direct TCP)!
+        // Auto: Race Topology 1 (QUIC TLS over UDP relay) and Topology 2 (raw direct TCP open),
+        // then authenticate ONLY ONCE on the single winning transport (zero concurrent ssh-agent).
         TransportMode::Auto => {
             let hid = target.handshake_id.unwrap_or_else(random_handshake_id);
             let b_udp = bastion.clone();
             let t_udp = target.clone();
             let host_udp = target_host.clone();
-            let mut udp_fut = Box::pin(async move {
+            let mut udp_tls_fut = Box::pin(async move {
                 let relay = b_udp
                     .open_proxy_jump_udp(&host_udp, target_quic_port)
                     .await?;
                 let relay_addr = relay.local_addr();
-                let conn = dial_quic_attempt(
+                let raw = dial_quic_tls_only(
                     relay_addr,
                     t_udp,
-                    hid,
-                    0,
                     vec![ALPN_OXSSH_V1.to_vec(), ALPN_HTTP3.to_vec()],
                     false,
                 )
                 .await?;
                 let guard: Arc<dyn Any + Send + Sync> = Arc::new((b_udp, relay));
-                attach_guard_to_raced(&conn, guard).await;
-                Ok::<RacedConnection, OxError>(conn)
+                Ok::<(RawQuicHandshake, Arc<dyn Any + Send + Sync>), OxError>((raw, guard))
             });
 
             let b_tcp = bastion.clone();
-            let t_tcp = target.clone();
             let host_tcp = target_host;
-            let mut tcp_fut = Box::pin(async move {
+            let mut tcp_headstart = Some(Box::pin(tokio::time::sleep(AUTO_SSH2_HEADSTART)));
+            let mut tcp_started = false;
+            let mut tcp_stream_fut = Box::pin(async move {
                 let stream = b_tcp
                     .open_direct_tcp(&host_tcp, target_tcp_port, "127.0.0.1", 0)
                     .await?;
-                let guarded = GuardedStream::new(stream, b_tcp);
-                let (ssh2, _) = Ssh2Client::connect_stream_and_authenticate(
-                    guarded,
-                    t_tcp.build_ssh2_client_config(),
-                    &t_tcp.auth.to_ssh2_auth_config(),
-                )
-                .await?;
-                Ok::<Ssh2Client, OxError>(ssh2)
+                Ok::<_, OxError>(GuardedStream::new(stream, b_tcp))
             });
 
             let mut udp_done = false;
             let mut tcp_done = false;
-            let mut tcp_winner: Option<Ssh2Client> = None;
+            let mut tcp_raw_winner = None;
             let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
             let mut best_err: Option<OxError> = None;
 
             loop {
                 if udp_done {
-                    if let Some(ssh2) = tcp_winner.take() {
-                        return Ok(RacedConnection::Ssh2(ssh2));
+                    tcp_headstart = None;
+                    if !tcp_started && !tcp_done {
+                        tcp_started = true;
+                    }
+                    if let Some(guarded) = tcp_raw_winner.take() {
+                        grace_sleep = None;
+                        match Ssh2Client::connect_stream_and_authenticate(
+                            guarded,
+                            target.build_ssh2_client_config(),
+                            &target.auth.to_ssh2_auth_config(),
+                        )
+                        .await
+                        {
+                            Ok((ssh2, _)) => return Ok(RacedConnection::Ssh2(ssh2)),
+                            Err(e) => {
+                                best_err = merge_race_error(best_err, e);
+                                tcp_done = true;
+                            }
+                        }
                     }
                     if tcp_done {
                         return Err(best_err.unwrap_or_else(|| {
@@ -212,42 +221,75 @@ pub(super) async fn hop_through_ox_quic(
                 }
 
                 tokio::select! {
-                    res = &mut udp_fut, if !udp_done => {
+                    res = &mut udp_tls_fut, if !udp_done => {
                         udp_done = true;
                         match res {
-                            Ok(conn) => {
-                                if let Some(ssh2) = tcp_winner.take() {
-                                    ssh2.try_disconnect();
+                            Ok((raw, guard)) => {
+                                grace_sleep = None;
+                                tcp_headstart = None;
+                                match complete_quic_primary(raw, &mut target, hid, 0).await {
+                                    Ok(conn) => {
+                                        drop(tcp_raw_winner.take());
+                                        attach_guard_to_raced(&conn, guard).await;
+                                        return Ok(conn);
+                                    }
+                                    Err(e) => {
+                                        let fatal = matches!(e, OxError::HostKeyMismatch(_) | OxError::ReplayRejected(_));
+                                        best_err = merge_race_error(best_err, e);
+                                        if fatal {
+                                            drop(tcp_raw_winner.take());
+                                            return Err(best_err.unwrap());
+                                        }
+                                    }
                                 }
-                                return Ok(conn);
                             }
-                            Err(e) => best_err = merge_race_error(best_err, e),
+                            Err(e) => {
+                                let fatal = matches!(e, OxError::HostKeyMismatch(_));
+                                best_err = merge_race_error(best_err, e);
+                                if fatal {
+                                    drop(tcp_raw_winner.take());
+                                    return Err(best_err.unwrap());
+                                }
+                            }
                         }
                     }
-                    res = &mut tcp_fut, if !tcp_done => {
+                    _ = handshake_racer_race_auto::await_opt_sleep(&mut tcp_headstart) => {
+                        tcp_headstart = None;
+                        tcp_started = true;
+                    }
+                    res = &mut tcp_stream_fut, if tcp_started && !tcp_done => {
                         tcp_done = true;
                         match res {
-                            Ok(ssh2) => {
-                                if udp_done {
-                                    return Ok(RacedConnection::Ssh2(ssh2));
+                            Ok(guarded) => {
+                                tcp_raw_winner = Some(guarded);
+                                if !udp_done {
+                                    // Give QUIC-in-QUIC slightly more room than loopback raw UDP.
+                                    let grace = target.udp_preference_grace.max(Duration::from_millis(120));
+                                    grace_sleep = Some(Box::pin(tokio::time::sleep(grace)));
                                 }
-                                tcp_winner = Some(ssh2);
-                                // Give QUIC-in-QUIC slightly more room than loopback raw UDP.
-                                let grace = target.udp_preference_grace.max(Duration::from_millis(120));
-                                grace_sleep = Some(Box::pin(tokio::time::sleep(grace)));
                             }
                             Err(e) => best_err = merge_race_error(best_err, e),
                         }
                     }
-                    _ = async {
-                        match grace_sleep.as_mut() {
-                            Some(s) => s.await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
+                    _ = handshake_racer_race_auto::await_opt_sleep(&mut grace_sleep) => {
                         grace_sleep = None;
-                        if let Some(ssh2) = tcp_winner.take() {
-                            return Ok(RacedConnection::Ssh2(ssh2));
+                        if let Some(guarded) = tcp_raw_winner.take() {
+                            match Ssh2Client::connect_stream_and_authenticate(
+                                guarded,
+                                target.build_ssh2_client_config(),
+                                &target.auth.to_ssh2_auth_config(),
+                            )
+                            .await
+                            {
+                                Ok((ssh2, _)) => return Ok(RacedConnection::Ssh2(ssh2)),
+                                Err(e) => {
+                                    let fatal = matches!(e, OxError::HostKeyMismatch(_));
+                                    best_err = merge_race_error(best_err, e);
+                                    if fatal {
+                                        return Err(best_err.unwrap());
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -99,6 +99,12 @@ pub(super) fn spawn_client_control_actor(
                     if state.command(cmd).await.is_break() { break; }
                 }
 
+                // Inbound server control messages (processed before outbound stripes so ACKs/Pongs never starve).
+                maybe_inbound = ctrl_in_rx.recv() => {
+                    let Some(inbound) = maybe_inbound else { break; };
+                    if state.inbound(inbound).await.is_break() { break; }
+                }
+
                 // Outbound multipath stripe frames scheduled onto the primary path.
                 maybe_stripe = async {
                     match state.multipath.as_mut() {
@@ -134,12 +140,6 @@ pub(super) fn spawn_client_control_actor(
                     } else {
                         state.sock_metrics_rx = None;
                     }
-                }
-
-                // Inbound server control messages (read via dedicated cancel-safe reader task).
-                maybe_inbound = ctrl_in_rx.recv() => {
-                    let Some(inbound) = maybe_inbound else { break; };
-                    if state.inbound(inbound).await.is_break() { break; }
                 }
             }
         }

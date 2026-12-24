@@ -101,6 +101,15 @@ pub struct SessionConfig {
     pub ipc_dir: Option<PathBuf>,
     /// Optional peer UID enforced by `LocalIpcListener` on Unix (defaults to current EUID).
     pub expected_peer_uid: Option<u32>,
+    /// Optional per-session `0600` local IPC socket path for nested inner `oxssh`
+    /// coordination (`OXSSH_NESTED_SOCK`). Cleaned up automatically on holder exit.
+    pub nested_sock_path: Option<PathBuf>,
+    /// Optional private `0700` parent directory created specifically for `nested_sock_path`.
+    pub nested_sock_dir: Option<PathBuf>,
+    /// Authenticated session user UID allowed to connect to `nested_sock_path`.
+    pub nested_peer_uid: Option<u32>,
+    /// Authenticated session user GID for `lchown` when daemon runs as root.
+    pub nested_peer_gid: Option<u32>,
 }
 
 impl SessionConfig {
@@ -116,6 +125,10 @@ impl SessionConfig {
             idle_timeout: Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS),
             ipc_dir: None,
             expected_peer_uid: None,
+            nested_sock_path: None,
+            nested_sock_dir: None,
+            nested_peer_uid: None,
+            nested_peer_gid: None,
         })
     }
 
@@ -141,6 +154,20 @@ impl SessionConfig {
 
     pub fn with_expected_peer_uid(mut self, uid: u32) -> Self {
         self.expected_peer_uid = Some(uid);
+        self
+    }
+
+    pub fn with_nested_sock(
+        mut self,
+        dir: Option<PathBuf>,
+        path: impl Into<PathBuf>,
+        peer_uid: Option<u32>,
+        peer_gid: Option<u32>,
+    ) -> Self {
+        self.nested_sock_dir = dir;
+        self.nested_sock_path = Some(path.into());
+        self.nested_peer_uid = peer_uid;
+        self.nested_peer_gid = peer_gid;
         self
     }
 }

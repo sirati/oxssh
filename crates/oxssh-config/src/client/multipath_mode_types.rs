@@ -78,11 +78,13 @@ impl fmt::Display for MultipathMode {
 /// Dual UDP + TCP (`QMUX`) companion & automatic UDP-blocked failover mode (`TcpCompanion`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TcpCompanionMode {
-    /// Automatically race TCP `QMUX` on UDP-blocked networks and maintain a warm companion
-    /// TCP `QMUX` path alongside active UDP QUIC sessions when the server's TCP port is reachable.
+    /// Open zero TCP `QMUX` connections when UDP QUIC connects cleanly; fall back to TCP
+    /// `QMUX` only when initial UDP fails or UDP stalls mid-session (~2s), scaling up parallel
+    /// TCP links only while failover is active.
     #[default]
     Auto,
-    /// Always enable TCP `QMUX` racing & companion path alongside UDP QUIC.
+    /// Open a single warm standby TCP `QMUX` connection (zero user frames while UDP is
+    /// healthy) and scale up extra parallel TCP links only when ~2s UDP failover triggers.
     Yes,
     /// Disable TCP `QMUX` companion path and `Auto` TCP `QMUX` fallback.
     No,

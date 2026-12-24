@@ -133,22 +133,24 @@ impl OxQuicServer {
         key: &PublicKey,
         body: &oxssh_crypto::ForwardSecretZeroRttBody,
         challenge_id: &[u8; 16],
+        tls_auth_secret: &[u8; 32],
         peer: IpAddr,
     ) -> bool {
         if self.config.auth.login_verifier.is_none() {
             return true;
         }
-        // The challenge pool already authenticated this compact proof. For
-        // RSA alone it had to try two hashes; recover the exact verified one.
+        // The challenge pool already authenticated this compact TLS-bound proof. For RSA alone
+        // it had to try two hashes; recover the exact verified one.
         let algorithm = match key.algorithm() {
             Algorithm::Rsa { .. } => {
-                let Ok(alg) = oxssh_crypto::verified_challenge_algorithm(
+                let Ok(alg) = verified_challenge_algorithm_bound(
                     key,
                     challenge_id,
                     &body.handshake_id,
                     self.config.host_key.fingerprint_sha256(),
                     &body.username,
                     &body.intent,
+                    tls_auth_secret,
                     &body.ssh_signature,
                 ) else {
                     return false;

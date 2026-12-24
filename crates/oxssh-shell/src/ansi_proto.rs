@@ -42,6 +42,7 @@ pub const DEFAULT_HOOK_RECENT_HISTORY: usize = 5;
 
 /// Messages carried inside `\x1b_OXSSH1;<base64url-no-pad>;<crc32-hex>\x1b\\`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnsiExtMessage {
     /// Emitted by an inner OxSSH client to advertise opt-in capabilities and size.
@@ -127,6 +128,8 @@ pub enum AnsiExtMessage {
     },
     /// Link quality hint used to adapt history limits and speculative probing.
     LinkMetricsHint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_nonce: Option<u64>,
         rtt_ms: u32,
         loss_ppm: u32,
         bandwidth_tier: BandwidthTier,
@@ -137,6 +140,61 @@ pub enum AnsiExtMessage {
     /// `docker`, or `python` on the remote host), the client immediately suspends
     /// `LocalReadline` so every keystroke passes natively to the foreground program.
     ShellAssistStatus { active: bool, shell: ShellKind },
+    /// Client-to-server notification of active outer interactive convenience features.
+    ///
+    /// Allows an intermediate `oxsshd` to intercept nested inner `oxssh` beacons and
+    /// relay safe coordination telemetry (RTT, terminal state, session lifecycle)
+    /// without enabling full `ShellAssist` or relaxing the dual-opt-in relay gate.
+    NestedHostConfig {
+        predict_active: bool,
+        screen_diff_active: bool,
+        shell_assist_active: bool,
+        /// `true` when an upstream hop already provides `ScreenDiff` for this chain so
+        /// deeper disabled intermediates still advertise `outer_screen_diff_active = true`.
+        #[serde(default)]
+        upstream_screen_diff_active: bool,
+    },
+    /// Upstream lifecycle notice emitted when a nested inner `oxssh` announces itself.
+    NestedSessionBegin {
+        session_nonce: u64,
+        hop_depth: u8,
+        inner_shell_assist: bool,
+    },
+    /// Lifecycle notice emitted by a nested inner `oxssh` on exit (and relayed upstream)
+    /// so outer clients cleanly restore jump-host shell and predictor state.
+    NestedSessionEnd { session_nonce: u64 },
+    /// Lightweight target terminal mode hint emitted by a nested inner `oxssh` so the
+    /// outermost client can suppress predictive echo immediately on password prompts,
+    /// alt-screen applications, hidden cursors, or mouse-tracking apps.
+    NestedTermState {
+        session_nonce: u64,
+        alt_screen: bool,
+        password_prompt: bool,
+        cursor_visible: bool,
+        mouse_mode: bool,
+    },
+    /// Query sent by a hosted nested inner `oxssh` over `OXSSH_NESTED_SOCK` after `ServerAck`
+    /// to discover which server-side features are provided upstream vs requested by the user.
+    NestedFeatureQuery { session_nonce: u64 },
+    /// Upstream feature availability and user intent reported to a hosted nested inner `oxssh`
+    /// so each feature cooperates with the deepest capable server along the hop chain.
+    NestedOuterFeatures {
+        session_nonce: u64,
+        outer_screen_diff_active: bool,
+        outer_screen_diff_wanted: bool,
+        outer_predict_active: bool,
+        outer_shell_assist_active: bool,
+        outer_shell_assist_wanted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outer_opt_in: Option<bool>,
+    },
+    /// Runtime client alert relayed upstream over `OXSSH_NESTED_SOCK` from a hosted inner hop
+    /// so the outermost client renders a non-destructive `AlertModal` without raw stderr writes.
+    NestedAlert {
+        session_nonce: u64,
+        title: String,
+        body: String,
+    },
 }
 
 /// Classification of a partial unwrapped tmux DCS body against OxSSH frames.
@@ -173,10 +231,16 @@ enum ParserState {
     DcsBody,
     /// Saw `0x1b` inside `DcsBody` (`\x1b\x1b` = escaped ESC, `\x1b\\` = end).
     DcsEsc,
+    /// Inside a confirmed non-OXSSH DCS passthrough sequence; emit all bytes verbatim until ST.
+    DcsPassthrough,
+    /// Saw `0x1b` inside `DcsPassthrough`.
+    DcsPassthroughEsc,
     /// Draining an oversized OXSSH tmux DCS frame until unescaped `\x1b\\`.
     DcsOversizedDrain,
     /// Saw `0x1b` inside `DcsOversizedDrain`.
     DcsOversizedDrainEsc,
+    /// Saw escaped ESC (`\x1b\x1b`) inside `DcsOversizedDrain` (may precede inner ST `\\`).
+    DcsOversizedDrainAfterEsc,
 }
 
 /// Streaming byte-by-byte parser that extracts OxSSH APC frames (and optional

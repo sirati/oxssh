@@ -35,6 +35,7 @@ impl OxQuicClient {
             resumed_session,
             sent_zero_rtt,
             used_forward_secret_0rtt,
+            auth_key_fingerprint: hello_key_fp,
         } = hello::negotiate(
             &conn,
             &mut options,
@@ -67,10 +68,13 @@ impl OxQuicClient {
                     }
                     authenticated = true;
                     used_zero_rtt = true;
+                    auth_key_fingerprint = hello_key_fp;
                     auth_method = if used_forward_secret_0rtt {
                         "0-rtt(challenge)".into()
-                    } else {
+                    } else if resumed_session.is_some() {
                         "0-rtt(resume)".into()
+                    } else {
+                        "0-rtt(fresh)".into()
                     };
                     debug!(
                         target: "oxssh_diag::d1",

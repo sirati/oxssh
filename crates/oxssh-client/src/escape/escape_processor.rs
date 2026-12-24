@@ -21,6 +21,12 @@ impl EscapeProcessor {
         self.pending_escape = false;
     }
 
+    /// Returns `true` if the escape processor is currently at a line boundary.
+    #[must_use]
+    pub const fn at_line_start(&self) -> bool {
+        self.at_line_start
+    }
+
     /// Feed a chunk of raw user keystrokes and collect all emitted [`EscapeEvent`]s in order.
     pub fn feed(&mut self, input: &[u8]) -> Vec<EscapeEvent> {
         let EscapeChar::Char(esc) = self.escape else {

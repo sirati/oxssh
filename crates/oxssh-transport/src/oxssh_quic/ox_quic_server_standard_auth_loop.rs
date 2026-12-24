@@ -39,22 +39,32 @@ impl OxQuicServer {
 
             let req = match frame {
                 AuthFrame::MethodsQuery(q) => {
-                    query_count = query_count.saturating_add(1);
-                    if query_count > MAX_PUBKEY_PROBES_PER_CONN {
-                        conn.close(
-                            quinn::VarInt::from_u32(OXSSH_APP_ERR_PROTOCOL),
-                            b"too many auth method queries",
-                        );
-                        return Err(OxError::Protocol("too many auth method queries".into()));
-                    }
-                    let effective_user = if q.username.is_empty() {
-                        username.as_str()
-                    } else {
-                        q.username.as_str()
-                    };
-                    let methods = self.allowed_auth_methods(effective_user, peer_ip).await;
-                    write_auth_methods_reply(&mut ctrl_send, &AuthMethodsReply { methods }).await?;
+                    self.handle_auth_methods_query(
+                        conn, peer_ip, &username, q, &mut query_count, &mut ctrl_send,
+                    )
+                    .await?;
                     continue;
+                }
+                AuthFrame::ForwardResume {
+                    username: req_user,
+                    grant_id,
+                    grant_secret,
+                } => {
+                    match self
+                        .handle_forward_resume_frame(
+                            conn, peer_addr, ddos, handshake_id, attempt_idx, &username, req_user,
+                            grant_id, grant_secret, negotiated_caps, ctrl_send, ctrl_recv,
+                            &mut failed_tries,
+                        )
+                        .await?
+                    {
+                        Ok(outcome) => return Ok(outcome),
+                        Err((s, r)) => {
+                            ctrl_send = s;
+                            ctrl_recv = r;
+                            continue;
+                        }
+                    }
                 }
                 AuthFrame::Message(m) => m,
                 _ => {
@@ -80,23 +90,7 @@ impl OxQuicServer {
             };
 
             if let Some(nologin_msg) = self.check_nologin(&effective_user) {
-                let _ = write_message(
-                    &mut ctrl_send,
-                    &OxMessage::AuthResult {
-                        ok: false,
-                        key_accepted_probe: false,
-                        message: nologin_msg.clone(),
-                        server_x25519_pub: None,
-                    },
-                )
-                .await;
-                let _ = ctrl_send.finish();
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                conn.close(
-                    quinn::VarInt::from_u32(OXSSH_APP_ERR_AUTH_FAILED),
-                    b"nologin active",
-                );
-                return Err(OxError::AuthFailed(nologin_msg));
+                return Err(Self::reject_nologin(conn, &mut ctrl_send, nologin_msg).await);
             }
 
             let mut authed_pubkey_openssh = None;
@@ -255,6 +249,7 @@ impl OxQuicServer {
                     zero_rtt_fresh: None,
                     resumed_session,
                     scoped_session_id: resumed_session,
+                    forward_grant_id: None,
                     authed_pubkey_openssh,
                     authed_pubkey_fingerprint,
                 })));

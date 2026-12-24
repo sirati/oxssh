@@ -48,7 +48,13 @@ pub(super) async fn handle_escape_command_line(
         }
         Ok(EscapeCommand::AddForward(spec)) => {
             let res = match target {
-                CommandTarget::Registry(reg) => reg.add_forward(spec).await.map(|e| e.bound_addr),
+                CommandTarget::Registry(reg) => match reg.add_forward(spec).await {
+                    Ok(e) => {
+                        forward_recovery::ensure_forward_grant_for_dynamic_forward(reg).await;
+                        Ok(e.bound_addr)
+                    }
+                    Err(err) => Err(err),
+                },
                 CommandTarget::ControlClient(ctl) => {
                     ctl.add_forward(spec).await.map(|e| e.bound_addr)
                 }

@@ -176,6 +176,8 @@ async fn spawn_with_peer(
             enable_direct_survival: req.persist,
             survival_bind_ip: req.survival_bind_ip,
             require_post_quantum: req.require_post_quantum,
+            nested_sock_path: req.nested_sock_path.clone(),
+            nested_sock_dir: req.nested_sock_dir.clone(),
         };
 
         return launch_holder(&exe, &cfg.sessions_dir, launch_spec, pam_peer).await;
@@ -206,6 +208,10 @@ async fn spawn_with_peer(
             None
         },
         expected_peer_uid: Some(current_euid()),
+        nested_sock_path: req.nested_sock_path,
+        nested_sock_dir: req.nested_sock_dir,
+        nested_peer_uid: Some(account.uid),
+        nested_peer_gid: Some(account.gid),
     };
 
     let handle = crate::pam_exec::holder(sess_cfg, cmd, pam).await?;

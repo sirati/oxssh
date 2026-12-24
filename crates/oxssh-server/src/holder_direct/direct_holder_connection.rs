@@ -115,7 +115,7 @@ pub(super) async fn handle_direct_holder_connection(
                                 return;
                             }
                             let _ = send.set_priority(StreamPriority::Shell.as_i32());
-                            let mut att = match handle
+                            let att = match handle
                                 .attach(AttachAuth::ResumeSecret(resume_secret), last_acked_offset)
                                 .await
                             {
@@ -161,10 +161,7 @@ pub(super) async fn handle_direct_holder_connection(
                                 })
                                 .unwrap_or_default();
 
-                            if is_pty && negotiated_caps.screen_diff {
-                                let _ = att.take_replay_chunks();
-                                let _ = att.set_screen_diff(true, true).await;
-                            }
+                            let screen_diff_enabled = false;
 
                             let stats = conn_c.stats().path;
                             let rtt_ms = stats.rtt.as_millis().min(u128::from(u32::MAX)) as u32;
@@ -179,9 +176,8 @@ pub(super) async fn handle_direct_holder_connection(
                             let assist_cfg = ShellAssistSessionConfig {
                                 is_pty,
                                 initial_size,
-                                shell_assist_enabled: is_pty && negotiated_caps.shell_assist,
-                                nested_passthrough_enabled: is_pty
-                                    && negotiated_caps.nested_passthrough,
+                                shell_assist_enabled: false,
+                                nested_passthrough_enabled: false,
                                 max_history: 1000,
                                 default_cwd,
                                 user_home_dir: None,
@@ -191,6 +187,12 @@ pub(super) async fn handle_direct_holder_connection(
                                 bandwidth_tier: bw_tier,
                             };
 
+                            let mut assist = ShellAssistController::new(assist_cfg);
+                            assist.set_allow_screen_diff(negotiated_caps.screen_diff);
+                            let _ = assist
+                                .set_allow_local_shell_assist(negotiated_caps.shell_assist);
+                            let _ = assist.set_local_screen_diff_active(screen_diff_enabled);
+
                             bridge_ox_session_attachment_shifted(
                                 att,
                                 send,
@@ -198,7 +200,9 @@ pub(super) async fn handle_direct_holder_connection(
                                 negotiated_caps.zstd_compression,
                                 true,
                                 0,
-                                ShellAssistController::new(assist_cfg),
+                                assist,
+                                true,
+                                screen_diff_enabled,
                             )
                             .await;
                         }

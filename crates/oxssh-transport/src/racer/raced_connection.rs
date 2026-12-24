@@ -76,6 +76,8 @@ pub struct UnifiedAuthConfig {
     pub kbd_interactive_handler: Option<KbdInteractiveCallback>,
     pub ssh3_bearer_token: Option<Zeroizing<String>>,
     pub session_resume: Option<(SessionId, ResumeSecret)>,
+    /// RAM-only forwarding grant used for `AuthFrame::ForwardResume` forwarding-only reconnects.
+    pub forward_grant: Option<(SessionId, ResumeSecret)>,
     /// Additional SSH host identity pin for a live reconnect to the daemon.
     /// A direct holder uses its independently pinned TLS certificate instead.
     pub resume_host_fingerprint: Option<String>,

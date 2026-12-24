@@ -125,6 +125,14 @@ impl OxQuicClient {
         PathId(self.next_sibling_path_id.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// Update the reported live `QMUX` TCP link count for an attached companion sibling path.
+    pub(crate) async fn update_sibling_qmux_links(&self, path_id: PathId, links: usize) {
+        let _ = self
+            .ctrl_tx
+            .send(ClientControlCmd::UpdateSiblingQmuxLinks { path_id, links })
+            .await;
+    }
+
     /// Subscribe to this client's shutdown notification (`true` once closed).
     pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()

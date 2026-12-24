@@ -16,6 +16,7 @@ impl SessionAttachment {
                 tx,
             },
             detached: false,
+            nested_sock_bound: ok.nested_sock_bound,
         }
     }
 

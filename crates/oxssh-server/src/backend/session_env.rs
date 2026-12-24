@@ -95,6 +95,7 @@ pub(crate) fn build_session_env(
     pty_term: Option<&str>,
     accepted_client_env: &[(String, String)],
     ssh_original_command: Option<&str>,
+    nested_sock: Option<&Path>,
 ) -> Vec<(String, String)> {
     let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
 
@@ -164,6 +165,14 @@ pub(crate) fn build_session_env(
     // Server `SetEnv` overrides.
     for (k, v) in &eff.set_env {
         map.insert(k.clone(), v.clone());
+    }
+    if let Some(sock) = nested_sock {
+        map.insert(
+            oxssh_core::OXSSH_NESTED_SOCK_ENV.to_owned(),
+            sock.to_string_lossy().into_owned(),
+        );
+    } else {
+        map.remove(oxssh_core::OXSSH_NESTED_SOCK_ENV);
     }
     if let Some(orig) = ssh_original_command {
         map.insert("SSH_ORIGINAL_COMMAND".to_owned(), orig.to_owned());

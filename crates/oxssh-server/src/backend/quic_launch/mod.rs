@@ -24,6 +24,7 @@ pub(super) async fn drive_ox_session_open(
     let mut client_env: Vec<(String, String)> = Vec::new();
     let mut pre_screen_diff: Option<(bool, bool)> = None;
     let mut pre_shell_assist: Option<(bool, bool, u32)> = None;
+    let mut pre_nested_host_config: Option<(bool, bool, bool, bool)> = None;
 
     enum LaunchAction {
         Shell,
@@ -66,6 +67,22 @@ pub(super) async fn drive_ox_session_open(
                 max_history,
             }) => {
                 pre_shell_assist = Some((enabled, nested_passthrough, max_history));
+            }
+            Ok(msg @ OxMessage::ShellAssistPayload { .. }) => {
+                if let Ok(Some(oxssh_shell::AnsiExtMessage::NestedHostConfig {
+                    predict_active,
+                    screen_diff_active,
+                    shell_assist_active,
+                    upstream_screen_diff_active,
+                })) = crate::shell_assist::decode_shell_assist_payload(&msg)
+                {
+                    pre_nested_host_config = Some((
+                        predict_active,
+                        screen_diff_active,
+                        shell_assist_active,
+                        upstream_screen_diff_active,
+                    ));
+                }
             }
             Ok(OxMessage::ShellRequest) => break LaunchAction::Shell,
             Ok(OxMessage::ExecRequest { command }) => break LaunchAction::Exec(command),
@@ -159,6 +176,7 @@ pub(super) async fn drive_ox_session_open(
                 None,
                 &client_env,
                 Some(name),
+                None,
             );
             let cwd = default_cwd(&ctx.account);
             let user_drop = piped_user_drop(&ctx.account);
@@ -187,6 +205,13 @@ pub(super) async fn drive_ox_session_open(
     };
     let is_interactive_shell = matches!(action, LaunchAction::Shell) && forced.is_none();
 
+    let nested_sock = pty_spec.as_ref().map(|_| {
+        oxssh_session::prepare_nested_sock_path(
+            Some(&ctx.sessions_dir),
+            ctx.session_id,
+            ctx.account.uid,
+        )
+    });
     let env = build_session_env(
         &ctx.effective,
         &ctx.conn.permissions,
@@ -198,6 +223,7 @@ pub(super) async fn drive_ox_session_open(
         pty_spec.as_ref().map(|p| p.term.as_str()),
         &client_env,
         if forced.is_some() { original_cmd } else { None },
+        nested_sock.as_ref().map(|(_, p)| p.as_path()),
     );
     let cwd = default_cwd(&ctx.account);
 
@@ -232,6 +258,10 @@ pub(super) async fn drive_ox_session_open(
         return;
     }
 
+    let (nested_sock_dir, nested_sock_path) = match nested_sock {
+        Some((dir, path)) => (dir, Some(path)),
+        None => (None, None),
+    };
     let command = holder::CommandSetup {
         spawn_cmd,
         pty_spec,
@@ -239,7 +269,10 @@ pub(super) async fn drive_ox_session_open(
         cwd,
         pre_screen_diff,
         pre_shell_assist,
+        pre_nested_host_config,
         is_interactive_shell,
+        nested_sock_path,
+        nested_sock_dir,
     };
     holder::start(ctx, command, send, recv).await;
 }

@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn format_ssh2_status_details(
     host: &str,
     peer_addr: Option<SocketAddr>,
@@ -8,6 +9,7 @@ pub(super) fn format_ssh2_status_details(
     kex_summary: Option<(&str, &str, bool)>,
     predict_mode: PredictiveEchoConfigMode,
     predictor_active: bool,
+    nested_hosted: bool,
 ) -> String {
     let mut out = String::from("Connection status:\r\n");
     match peer_addr {
@@ -46,7 +48,9 @@ pub(super) fn format_ssh2_status_details(
     out.push_str(&format!(
         "  Active paths (1):\r\n    - primary: {path_desc}\r\n"
     ));
-    let pred = if predictor_active {
+    let pred = if nested_hosted {
+        "delegated(outer)"
+    } else if predictor_active {
         match predict_mode {
             PredictiveEchoConfigMode::Auto => "auto",
             PredictiveEchoConfigMode::Yes => "on",
@@ -66,6 +70,7 @@ pub(super) fn format_ssh2_connection_status(
     opts: &PrimarySessionOptions,
     jump_specs: &[JumpConnectSpec],
     predictor_active: bool,
+    nested_hosted: bool,
 ) -> String {
     let info = client.connection_info();
     let peer_addr = client.peer_addr();
@@ -89,6 +94,7 @@ pub(super) fn format_ssh2_connection_status(
         kex_summary,
         opts.predictive_echo,
         predictor_active,
+        nested_hosted,
     )
 }
 
@@ -97,6 +103,7 @@ pub(super) fn format_ssh3_connection_status(
     opts: &PrimarySessionOptions,
     jump_specs: &[JumpConnectSpec],
     predictor_active: bool,
+    nested_hosted: bool,
 ) -> String {
     let conn = client.connection();
     let remote_addr = conn.remote_address();
@@ -119,7 +126,9 @@ pub(super) fn format_ssh3_connection_status(
     out.push_str(&format!(
         "  Active paths (1):\r\n    - primary: direct UDP QUIC (SSH3/h3) -> {remote_addr} ({metrics})\r\n"
     ));
-    let pred = if predictor_active {
+    let pred = if nested_hosted {
+        "delegated(outer)"
+    } else if predictor_active {
         match opts.predictive_echo {
             PredictiveEchoConfigMode::Auto => "auto",
             PredictiveEchoConfigMode::Yes => "on",

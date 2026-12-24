@@ -9,25 +9,24 @@ impl fmt::Debug for MacOsKeychainSealer {
 }
 
 impl MacOsKeychainSealer {
-    /// Returns `true` on macOS when the system `security` Keychain CLI is available.
+    /// Always returns `false`: `MacOsKeychainSealer` is an unimplemented disk-vault stub
+    /// backed by [`LocalFileSealer`] and does not perform macOS Keychain sealing.
     pub fn is_available() -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            Path::new("/usr/bin/security").is_file()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        false
     }
 
-    /// Construct a `MacOsKeychainSealer` with clean fallback to [`LocalFileSealer`].
+    /// Construct a `MacOsKeychainSealer` stub backed by [`LocalFileSealer`].
+    /// Keychain sealing is not implemented here, so `is_active()` is always `false` and
+    /// `backend_name()` always reports `"local-file"`.
     pub fn open_or_fallback(config_dir: impl AsRef<Path>) -> Result<Self> {
-        let active = Self::is_available();
         let fallback = LocalFileSealer::open_or_create(config_dir)?;
-        Ok(Self { fallback, active })
+        Ok(Self {
+            fallback,
+            active: false,
+        })
     }
 
+    /// Always returns `false`: this disk-vault stub is backed by [`LocalFileSealer`].
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -43,10 +42,6 @@ impl VaultSealer for MacOsKeychainSealer {
     }
 
     fn backend_name(&self) -> &'static str {
-        if self.active {
-            "macos-keychain"
-        } else {
-            "local-file"
-        }
+        "local-file"
     }
 }

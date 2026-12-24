@@ -67,6 +67,33 @@ pub(super) enum HolderCmd {
     Terminate {
         reply: oneshot::Sender<Result<()>>,
     },
+    NestedConnOpened {
+        conn_id: u64,
+        reply_tx: mpsc::Sender<Vec<u8>>,
+    },
+    NestedConnMsg {
+        conn_id: u64,
+        payload: Vec<u8>,
+    },
+    NestedConnClosed {
+        conn_id: u64,
+    },
+    GetNestedState {
+        reply: oneshot::Sender<Vec<NestedHopEntry>>,
+    },
+    SetNestedState {
+        hops: Vec<NestedHopEntry>,
+        reply: oneshot::Sender<()>,
+    },
+    SendNestedReply {
+        conn_id: u64,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ReplayUnackedNestedBeacons {
+        client_id: u64,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 pub(super) struct LocalAttachSuccess {
@@ -78,6 +105,7 @@ pub(super) struct LocalAttachSuccess {
     pub(super) replay_chunks: Vec<SessionDataChunk>,
     pub(super) already_exited: Option<i32>,
     pub(super) events_rx: mpsc::Receiver<SessionEvent>,
+    pub(super) nested_sock_bound: bool,
 }
 
 pub(super) struct AttachedClient {
@@ -125,6 +153,9 @@ pub struct SessionHolder {
     pub(super) child_exit_code: Option<i32>,
     pub(super) output_eof: bool,
     pub(super) exit_announced: bool,
+    pub(super) nested_conns: HashMap<u64, NestedConnState>,
+    pub(super) nested_hops: Vec<NestedHopEntry>,
+    pub(super) nested_sock_bound: bool,
 }
 
 /// Cloneable, lock-free handle to an in-process [`SessionHolder`] actor.
@@ -165,6 +196,7 @@ pub struct SessionAttachment {
     pub(super) events_rx: mpsc::Receiver<SessionEvent>,
     pub(super) backend: AttachmentBackend,
     pub(super) detached: bool,
+    pub(super) nested_sock_bound: bool,
 }
 
 impl SessionHolder {
@@ -224,6 +256,7 @@ impl SessionHolder {
             replay_chunks,
             already_exited,
             events_rx,
+            nested_sock_bound: self.nested_sock_bound,
         })
     }
 }

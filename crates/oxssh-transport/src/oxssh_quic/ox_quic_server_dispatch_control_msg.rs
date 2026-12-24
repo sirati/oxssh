@@ -26,6 +26,16 @@ impl OxQuicServer {
                 client_device_binding,
                 requested_count,
             } => {
+                if conn_handle.is_forward_grant_only() {
+                    let _ = ctrl_out_tx
+                        .send(OxMessage::ErrorNotice {
+                            code: OXSSH_APP_ERR_AUTH_FAILED,
+                            message: "forward-grant connection cannot register 0-RTT challenges"
+                                .into(),
+                        })
+                        .await;
+                    return;
+                }
                 let Some(pool) = &self.config.challenge_pool else {
                     let _ = ctrl_out_tx
                         .send(OxMessage::ErrorNotice {
@@ -35,7 +45,7 @@ impl OxQuicServer {
                         .await;
                     return;
                 };
-                let Some(pubkey_openssh) = authed_pubkey_openssh else {
+                if conn_handle.scoped_session_id.is_some() || authed_pubkey_openssh.is_none() {
                     let _ = ctrl_out_tx
                         .send(OxMessage::ErrorNotice {
                             code: OXSSH_APP_ERR_AUTH_FAILED,
@@ -44,7 +54,8 @@ impl OxQuicServer {
                         })
                         .await;
                     return;
-                };
+                }
+                let pubkey_openssh = authed_pubkey_openssh.expect("checked above");
                 let pool_cap = self
                     .config
                     .zero_rtt_challenge_pool_size
@@ -76,7 +87,7 @@ impl OxQuicServer {
                     Err(e) => {
                         let _ = ctrl_out_tx
                             .send(OxMessage::ErrorNotice {
-                                code: OXSSH_APP_ERR_PROTOCOL,
+                                code: OXSSH_APP_ERR_AUTH_FAILED,
                                 message: format!("0-RTT challenge issuance failed: {e}"),
                             })
                             .await;
@@ -120,17 +131,25 @@ impl OxQuicServer {
                 group_id,
                 acked_seq,
                 missing_seqs,
-                path_id,
                 ..
             } => {
                 if let Some(mp) = primary_mp.as_ref()
                     && mp.group_id.0 == group_id
                 {
                     let frame = stripe_control_frame_from_wire_ack(acked_seq, missing_seqs);
-                    let _ = mp.inbound_tx.try_send((PathId(path_id), frame));
+                    let _ = mp.inbound_tx.try_send((mp.path_id, frame));
                 }
             }
             OxMessage::SessionListRequest => {
+                if conn_handle.is_forward_grant_only() {
+                    let _ = ctrl_out_tx
+                        .send(OxMessage::ErrorNotice {
+                            code: 403,
+                            message: "forward-grant connection cannot list sessions".into(),
+                        })
+                        .await;
+                    return;
+                }
                 let (reply, rx) = oneshot::channel();
                 let _ = event_tx
                     .send(OxServerEvent::SessionList {
@@ -144,6 +163,9 @@ impl OxQuicServer {
                     .await;
             }
             OxMessage::SessionEnd { session_id } => {
+                if conn_handle.is_forward_grant_only() {
+                    return;
+                }
                 let _ = event_tx
                     .send(OxServerEvent::SessionEnd {
                         conn: conn_handle.clone(),
@@ -221,13 +243,16 @@ impl OxQuicServer {
                 send_control_reply(ctrl_out_tx, rx.await).await;
             }
             OxMessage::AgentForwardRequest => {
-                let (reply, rx) = oneshot::channel();
-                let _ = event_tx
-                    .send(OxServerEvent::AgentForwardRequest {
-                        conn: conn_handle.clone(),
-                        reply,
-                    })
+                if conn_handle.is_forward_grant_only() {
+                    send_control_reply(
+                        ctrl_out_tx,
+                        Ok(OxControlReply::reject("forward-grant connection cannot request agent forwarding")),
+                    )
                     .await;
+                    return;
+                }
+                let (reply, rx) = oneshot::channel();
+                let _ = event_tx.send(OxServerEvent::AgentForwardRequest { conn: conn_handle.clone(), reply }).await;
                 send_control_reply(ctrl_out_tx, rx.await).await;
             }
             OxMessage::X11ForwardRequest {
@@ -236,6 +261,14 @@ impl OxQuicServer {
                 auth_cookie,
                 screen_number,
             } => {
+                if conn_handle.is_forward_grant_only() {
+                    send_control_reply(
+                        ctrl_out_tx,
+                        Ok(OxControlReply::reject("forward-grant connection cannot request X11 forwarding")),
+                    )
+                    .await;
+                    return;
+                }
                 let (reply, rx) = oneshot::channel();
                 let _ = event_tx
                     .send(OxServerEvent::X11ForwardRequest {

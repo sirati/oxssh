@@ -116,9 +116,9 @@ enum RuntimeControlCmd {
         session_id: SessionId,
         endpoint: DirectSurvivalEndpoint,
     },
-    SessionEnded {
-        session_id: SessionId,
-    },
+    RegisterAttachedSession(OxConnectionId, SessionId),
+    UnregisterAttachedSession(OxConnectionId, SessionId),
+    SessionEnded { session_id: SessionId },
     ActiveOxConnCount {
         reply: oneshot::Sender<usize>,
     },
@@ -144,20 +144,6 @@ pub struct RunningServer {
 // ============================================================================
 // Single-Owner Lock-Free Backend Actor (`OxServerRuntime`)
 // ============================================================================
-
-struct PendingBulkGroup {
-    paths: Vec<oxssh_transport::BulkSidecarServerHandle>,
-    bytes: usize,
-}
-
-struct OxConnEntry {
-    bulk_groups: HashMap<[u8; 16], PendingBulkGroup>,
-    conn: OxServerConnectionHandle,
-    effective: EffectiveServerConfig,
-    account: UserAccountSummary,
-    forwards: ConnectionForwardState,
-    attached_sessions: HashMap<SessionId, DirectSurvivalEndpoint>,
-}
 
 enum Ssh2ChannelCtrl {
     Resize(WindowSize),
@@ -215,7 +201,14 @@ pub struct OxServerRuntime {
         mpsc::Sender<oxssh_transport::oxssh_quic::LeaseOpen>,
         mpsc::Receiver<oxssh_transport::oxssh_quic::LeaseOpen>,
     ),
+    forward_grants: crate::forwarding::grants::ForwardGrantStore,
+    grant_events: (
+        mpsc::Sender<oxssh_transport::oxssh_quic::ForwardGrantStreamRequest>,
+        mpsc::Receiver<oxssh_transport::oxssh_quic::ForwardGrantStreamRequest>,
+    ),
     ox_conns: HashMap<OxConnectionId, OxConnEntry>,
+    next_attach_gen: u64,
+    pending_clean_detach_revocations: HashMap<SessionId, u64>,
     ssh2_conns: HashMap<ConnectionId, Ssh2ConnEntry>,
     ssh3_conns: HashMap<Ssh3ConversationKey, Ssh3ConnEntry>,
 }

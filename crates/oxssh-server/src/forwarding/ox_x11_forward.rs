@@ -83,8 +83,19 @@ pub fn spawn_ox_tunnel_open(
     policy: ForwardingPolicy<'_>,
     mode: TunnelMode,
     unit: Option<u32>,
+    recv: quinn::RecvStream,
+    responder: OxChannelResponder,
+) {
+    spawn_ox_tunnel_open_cancellable(policy, mode, unit, recv, responder, None);
+}
+
+pub(crate) fn spawn_ox_tunnel_open_cancellable(
+    policy: ForwardingPolicy<'_>,
+    mode: TunnelMode,
+    unit: Option<u32>,
     mut recv: quinn::RecvStream,
     responder: OxChannelResponder,
+    mut cancel: Option<watch::Receiver<bool>>,
 ) {
     if let Err(err) = policy.check_tunnel(mode) {
         let msg = err.to_string();
@@ -95,6 +106,10 @@ pub fn spawn_ox_tunnel_open(
     }
 
     tokio::spawn(async move {
+        if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            responder.reject("forward grant revoked").await;
+            return;
+        }
         let mut tunnel = match open_tunnel(mode, unit) {
             Ok(t) => t,
             Err(err) => {
@@ -124,6 +139,12 @@ pub fn spawn_ox_tunnel_open(
         loop {
             tokio::select! {
                 biased;
+                _ = async {
+                    match cancel.as_mut() {
+                        Some(rx) => { let _ = rx.wait_for(|v| *v).await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => break,
                 maybe_in = in_rx.recv() => {
                     let Some(pkt) = maybe_in else { break; };
                     if let Err(err) = tunnel.write_packet(&pkt).await {

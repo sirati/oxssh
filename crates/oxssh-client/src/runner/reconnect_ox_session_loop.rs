@@ -60,6 +60,7 @@ pub(super) async fn reconnect_ox_session_loop(
         reconnect_params.handshake_id = None;
         reconnect_params.prebuilt_zero_rtt_envelope = None;
         reconnect_params.forward_secret_zero_rtt_envelopes = None;
+        reconnect_params.forward_secret_zero_rtt_builder = None;
         reconnect_params.zero_rtt = None;
         // Strictly disable ALL pubkey / SSH-agent / password / keyboard-interactive auth on
         // live-process reconnect! Reconnect authenticates ONLY via pre-prepared in-memory

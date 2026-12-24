@@ -25,8 +25,8 @@ async fn test8_multi_target_alias_dialing_bypasses_dead_primary_and_config_defau
     );
     assert_eq!(default_params.address_family, AddressFamily::Any);
     assert_eq!(default_params.multipath_mode, MultipathMode::Auto);
-    assert!(!default_params.capabilities.screen_diff);
-    assert!(!default_params.capabilities.shell_assist);
+    assert!(default_params.capabilities.screen_diff);
+    assert!(default_params.capabilities.shell_assist);
     assert!(!default_params.capabilities.nested_passthrough);
     assert!(default_params.capabilities.multipath);
 

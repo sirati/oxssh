@@ -122,6 +122,12 @@ impl OxQuicClient {
         ask(&self.ctrl_tx, |reply| ClientControlCmd::Ping { reply }).await?
     }
 
+    /// Send an unreliable QUIC datagram Ping and measure RTT to the echoed datagram Pong
+    /// (zero writes onto the reliable ordered `ctrl_send` stream).
+    pub(crate) async fn ping_datagram(&self) -> Result<Duration> {
+        self.demux.ping().await
+    }
+
     /// Send explicit wire-loss / redundancy feedback to the server on the control stream.
     pub async fn send_redundancy_feedback(
         &self,

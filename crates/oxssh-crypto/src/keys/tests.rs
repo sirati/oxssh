@@ -14,3 +14,4 @@ fn unique_temp_dir(label: &str) -> std::path::PathBuf {
 
 mod load_encrypted_private_key_with_tests;
 mod supports_rsa_2048_and_mldsa44_tests;
+mod zero_rtt_fresh_tls_bound_tests;

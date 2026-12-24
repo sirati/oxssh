@@ -65,11 +65,8 @@ impl OxServerRuntime {
             entry.forwards.x11_display(),
             pty_spec.as_ref().map(|p| p.term.as_str()),
             &ch_state.env,
-            if forced.is_some() {
-                requested_exec.as_deref()
-            } else {
-                None
-            },
+            forced.as_ref().and(requested_exec.as_deref()),
+            None,
         );
         let cwd = default_cwd(&entry.account);
         let effective_cmd = forced.or(requested_exec);

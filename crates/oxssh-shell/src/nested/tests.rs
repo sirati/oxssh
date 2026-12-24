@@ -1,6 +1,9 @@
 use super::*;
 use oxssh_core::WindowSize;
 
+#[path = "coordination_tests.rs"]
+mod coordination_tests;
+
 fn win_size(cols: u32, rows: u32) -> WindowSize {
     WindowSize {
         cols,
@@ -213,8 +216,77 @@ fn dual_opt_in_gate_blocks_unilateral_activation() {
         [AnsiExtMessage::ServerAck {
             outer_opt_in: true,
             is_tmux_suspected: true,
-            request_grid_probe: true,
+            request_grid_probe: false,
             ..
         }]
+    ));
+}
+
+#[test]
+fn outer_features_gates_shell_assist_wanted_on_outer_opt_in() {
+    // 1. `--attach --shell-assist` without `--nested-passthrough` (`outer_opt_in == false`).
+    let mut relay = NestedRelayState::new(false, 80, 24, 500);
+    relay.set_outer_coordination(true);
+    relay.set_local_shell_assist_active(true);
+    assert_eq!(
+        relay.outer_features_message(501),
+        AnsiExtMessage::NestedOuterFeatures {
+            session_nonce: 501,
+            outer_screen_diff_active: true,
+            outer_screen_diff_wanted: false,
+            outer_predict_active: true,
+            outer_shell_assist_active: true,
+            outer_shell_assist_wanted: false,
+            outer_opt_in: Some(false),
+        }
+    );
+
+    // 2. Explicit `NestedHostConfig` intent (`~0` then `~H` ON) while `outer_opt_in == false`.
+    relay.set_outer_feature_intent(true, false, true);
+    assert!(matches!(
+        relay.outer_features_message(502),
+        AnsiExtMessage::NestedOuterFeatures {
+            session_nonce: 502,
+            outer_shell_assist_wanted: false,
+            outer_opt_in: Some(false),
+            ..
+        }
+    ));
+
+    // 3. Re-enabling `outer_opt_in` advertises `outer_opt_in: Some(true)` and `wanted: true`.
+    relay.set_outer_opt_in(true);
+    assert!(matches!(
+        relay.outer_features_message(503),
+        AnsiExtMessage::NestedOuterFeatures {
+            session_nonce: 503,
+            outer_shell_assist_wanted: true,
+            outer_opt_in: Some(true),
+            ..
+        }
+    ));
+
+    // 4. Downgrading `outer_opt_in` back to false advertises `Some(false)` and `wanted: false`.
+    relay.set_outer_opt_in(false);
+    assert!(matches!(
+        relay.outer_features_message(504),
+        AnsiExtMessage::NestedOuterFeatures {
+            session_nonce: 504,
+            outer_shell_assist_wanted: false,
+            outer_opt_in: Some(false),
+            ..
+        }
+    ));
+
+    // 5. Legacy JSON without `outer_opt_in` deserializes cleanly as `None`.
+    let legacy_json = r#"{"type":"nested_outer_features","session_nonce":505,"outer_screen_diff_active":false,"outer_screen_diff_wanted":false,"outer_predict_active":true,"outer_shell_assist_active":false,"outer_shell_assist_wanted":true}"#;
+    let parsed: AnsiExtMessage = serde_json::from_str(legacy_json).expect("legacy parse");
+    assert!(matches!(
+        parsed,
+        AnsiExtMessage::NestedOuterFeatures {
+            session_nonce: 505,
+            outer_shell_assist_wanted: true,
+            outer_opt_in: None,
+            ..
+        }
     ));
 }

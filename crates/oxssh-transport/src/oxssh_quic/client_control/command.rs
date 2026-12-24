@@ -4,6 +4,7 @@ impl ControlState {
     pub(super) async fn command(&mut self, cmd: ClientControlCmd) -> ControlFlow<()> {
         match cmd {
             ClientControlCmd::Ping { reply } => {
+                self.pending_pings.retain(|_, (_, tx)| !tx.is_closed());
                 let id = self.next_ping_id;
                 self.next_ping_id = self.next_ping_id.wrapping_add(1);
                 let msg = OxMessage::Ping {
@@ -124,7 +125,12 @@ impl ControlState {
                 reply,
             } => {
                 if let Some(ref mut mp) = self.multipath {
-                    match mp.bond.add_path(path_id, metrics, out_tx).await {
+                    let add_res = if info.is_tcp_companion {
+                        mp.bond.add_standby_path(path_id, metrics, out_tx).await
+                    } else {
+                        mp.bond.add_path(path_id, metrics, out_tx).await
+                    };
+                    match add_res {
                         Ok(()) => {
                             mp.active_siblings.insert(
                                 path_id,
@@ -172,7 +178,16 @@ impl ControlState {
                         .values()
                         .any(|sib| sib.snapshot.info.is_tcp_companion);
                     self.tcp_companion_tx.send_replace(has_tcp);
-                    let _ = mp.bond.mark_path_dead(path_id).await;
+                    let _ = mp.bond.remove_path(path_id).await;
+                }
+            }
+            ClientControlCmd::UpdateSiblingQmuxLinks { path_id, links } => {
+                if let Some(ref mut mp) = self.multipath
+                    && let Some(sib) = mp.active_siblings.get_mut(&path_id)
+                    && sib.snapshot.info.qmux_links != Some(links)
+                {
+                    sib.snapshot.info.qmux_links = Some(links);
+                    publish_bonded_siblings(&mp.active_siblings, &self.bonded_sibling_paths_tx);
                 }
             }
             ClientControlCmd::SetMultipathPolicy { policy, reply } => {

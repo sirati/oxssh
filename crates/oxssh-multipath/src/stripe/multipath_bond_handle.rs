@@ -17,10 +17,84 @@ impl MultipathBondHandle {
         ask(&self.cmd_tx, |reply| BondCmd::AddPath {
             path_id,
             metrics,
+            standby: false,
             tx,
             reply,
         })
         .await?
+    }
+
+    /// Dynamically attach a failover-only standby path (e.g. warm TCP `QMUX` companion).
+    /// Excluded from scheduling while any non-standby path is healthy.
+    pub async fn add_standby_path(
+        &self,
+        path_id: PathId,
+        metrics: PathMetrics,
+        tx: mpsc::Sender<StripeFrame>,
+    ) -> Result<()> {
+        ask(&self.cmd_tx, |reply| BondCmd::AddPath {
+            path_id,
+            metrics,
+            standby: true,
+            tx,
+            reply,
+        })
+        .await?
+    }
+
+    /// Update whether an attached path is failover-only standby.
+    pub async fn set_path_standby(&self, path_id: PathId, standby: bool) -> Result<()> {
+        ask(&self.cmd_tx, |reply| BondCmd::SetPathStandby {
+            path_id,
+            standby,
+            reply,
+        })
+        .await?
+    }
+
+    /// Reversibly mark an attached path stalled (`true`, triggering standby failover while keeping
+    /// its outbound channel intact) or recovered (`false`, routing traffic back immediately).
+    pub async fn set_path_stalled(&self, path_id: PathId, stalled: bool) -> Result<()> {
+        ask(&self.cmd_tx, |reply| BondCmd::SetPathStalled {
+            path_id,
+            stalled,
+            reply,
+        })
+        .await?
+    }
+
+    /// Enable automatic server-side standby failover when inbound frames arrive on a standby
+    /// path, and automatic recovery when inbound frames resume on a degraded non-standby path.
+    pub async fn set_auto_standby_on_inbound(&self, enabled: bool) -> Result<()> {
+        ask(&self.cmd_tx, |reply| BondCmd::SetAutoStandbyOnInbound {
+            enabled,
+            reply,
+        })
+        .await
+    }
+
+    /// Reversibly mark all live non-standby paths stalled (`true`) or recovered (`false`).
+    pub async fn set_non_standby_stalled(&self, stalled: bool) -> Result<()> {
+        ask(&self.cmd_tx, |reply| BondCmd::SetNonStandbyStalled {
+            stalled,
+            reply,
+        })
+        .await
+    }
+
+    /// Immediately emit a `StripeAck` control frame on the currently active scheduled path.
+    pub async fn emit_ack(&self) -> Result<()> {
+        ask(&self.cmd_tx, |reply| BondCmd::EmitAck { reply }).await
+    }
+
+    /// Return `true` while standby failover is actively carrying traffic (zero healthy primaries).
+    pub fn is_standby_failover_active(&self) -> bool {
+        *self.standby_active_rx.borrow()
+    }
+
+    /// Lock-free watch receiver notified whenever standby failover activates or deactivates.
+    pub fn standby_failover_rx(&self) -> watch::Receiver<bool> {
+        self.standby_active_rx.clone()
     }
 
     /// Dynamically attach a full-duplex physical path `(outbound_tx, inbound_rx)`.

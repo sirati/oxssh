@@ -56,12 +56,17 @@ async fn test2_udp_blackhole_auto_tcp_qmux_and_mid_session_failover() {
     assert!(out_a.contains("QMUX_AUTO_OK"));
     drop(sess_a);
     client_a.close();
+    assert!(
+        proxy.qmux_tcp_accepts() >= 1,
+        "Auto connect over UDP-blocked path must dial TCP QMUX through the proxy"
+    );
+    drop(proxy);
 
     // ------------------------------------------------------------------------
-    // Part B: UDP open -> Direct UDP wins + warm companion TCP `QMUX` bonds ->
-    // mid-session UDP blackhole -> seamless TCP `QMUX` failover -> UDP recovery!
+    // Part B: UDP open -> Direct UDP wins with ZERO TCP `QMUX` sockets in `Auto` mode ->
+    // mid-session UDP blackhole -> on-demand TCP `QMUX` failover -> UDP recovery!
     // ------------------------------------------------------------------------
-    proxy.set_drop_udp(false);
+    let proxy = UdpBlackholeProxy::start(server.local_addr(), false).await;
 
     let params_b =
         make_connect_params(proxy.port(), "alice", user_key.clone(), TransportMode::Auto);
@@ -74,17 +79,6 @@ async fn test2_udp_blackhole_auto_tcp_qmux_and_mid_session_failover() {
         !udp_client.is_tcp_qmux(),
         "Direct UDP must win when UDP is open"
     );
-
-    // Wait for background warm TCP `QMUX` companion to finish bonding via `OxMultipathHub`!
-    let mut comp_rx = udp_client.tcp_companion_rx();
-    timeout(Duration::from_secs(5), async {
-        while !*comp_rx.borrow() {
-            comp_rx.changed().await.expect("tcp_companion_rx");
-        }
-    })
-    .await
-    .expect("warm TCP QMUX companion must bond automatically in Auto mode");
-    assert!(udp_client.has_tcp_companion());
 
     // Start a persistent PTY shell and establish shell state.
     let (session_id, resume_secret, mut sess_udp) = udp_client
@@ -113,7 +107,19 @@ async fn test2_udp_blackhole_auto_tcp_qmux_and_mid_session_failover() {
     seq += 1;
     let _ = read_until_marker(&mut sess_udp, &mut last_offset, "BEFORE_DROP_OK_99").await;
 
+    // Under `TcpCompanionMode::Auto`, healthy Direct UDP must open ZERO TCP `QMUX` connections.
+    assert!(
+        !udp_client.has_tcp_companion(),
+        "Auto mode must not bond a TCP QMUX companion while UDP is healthy"
+    );
+    assert_eq!(
+        proxy.qmux_tcp_accepts(),
+        0,
+        "Auto mode must open zero TCP QMUX sockets while UDP is healthy"
+    );
+
     // FLIP THE UDP BLACKHOLE SWITCH MID-SESSION!
+    let mut comp_rx = udp_client.tcp_companion_rx();
     proxy.set_drop_udp(true);
 
     // Confirm Direct UDP path stalls immediately (ping times out).
@@ -122,6 +128,20 @@ async fn test2_udp_blackhole_auto_tcp_qmux_and_mid_session_failover() {
             .await
             .is_err(),
         "Direct UDP ping must stall when UDP is blackholed"
+    );
+
+    // Under `TcpCompanionMode::Auto`, ~2s UDP stall must open TCP `QMUX` on demand!
+    timeout(Duration::from_secs(6), async {
+        while !*comp_rx.borrow() {
+            comp_rx.changed().await.expect("tcp_companion_rx");
+        }
+    })
+    .await
+    .expect("Auto mode must open TCP QMUX companion on demand after ~2s UDP blackhole");
+    assert!(udp_client.has_tcp_companion());
+    assert!(
+        proxy.qmux_tcp_accepts() >= 1,
+        "on-demand TCP QMUX failover must dial TCP QMUX through the proxy"
     );
 
     // Fail over seamlessly to TCP `QMUX` using 1-RTT `SessionResume` auth (zero key prompts!).

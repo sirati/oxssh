@@ -10,7 +10,11 @@ impl OxServerRuntime {
         responder: oxssh_transport::OxChannelResponder,
     ) {
         if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
-            let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+            let perms = entry.bound_permissions.as_ref().unwrap_or(&conn.permissions);
+            let pol = ForwardingPolicy::new(&entry.effective, perms);
+            let cancel = entry
+                .forward_grant_bound
+                .map(|_| entry.conn.subscribe_forward_cancel());
             spawn_ox_direct_tcp_owned(
                 Some(entry.account.uid),
                 pol,
@@ -18,6 +22,7 @@ impl OxServerRuntime {
                 target_port,
                 recv,
                 responder,
+                cancel,
             );
         } else {
             tokio::spawn(async move {
@@ -34,7 +39,11 @@ impl OxServerRuntime {
         reply: oneshot::Sender<oxssh_transport::OxControlReply>,
     ) {
         let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
-            let perms = conn.permissions.clone();
+            let perms = entry
+                .bound_permissions
+                .as_ref()
+                .unwrap_or(&conn.permissions)
+                .clone();
             let pol = ForwardingPolicy::new(&entry.effective, &perms);
             handle_ox_reverse_tcp_listen_owned(
                 Some(entry.account.uid),
@@ -74,13 +83,18 @@ impl OxServerRuntime {
         responder: oxssh_transport::OxUdpChannelResponder,
     ) {
         if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
-            let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+            let perms = entry.bound_permissions.as_ref().unwrap_or(&conn.permissions);
+            let pol = ForwardingPolicy::new(&entry.effective, perms);
+            let cancel = entry
+                .forward_grant_bound
+                .map(|_| entry.conn.subscribe_forward_cancel());
             spawn_ox_direct_udp_owned(
                 Some(entry.account.uid),
                 pol,
                 target_host,
                 target_port,
                 responder,
+                cancel,
             );
         } else {
             tokio::spawn(async move {
@@ -98,7 +112,12 @@ impl OxServerRuntime {
         responder: oxssh_transport::OxUdpChannelResponder,
     ) {
         if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
-            let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
+            let perms = entry
+                .bound_permissions
+                .as_ref()
+                .unwrap_or(&conn.permissions)
+                .clone();
+            let pol = ForwardingPolicy::new(&entry.effective, &perms);
             handle_ox_reverse_udp_listen_owned(
                 Some(entry.account.uid),
                 pol,
@@ -137,8 +156,16 @@ impl OxServerRuntime {
         responder: oxssh_transport::OxChannelResponder,
     ) {
         if let Some(entry) = self.ox_conns.get(&conn.conn_id) {
-            let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
-            spawn_ox_tunnel_open(pol, mode, unit, recv, responder);
+            let perms = entry.bound_permissions.as_ref().unwrap_or(&conn.permissions);
+            let pol = ForwardingPolicy::new(&entry.effective, perms);
+            if entry.forward_grant_bound.is_some() {
+                let cancel = Some(entry.conn.subscribe_forward_cancel());
+                crate::forwarding::spawn_ox_tunnel_open_cancellable(
+                    pol, mode, unit, recv, responder, cancel,
+                );
+            } else {
+                spawn_ox_tunnel_open(pol, mode, unit, recv, responder);
+            }
         } else {
             tokio::spawn(async move {
                 responder.reject("not authenticated").await;

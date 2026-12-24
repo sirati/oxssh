@@ -125,7 +125,7 @@ pub const CLIENT_CONFIG_OPTIONS: &[ConfigOptionSpec] = &[
     ConfigOptionSpec { name: "PredictUnderline", value_kind: ConfigValueKind::Bool, description: "Underline unconfirmed predicted keystrokes", is_compat: false },
     ConfigOptionSpec { name: "PredictiveEcho", value_kind: ConfigValueKind::Enum(&["no", "auto", "yes"]), description: "Speculative local echo prediction mode", is_compat: false },
     ConfigOptionSpec { name: "QuicPort", value_kind: ConfigValueKind::FreeText, description: "UDP/QUIC destination port (defaults to Port)", is_compat: false },
-    ConfigOptionSpec { name: "RedundancyMode", value_kind: ConfigValueKind::Enum(&["auto", "1", "2", "3"]), description: "Adaptive packet duplication redundancy", is_compat: false },
+    ConfigOptionSpec { name: "RedundancyMode", value_kind: ConfigValueKind::Enum(&["auto", "0", "1", "2", "3"]), description: "Adaptive packet duplication redundancy", is_compat: false },
     ConfigOptionSpec { name: "RequirePostQuantum", value_kind: ConfigValueKind::Bool, description: "Require post-quantum hybrid key exchange", is_compat: false },
     ConfigOptionSpec { name: "RestoreSession", value_kind: ConfigValueKind::Enum(&["auto", "none"]), description: "Persistent session ID or name to reattach", is_compat: false },
     ConfigOptionSpec { name: "RichTransportFd", value_kind: ConfigValueKind::FreeText, description: "Inherited Unix socket fd (>= 3) for OxAppTransport v1", is_compat: false },

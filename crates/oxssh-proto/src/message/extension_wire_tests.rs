@@ -159,3 +159,89 @@ async fn auth_methods_query_and_reply_roundtrip_without_colliding_with_ox_messag
     };
     assert_eq!(decoded_r, reply);
 }
+
+#[tokio::test]
+async fn forward_grant_wire_tags_roundtrip_and_redact_secrets() {
+    let grant_id = SessionId([0xAA; 16]);
+    let grant_secret = ResumeSecret([0x5B; 32]);
+
+    // Tag 79: ForwardGrantCtrl (Mint & Revoke)
+    for ctrl in [
+        crate::ForwardGrantCtrl::Mint,
+        crate::ForwardGrantCtrl::Revoke {
+            grant_id,
+            grant_secret: grant_secret.clone(),
+        },
+    ] {
+        let mut buf = Vec::new();
+        crate::write_forward_grant_ctrl(&mut buf, &ctrl)
+            .await
+            .unwrap();
+        assert_eq!(buf[4], 79);
+        assert!(crate::read_message(&mut &buf[..]).await.is_err());
+        let crate::StreamHeader::ForwardGrantCtrl(decoded) =
+            crate::read_stream_header(&mut &buf[..]).await.unwrap()
+        else {
+            panic!("expected ForwardGrantCtrl");
+        };
+        assert_eq!(decoded, ctrl);
+    }
+
+    // ForwardGrantReply roundtrip + secret redaction
+    let reply = crate::ForwardGrantReply {
+        ok: true,
+        grant_id: Some(grant_id),
+        grant_secret: Some(grant_secret.clone()),
+        message: String::new(),
+    };
+    assert!(!format!("{reply:?}").contains("91"));
+    let mut rep_buf = Vec::new();
+    crate::write_forward_grant_reply(&mut rep_buf, &reply)
+        .await
+        .unwrap();
+    let decoded_rep = crate::read_forward_grant_reply(&mut &rep_buf[..])
+        .await
+        .unwrap();
+    assert_eq!(decoded_rep, reply);
+
+    // Tag 80: ForwardGrantBind + secret redaction
+    let bind = crate::ForwardGrantBind {
+        grant_id,
+        grant_secret: grant_secret.clone(),
+    };
+    assert!(!format!("{bind:?}").contains("91"));
+    let mut bind_buf = Vec::new();
+    crate::write_forward_grant_bind(&mut bind_buf, &bind)
+        .await
+        .unwrap();
+    assert_eq!(bind_buf[4], 80);
+    assert!(crate::read_message(&mut &bind_buf[..]).await.is_err());
+    let crate::StreamHeader::ForwardGrantBind(decoded_bind) =
+        crate::read_stream_header(&mut &bind_buf[..]).await.unwrap()
+    else {
+        panic!("expected ForwardGrantBind");
+    };
+    assert_eq!(decoded_bind, bind);
+
+    // Tag 81: AuthFrame::ForwardResume + secret redaction
+    let mut auth_buf = Vec::new();
+    crate::write_forward_resume_auth(&mut auth_buf, "alice", grant_id, &grant_secret)
+        .await
+        .unwrap();
+    assert_eq!(auth_buf[4], 81);
+    assert!(crate::read_message(&mut &auth_buf[..]).await.is_err());
+    let frame = crate::read_auth_frame(&mut &auth_buf[..]).await.unwrap();
+    assert!(!format!("{frame:?}").contains("91"));
+    match frame {
+        crate::AuthFrame::ForwardResume {
+            username,
+            grant_id: decoded_id,
+            grant_secret: decoded_secret,
+        } => {
+            assert_eq!(username, "alice");
+            assert_eq!(decoded_id, grant_id);
+            assert_eq!(decoded_secret, grant_secret);
+        }
+        other => panic!("expected ForwardResume, got {other:?}"),
+    }
+}

@@ -102,6 +102,8 @@ pub(in super::super) async fn dispatch(
                 || !s.env.is_empty()
                 || s.cwd.is_some()
                 || s.survival_bind_ip.is_some()
+                || s.nested_sock_path.is_some()
+                || s.nested_sock_dir.is_some()
             {
                 return Err(denied());
             }
@@ -143,6 +145,7 @@ pub(in super::super) async fn dispatch(
                 None,
                 &[],
                 forced.as_ref().map(|_| requested.as_str()),
+                None,
             );
             s.command = SpawnCommandSpec::Command(forced.unwrap_or(requested));
             s.require_ipc = true;

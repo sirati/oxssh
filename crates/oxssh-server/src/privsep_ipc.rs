@@ -29,8 +29,8 @@ use oxssh_core::{
 use oxssh_crypto::{
     AuthorizedKeysVerifier, AuthorizedPermissions, HostKeyPair, OXSSH_HOST_KEY_EXT_OID,
     PermitTarget, ServerTlsOptions, TLS_CERT_BINDING_DOMAIN, dummy_ed25519_public_key,
-    dummy_tls_binding_signature, dummy_zero_rtt_fresh_signature, parse_openssh_pubkey,
-    pq_crypto_provider, pq_only_crypto_provider, verify_tls_binding, verify_zero_rtt_fresh,
+    dummy_tls_binding_signature, dummy_zero_rtt_fresh_bound_signature, parse_openssh_pubkey,
+    pq_crypto_provider, pq_only_crypto_provider, verify_tls_binding, verify_zero_rtt_fresh_bound,
 };
 use oxssh_platform::{
     PtyCommand, UserIdentity, close_extra_fds, current_euid, detach_daemon_session, drop_privileges,
@@ -226,6 +226,8 @@ mod session_in_parent;
 pub use session_in_parent::*;
 mod session_holder_subprocess;
 pub use session_holder_subprocess::*;
+mod prebound_sockets;
+pub use prebound_sockets::*;
 
 fn encode_der_octet_string(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 6);

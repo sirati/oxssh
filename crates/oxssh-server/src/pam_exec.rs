@@ -221,6 +221,7 @@ pub(crate) async fn holder(
     let Some(login) = login else {
         return SessionHolder::spawn(cfg, cmd);
     };
+    let bound_nested = oxssh_session::bind_nested_socket(&cfg)?;
     let (proc, size) = match cmd {
         SessionCommand::Pty {
             command,
@@ -252,7 +253,7 @@ pub(crate) async fn holder(
             (SessionProcess::Piped(child), None)
         }
     };
-    SessionHolder::spawn_with_process_size(cfg, proc, size)
+    SessionHolder::spawn_with_process_size_and_nested(cfg, proc, size, bound_nested)
 }
 
 /// Give a PAM supervisor a chance to reap and close credentials after the

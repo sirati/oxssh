@@ -2247,9 +2247,9 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxbulk-core"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdab227ed20cb3a9b1cac846e42a59db7178f63ec14084d835ca444ccc783d1f"
+checksum = "8e3a7beed6280507ba51a4bb7957ca0b86f738d29f277cd81690feb64071df07"
 dependencies = [
  "blake3",
  "bytes",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-config"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "dirs",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "dirs",
  "hex",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-crypto"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes 0.9.4",
  "authenticator",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-multipath"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "blake3",
  "bytes",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-platform"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "blake3",
  "crossterm",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-proto"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "blake3",
  "bytes",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-session"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-shell"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "oxssh-core",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-ssh2"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-term"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "alacritty_terminal",
  "oxssh-core",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "oxssh-transport"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "oxsshd"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3099,9 +3099,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-bulk"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5da2c93afda9f32d98cb91b337a5529e0829e5ba4854ffd06dcf5bf0336ebf1"
+checksum = "2e8e1bc0103429974dcfd825e62435e29df17c775057d4610af5a6f2b3f50302"
 dependencies = [
  "blake3",
  "bytes",
@@ -3118,9 +3118,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-flaky"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6ffb953a6c91bdc8a77b27a2d5e07275c0eb4b9b776a0adba2a6ad7ed1f187c"
+checksum = "5dec6c5622c8a76f44f7da10250ded1990f4680e1d6d8a82baf85a3d74bdf157"
 dependencies = [
  "quinn",
  "rustls",

@@ -11,15 +11,29 @@ impl OxServerRuntime {
         if let Some(entry) = self.ox_conns.get(&conn.conn_id)
             && can_serve_user_streamlocal(entry.account.uid)
         {
-            let pol = ForwardingPolicy::new(&entry.effective, &conn.permissions);
-            spawn_ox_streamlocal_open(
-                pol,
-                socket_path,
-                entry.account.uid,
-                entry.account.gid,
-                recv,
-                responder,
-            );
+            let perms = entry.bound_permissions.as_ref().unwrap_or(&conn.permissions);
+            let pol = ForwardingPolicy::new(&entry.effective, perms);
+            if entry.forward_grant_bound.is_some() {
+                let cancel = Some(entry.conn.subscribe_forward_cancel());
+                crate::forwarding::spawn_ox_streamlocal_open_cancellable(
+                    pol,
+                    socket_path,
+                    entry.account.uid,
+                    entry.account.gid,
+                    recv,
+                    responder,
+                    cancel,
+                );
+            } else {
+                spawn_ox_streamlocal_open(
+                    pol,
+                    socket_path,
+                    entry.account.uid,
+                    entry.account.gid,
+                    recv,
+                    responder,
+                );
+            }
         } else {
             tokio::spawn(async move {
                 responder.reject("not authenticated").await;
@@ -38,7 +52,11 @@ impl OxServerRuntime {
         let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id)
             && can_serve_user_streamlocal(entry.account.uid)
         {
-            let perms = conn.permissions.clone();
+            let perms = entry
+                .bound_permissions
+                .as_ref()
+                .unwrap_or(&conn.permissions)
+                .clone();
             let pol = ForwardingPolicy::new(&entry.effective, &perms);
             let (uid, gid) = (entry.account.uid, entry.account.gid);
             handle_ox_streamlocal_listen(
@@ -76,8 +94,18 @@ impl OxServerRuntime {
         conn: OxServerConnectionHandle,
         reply: oneshot::Sender<oxssh_transport::OxControlReply>,
     ) {
+        if conn.is_forward_grant_only() {
+            let _ = reply.send(oxssh_transport::OxControlReply::reject(
+                "forward-grant connection cannot request agent forwarding",
+            ));
+            return;
+        }
         let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
-            let perms = conn.permissions.clone();
+            let perms = entry
+                .bound_permissions
+                .as_ref()
+                .unwrap_or(&conn.permissions)
+                .clone();
             let pol = ForwardingPolicy::new(&entry.effective, &perms);
             let uid = entry.account.uid;
             handle_ox_agent_forward(pol, &mut entry.forwards, conn, uid)
@@ -96,8 +124,18 @@ impl OxServerRuntime {
         screen_number: u32,
         reply: oneshot::Sender<oxssh_transport::OxControlReply>,
     ) {
+        if conn.is_forward_grant_only() {
+            let _ = reply.send(oxssh_transport::OxControlReply::reject(
+                "forward-grant connection cannot request X11 forwarding",
+            ));
+            return;
+        }
         let res = if let Some(entry) = self.ox_conns.get_mut(&conn.conn_id) {
-            let perms = conn.permissions.clone();
+            let perms = entry
+                .bound_permissions
+                .as_ref()
+                .unwrap_or(&conn.permissions)
+                .clone();
             let pol = ForwardingPolicy::new(&entry.effective, &perms);
             handle_ox_x11_forward(
                 pol,

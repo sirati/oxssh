@@ -7,8 +7,14 @@ impl Proof {
                 handshake_id,
                 attempt_idx,
                 timestamp_ms,
+                auth_secret,
                 ..
-            } => Self::Early(*handshake_id, *attempt_idx, *timestamp_ms),
+            } => Self::EarlyTls(
+                *handshake_id,
+                *attempt_idx,
+                *timestamp_ms,
+                Sha256::digest(auth_secret).into(),
+            ),
             PrivsepAuthMethod::PublicKey {
                 exporter_secret, ..
             } => Self::Tls(Sha256::digest(exporter_secret).into()),
@@ -20,15 +26,15 @@ impl Proof {
         self,
         early: &mut oxssh_proto::ReplayDedupTable,
         tls: &mut std::collections::HashSet<[u8; 32]>,
-        started_ms: u64,
         now_ms: u64,
     ) -> bool {
         match self {
-            Self::Early(id, attempt, timestamp) => {
-                timestamp > started_ms
-                    && timestamp <= now_ms
+            Self::EarlyTls(id, attempt, timestamp, key) => {
+                tls.len() < oxssh_proto::MAX_REPLAY_CACHE_ENTRIES
+                    && !tls.contains(&key)
                     && early.check_and_record(id, attempt, timestamp, now_ms)
                         == oxssh_proto::DedupOutcome::AcceptFirst
+                    && tls.insert(key)
             }
             // TLS proofs have no signed expiry. Never evict a valid entry
             // while this network child can still present its old transcript.

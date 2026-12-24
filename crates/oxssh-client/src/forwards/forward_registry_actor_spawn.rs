@@ -1,5 +1,27 @@
 use super::*;
 
+impl Default for ForwardOptions {
+    fn default() -> Self {
+        Self {
+            stream_local_bind_mask: 0o0177,
+            stream_local_bind_unlink: false,
+            udp_nat_idle_timeout: DEFAULT_UDP_NAT_IDLE_TIMEOUT,
+            udp_nat_gc_interval: DEFAULT_UDP_NAT_GC_INTERVAL,
+        }
+    }
+}
+
+impl ManagedForward {
+    pub(super) fn snapshot(&self) -> ActiveForwardEntry {
+        ActiveForwardEntry {
+            id: self.id,
+            spec: self.spec.clone(),
+            bound_addr: self.bound_addr.clone(),
+            active_connections: self.active_conns.load(Ordering::Relaxed),
+        }
+    }
+}
+
 impl ForwardRegistryActor {
     /// Spawn a new [`ForwardRegistryActor`] bound to `connector`.
     pub fn spawn(
@@ -17,6 +39,7 @@ impl ForwardRegistryActor {
         let (connector_tx, link) = watch::channel(connector);
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (snapshot_tx, snapshot) = watch::channel(Vec::new());
+        let (notice_tx, _) = broadcast::channel(32);
         let actor = Self {
             snapshot_tx,
             destination,
@@ -24,6 +47,9 @@ impl ForwardRegistryActor {
             resumable: false,
             probed: false,
             retry: HashMap::new(),
+            bind_failures: HashMap::new(),
+            notified_failures: HashSet::new(),
+            notice_tx: notice_tx.clone(),
             connector_tx,
             options,
             cmd_rx,
@@ -38,6 +64,9 @@ impl ForwardRegistryActor {
             snapshot,
             link,
             demand: Arc::default(),
+            notice_tx,
+            forward_grant: watch::channel(None).0,
+            account_tx: watch::channel(None).0,
             auxiliary: Vec::new(),
             master: None,
             tunnel: None,

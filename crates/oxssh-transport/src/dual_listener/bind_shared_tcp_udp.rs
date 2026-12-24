@@ -1,10 +1,60 @@
 use super::*;
 
 // ============================================================================
-// Shared TCP + UDP Binding (same port, dual-stack safe)
+// Shared TCP + UDP Binding & Pre-bound Socket Adoption (same port, dual-stack safe)
 // ============================================================================
 
-pub(super) fn bind_tcp_socket(addr: SocketAddr, ipv6_only: bool) -> Result<TcpListener> {
+/// Pre-bound OS listener sockets adopted by [`DualServer::start_with_prebound_sockets`]
+/// without invoking `bind(2)` inside an unprivileged process.
+#[derive(Debug, Default)]
+pub struct PreboundDualSockets {
+    pub tcp_listener: Option<std::net::TcpListener>,
+    pub udp_socket: Option<std::net::UdpSocket>,
+}
+
+impl PreboundDualSockets {
+    /// Construct a bundle from optional pre-bound TCP and UDP OS sockets.
+    pub fn new(
+        tcp_listener: Option<std::net::TcpListener>,
+        udp_socket: Option<std::net::UdpSocket>,
+    ) -> Self {
+        Self {
+            tcp_listener,
+            udp_socket,
+        }
+    }
+
+    /// Construct a UDP-only pre-bound socket bundle.
+    pub fn udp_only(udp_socket: std::net::UdpSocket) -> Self {
+        Self {
+            tcp_listener: None,
+            udp_socket: Some(udp_socket),
+        }
+    }
+
+    /// Construct a TCP-only pre-bound socket bundle.
+    pub fn tcp_only(tcp_listener: std::net::TcpListener) -> Self {
+        Self {
+            tcp_listener: Some(tcp_listener),
+            udp_socket: None,
+        }
+    }
+
+    /// Primary bound local address across the contained sockets, if any.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.tcp_listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .or_else(|| self.udp_socket.as_ref().and_then(|u| u.local_addr().ok()))
+    }
+}
+
+/// Bind a non-blocking OS TCP listener with the exact same reuse-address and
+/// `IPV6_V6ONLY` dual-stack semantics used by [`DualServer`].
+pub fn bind_server_tcp_std(
+    addr: SocketAddr,
+    ipv6_only: bool,
+) -> std::io::Result<std::net::TcpListener> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     let _ = sock.set_reuse_address(true);
     if ipv6_only {
@@ -17,8 +67,51 @@ pub(super) fn bind_tcp_socket(addr: SocketAddr, ipv6_only: bool) -> Result<TcpLi
     sock.bind(&addr.into())?;
     sock.listen(1024)?;
     sock.set_nonblocking(true)?;
-    let std_listener: std::net::TcpListener = sock.into();
-    Ok(TcpListener::from_std(std_listener)?)
+    Ok(sock.into())
+}
+
+/// Adopt a pre-bound `std::net::TcpListener` into Tokio without calling `bind(2)`.
+pub fn adopt_server_tcp(std_listener: std::net::TcpListener) -> std::io::Result<TcpListener> {
+    std_listener.set_nonblocking(true)?;
+    TcpListener::from_std(std_listener)
+}
+
+/// Bind a non-blocking OS UDP socket with the exact same `IPV6_V6ONLY` dual-stack
+/// and 2 MiB socket buffer settings used by [`bind_server_udp`].
+///
+/// Suitable for privileged parent pre-binding before handing the descriptor to an
+/// unprivileged child process via `SCM_RIGHTS`.
+pub fn bind_server_udp_std(
+    addr: SocketAddr,
+    ipv6_only: bool,
+) -> std::io::Result<std::net::UdpSocket> {
+    let sock = if ipv6_only {
+        let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_only_v6(true)?;
+        sock
+    } else {
+        let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+        if addr.is_ipv6()
+            && let Err(e) = sock.set_only_v6(false)
+        {
+            debug!(%addr, error = %e, "unable to enable dual-stack on IPv6 UDP listener");
+        }
+        sock
+    };
+    sock.bind(&addr.into())?;
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
+}
+
+/// Adopt a pre-bound `std::net::UdpSocket` into an [`AdaptiveRedundancySocket`]
+/// without calling `bind(2)`.
+pub fn adopt_server_udp(
+    std_socket: std::net::UdpSocket,
+) -> std::io::Result<Arc<AdaptiveRedundancySocket>> {
+    std_socket.set_nonblocking(true)?;
+    AdaptiveRedundancySocket::new(std_socket, RedundancyConfig::server())
 }
 
 /// Keep IPv6-only binding strict on UDP just as on TCP, including the
@@ -27,15 +120,60 @@ pub fn bind_server_udp(
     addr: SocketAddr,
     ipv6_only: bool,
 ) -> std::io::Result<Arc<AdaptiveRedundancySocket>> {
-    if !ipv6_only {
-        return AdaptiveRedundancySocket::bind(addr, RedundancyConfig::server());
+    adopt_server_udp(bind_server_udp_std(addr, ipv6_only)?)
+}
+
+/// Pre-bind shared OS TCP and/or UDP sockets onto the exact same port (including
+/// matching ephemeral port `0` retries) without registering them in a Tokio reactor.
+pub fn bind_shared_tcp_udp_std(
+    requested: SocketAddr,
+    tcp_enabled: bool,
+    udp_enabled: bool,
+    ipv6_only: bool,
+) -> Result<(PreboundDualSockets, SocketAddr)> {
+    if !tcp_enabled && !udp_enabled {
+        return Err(OxError::Config(
+            "bind_shared_tcp_udp_std requires at least one of tcp_enabled or udp_enabled".into(),
+        ));
     }
-    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_only_v6(true)?;
-    sock.bind(&addr.into())?;
-    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
-    AdaptiveRedundancySocket::new(sock.into(), RedundancyConfig::server())
+
+    if tcp_enabled && udp_enabled && requested.port() == 0 {
+        let mut last_err = None;
+        for _ in 0..16 {
+            let tcp = bind_server_tcp_std(requested, ipv6_only)?;
+            let bound_addr = tcp.local_addr()?;
+            match bind_server_udp_std(bound_addr, ipv6_only) {
+                Ok(udp) => {
+                    return Ok((PreboundDualSockets::new(Some(tcp), Some(udp)), bound_addr));
+                }
+                Err(e) => {
+                    last_err = Some(OxError::Io(e));
+                }
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| {
+            OxError::Transport("failed to bind matching ephemeral TCP and UDP port".into())
+        }));
+    }
+
+    let tcp = if tcp_enabled {
+        Some(bind_server_tcp_std(requested, ipv6_only)?)
+    } else {
+        None
+    };
+    let udp = if udp_enabled {
+        let udp_bind = tcp
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .unwrap_or(requested);
+        Some(bind_server_udp_std(udp_bind, ipv6_only)?)
+    } else {
+        None
+    };
+
+    let pair = PreboundDualSockets::new(tcp, udp);
+    let local_addr = pair.local_addr().unwrap_or(requested);
+    Ok((pair, local_addr))
 }
 
 pub(super) fn bind_shared_tcp_udp(
@@ -48,44 +186,16 @@ pub(super) fn bind_shared_tcp_udp(
     Option<Arc<AdaptiveRedundancySocket>>,
     SocketAddr,
 )> {
-    if tcp_enabled && udp_enabled && requested.port() == 0 {
-        let mut last_err = None;
-        for _ in 0..16 {
-            let tcp = bind_tcp_socket(requested, ipv6_only)?;
-            let bound_addr = tcp.local_addr()?;
-            match bind_server_udp(bound_addr, ipv6_only) {
-                Ok(udp) => return Ok((Some(tcp), Some(udp), bound_addr)),
-                Err(e) => {
-                    last_err = Some(OxError::Io(e));
-                }
-            }
-        }
-        return Err(last_err.unwrap_or_else(|| {
-            OxError::Transport("failed to bind matching ephemeral TCP and UDP port".into())
-        }));
-    }
-
-    let tcp = if tcp_enabled {
-        Some(bind_tcp_socket(requested, ipv6_only)?)
-    } else {
-        None
+    let (pair, local_addr) =
+        bind_shared_tcp_udp_std(requested, tcp_enabled, udp_enabled, ipv6_only)?;
+    let tcp = match pair.tcp_listener {
+        Some(std_tcp) => Some(adopt_server_tcp(std_tcp)?),
+        None => None,
     };
-    let udp = if udp_enabled {
-        let udp_bind = tcp
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .unwrap_or(requested);
-        Some(bind_server_udp(udp_bind, ipv6_only)?)
-    } else {
-        None
+    let udp = match pair.udp_socket {
+        Some(std_udp) => Some(adopt_server_udp(std_udp)?),
+        None => None,
     };
-
-    let local_addr = tcp
-        .as_ref()
-        .and_then(|l| l.local_addr().ok())
-        .or_else(|| udp.as_ref().and_then(|u| u.local_addr().ok()))
-        .unwrap_or(requested);
-
     Ok((tcp, udp, local_addr))
 }
 

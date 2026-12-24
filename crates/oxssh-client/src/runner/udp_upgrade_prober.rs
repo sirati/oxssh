@@ -32,6 +32,7 @@ pub(super) fn spawn_udp_upgrade_prober(
             udp_params.handshake_id = None;
             udp_params.prebuilt_zero_rtt_envelope = None;
             udp_params.forward_secret_zero_rtt_envelopes = None;
+            udp_params.forward_secret_zero_rtt_builder = None;
             udp_params.zero_rtt = None;
             udp_params.connect_timeout = Duration::from_secs(3);
             udp_params.auth.pubkey_auth = false;
@@ -86,7 +87,7 @@ pub(super) fn spawn_udp_upgrade_prober(
                             ox_done = true;
                             if let Ok(c) = res {
                                 if let Some(hc) = holder_winner.take() {
-                                    hc.close();
+                                    hc.close_with_reason(OXSSH_CLOSE_REASON_TRANSPORT_UPGRADE);
                                 }
                                 return Some(c);
                             }
@@ -135,7 +136,7 @@ pub(super) fn spawn_udp_upgrade_prober(
                     let _ = tx.send(udp_client).await;
                     break;
                 }
-                udp_client.close();
+                udp_client.close_with_reason(OXSSH_CLOSE_REASON_TRANSPORT_UPGRADE);
             }
 
             interval = (interval * 2).min(UDP_UPGRADE_MAX_INTERVAL);
@@ -147,6 +148,7 @@ pub(super) fn spawn_udp_upgrade_prober(
 pub(super) async fn configure_ox_session_stream(
     stream: &mut OxSessionStream,
     opts: &PrimarySessionOptions,
+    pre_enhance: Option<(&OxQuicClient, &mut InteractiveEnhanceState)>,
 ) -> Result<()> {
     for (k, v) in &opts.env_vars {
         diag_debug2!("Sending env {}", diag::format_env_for_diag(k, v));
@@ -157,6 +159,14 @@ pub(super) async fn configure_ox_session_stream(
         let size = local_window_size().unwrap_or_default();
         diag_debug1!("Requesting pty ({}, {}x{}).", term, size.cols, size.rows);
         stream.request_pty(&term, size, Vec::new()).await?;
+        if let Some((client, enhance)) = pre_enhance
+            && !opts.is_subsystem
+        {
+            enhance
+                .prepare_nested_host_before_launch(client, opts, size)
+                .await;
+            enhance.send_stream_controls(client, stream, opts, false).await;
+        }
     }
     if opts.is_subsystem {
         let sub = opts

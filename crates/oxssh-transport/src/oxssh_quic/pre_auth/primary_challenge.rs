@@ -11,6 +11,7 @@ impl OxQuicServer {
         client_ssh_pubkey_openssh: String,
         ssh_pubkey_fingerprint: String,
         challenge_id: [u8; 16],
+        tls_auth_secret: [u8; 32],
     ) -> Result<FsZeroRttStep> {
         let EarlyExchange {
             conn,
@@ -54,18 +55,21 @@ impl OxQuicServer {
             return Err(OxError::AuthFailed(nologin_msg));
         }
 
-        // CRITICAL SECURITY CHECK: Re-verify the bound SSH public key / certificate
-        // against `authorized_keys` / KRL / source-IP rules right now so revoked keys
-        // can NEVER authenticate with unused challenges!
+        // Re-verify the bound SSH public key / certificate against live `authorized_keys`,
+        // `RevokedKeys`, `from=`, `expiry-time`, and login policy so revoked keys can never
+        // authenticate with unused challenges.
         let (presented_key, permissions) = match self
             .authorize_presented_pubkey(&username, peer_ip, &client_ssh_pubkey_openssh, None)
             .await
         {
             Ok(pair)
-                if (!matches!(pair.0.algorithm(), ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256)
-                    || pair.1.accepts_security_key_flags(AuthorizedPermissions::authenticator_flags(&body.ssh_signature)))
-                && self
-                    .permits_challenge_key(&pair.0, &body, &challenge_id, peer_ip)
+                if (!matches!(
+                    pair.0.algorithm(),
+                    ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256
+                ) || pair.1.accepts_security_key_flags(
+                    AuthorizedPermissions::authenticator_flags(&body.ssh_signature),
+                )) && self
+                    .permits_challenge_key(&pair.0, &body, &challenge_id, &tls_auth_secret, peer_ip)
                     .await =>
             {
                 pair
@@ -197,6 +201,7 @@ impl OxQuicServer {
                     })))
                 } else {
                     debug!(%peer_addr, user = %username, "forward-secret 0-RTT session resume rejected");
+                    let _ = ddos.record_auth_fail(peer_ip).await;
                     tokio::time::sleep_until(auth_failure_deadline(
                         started,
                         self.config.auth_failure_floor,

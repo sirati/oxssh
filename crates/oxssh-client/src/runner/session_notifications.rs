@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn spawn_session_notifications(
     client: &OxQuicClient,
     session_id: SessionId,
+    forward_registry: &ForwardRegistryHandle,
     event_tx: &mpsc::Sender<OxSessionEvent>,
     session_stop_rx: &watch::Receiver<bool>,
 ) {
@@ -135,6 +136,38 @@ pub(super) fn spawn_session_notifications(
             }
         });
     }
+
+    // 7b. Structured non-transient forwarding alert forwarder.
+    {
+        let tx = event_tx.clone();
+        let mut alert_rx = forward_registry.subscribe_notices();
+        let mut stop = session_stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    res = stop.changed() => {
+                        if res.is_err() || *stop.borrow() {
+                            break;
+                        }
+                    }
+                    res = alert_rx.recv() => {
+                        match res {
+                            Ok(notice) => {
+                                if tx.send(OxSessionEvent::ClientAlert(notice)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                debug!(skipped, "forwarding alert receiver lagged");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 pub(super) fn describe_disconnect(client: &OxQuicClient, err: Option<&OxError>) -> Option<String> {
@@ -142,6 +175,20 @@ pub(super) fn describe_disconnect(client: &OxQuicClient, err: Option<&OxError>) 
         Some(format!("QUIC connection closed: {close}"))
     } else {
         err.map(|e| format!("session stream error: {e}"))
+    }
+}
+
+pub(super) fn disconnect_error(client: &OxQuicClient, fallback: OxError) -> OxError {
+    disconnect_error_from_reason(client.connection().close_reason(), fallback)
+}
+
+pub(super) fn disconnect_error_from_reason(
+    close_reason: Option<quinn::ConnectionError>,
+    fallback: OxError,
+) -> OxError {
+    match close_reason {
+        Some(reason) => OxError::Transport(format!("QUIC connection closed: {reason}")),
+        None => fallback,
     }
 }
 
@@ -173,6 +220,16 @@ pub(super) fn enqueue_write<T>(
     }
 }
 
+pub(super) fn enqueue_session_write(
+    state: &mut LiveSessionIo<'_>,
+    cmd: SessionWriteCmd,
+) -> std::result::Result<(), OxError> {
+    if state.writer_stopped_by_peer || *state.stdin_eof_sent {
+        return Ok(());
+    }
+    enqueue_write(state.writer_tx, &mut state.pending_writes, cmd)
+}
+
 pub(super) fn arm_pending_tab_timer(
     pending_tab_gen: &mut u64,
     event_tx: &mpsc::Sender<OxSessionEvent>,
@@ -186,25 +243,33 @@ pub(super) fn arm_pending_tab_timer(
     });
 }
 
-pub(super) fn request_open_overlay(
-    enhance: &mut InteractiveEnhanceState,
-    overlay: FloatingOverlay,
+pub(super) fn spawn_flaky_metrics_watcher(
+    flaky_rx: &watch::Receiver<FlakyMetrics>,
     event_tx: &mpsc::Sender<OxSessionEvent>,
-) -> Result<bool> {
-    if !enhance.can_render_floating_overlay() {
-        return Ok(false);
-    }
-    if enhance.needs_cpr_for_overlay() && io::stdout().is_terminal() {
-        enhance.overlay_cpr_gen = enhance.overlay_cpr_gen.saturating_add(1);
-        let gen_id = enhance.overlay_cpr_gen;
-        enhance.pending_cpr_overlay = Some(overlay);
-        let _ = write_local_stdout(b"\x1b[6n");
-        let tx = event_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(35)).await;
-            let _ = tx.try_send(OxSessionEvent::OverlayCprTimeout(gen_id));
-        });
-        return Ok(true);
-    }
-    enhance.open_floating_overlay(overlay, None)
+    session_stop_rx: &watch::Receiver<bool>,
+) {
+    let tx = event_tx.clone();
+    let mut metrics_rx = flaky_rx.clone();
+    let mut stop = session_stop_rx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                res = stop.changed() => {
+                    if res.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+                res = metrics_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let m = *metrics_rx.borrow();
+                    if tx.try_send(OxSessionEvent::FlakyMetrics(m)).is_err() && tx.is_closed() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }

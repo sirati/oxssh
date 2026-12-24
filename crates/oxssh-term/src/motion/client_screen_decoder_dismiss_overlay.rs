@@ -9,6 +9,21 @@ impl ClientScreenDecoder {
         };
         match state.mode {
             OverlayRenderMode::InPlace { prev_displayed, .. } => {
+                if !self.initialized {
+                    self.pending_overlay_resize_repaint = true;
+                    if prev_displayed.alt_screen {
+                        self.pending_exit_alt_screen = true;
+                    }
+                    let mut out = Vec::new();
+                    if prev_displayed.modes.mouse_drag {
+                        out.extend_from_slice(b"\x1b[?1002l");
+                    }
+                    if prev_displayed.modes.sgr_mouse {
+                        out.extend_from_slice(b"\x1b[?1006l");
+                    }
+                    out.extend_from_slice(b"\x1b[?25h");
+                    return out;
+                }
                 let target = self.shadow.clone();
                 self.render_inplace_snapshot_diff(
                     &prev_displayed,
@@ -34,8 +49,11 @@ impl ClientScreenDecoder {
                     out.extend_from_slice(b"\x1b[?1006l");
                 }
                 out.extend_from_slice(b"\x1b[?1049l");
+                self.pending_exit_alt_screen = false;
 
-                if self.shadow.alt_screen {
+                if !self.initialized {
+                    out.extend_from_slice(b"\x1b[?25h");
+                } else if self.shadow.alt_screen {
                     // Remote entered alt-screen while modal was open: paint remote alt-screen now.
                     out.extend_from_slice(&render_full_clear_and_paint(&self.shadow, false));
                 } else if self.shadow != saved_primary_before {
@@ -221,6 +239,9 @@ impl ClientScreenDecoder {
         if self.shadow.cols != cols || self.shadow.rows != rows {
             let was_primary_relative =
                 self.initialized && !self.shadow.alt_screen && self.primary_relative_mode;
+            if self.initialized && self.shadow.alt_screen {
+                self.pending_exit_alt_screen = true;
+            }
             self.shadow = ScreenSnapshot::blank(cols, rows);
             self.saved_primary = None;
             self.rendered_saved_primary = None;

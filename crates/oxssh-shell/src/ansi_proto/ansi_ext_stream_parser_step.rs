@@ -5,7 +5,7 @@ impl AnsiExtStreamParser {
         &mut self,
         byte: u8,
         clean: &mut Vec<u8>,
-        messages: &mut Vec<AnsiExtMessage>,
+        messages: &mut Vec<(AnsiExtMessage, bool)>,
     ) {
         match self.state {
             ParserState::Ground => {
@@ -72,7 +72,7 @@ impl AnsiExtStreamParser {
                 if byte == b'\\' {
                     self.pending_raw.push(b'\\');
                     match decode_apc_frame(&self.pending_raw) {
-                        Ok(msg) => messages.push(msg),
+                        Ok(msg) => messages.push((msg, false)),
                         Err(err) => {
                             self.malformed_frames = self.malformed_frames.saturating_add(1);
                             warn!(error = %err, "dropping invalid OXSSH1 APC frame");
@@ -84,7 +84,6 @@ impl AnsiExtStreamParser {
                     self.malformed_frames = self.malformed_frames.saturating_add(1);
                     warn!("aborting truncated OXSSH1 APC frame before ST");
                     self.reset_discard();
-                    // Reprocess the ESC + current byte as a fresh escape sequence.
                     self.pending_raw.push(0x1b);
                     self.state = ParserState::Esc;
                     self.step(byte, clean, messages);
@@ -130,14 +129,13 @@ impl AnsiExtStreamParser {
                         warn!("aborting oversized tmux-wrapped OXSSH1 frame");
                         self.pending_raw.clear();
                         self.dcs_inner.clear();
-                        // This byte may be the first half of the final ST.
                         self.state = if byte == 0x1b {
                             ParserState::DcsOversizedDrainEsc
                         } else {
                             ParserState::DcsOversizedDrain
                         };
                     } else {
-                        self.flush_to_clean(clean);
+                        self.enter_dcs_passthrough(clean);
                         self.step(byte, clean, messages);
                     }
                     return;
@@ -152,8 +150,8 @@ impl AnsiExtStreamParser {
                             TmuxInnerMatch::Confirmed => self.dcs_confirmed_oxssh = true,
                             TmuxInnerMatch::Partial => {}
                             TmuxInnerMatch::Mismatch => {
-                                // Normal tmux passthrough (e.g. OSC 52 or Kitty); emit untouched.
-                                self.flush_to_clean(clean);
+                                // Normal tmux passthrough (e.g. OSC 52 or Kitty); stay in DCS until ST.
+                                self.enter_dcs_passthrough(clean);
                             }
                         }
                     }
@@ -167,10 +165,10 @@ impl AnsiExtStreamParser {
                             warn!("aborting oversized tmux-wrapped OXSSH1 frame");
                             self.pending_raw.clear();
                             self.dcs_inner.clear();
-                            self.state = ParserState::DcsOversizedDrain;
+                            self.state = ParserState::DcsOversizedDrainAfterEsc;
                         } else {
-                            self.flush_to_clean(clean);
-                            self.step(byte, clean, messages);
+                            self.enter_dcs_passthrough(clean);
+                            clean.push(0x1b);
                         }
                         return;
                     }
@@ -182,18 +180,15 @@ impl AnsiExtStreamParser {
                         match classify_oxssh_tmux_inner(&self.dcs_inner, 0) {
                             TmuxInnerMatch::Confirmed => self.dcs_confirmed_oxssh = true,
                             TmuxInnerMatch::Partial => {}
-                            TmuxInnerMatch::Mismatch => self.flush_to_clean(clean),
+                            TmuxInnerMatch::Mismatch => self.enter_dcs_passthrough(clean),
                         }
                     }
                 } else if byte == b'\\' {
                     // End of outer tmux DCS envelope (`\x1b\\`).
                     self.pending_raw.push(b'\\');
-                    if self.dcs_confirmed_oxssh
-                        || self.dcs_inner.starts_with(APC_PREFIX)
-                        || self.dcs_inner.starts_with(TMUX_DCS_PREFIX)
-                    {
+                    if self.dcs_confirmed_oxssh {
                         match decode_apc_frame(&self.pending_raw) {
-                            Ok(msg) => messages.push(msg),
+                            Ok(msg) => messages.push((msg, true)),
                             Err(err) => {
                                 self.malformed_frames = self.malformed_frames.saturating_add(1);
                                 warn!(error = %err, "dropping invalid tmux-wrapped OXSSH1 frame");
@@ -212,24 +207,53 @@ impl AnsiExtStreamParser {
                     self.state = ParserState::Esc;
                     self.step(byte, clean, messages);
                 } else {
-                    self.flush_to_clean(clean);
+                    self.enter_dcs_passthrough(clean);
                     self.step(byte, clean, messages);
+                }
+            }
+            ParserState::DcsPassthrough => {
+                clean.push(byte);
+                if byte == 0x1b {
+                    self.state = ParserState::DcsPassthroughEsc;
+                } else if byte == 0x18 || byte == 0x1a {
+                    self.state = ParserState::Ground;
+                }
+            }
+            ParserState::DcsPassthroughEsc => {
+                clean.push(byte);
+                if byte == b'\\' || byte == 0x18 || byte == 0x1a {
+                    self.state = ParserState::Ground;
+                } else {
+                    self.state = ParserState::DcsPassthrough;
                 }
             }
             ParserState::DcsOversizedDrain => {
                 if byte == 0x1b {
                     self.state = ParserState::DcsOversizedDrainEsc;
+                } else if !is_apc_payload_byte(byte) {
+                    self.reset_discard();
+                    self.step(byte, clean, messages);
                 }
             }
             ParserState::DcsOversizedDrainEsc => {
                 if byte == 0x1b {
-                    self.state = ParserState::DcsOversizedDrain;
+                    self.state = ParserState::DcsOversizedDrainAfterEsc;
                 } else if byte == b'\\' {
                     self.reset_discard();
                 } else {
                     self.reset_discard();
                     self.pending_raw.push(0x1b);
                     self.state = ParserState::Esc;
+                    self.step(byte, clean, messages);
+                }
+            }
+            ParserState::DcsOversizedDrainAfterEsc => {
+                if byte == b'\\' || is_apc_payload_byte(byte) {
+                    self.state = ParserState::DcsOversizedDrain;
+                } else if byte == 0x1b {
+                    self.state = ParserState::DcsOversizedDrainEsc;
+                } else {
+                    self.reset_discard();
                     self.step(byte, clean, messages);
                 }
             }

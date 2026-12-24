@@ -167,3 +167,95 @@ fn auto_policy_splits_proportionally_by_capacity_and_filters_extreme_loss() {
         Some(ScheduleDecision::Primary(p3))
     );
 }
+
+#[test]
+fn standby_path_excluded_while_any_non_standby_path_healthy_and_fails_over_cleanly() {
+    let mut sched = MultipathScheduler::new(SplitPolicy::Auto);
+    let udp1 = PathId(1);
+    let udp2 = PathId(2);
+    let tcp = PathId(3);
+
+    // Give standby TCP QMUX companion dramatically better RTT/bandwidth to prove exclusion
+    // is driven strictly by the standby flag, not metric ranking.
+    sched.update_metrics(udp1, PathMetrics::new_healthy(15_000, 10_000_000));
+    sched.update_metrics(udp2, PathMetrics::new_healthy(15_000, 10_000_000));
+    sched.update_metrics(tcp, PathMetrics::new_healthy(1_000, 100_000_000));
+    sched.set_path_standby(tcp, true);
+    assert!(sched.is_path_standby(tcp));
+    assert!(!sched.is_path_standby(udp1));
+
+    // compute_weights, ranked_latency_paths, select_sibling_path, and Bulk/Interactive/Control
+    // MUST exclude standby completely while direct UDP paths are healthy.
+    let weights = sched.compute_weights();
+    assert_eq!(weights.len(), 2);
+    assert!(weights.iter().all(|(p, _)| *p != tcp));
+
+    let ranked = sched.ranked_latency_paths();
+    assert_eq!(ranked, vec![udp1, udp2]);
+    assert_eq!(sched.select_sibling_path(&[udp1]), Some(udp2));
+    assert_eq!(sched.select_sibling_path(&[udp2]), Some(udp1));
+
+    for _ in 0..100 {
+        match sched.select(TrafficClass::Bulk, 1200).unwrap() {
+            ScheduleDecision::Primary(p) => assert_ne!(p, tcp),
+            ScheduleDecision::Redundant(ps) => assert!(!ps.contains(&tcp)),
+        }
+    }
+
+    // Even under 15% loss on both UDP paths, duplication operates ONLY across direct UDP paths.
+    let mut lossy = PathMetrics::new_healthy(15_000, 10_000_000);
+    lossy.loss_ppm = 150_000;
+    sched.update_metrics(udp1, lossy);
+    sched.update_metrics(udp2, lossy);
+    assert_eq!(
+        sched.select(TrafficClass::Interactive, 64),
+        Some(ScheduleDecision::Redundant(vec![udp1, udp2]))
+    );
+    assert_eq!(
+        sched.select(TrafficClass::Control, 32),
+        Some(ScheduleDecision::Redundant(vec![udp1, udp2]))
+    );
+
+    // Kill udp2: udp1 alone is still healthy, so standby MUST STILL be excluded!
+    sched.mark_path_dead(udp2);
+    assert_eq!(sched.select_sibling_path(&[udp1]), Some(udp1));
+    assert_eq!(sched.ranked_latency_paths(), vec![udp1]);
+    assert_eq!(
+        sched.select(TrafficClass::Interactive, 64),
+        Some(ScheduleDecision::Primary(udp1))
+    );
+    assert_eq!(
+        sched.select(TrafficClass::Bulk, 1200),
+        Some(ScheduleDecision::Primary(udp1))
+    );
+
+    // Kill udp1 too: zero non-standby paths healthy -> immediate failover to standby TCP QMUX!
+    sched.mark_path_dead(udp1);
+    assert_eq!(sched.compute_weights(), vec![(tcp, 1.0)]);
+    assert_eq!(sched.ranked_latency_paths(), vec![tcp]);
+    assert_eq!(
+        sched.select(TrafficClass::Bulk, 1200),
+        Some(ScheduleDecision::Primary(tcp))
+    );
+    assert_eq!(
+        sched.select(TrafficClass::Interactive, 64),
+        Some(ScheduleDecision::Primary(tcp))
+    );
+    assert_eq!(
+        sched.select(TrafficClass::Control, 32),
+        Some(ScheduleDecision::Primary(tcp))
+    );
+
+    // Direct UDP recovers: immediately switch back to UDP and exclude standby again!
+    sched.update_metrics(udp1, PathMetrics::new_healthy(30_000, 5_000_000));
+    assert_eq!(sched.compute_weights(), vec![(udp1, 1.0)]);
+    assert_eq!(sched.ranked_latency_paths(), vec![udp1]);
+    assert_eq!(
+        sched.select(TrafficClass::Bulk, 1200),
+        Some(ScheduleDecision::Primary(udp1))
+    );
+    assert_eq!(
+        sched.select(TrafficClass::Interactive, 64),
+        Some(ScheduleDecision::Primary(udp1))
+    );
+}

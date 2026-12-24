@@ -85,6 +85,7 @@ fn apc_roundtrip_all_message_variants() {
             ansi_diff_b64: URL_SAFE_NO_PAD.encode(b"\x1b[1;1Hhello"),
         },
         AnsiExtMessage::LinkMetricsHint {
+            session_nonce: Some(42),
             rtt_ms: 18,
             loss_ppm: 500,
             bandwidth_tier: BandwidthTier::Fast,

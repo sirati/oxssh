@@ -13,7 +13,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use oxssh_core::actor::ask;
 use oxssh_core::{MAX_FRAME_BYTES, OxError, Result};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, trace, warn};
 
 use crate::group::{PathId, PathState};
@@ -113,8 +113,30 @@ enum BondCmd {
     AddPath {
         path_id: PathId,
         metrics: PathMetrics,
+        standby: bool,
         tx: mpsc::Sender<StripeFrame>,
         reply: oneshot::Sender<Result<()>>,
+    },
+    SetPathStandby {
+        path_id: PathId,
+        standby: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetPathStalled {
+        path_id: PathId,
+        stalled: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetAutoStandbyOnInbound {
+        enabled: bool,
+        reply: oneshot::Sender<()>,
+    },
+    SetNonStandbyStalled {
+        stalled: bool,
+        reply: oneshot::Sender<()>,
+    },
+    EmitAck {
+        reply: oneshot::Sender<()>,
     },
     RemovePath {
         path_id: PathId,
@@ -170,6 +192,8 @@ pub struct MultipathBond {
     redundant_copies_sent: u64,
     retransmits_sent: u64,
     failover_count: u64,
+    standby_active_tx: watch::Sender<bool>,
+    auto_standby_on_inbound: bool,
 }
 
 /// Cloneable, lock-free handle to a running [`MultipathBond`] actor.
@@ -178,6 +202,7 @@ pub struct MultipathBondHandle {
     cmd_tx: mpsc::Sender<BondCmd>,
     inbound_tx: Option<mpsc::Sender<(PathId, StripeFrame)>>,
     closed_path_tx: mpsc::Sender<PathId>,
+    standby_active_rx: watch::Receiver<bool>,
 }
 
 #[cfg(test)]

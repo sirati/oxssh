@@ -1,7 +1,7 @@
 use super::*;
 
 impl ServerChallengePool {
-    pub(super) fn handle_verify(&mut self, envelope_bytes: &[u8]) -> Result<ChallengeVerifyOutcome> {
+    pub(super) fn handle_verify(&mut self, envelope_bytes: &[u8], tls_auth_secret: Option<[u8; 32]>) -> Result<ChallengeVerifyOutcome> {
         let Ok(envelope) = ForwardSecretZeroRttEnvelope::from_bytes(envelope_bytes) else {
             self.run_dummy_sig_work();
             return Ok(ChallengeVerifyOutcome::InvalidEnvelope);
@@ -104,17 +104,18 @@ impl ServerChallengePool {
                     client_ssh_pubkey,
                     ssh_pubkey_fingerprint,
                 } => {
-                    // Mandatory live SSH private key proof verification (binding `body.intent` too!).
-                    let sig_ok = verify_zero_rtt_challenge_proof(
+                    // Mandatory live SSH private key proof verification (binding `body.intent` and,
+                    // when required, the live connection's `tls_auth_secret`).
+                    let sig_ok = verify_general_login_proof(
                         client_ssh_pubkey,
                         &challenge_id,
                         &body.handshake_id,
                         &self.host_key_fingerprint,
                         &rec.username,
                         &body.intent,
+                        tls_auth_secret,
                         &body.ssh_signature,
-                    )
-                    .is_ok();
+                    );
                     if !sig_ok && body.ssh_signature.len() < 64 {
                         self.run_dummy_sig_work();
                     }
@@ -140,37 +141,14 @@ impl ServerChallengePool {
                     session_id: expected_sid,
                     resume_secret_digest,
                 } => {
-                    // Strict session scoping: ONLY `ZeroRttIntent::ResumeSession` matching
-                    // `expected_sid` is permitted. `FreshConnect` or another `session_id` is
-                    // hard-rejected as `InvalidEnvelope`.
-                    let (intent_ok, session_sig_ok) = match &body.intent {
-                        ZeroRttIntent::ResumeSession {
-                            session_id: intent_sid,
-                            resume_secret,
-                            ..
-                        } => {
-                            let sid_ok = verify_slices_are_equal(&intent_sid.0, &expected_sid.0).is_ok();
-                            let presented_digest = blake3::hash(&resume_secret.0);
-                            let secret_ok = verify_slices_are_equal(
-                                presented_digest.as_bytes(),
-                                &resume_secret_digest[..],
-                            )
-                            .is_ok();
-                            let expected_session_proof = compute_session_reconnect_proof(
-                                resume_secret,
-                                &challenge_id,
-                                &body.handshake_id,
-                                &self.host_key_fingerprint,
-                                &rec.username,
-                                &body.intent,
-                            );
-                            let proof_match = expected_session_proof
-                                .as_ref()
-                                .is_ok_and(|p| verify_slices_are_equal(&body.ssh_signature, p).is_ok());
-                            (sid_ok, secret_ok & proof_match)
-                        }
-                        ZeroRttIntent::FreshConnect { .. } => (false, false),
-                    };
+                    let (intent_ok, session_sig_ok) = verify_session_reconnect_intent(
+                        &challenge_id,
+                        &body,
+                        &self.host_key_fingerprint,
+                        &rec.username,
+                        *expected_sid,
+                        &resume_secret_digest[..],
+                    );
                     (
                         VerifiedScopeMeta::SessionReconnect {
                             session_id: *expected_sid,

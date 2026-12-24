@@ -100,7 +100,7 @@ async fn control_stream_reader_survives_concurrent_metrics_and_bulk_traffic_with
     let port = server.local_addr().port();
 
     let mut params = make_connect_params(port, "alice", user_key, TransportMode::Auto);
-    params.tcp_companion = oxssh_config::TcpCompanionMode::Auto;
+    params.tcp_companion = oxssh_config::TcpCompanionMode::Yes;
     let client = HandshakeRacer::connect(params)
         .await
         .expect("connect with warm TCP companion")

@@ -34,6 +34,7 @@ pub(super) async fn dial_quic_attempt(
                 zero_rtt: params.zero_rtt.clone(),
                 prebuilt_zero_rtt_envelope: params.prebuilt_zero_rtt_envelope.clone(),
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
+                forward_secret_zero_rtt_builder: params.forward_secret_zero_rtt_builder.clone(),
                 timeout: params.connect_timeout,
             };
             let mut client =
@@ -166,7 +167,7 @@ pub(super) async fn connect_quic_over_mux_pool(
     pool: MuxPoolHandle,
     inbound_rx: tokio::sync::mpsc::Receiver<oxssh_udpmux::Frame>,
     logical_remote: SocketAddr,
-    params: &ConnectParams,
+    params: &mut ConnectParams,
     num_links: usize,
 ) -> Result<RacedConnection> {
     let alpns = match params.transport_mode {
@@ -226,10 +227,10 @@ pub(super) async fn connect_quic_over_mux_pool(
 
     let host_key_status = persist_verified_host_if_needed(&mut verified_rx, params);
 
-    let handshake_id = params.handshake_id.unwrap_or_else(random_handshake_id);
     let alpn = negotiated_alpn(&conn);
     match alpn.as_deref() {
         Some(a) if a == ALPN_OXSSH_V1 => {
+            let handshake_id = params.handshake_id.take().unwrap_or_else(random_handshake_id);
             let opts = OxHandshakeOptions {
                 handshake_id,
                 attempt_idx: 0,
@@ -237,8 +238,9 @@ pub(super) async fn connect_quic_over_mux_pool(
                 multipath_policy: split_policy_from_multipath_mode(params.multipath_mode),
                 auth: params.ox_auth_config(),
                 zero_rtt: params.zero_rtt.clone(),
-                prebuilt_zero_rtt_envelope: params.prebuilt_zero_rtt_envelope.clone(),
-                forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
+                prebuilt_zero_rtt_envelope: params.prebuilt_zero_rtt_envelope.take(),
+                forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.take(),
+                forward_secret_zero_rtt_builder: params.forward_secret_zero_rtt_builder.take(),
                 timeout: params.connect_timeout,
             };
             let mut client = OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts)

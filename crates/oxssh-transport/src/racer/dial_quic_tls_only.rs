@@ -26,6 +26,11 @@ pub(super) async fn dial_quic_tls_only(
     }
 
     let sock = AdaptiveRedundancySocket::bind(local_bind, red_cfg)?;
+    if let RedundancyMode::Fixed(n) = params.redundancy_mode
+        && n >= 1
+    {
+        sock.pin_redundancy_factor(Some(n));
+    }
     let (client_tls, mut verified_rx) = build_client_tls_config_with_pq(
         ClientTlsOptions {
             target_host: params.host.clone(),
@@ -91,8 +96,9 @@ pub(super) async fn dial_quic_tls_only(
 
 pub(super) async fn complete_quic_primary(
     raw: RawQuicHandshake,
-    params: &ConnectParams,
+    params: &mut ConnectParams,
     handshake_id: HandshakeId,
+    attempt_idx: u8,
 ) -> Result<RacedConnection> {
     let RawQuicHandshake {
         conn,
@@ -106,13 +112,14 @@ pub(super) async fn complete_quic_primary(
             apply_redundancy_mode(&sock, params.redundancy_mode);
             let opts = OxHandshakeOptions {
                 handshake_id,
-                attempt_idx: 0,
+                attempt_idx,
                 capabilities: params.effective_capabilities(),
                 multipath_policy: split_policy_from_multipath_mode(params.multipath_mode),
                 auth: params.ox_auth_config(),
                 zero_rtt: params.zero_rtt.clone(),
                 prebuilt_zero_rtt_envelope: params.prebuilt_zero_rtt_envelope.clone(),
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
+                forward_secret_zero_rtt_builder: params.forward_secret_zero_rtt_builder.take(),
                 timeout: params.connect_timeout,
             };
             let mut client =

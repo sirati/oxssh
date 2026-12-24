@@ -17,12 +17,14 @@
 //!    - Lock-free local TCP+UDP proxy with an `AtomicBool` UDP blackhole kill-switch.
 //!    - Part A: Initial `TransportMode::Auto` connect with UDP blackholed upgrades to
 //!      `RacedConnection::OxQuic` over TCP `QMUX` (`is_tcp_qmux() == true`, NOT plain SSHv2!).
-//!    - Part B: Initial `TransportMode::Auto` connect with UDP open wins Direct UDP AND
-//!      automatically bonds warm companion TCP `QMUX` (`has_tcp_companion() == true`), runs
-//!      `export FAILOVER=OK_99`, then flips `drop_udp = true` mid-session -> detects UDP stall ->
-//!      fails over seamlessly to TCP `QMUX` via 1-RTT `SessionResume` -> `echo $FAILOVER` prints
-//!      `OK_99` -> un-blackholes UDP (`drop_udp = false`) -> non-destructive UDP probe succeeds
-//!      without disturbing live TCP `QMUX` -> upgrades seamlessly back to Direct UDP!
+//!    - Part B: Initial `TransportMode::Auto` (`TcpCompanionMode::Auto`) connect with UDP open
+//!      wins Direct UDP and opens ZERO TCP `QMUX` sockets while UDP is healthy
+//!      (`has_tcp_companion() == false`), runs `export FAILOVER=OK_99`, then flips `drop_udp = true`
+//!      mid-session -> detects ~2s UDP stall -> dials TCP `QMUX` on demand
+//!      (`has_tcp_companion() == true`) -> fails over seamlessly to TCP `QMUX` via 1-RTT
+//!      `SessionResume` -> `echo $FAILOVER` prints `OK_99` -> un-blackholes UDP (`drop_udp = false`)
+//!      -> non-destructive UDP probe succeeds without disturbing live TCP `QMUX` -> upgrades
+//!      seamlessly back to Direct UDP!
 //! 3. Non-Disruptive SSHv2 Drain & Immediate Port Rebind:
 //!    - Active SSHv2 session on `oxsshd` #1 -> `graceful_restart_with_drain` immediately frees
 //!      listening sockets -> `oxsshd` #2 binds the EXACT same port while #1 drains -> existing
@@ -34,11 +36,11 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use oxssh_config::{ServerConfig, TcpCompanionMode};
-use oxssh_core::{SessionId, TransportMode, WindowSize};
+use oxssh_core::{SessionId, TCP_MAGIC_QMUX, TransportMode, WindowSize};
 use oxssh_crypto::{AuthorizedKeysVerifier, HostKeyPair, HostKeyPolicy, KnownHostsStore};
 use oxssh_proto::OxMessage;
 use oxssh_server::{RunningServer, RunningServerOptions, ServerAuthOverrides};
@@ -161,6 +163,7 @@ async fn wait_for_handoff(client: &OxQuicClient, session_id: SessionId) -> Sessi
 struct UdpBlackholeProxy {
     proxy_port: u16,
     drop_udp: Arc<AtomicBool>,
+    qmux_tcp_accepts: Arc<AtomicUsize>,
     stop_tx: watch::Sender<bool>,
 }
 

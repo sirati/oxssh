@@ -70,6 +70,7 @@ async fn linux_build_session_env_and_piped_exec_provide_xdg_and_dbus() {
         None,
         &[],
         None,
+        None,
     );
     let runtime_dir = PathBuf::from(format!("/run/user/{}", me.uid));
     let has_real_dir = std::fs::symlink_metadata(&runtime_dir)
@@ -128,6 +129,7 @@ async fn linux_build_session_env_and_piped_exec_provide_xdg_and_dbus() {
         None,
         None,
         &[],
+        None,
         None,
     );
     assert!(

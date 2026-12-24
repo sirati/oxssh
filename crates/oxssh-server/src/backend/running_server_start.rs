@@ -185,6 +185,7 @@ impl RunningServer {
             Some(challenge_pool.clone()),
         );
         runtime.degraded_config = degraded;
+        runtime.register_forward_grant_handlers(&multipath_hub);
         #[cfg(target_os = "linux")]
         if degraded {
             crate::algorithms::notify_degraded();

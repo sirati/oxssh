@@ -62,6 +62,17 @@ pub(super) async fn run_client_auth_sequence(
 ) -> Result<OxAuthOutcome> {
     let user = &auth.username;
 
+    // Optional RAM-only forwarding-grant resume auth (`AuthFrame::ForwardResume`, tag 81).
+    if let Some((grant_id, ref grant_secret)) = auth.forward_grant
+        && let Some(outcome) =
+            ox_quic_client_forward_grant::try_forward_resume_auth(
+                send, recv, auth, grant_id, grant_secret, io_timeout,
+            )
+            .await?
+    {
+        return Ok(outcome);
+    }
+
     // Optional non-0-RTT session resume auth.
     if let Some((session_id, ref resume_secret)) = auth.session_resume {
         debug!(

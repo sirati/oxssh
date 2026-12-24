@@ -3,11 +3,13 @@ use super::*;
 pub(super) async fn handle_session_escape(
     state: &mut LiveSessionIo<'_>,
     stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
+    event_rx: &mut mpsc::Receiver<OxSessionEvent>,
     ev: EscapeEvent,
 ) -> Result<Option<OxIoOutcome>> {
     match ev {
-        EscapeEvent::ForwardBytes(data) => return forward_interactive_input(state, data),
+        EscapeEvent::ForwardBytes(data) => return forward_interactive_input(state, event_rx, data),
         EscapeEvent::Disconnect => {
+            state.enhance.revert_alert_flash();
             let _ = write_local_stderr(b"\r\nConnection closed by escape sequence.\r\n");
             return Ok(Some(OxIoOutcome::UserDisconnect));
         }
@@ -120,6 +122,7 @@ pub(super) async fn handle_session_escape(
         }
         EscapeEvent::Suspend => {
             let _ = state.enhance.dismiss_floating_overlay();
+            state.enhance.revert_alert_flash();
             {
                 let _pause = state.escape_ctrl.map(|c| EscapePauseGuard::enter(c));
                 suspend_client_tty();
@@ -132,6 +135,7 @@ pub(super) async fn handle_session_escape(
         }
         EscapeEvent::OpenCommandLine => {
             let _ = state.enhance.dismiss_floating_overlay();
+            state.enhance.revert_alert_flash();
             if let Some((feature, enabled)) = handle_escape_command_line(
                 stdin_rx,
                 CommandTarget::Registry(state.forward_registry),
@@ -190,4 +194,96 @@ pub(super) async fn handle_session_escape(
         }
     }
     Ok(None)
+}
+
+pub(super) fn route_alert_modal_tokens(
+    state: &mut LiveSessionIo<'_>,
+    tokens: &[InputToken],
+    remaining: &mut Vec<u8>,
+) {
+    use crate::overlay_input::{AlertInputAction, AlertMouseAction};
+
+    let mut dismissed = false;
+    for tok in tokens {
+        if dismissed {
+            match tok {
+                InputToken::Keys(k) | InputToken::CprReply { raw: k, .. } => {
+                    remaining.extend_from_slice(k);
+                }
+                InputToken::FocusEvent(f) => {
+                    if state.enhance.current_remote_modes().focus_in_out {
+                        remaining.extend_from_slice(f);
+                    }
+                }
+                InputToken::Mouse(ev) => remaining.extend_from_slice(&ev.raw),
+            }
+            continue;
+        }
+        match tok {
+            InputToken::Keys(k) => match state.enhance.alert_overlay.on_key_bytes(k) {
+                AlertInputAction::Consumed => {}
+                AlertInputAction::ArmEscTimer { gen_id, delay_ms } => {
+                    spawn_alert_esc_timer(gen_id, delay_ms, state.event_tx);
+                }
+                AlertInputAction::ForwardToRemote {
+                    bytes,
+                    idle_gen_id,
+                    idle_delay_ms,
+                } => {
+                    remaining.extend_from_slice(&bytes);
+                    spawn_alert_idle_timer(idle_gen_id, idle_delay_ms, state.event_tx);
+                }
+                AlertInputAction::Dismiss {
+                    reset_escape_line_start,
+                } => {
+                    dismissed = true;
+                    let _ = state.enhance.dismiss_floating_overlay();
+                    if reset_escape_line_start {
+                        state.escape_proc.reset_line_start();
+                        if let Some(ctrl) = state.escape_ctrl {
+                            ctrl.reset_line_start.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            },
+            InputToken::FocusEvent(f) => {
+                if state.enhance.current_remote_modes().focus_in_out {
+                    remaining.extend_from_slice(f);
+                }
+            }
+            InputToken::CprReply { raw, .. } => {
+                remaining.extend_from_slice(raw);
+            }
+            InputToken::Mouse(ev) => {
+                let rect = state
+                    .enhance
+                    .screen_decoder
+                    .as_ref()
+                    .and_then(ClientScreenDecoder::active_overlay_rect_screen);
+                let remote_modes = state.enhance.current_remote_modes();
+                if let Some(rect) = rect {
+                    match state.enhance.alert_overlay.route_mouse(
+                        ev.clone(),
+                        rect,
+                        remote_modes,
+                        &mut state.enhance.overlay_drag,
+                    ) {
+                        AlertMouseAction::Close => {
+                            dismissed = true;
+                            let _ = state.enhance.dismiss_floating_overlay();
+                        }
+                        AlertMouseAction::MoveTo { col, row } => {
+                            let _ = state.enhance.move_floating_overlay(col, row);
+                        }
+                        AlertMouseAction::Consume => {}
+                        AlertMouseAction::ForwardToRemote(raw) => {
+                            remaining.extend_from_slice(&raw);
+                        }
+                    }
+                } else {
+                    remaining.extend_from_slice(&ev.raw);
+                }
+            }
+        }
+    }
 }

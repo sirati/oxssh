@@ -1,5 +1,7 @@
 use super::*;
 
+mod endpoints;
+
 pub(super) async fn bridge_ssh3_session_to_duplex(
     session: Ssh3ServerSession,
     mut duplex: tokio::io::DuplexStream,
@@ -65,11 +67,29 @@ pub async fn run_privsep_net_child(
     data_dir: PathBuf,
     sessions_dir: PathBuf,
     privsep: PrivsepAuthHandle,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<Vec<SocketAddr>> {
+    run_privsep_net_child_with_prebound(config, data_dir, sessions_dir, privsep, None, shutdown_rx)
+        .await
+}
+
+/// Run the unprivileged network parser child (`--privsep-net-child`) with optional
+/// root-parent pre-bound listener sockets.
+///
+/// Drops privileges to `config.privsep_user` FIRST (never retaining root or
+/// `CAP_NET_BIND_SERVICE`) and adopts `prebound` sockets without invoking `bind(2)` when
+/// provided.
+pub async fn run_privsep_net_child_with_prebound(
+    config: ServerConfig,
+    data_dir: PathBuf,
+    sessions_dir: PathBuf,
+    privsep: PrivsepAuthHandle,
+    prebound: Option<crate::privsep_ipc::PreboundListeners>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Vec<SocketAddr>> {
     config.validate()?;
 
-    // 1. Drop to unprivileged privsep user BEFORE binding/parsing untrusted packets!
+    // 1. Drop to unprivileged privsep user BEFORE adopting/parsing untrusted packets!
     drop_to_privsep_user(&config.privsep_user)?;
 
     let host_info = privsep.host_public_info().await?;
@@ -113,28 +133,8 @@ pub async fn run_privsep_net_child(
     let (_ssh2_tx, ssh2_rx) = mpsc::channel::<Ssh2ServerEvent>(16);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<RuntimeControlCmd>(32);
 
-    let mut bound_addrs = Vec::new();
-    let mut endpoints = Vec::new();
-    for addr in order_listen_addrs(&config.listen_addrs) {
-        if let Ok(udp_sock) =
-            oxssh_transport::dual_listener::bind_server_udp(addr, config.ipv6_only)
-        {
-            let local = udp_sock.local_addr().unwrap_or(addr);
-            let ep = quinn::Endpoint::new_with_abstract_socket(
-                ep_cfg.clone(),
-                Some(quic_srv_cfg.clone()),
-                Arc::clone(&udp_sock) as Arc<dyn quinn::AsyncUdpSocket>,
-                Arc::new(quinn::TokioRuntime),
-            )?;
-            bound_addrs.push(local);
-            endpoints.push(ep);
-        }
-    }
-    if endpoints.is_empty() {
-        return Err(OxError::Transport(
-            "privsep net child failed to bind any UDP address".into(),
-        ));
-    }
+    let (bound_addrs, endpoints) =
+        endpoints::open_privsep_udp_endpoints(&config, prebound, &ep_cfg, &quic_srv_cfg)?;
 
     let sys_notice_cfg = SystemNoticeMonitorConfig::default();
     let nologin_paths = sys_notice_cfg.nologin_paths.clone();

@@ -33,12 +33,14 @@ impl LocalEchoPredictor {
         let active = self.is_active(srtt_ms, loss_rate);
         self.last_active = active;
 
-        if self.confirmed.is_alt_screen()
-            || !self.confirmed.cursor().visible
-            || (self.confirmed.terminal_modes().any_mouse() && !self.overlay_mouse_only)
+        let confirmed_snap = self.confirmed.snapshot();
+        if self.external_suppress
+            || confirmed_snap.alt_screen
+            || !confirmed_snap.cursor.visible
+            || (confirmed_snap.modes.any_mouse() && !self.overlay_mouse_only)
+            || is_password_prompt_snapshot(&confirmed_snap)
         {
-            self.bump_epoch_unconfirmed();
-            return Vec::new();
+            return self.clear_predictions();
         }
 
         let events = self.input_decoder.decode(bytes);
@@ -49,7 +51,6 @@ impl LocalEchoPredictor {
             return self.clear_predictions();
         }
 
-        let confirmed_snap = self.confirmed.snapshot();
         let mut sim = SimState::from_snapshot(&confirmed_snap);
         for &op in &self.pending {
             if !sim.apply(&confirmed_snap, op) {
@@ -186,51 +187,7 @@ impl LocalEchoPredictor {
         out.extend_from_slice(bytes);
         self.confirmed.feed(bytes);
         let post_snap = self.confirmed.snapshot();
-
-        if post_snap.alt_screen || self.mode == PredictiveEchoMode::Off {
-            self.pending.clear();
-            self.unconfirmed_probes.clear();
-            self.epoch = self.epoch.wrapping_add(1);
-            self.epoch_confirmed = false;
-            return out;
-        }
-
-        if pre_snap != post_snap {
-            self.reconcile_queues(&pre_snap, &post_snap, now_ms);
-        }
-        self.activation
-            .check_pending_glitch(self.oldest_sent_ms(), now_ms);
-
-        if self.epoch_confirmed
-            && self.last_active
-            && !self.pending.is_empty()
-            && !post_snap.alt_screen
-            && (!post_snap.modes.any_mouse() || self.overlay_mouse_only)
-            && post_snap.cursor.visible
-        {
-            let mut sim = SimState::from_snapshot(&post_snap);
-            let mut valid_len = 0;
-            for &op in &self.pending {
-                if sim.apply(&post_snap, op) {
-                    valid_len += 1;
-                } else {
-                    break;
-                }
-            }
-            self.pending.truncate(valid_len);
-            if !self.pending.is_empty() {
-                let post_style = self.confirmed.active_style();
-                let underline = self.activation.should_underline(
-                    self.mode,
-                    self.underline_predictions,
-                    self.pending.front().map(|op| op.sent_ms()),
-                    now_ms,
-                );
-                let overlay_bytes =
-                    self.render_overlay_delta(&post_snap, post_style, &sim, underline);
-                out.extend_from_slice(&overlay_bytes);
-            }
-        }
+        self.finish_server_output_reconcile(&mut out, &pre_snap, &post_snap, now_ms);
         out
     }
 

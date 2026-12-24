@@ -23,6 +23,7 @@ pub(super) fn unified_auth_has_1rtt_fallback(auth: &UnifiedAuthConfig) -> bool {
         || (auth.password_auth && (auth.password.is_some() || auth.password_provider.is_some()))
         || (auth.kbd_interactive_auth && auth.kbd_interactive_handler.is_some())
         || auth.session_resume.is_some()
+        || auth.forward_grant.is_some()
 }
 
 pub(super) fn random_handshake_id() -> HandshakeId {
@@ -118,14 +119,16 @@ pub(super) async fn resolve_all_connect_addrs(
 pub(super) fn apply_redundancy_mode(sock: &AdaptiveRedundancySocket, mode: RedundancyMode) {
     match mode {
         RedundancyMode::Auto => {
+            sock.pin_redundancy_factor(None);
             sock.set_enabled(true);
         }
         RedundancyMode::Fixed(0) => {
+            sock.pin_redundancy_factor(None);
             sock.set_enabled(false);
         }
         RedundancyMode::Fixed(n) => {
             sock.set_enabled(true);
-            sock.set_redundancy_factor(n);
+            sock.pin_redundancy_factor(Some(n));
         }
     }
 }
@@ -182,6 +185,10 @@ pub(super) fn persist_verified_host_if_needed(
 pub(super) fn map_quinn_connect_err(e: quinn::ConnectionError) -> OxError {
     let text = e.to_string();
     let lower = text.to_ascii_lowercase();
+    if lower.contains("missing required oxssh host key binding extension") {
+        debug!(target: "oxssh_diag::d2", "QUIC peer lacks OxSSH host key extension: {}", text);
+        return OxError::Protocol(text);
+    }
     if lower.contains("certificate")
         || lower.contains("host key")
         || lower.contains("revoked")
@@ -253,24 +260,33 @@ pub(super) fn attach_auto_tcp_companion(
     ready_qmux: Option<RawMuxQuicHandshake>,
     pending_qmux: Option<tokio::task::JoinHandle<Result<RawMuxQuicHandshake>>>,
 ) {
-    let RacedConnection::OxQuic(client) = winner else {
-        if let Some(h) = pending_qmux {
+    let cleanup = |ready: Option<RawMuxQuicHandshake>,
+                   pending: Option<tokio::task::JoinHandle<Result<RawMuxQuicHandshake>>>| {
+        if let Some(raw) = ready {
+            raw.conn.close(0u32.into(), b"tcp companion not needed");
+        }
+        if let Some(h) = pending {
             h.abort();
         }
+    };
+    let RacedConnection::OxQuic(client) = winner else {
+        cleanup(ready_qmux, pending_qmux);
         return;
     };
-    if params.tcp_companion == TcpCompanionMode::No
+    if params.transport_mode == TransportMode::Quic
+        || params.tcp_companion == TcpCompanionMode::No
         || client.is_tcp_qmux()
         || !client.capabilities().multipath
     {
-        if let Some(h) = pending_qmux {
-            h.abort();
-        }
+        cleanup(ready_qmux, pending_qmux);
         return;
     }
 
-    let source = if let Some(raw) = ready_qmux {
-        InFlightQmux::Ready(raw)
+    let source = if params.tcp_companion == TcpCompanionMode::Auto {
+        cleanup(ready_qmux, pending_qmux);
+        InFlightQmux::OnDemandOnly
+    } else if let Some(raw) = ready_qmux {
+        InFlightQmux::Ready(Box::new(raw))
     } else if let Some(handle) = pending_qmux {
         InFlightQmux::Pending(handle)
     } else {

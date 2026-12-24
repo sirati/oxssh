@@ -140,3 +140,84 @@ fn non_capturing_overlay_hides_close_on_plain_shell_and_shows_on_mouse_app() {
     assert!(mouse_rect.close_col_start < mouse_rect.close_col_end);
     assert!(mouse_composed.row_text(mouse_rect.row).contains("[x]"));
 }
+
+#[test]
+fn alert_modal_centered_amber_keeps_cursor_visible_and_wraps_without_truncation_on_80_col() {
+    let long_msg = "Server notice from edge-node-01: scheduled kernel maintenance reboot begins in five minutes; please save all active terminal work immediately.";
+    let passthrough_footer = "Currently letting typing through to not interrupt you, stop for 1 second to let any key dismiss it, or press Escape for 200 ms";
+    let overlay = FloatingOverlay {
+        kind: OverlayKind::AlertModal,
+        title: "OxSSH Alert".into(),
+        lines: vec![long_msg.into()],
+        footer: Some(passthrough_footer.into()),
+        compact_line: Some("OxSSH Alert: maintenance".into()),
+        anchor: None,
+        capture_mouse: false,
+    };
+
+    // Plain shell (`any_mouse() == false`, cursor visible).
+    let mut base = ScreenSnapshot::blank(80, 24);
+    base.cursor.visible = true;
+    let (composed, rect) =
+        compose_snapshot_with_overlay(&base, &overlay, 0, 24).expect("alert compose");
+
+    // Centered horizontally & vertically, amber border/title palette, cursor stays visible.
+    assert_eq!(rect.col, (80 - rect.width) / 2);
+    assert_eq!(rect.row, (24 - rect.height) / 2);
+    assert!(composed.cursor.visible);
+    assert!(!composed.modes.any_mouse());
+    assert_eq!(rect.close_col_start, rect.close_col_end);
+    assert_eq!(
+        composed.cell(rect.col, rect.row).unwrap().style.fg,
+        TermColor::Rgb(245, 175, 65)
+    );
+    assert_eq!(
+        composed.cell(rect.col + 3, rect.row).unwrap().style.fg,
+        TermColor::Rgb(255, 210, 105)
+    );
+
+    // Collect every inner line inside the box and verify ZERO ellipsis truncation and full text.
+    let mut rendered_text = String::new();
+    for r in (rect.row + 1)..(rect.row + rect.height - 1) {
+        let line = composed.row_text(r);
+        assert!(
+            !line.contains('…'),
+            "alert text must wrap rather than truncate on 80-col terminal: {line:?}"
+        );
+        rendered_text.push_str(&line);
+        rendered_text.push(' ');
+    }
+    for word in long_msg.split_whitespace() {
+        assert!(
+            rendered_text.contains(word),
+            "wrapped alert body missing word {word:?}: {rendered_text:?}"
+        );
+    }
+    for word in passthrough_footer.split_whitespace() {
+        assert!(
+            rendered_text.contains(word),
+            "wrapped pass-through footer missing word {word:?}: {rendered_text:?}"
+        );
+    }
+
+    // Hidden cursor stays hidden (cursor visibility is never forced on or off by AlertModal).
+    let mut hidden_cursor_base = ScreenSnapshot::blank(80, 24);
+    hidden_cursor_base.cursor.visible = false;
+    hidden_cursor_base.modes.mouse_drag = true;
+    hidden_cursor_base.modes.sgr_mouse = true;
+    let ready_overlay = FloatingOverlay {
+        footer: Some("Press any key or click [x] to dismiss (drag title to move)".into()),
+        ..overlay
+    };
+    let (mouse_composed, mouse_rect) =
+        compose_snapshot_with_overlay(&hidden_cursor_base, &ready_overlay, 0, 24)
+            .expect("mouse alert compose");
+    assert!(!mouse_composed.cursor.visible);
+    assert!(mouse_rect.close_col_start < mouse_rect.close_col_end);
+    assert!(mouse_composed.row_text(mouse_rect.row).contains("[x]"));
+    assert!(
+        mouse_composed
+            .row_text(mouse_rect.row + mouse_rect.height - 1)
+            .contains("Press any key or click [x] to dismiss (drag title to move)")
+    );
+}

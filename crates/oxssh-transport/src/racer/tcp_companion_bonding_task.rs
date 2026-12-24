@@ -6,6 +6,26 @@ pub(super) fn spawn_tcp_companion_bonding_task(
     params: ConnectParams,
     source: InFlightQmux,
 ) {
+    let abort_source = |src: InFlightQmux| match src {
+        InFlightQmux::Ready(raw) => {
+            raw.conn.close(0u32.into(), b"tcp companion not needed");
+        }
+        InFlightQmux::Pending(handle) => {
+            handle.abort();
+        }
+        InFlightQmux::DialFresh | InFlightQmux::OnDemandOnly => {}
+    };
+    if params.transport_mode == TransportMode::Quic
+        || params.tcp_companion == TcpCompanionMode::No
+    {
+        abort_source(source);
+        return;
+    }
+    if params.tcp_companion == TcpCompanionMode::Auto {
+        abort_source(source);
+        spawn_auto_ondemand_tcp_failover(client, tcp_addr, params);
+        return;
+    }
     tokio::spawn(async move {
         let mut shutdown_rx = client.shutdown_rx();
         if *shutdown_rx.borrow() {
@@ -13,7 +33,7 @@ pub(super) fn spawn_tcp_companion_bonding_task(
         }
 
         let raw_opt = match source {
-            InFlightQmux::Ready(raw) => Some(raw),
+            InFlightQmux::Ready(raw) => Some(*raw),
             InFlightQmux::Pending(mut handle) => {
                 tokio::select! {
                     biased;
@@ -24,7 +44,7 @@ pub(super) fn spawn_tcp_companion_bonding_task(
                     res = &mut handle => res.ok().and_then(Result::ok),
                 }
             }
-            InFlightQmux::DialFresh => {
+            InFlightQmux::DialFresh | InFlightQmux::OnDemandOnly => {
                 let p = params.clone();
                 let links = params.tcp_companion_links.max(1);
                 tokio::select! {
@@ -52,12 +72,13 @@ pub(super) fn spawn_tcp_companion_bonding_task(
             return;
         }
 
-        let Ok((group_id, group_secret, _primary_pid)) = client.request_multipath_group().await
+        let Ok((group_id, group_secret, primary_pid)) = client.request_multipath_group().await
         else {
             raw.conn.close(0u32.into(), b"multipath group unavailable");
             return;
         };
         let pid = client.allocate_sibling_path_id();
+        let initial_up = raw.pool.up_count().max(1);
         let guard_any: Arc<dyn Any + Send + Sync> = raw.guard;
 
         match client
@@ -68,19 +89,26 @@ pub(super) fn spawn_tcp_companion_bonding_task(
                 pid,
                 group_id,
                 group_secret,
-                100,
+                crate::oxssh_quic::TCP_COMPANION_ATTEMPT_IDX,
                 Some(guard_any),
                 true,
-                Some(raw.qmux_links),
+                Some(initial_up),
             )
             .await
         {
             Ok(active_paths) => {
                 debug!(
                     target: "oxssh_diag::d1",
-                    "Bonded warm TCP QMUX companion ({}, active_paths={}).",
+                    "Bonded 1-link warm standby TCP QMUX companion ({}, active_paths={}).",
                     tcp_addr,
                     active_paths
+                );
+                spawn_standby_scale_monitor(
+                    client,
+                    primary_pid,
+                    pid,
+                    raw.pool,
+                    raw.expand_links_tx,
                 );
             }
             Err(e) => {
@@ -97,12 +125,14 @@ pub(super) fn spawn_tcp_companion_bonding_task(
 
 pub(super) async fn complete_mux_quic_primary(
     raw: RawMuxQuicHandshake,
-    params: &ConnectParams,
+    params: &mut ConnectParams,
     handshake_id: HandshakeId,
 ) -> Result<RacedConnection> {
     let RawMuxQuicHandshake {
         conn,
         endpoint,
+        pool: _,
+        expand_links_tx,
         guard,
         host_key_status,
         qmux_links,
@@ -110,6 +140,8 @@ pub(super) async fn complete_mux_quic_primary(
     let alpn = negotiated_alpn(&conn);
     match alpn.as_deref() {
         Some(a) if a == ALPN_OXSSH_V1 => {
+            // Promoted to active primary QMUX transport: scale up slots 1..N now!
+            expand_links_tx.send_replace(true);
             let attempt_idx = match params.forward_secret_zero_rtt_envelopes.as_ref() {
                 Some(v) if !v.is_empty() && v.len() <= 2 => 0,
                 _ => 2,
@@ -123,6 +155,7 @@ pub(super) async fn complete_mux_quic_primary(
                 zero_rtt: params.zero_rtt.clone(),
                 prebuilt_zero_rtt_envelope: params.prebuilt_zero_rtt_envelope.clone(),
                 forward_secret_zero_rtt_envelopes: params.forward_secret_zero_rtt_envelopes.clone(),
+                forward_secret_zero_rtt_builder: params.forward_secret_zero_rtt_builder.take(),
                 timeout: params.connect_timeout,
             };
             let mut client = OxQuicClient::handshake_and_auth(conn, Some(endpoint), None, opts)

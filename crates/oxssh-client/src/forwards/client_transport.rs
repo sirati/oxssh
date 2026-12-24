@@ -145,4 +145,17 @@ impl ClientTransport {
             Self::Ssh2(c) => c.try_disconnect(),
         }
     }
+
+    /// Close the underlying transport and briefly flush QUIC `CONNECTION_CLOSE(0)`.
+    pub async fn close_graceful(&self) {
+        match self {
+            Self::OxQuic(c) => c.close_graceful().await,
+            Self::Ssh3(c) => {
+                c.close();
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Self::Ssh2(c) => c.try_disconnect(),
+        }
+    }
 }

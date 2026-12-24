@@ -163,6 +163,9 @@ pub struct LocalEchoPredictor {
     /// `true` when mouse tracking on the local terminal was enabled solely by a client-side
     /// floating overlay (not by the remote application), so predictive echo stays active.
     overlay_mouse_only: bool,
+    /// `true` when a downstream nested hop explicitly signaled a non-echoable or full-screen
+    /// mode (e.g. target password prompt, alt-screen, hidden cursor, or mouse mode).
+    external_suppress: bool,
     activation: activation::ActivationState,
     input_decoder: input_parser::InputDecoder,
     clock_origin: Instant,
@@ -177,7 +180,10 @@ mod input_parser;
 mod local_echo_predictor_new;
 mod local_echo_predictor_on_resize;
 mod local_echo_predictor_on_user_input;
+mod overlay_sync;
+mod password_prompt;
 mod reconcile;
 mod sim_state;
 use find_longest_matching_prefix::*;
 use input_parser::DecodedInput;
+pub use password_prompt::{is_password_prompt_snapshot, is_password_prompt_text};

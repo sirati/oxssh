@@ -2,17 +2,19 @@
 //! for `~?` modal popups and `~S` draggable connection statistics HUDs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use oxssh_term::{OverlayHit, OverlayRect, TerminalModes};
+use oxssh_term::{FloatingOverlay, OverlayHit, OverlayKind, OverlayRect, TerminalModes};
 
 /// Lock-free terminal teardown flags shared with the outer `Enter ~.` disconnect handler so
-/// emergency disconnects never leave mouse tracking (`?1002`/`?1006`) or temporary alt-screen
-/// (`?1049`) enabled on the user's local terminal.
+/// emergency disconnects never leave mouse tracking (`?1002`/`?1006`), temporary alt-screen
+/// (`?1049`), or whole-screen reverse video (`?5`) enabled on the user's local terminal.
 pub struct OverlayCleanupFlags {
     disable_mouse_drag: AtomicBool,
     disable_sgr_mouse: AtomicBool,
     leave_alt_screen: AtomicBool,
     show_cursor: AtomicBool,
+    revert_screen_invert: AtomicBool,
 }
 
 /// Decoded SGR (`CSI < b;x;y M/m`) or legacy X10 (`CSI M cb cx cy`) mouse event.
@@ -82,8 +84,14 @@ pub struct OverlayDragState {
 }
 
 #[cfg(test)]
+mod alert_overlay_tests;
+#[cfg(test)]
 mod tests;
 
+mod alert_overlay;
+pub use alert_overlay::*;
+mod legacy_alert;
+pub use legacy_alert::*;
 mod overlay_cleanup_flags;
 
 impl ParsedMouseEvent {

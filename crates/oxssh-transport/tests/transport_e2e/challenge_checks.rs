@@ -85,9 +85,7 @@ pub(super) async fn reject_replays(
 pub(super) async fn shed_early_data(
     server1: &DualServer,
     pool1: &ServerChallengePoolHandle,
-    vault: &mut ClientChallengeVault,
-    issued_fp: &str,
-    fresh_intent: &ZeroRttIntent,
+    session_batch: &SealedSpearheadBatch,
     user_key: &PrivateKey,
 ) {
     let port1 = server1.local_addr().port();
@@ -105,19 +103,16 @@ pub(super) async fn shed_early_data(
     }
     assert!(server1.ddos().should_require_quic_retry());
 
-    let batch_flood = vault
-        .pop_and_seal_spearheads_with_key(issued_fp, "alice", fresh_intent, 2, user_key)
-        .unwrap()
-        .unwrap();
     let mut flood_params =
         make_connect_params(port1, "alice", user_key.clone(), TransportMode::Quic);
-    flood_params.set_forward_secret_zero_rtt(&batch_flood);
+    flood_params.set_forward_secret_zero_rtt(session_batch);
 
     let flood_client = HandshakeRacer::connect(flood_params)
         .await
         .expect("under flood load, client must cleanly fall back from 0-RTT to 1-RTT")
         .into_ox_quic()
         .unwrap();
+    assert!(!flood_client.used_zero_rtt());
     assert!(flood_client.ping().await.is_ok());
     // Server MUST NOT have touched/claimed the challenge pool while shedding 0-RTT under flood!
     assert_eq!(

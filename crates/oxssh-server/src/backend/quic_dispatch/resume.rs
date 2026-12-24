@@ -57,7 +57,7 @@ impl OxServerRuntime {
                 Err(e) => Err(e),
             };
 
-            let mut att = match attachment {
+            let att = match attachment {
                 Ok(a) => a,
                 Err(err) => {
                     debug!(
@@ -79,6 +79,13 @@ impl OxServerRuntime {
                 }
             };
 
+            let _ = runtime_ctrl_tx
+                .send(RuntimeControlCmd::RegisterAttachedSession(
+                    conn.conn_id,
+                    session_id,
+                ))
+                .await;
+
             if write_message(
                 &mut send,
                 &OxMessage::SessionResumed {
@@ -91,6 +98,14 @@ impl OxServerRuntime {
             .await
             .is_err()
             {
+                if conn.connection().close_reason().is_none() {
+                    let _ = runtime_ctrl_tx
+                        .send(RuntimeControlCmd::UnregisterAttachedSession(
+                            conn.conn_id,
+                            session_id,
+                        ))
+                        .await;
+                }
                 return;
             }
 
@@ -114,9 +129,9 @@ impl OxServerRuntime {
                 });
             }
 
-            // Opt-in double-sided ScreenDiff on PTY session resume: skip raw ring replay
-            // and request a crisp full_resync MotionDiffFrame immediately. When
-            // `caps.screen_diff == false` (default), preserve 100% raw byte-exact replay.
+            // Do NOT auto-activate ScreenDiff or ShellAssist purely from negotiated
+            // capabilities; wait for explicit `ScreenDiffControl(true)` /
+            // `ShellAssistConfig(true)` so default-off clients keep raw byte-exact replay.
             let initial_snap = att.snapshot_terminal().await.ok().flatten();
             let is_pty = initial_snap.is_some();
             let initial_size = initial_snap
@@ -129,16 +144,13 @@ impl OxServerRuntime {
                 })
                 .unwrap_or_default();
 
-            if is_pty && caps.screen_diff {
-                let _ = att.take_replay_chunks();
-                let _ = att.set_screen_diff(true, true).await;
-            }
+            let screen_diff_enabled = false;
 
             let assist_cfg = ShellAssistSessionConfig {
                 is_pty,
                 initial_size,
-                shell_assist_enabled: is_pty && caps.shell_assist,
-                nested_passthrough_enabled: is_pty && caps.nested_passthrough,
+                shell_assist_enabled: false,
+                nested_passthrough_enabled: false,
                 max_history: 1000,
                 default_cwd: account_opt.as_ref().and_then(default_cwd),
                 user_home_dir: account_opt.as_ref().map(|a| a.home_dir.clone()),
@@ -148,6 +160,11 @@ impl OxServerRuntime {
                 bandwidth_tier: bw_tier,
             };
 
+            let mut assist = ShellAssistController::new(assist_cfg);
+            assist.set_allow_screen_diff(caps.screen_diff);
+            let _ = assist.set_allow_local_shell_assist(caps.shell_assist);
+            let _ = assist.set_local_screen_diff_active(screen_diff_enabled);
+
             let ended = bridge_ox_session_attachment_shifted(
                 att,
                 send,
@@ -155,7 +172,9 @@ impl OxServerRuntime {
                 caps.zstd_compression,
                 true,
                 0,
-                ShellAssistController::new(assist_cfg),
+                assist,
+                true,
+                screen_diff_enabled,
             )
             .await;
             if ended {
@@ -163,7 +182,16 @@ impl OxServerRuntime {
                 if let Some(pool) = challenge_pool {
                     let _ = pool.revoke_session(session_id).await;
                 }
-                let _ = runtime_ctrl_tx.try_send(RuntimeControlCmd::SessionEnded { session_id });
+                let _ = runtime_ctrl_tx
+                    .send(RuntimeControlCmd::SessionEnded { session_id })
+                    .await;
+            } else if conn.connection().close_reason().is_none() {
+                let _ = runtime_ctrl_tx
+                    .send(RuntimeControlCmd::UnregisterAttachedSession(
+                        conn.conn_id,
+                        session_id,
+                    ))
+                    .await;
             }
         });
     }

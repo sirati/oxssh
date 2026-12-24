@@ -46,28 +46,62 @@ impl ShellAssistController {
         force: bool,
     ) -> ShellAssistOutputs {
         let mut out = ShellAssistOutputs::default();
-        if !self.is_shell_assist_enabled() {
+        if !self.is_shell_assist_enabled()
+            && (!self.nested_relay.has_active_session() || self.nested_relay.has_socket_direct_hop())
+        {
             return out;
         }
         let now = self.now_ms();
         let elapsed = now.saturating_sub(self.last_fg_check_ms);
+        let nested_only = !self.is_shell_assist_enabled() && self.nested_relay.has_active_session();
         // Releasing ownership must precede the child's first output. Only
-        // reacquiring it can safely wait: early keys then reach the PTY.
+        // reacquiring it (or polling an APC-only nested hop) can wait.
         if !force
-            && self.last_host_shell_active == Some(false)
             && elapsed < FG_CHECK_MIN_INTERVAL_MS
+            && (self.last_host_shell_active == Some(false) || nested_only)
         {
-            let remaining = FG_CHECK_MIN_INTERVAL_MS.saturating_sub(elapsed).max(1);
-            out.arm_fg_check_timer = Some(Duration::from_millis(remaining));
+            if self.last_host_shell_active == Some(false)
+                || (self.nested_relay.has_active_session()
+                    && !self.nested_relay.has_socket_direct_hop())
+            {
+                let remaining = FG_CHECK_MIN_INTERVAL_MS.saturating_sub(elapsed).max(1);
+                out.arm_fg_check_timer = Some(Duration::from_millis(remaining));
+            }
             return out;
         }
         self.last_fg_check_ms = now;
         out.cancel_fg_check_timer = true;
 
+        let host_shell = self.resolve_trusted_host_shell(att).await;
+        if self.nested_relay.has_active_session() && !self.nested_relay.has_socket_direct_hop() {
+            if host_shell.is_none() {
+                self.nested_fg_was_non_shell = true;
+            } else if self.nested_fg_was_non_shell {
+                self.nested_fg_was_non_shell = false;
+                let forward = self.nested_relay.outer_coordination();
+                if let Some(session_nonce) = self.nested_relay.reset_nested_session() {
+                    self.last_host_shell_active = None;
+                    if forward {
+                        out.upstream_messages
+                            .push(AnsiExtMessage::NestedSessionEnd { session_nonce });
+                    }
+                    out.persist_nested_hops = Some(Vec::new());
+                    self.sync_parser_intercept_state(&mut out);
+                }
+            }
+        }
+        if !self.is_shell_assist_enabled() {
+            return out;
+        }
+
         // A shell-looking prompt cannot establish which machine owns its history.
-        let (active, shell, cwd) = if self.nested_relay.is_relay_active() {
+        let (active, shell, cwd) = if self.nested_relay.is_relay_active()
+            && self.nested_relay.active_hop_shell_assist_opt_in()
+        {
             (true, ShellKind::Unknown, None)
-        } else if let Some((shell, _bin, cwd)) = self.resolve_trusted_host_shell(att).await {
+        } else if self.nested_relay.has_active_session() {
+            (false, ShellKind::Unknown, None)
+        } else if let Some((shell, _bin, cwd)) = host_shell {
             (true, shell, cwd)
         } else {
             (false, ShellKind::Unknown, None)
@@ -87,17 +121,28 @@ impl ShellAssistController {
     }
 
     /// Handle raw PTY bytes captured while probe suppression is active so `PtyShellProber`
-    /// receives live output even when the session runs in `--screen-diff` mode.
-    pub fn handle_probe_pty_bytes(&mut self, raw_bytes: &[u8]) -> ShellAssistOutputs {
+    /// receives live output AND nested APC beacons arriving during probing are not dropped.
+    pub async fn handle_probe_pty_bytes(
+        &mut self,
+        raw_bytes: &[u8],
+        att: &SessionAttachment,
+    ) -> ShellAssistOutputs {
         let mut out = ShellAssistOutputs::default();
         if !self.is_shell_assist_enabled() || raw_bytes.is_empty() {
             return out;
         }
-        self.mirror.feed(raw_bytes);
-        self.mirror_has_output = true;
-        if self.prober.is_probing() {
-            self.prober.note_pty_output(self.now_ms());
-            out.arm_settle_timer = Some(self.settle_timeout);
+        let (clean, messages) = self.parser.feed_tagged(raw_bytes);
+        if !clean.is_empty() {
+            self.mirror.feed(&clean);
+            self.mirror_has_output = true;
+            if self.prober.is_probing() {
+                self.prober.note_pty_output(self.now_ms());
+                out.arm_settle_timer = Some(self.settle_timeout);
+            }
+        }
+        for (msg, was_tmux_wrapped) in messages {
+            self.handle_intercepted_message(msg, None, was_tmux_wrapped, att, &mut out)
+                .await;
         }
         out
     }
@@ -116,38 +161,6 @@ impl ShellAssistController {
         out
     }
 
-    /// Handle inbound `OxMessage::ShellAssistPayload` sent by the client (e.g. `LinkMetricsHint`
-    /// or on-demand `HistoryPageRequest` for older history entries).
-    pub fn handle_inbound_client_payload(&mut self, msg: AnsiExtMessage) -> ShellAssistOutputs {
-        let mut out = ShellAssistOutputs::default();
-        if !self.is_active() {
-            return out;
-        }
-        match msg {
-            AnsiExtMessage::LinkMetricsHint {
-                rtt_ms, loss_ppm, ..
-            } => {
-                self.update_link_metrics(rtt_ms, loss_ppm);
-            }
-            AnsiExtMessage::HistoryPageRequest {
-                before_offset,
-                limit,
-            } => {
-                let total = self.full_history.len();
-                let end = total.saturating_sub(before_offset);
-                let start = end.saturating_sub(limit.clamp(1, 500));
-                let entries = self.full_history[start..end].to_vec();
-                out.upstream_messages.push(AnsiExtMessage::HistoryPage {
-                    total_available: total,
-                    before_offset,
-                    entries,
-                });
-            }
-            _ => {}
-        }
-        out
-    }
-
     /// Process raw PTY stdout bytes.
     ///
     /// When dormant (`!is_active()`), returns `raw_bytes` completely unmodified with zero
@@ -163,7 +176,7 @@ impl ShellAssistController {
             return out;
         }
 
-        let (clean, messages) = self.parser.feed(raw_bytes);
+        let (clean, messages) = self.parser.feed_tagged(raw_bytes);
         if !clean.is_empty() {
             self.mirror.feed(&clean);
             self.mirror_has_output = true;
@@ -174,8 +187,8 @@ impl ShellAssistController {
         }
         out.clean_pty_bytes = clean;
 
-        for msg in messages {
-            self.handle_intercepted_apc_message(msg, att, &mut out)
+        for (msg, was_tmux_wrapped) in messages {
+            self.handle_intercepted_message(msg, None, was_tmux_wrapped, att, &mut out)
                 .await;
         }
         out

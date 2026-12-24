@@ -11,6 +11,7 @@ impl MultipathScheduler {
         Self {
             policy,
             paths: HashMap::new(),
+            standby_paths: HashSet::new(),
             deficits: HashMap::new(),
             redundancy_2x_loss_ppm: DEFAULT_REDUNDANCY_2X_LOSS_PPM,
             redundancy_3x_loss_ppm: DEFAULT_REDUNDANCY_3X_LOSS_PPM,
@@ -54,16 +55,56 @@ impl MultipathScheduler {
 
     /// Mark a path dead immediately (zero-RTT failover removes it from scheduling).
     pub fn mark_path_dead(&mut self, path_id: PathId) {
+        self.set_path_healthy(path_id, false);
+    }
+
+    /// Update a path's health without dropping its registration (used for reversible stall failover).
+    pub fn set_path_healthy(&mut self, path_id: PathId, healthy: bool) {
         if let Some(m) = self.paths.get_mut(&path_id) {
-            m.healthy = false;
-            m.inflight_bytes = 0;
+            m.healthy = healthy;
+            if !healthy {
+                m.inflight_bytes = 0;
+            }
         }
-        self.deficits.remove(&path_id);
+        if !healthy {
+            self.deficits.remove(&path_id);
+        }
+    }
+
+    /// Return `true` when ZERO non-standby paths are healthy and at least one standby path is healthy.
+    pub fn is_standby_failover_active(&self) -> bool {
+        let has_healthy_primary = self
+            .paths
+            .iter()
+            .any(|(pid, m)| m.healthy && !self.standby_paths.contains(pid));
+        if has_healthy_primary {
+            return false;
+        }
+        self.paths
+            .iter()
+            .any(|(pid, m)| m.healthy && self.standby_paths.contains(pid))
+    }
+
+    /// Mark `path_id` as standby (failover-only) or active primary.
+    /// Standby paths are excluded from all scheduling while any non-standby path is healthy.
+    pub fn set_path_standby(&mut self, path_id: PathId, standby: bool) {
+        if standby {
+            self.standby_paths.insert(path_id);
+            self.deficits.remove(&path_id);
+        } else {
+            self.standby_paths.remove(&path_id);
+        }
+    }
+
+    /// Return `true` if `path_id` is marked failover-only standby.
+    pub fn is_path_standby(&self, path_id: PathId) -> bool {
+        self.standby_paths.contains(&path_id)
     }
 
     /// Remove a path completely from the scheduler.
     pub fn remove_path(&mut self, path_id: PathId) {
         self.paths.remove(&path_id);
+        self.standby_paths.remove(&path_id);
         self.deficits.remove(&path_id);
     }
 
@@ -90,10 +131,9 @@ impl MultipathScheduler {
         if let Some(v) = active_max {
             return v;
         }
-        self.paths
-            .values()
-            .filter(|m| m.healthy)
-            .map(PathMetrics::effective_rtt_us)
+        self.eligible_candidates()
+            .into_iter()
+            .map(|(_, m)| m.effective_rtt_us())
             .max()
             .unwrap_or(20_000)
     }
@@ -120,12 +160,27 @@ impl MultipathScheduler {
     }
 
     /// Filter to healthy paths below [`MAX_HEALTHY_LOSS_PPM`], falling back to all
-    /// `healthy == true` paths if every live link currently suffers extreme loss.
+    /// `healthy == true` paths in the active tier if every live link currently suffers extreme loss.
+    ///
+    /// While ANY non-standby path is healthy, standby (failover-only) paths are strictly excluded.
+    /// Only when ZERO non-standby paths are healthy are healthy standby paths eligible.
     pub(super) fn eligible_candidates(&self) -> Vec<(PathId, PathMetrics)> {
+        let has_healthy_primary = self
+            .paths
+            .iter()
+            .any(|(pid, m)| m.healthy && !self.standby_paths.contains(pid));
+        let in_tier = |pid: &PathId| -> bool {
+            if has_healthy_primary {
+                !self.standby_paths.contains(pid)
+            } else {
+                self.standby_paths.contains(pid)
+            }
+        };
+
         let mut clean: Vec<(PathId, PathMetrics)> = self
             .paths
             .iter()
-            .filter(|(_, m)| m.healthy && m.loss_ppm < MAX_HEALTHY_LOSS_PPM)
+            .filter(|(pid, m)| m.healthy && in_tier(pid) && m.loss_ppm < MAX_HEALTHY_LOSS_PPM)
             .map(|(&pid, &m)| (pid, m))
             .collect();
 
@@ -133,7 +188,7 @@ impl MultipathScheduler {
             clean = self
                 .paths
                 .iter()
-                .filter(|(_, m)| m.healthy)
+                .filter(|(pid, m)| m.healthy && in_tier(pid))
                 .map(|(&pid, &m)| (pid, m))
                 .collect();
         }

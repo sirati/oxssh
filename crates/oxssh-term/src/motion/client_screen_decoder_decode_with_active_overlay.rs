@@ -5,12 +5,12 @@ mod scrolling;
 
 /// Overlay placement and the last paint, used to undo the overlay before
 /// the terminal moves background lines into native scrollback.
-struct OverlayPlacement {
-    min_row: u16,
-    max_row_excl: u16,
-    screen_row_offset: u16,
-    overlay: FloatingOverlay,
-    prev_displayed: ScreenSnapshot,
+pub(super) struct OverlayPlacement {
+    pub(super) min_row: u16,
+    pub(super) max_row_excl: u16,
+    pub(super) screen_row_offset: u16,
+    pub(super) overlay: FloatingOverlay,
+    pub(super) prev_displayed: ScreenSnapshot,
 }
 
 impl ClientScreenDecoder {
@@ -27,7 +27,10 @@ impl ClientScreenDecoder {
             } => {
                 // Update authoritative `self.shadow` silently in memory while temporary modal is
                 // displayed; changes flush seamlessly the instant the modal is dismissed.
-                let dims_changed = self.shadow.cols != frame.cols || self.shadow.rows != frame.rows;
+                let dims_changed = self.shadow.cols != frame.cols
+                    || self.shadow.rows != frame.rows
+                    || displayed.cols != frame.cols
+                    || displayed.rows != frame.rows;
 
                 self.apply_shadow_frame(frame, dims_changed);
                 if dims_changed {
@@ -39,6 +42,7 @@ impl ClientScreenDecoder {
                         0,
                         frame.rows,
                     ) {
+                        self.pending_exit_alt_screen = false;
                         let out = render_full_clear_and_paint(&composed, self.synchronized_output);
                         self.active_overlay = Some(ActiveOverlayState {
                             overlay: overlay_state.overlay,
@@ -50,6 +54,9 @@ impl ClientScreenDecoder {
                         });
                         return out;
                     }
+                    let mut out = self.dismiss_alt_modal_to_shadow(&displayed);
+                    self.append_sanitized_passthrough(&mut out, &frame.passthrough_ansi);
+                    return out;
                 }
                 self.active_overlay = Some(ActiveOverlayState {
                     overlay: overlay_state.overlay,
@@ -68,13 +75,16 @@ impl ClientScreenDecoder {
                 rect: prev_rect,
                 prev_displayed,
             } => {
-                let dims_changed = self.shadow.cols != frame.cols || self.shadow.rows != frame.rows;
+                let dims_changed = self.shadow.cols != frame.cols
+                    || self.shadow.rows != frame.rows
+                    || prev_displayed.cols != frame.cols
+                    || prev_displayed.rows != frame.rows;
                 let before = self.shadow.clone();
                 let before_alt = before.alt_screen;
                 let mut overlay = overlay_state.overlay;
 
                 // Fast path: same dimensions, same screen (alt or primary), no full resync.
-                if !dims_changed && !frame.full_resync && before_alt == frame.is_alt_screen {
+                if self.initialized && !dims_changed && !frame.full_resync && before_alt == frame.is_alt_screen {
                     let effects = self.apply_shadow_frame(frame, dims_changed);
                     let force_unknown_style = std::mem::take(&mut self.local_style_dirty);
 
@@ -84,6 +94,13 @@ impl ClientScreenDecoder {
                         && (!frame.block_copies.is_empty() || effects.saw_abs_cup)
                     {
                         self.primary_relative_mode = false;
+                    } else if !self.shadow.alt_screen
+                        && !self.primary_relative_mode
+                        && !effects.scrolled_out.is_empty()
+                    {
+                        self.primary_relative_mode = true;
+                        self.primary_local_max_line =
+                            usize::from(self.shadow.rows.saturating_sub(1));
                     }
                     if self.shadow.alt_screen || !self.primary_relative_mode {
                         let Some((next_displayed, next_rect)) = compose_snapshot_with_overlay(
@@ -101,9 +118,7 @@ impl ClientScreenDecoder {
                                 true,
                                 force_unknown_style,
                             );
-                            if !frame.passthrough_ansi.is_empty() {
-                                out.extend_from_slice(&frame.passthrough_ansi);
-                            }
+                            self.append_sanitized_passthrough(&mut out, &frame.passthrough_ansi);
                             return out;
                         };
                         let mut out = render_ansi_diff_between_opts(
@@ -115,9 +130,7 @@ impl ClientScreenDecoder {
                             true,
                             force_unknown_style,
                         );
-                        if !frame.passthrough_ansi.is_empty() {
-                            out.extend_from_slice(&frame.passthrough_ansi);
-                        }
+                        self.append_sanitized_passthrough(&mut out, &frame.passthrough_ansi);
                         self.active_overlay = Some(ActiveOverlayState {
                             overlay,
                             mode: OverlayRenderMode::InPlace {
@@ -177,9 +190,7 @@ impl ClientScreenDecoder {
                                 self.synchronized_output,
                                 force_unknown_style,
                             );
-                            if !frame.passthrough_ansi.is_empty() {
-                                out.extend_from_slice(&frame.passthrough_ansi);
-                            }
+                            self.append_sanitized_passthrough(&mut out, &frame.passthrough_ansi);
                             return out;
                         };
                         let mut out = self.render_inplace_snapshot_diff(
@@ -188,9 +199,7 @@ impl ClientScreenDecoder {
                             self.synchronized_output,
                             force_unknown_style,
                         );
-                        if !frame.passthrough_ansi.is_empty() {
-                            out.extend_from_slice(&frame.passthrough_ansi);
-                        }
+                        self.append_sanitized_passthrough(&mut out, &frame.passthrough_ansi);
                         self.active_overlay = Some(ActiveOverlayState {
                             overlay,
                             mode: OverlayRenderMode::InPlace {
@@ -212,7 +221,7 @@ impl ClientScreenDecoder {
                         prev_displayed,
                     };
                     return self.scroll_with_overlay(
-                        frame,
+                        &frame.passthrough_ansi,
                         placement,
                         before,
                         effects,
@@ -221,19 +230,59 @@ impl ClientScreenDecoder {
                 }
 
                 // Transition path (`alt_screen` switch, `dims_changed`, or `full_resync`):
-                // cleanly restore the old screen before switching, run normal decode, then
-                // re-composite the overlay cleanly onto the new screen!
+                // cleanly restore or repaint the screen, then re-composite the overlay!
                 let mut out = Vec::new();
-                if !dims_changed {
+                if self.initialized
+                    && !dims_changed
+                    && prev_displayed.cols == before.cols
+                    && prev_displayed.rows == before.rows
+                {
                     out.extend_from_slice(&self.render_inplace_snapshot_diff(
                         &prev_displayed,
                         &before,
                         self.synchronized_output,
                         false,
                     ));
+                    out.extend_from_slice(&self.decode_without_overlay(frame));
+                } else {
+                    self.clear_local_tracking();
+                    self.saved_primary = None;
+                    self.rendered_saved_primary = None;
+                    self.pending_primary_resize_resync = false;
+                    let pending_exit_alt = std::mem::take(&mut self.pending_exit_alt_screen);
+                    let effects = self.apply_shadow_frame(frame, true);
+                    client_screen_decoder_new::emit_overlay_mode_teardown(
+                        &mut out,
+                        &prev_displayed,
+                        &self.shadow,
+                    );
+                    if self.shadow.alt_screen {
+                        if !prev_displayed.alt_screen {
+                            self.pending_overlay_resize_repaint = true;
+                        }
+                        out.extend_from_slice(&render_full_clear_and_paint(
+                            &self.shadow,
+                            self.synchronized_output,
+                        ));
+                    } else {
+                        self.pending_overlay_resize_repaint = false;
+                        self.ever_initialized_primary = true;
+                        if !frame.block_copies.is_empty() || effects.saw_abs_cup {
+                            self.primary_relative_mode = false;
+                        } else if !self.primary_relative_mode && !effects.scrolled_out.is_empty() {
+                            self.primary_relative_mode = true;
+                        }
+                        self.primary_local_max_line = usize::from(self.shadow.rows.saturating_sub(1));
+                        out.extend_from_slice(&render_primary_viewport_repaint(
+                            &self.shadow,
+                            self.synchronized_output,
+                            prev_displayed.alt_screen || pending_exit_alt,
+                        ));
+                    }
+                    self.append_sanitized_passthrough(&mut out, &frame.passthrough_ansi);
                 }
-                out.extend_from_slice(&self.decode_without_overlay(frame));
-                let cpr_hint = if !self.shadow.alt_screen
+                let cpr_hint = if !dims_changed
+                    && !self.shadow.alt_screen
                     && self.primary_relative_mode
                     && screen_row_offset > 0
                 {

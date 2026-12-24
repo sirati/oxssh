@@ -20,6 +20,9 @@ pub(super) enum DgramRouterCmd {
     Unregister {
         channel_id: u32,
     },
+    Ping {
+        reply: oneshot::Sender<Result<Duration>>,
+    },
 }
 
 #[derive(Clone)]

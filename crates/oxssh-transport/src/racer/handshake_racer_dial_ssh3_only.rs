@@ -19,7 +19,7 @@ impl HandshakeRacer {
 
     pub(super) async fn dial_quic_over_direct_udpmux(
         tcp_addr: SocketAddr,
-        params: ConnectParams,
+        params: &mut ConnectParams,
     ) -> Result<RacedConnection> {
         let num_links = params.udpmux_links.max(1);
         let token = random_session_token();
@@ -48,7 +48,7 @@ impl HandshakeRacer {
         }
 
         let res =
-            connect_quic_over_mux_pool(pool.clone(), inbound_rx, tcp_addr, &params, num_links)
+            connect_quic_over_mux_pool(pool.clone(), inbound_rx, tcp_addr, params, num_links)
                 .await;
         match res {
             Ok(conn) => {

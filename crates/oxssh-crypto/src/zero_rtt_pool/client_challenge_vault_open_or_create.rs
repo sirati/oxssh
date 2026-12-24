@@ -1,19 +1,14 @@
 use super::*;
 
-/// Select the strongest available [`VaultSealer`] for the current platform, automatically falling
-/// back to [`LocalFileSealer`] when hardware/OS sealing is unavailable.
+/// Return the default [`VaultSealer`] ([`LocalFileSealer`], reporting `"local-file"`).
+///
+/// Never claims hardware or OS sealing (`"tpm2"`, `"macos-keychain"`, `"windows-dpapi"`) when
+/// wrapping the vault with a local `0600` key file. Real Linux TPM 2.0 sealing for RAM-only
+/// session reconnect pools lives in `oxssh-client/src/session_reconnect/tpm2_linux.rs`.
 pub fn default_vault_sealer(config_dir: impl AsRef<Path>) -> Result<Arc<dyn VaultSealer>> {
-    let dir = config_dir.as_ref();
-    if Tpm2Sealer::is_available() {
-        return Ok(Arc::new(Tpm2Sealer::open_or_fallback(dir)?));
-    }
-    if MacOsKeychainSealer::is_available() {
-        return Ok(Arc::new(MacOsKeychainSealer::open_or_fallback(dir)?));
-    }
-    if WindowsDpapiSealer::is_available() {
-        return Ok(Arc::new(WindowsDpapiSealer::open_or_fallback(dir)?));
-    }
-    Ok(Arc::new(LocalFileSealer::open_or_create(dir)?))
+    Ok(Arc::new(LocalFileSealer::open_or_create(
+        config_dir.as_ref(),
+    )?))
 }
 
 impl Drop for ClientVaultPlaintext {
@@ -53,6 +48,7 @@ impl ClientChallengeVault {
         sealer: Arc<dyn VaultSealer>,
     ) -> Result<Self> {
         let vault_path = config_dir.as_ref().join(CLIENT_CHALLENGE_VAULT_FILENAME);
+        let _lock = ClientVaultFileLock::acquire(&vault_path)?;
         if vault_path.try_exists()? {
             let ct = fs::read(&vault_path)?;
             let pt = Zeroizing::new(sealer.unseal(&ct)?);
@@ -83,14 +79,13 @@ impl ClientChallengeVault {
         Ok(vault)
     }
 
-    /// Open or create using [`default_vault_sealer`] (auto-selecting TPM2/Keychain/DPAPI with
-    /// automatic fallback to `0600` [`LocalFileSealer`]).
+    /// Open or create using [`default_vault_sealer`] (`0600` [`LocalFileSealer`]).
     pub fn open_default(config_dir: impl AsRef<Path>) -> Result<Self> {
         let sealer = default_vault_sealer(config_dir.as_ref())?;
         Self::open_or_create(config_dir, sealer)
     }
 
-    /// Active sealing backend name (`"local-file"`, `"tpm2"`, `"macos-keychain"`, `"windows-dpapi"`).
+    /// Active sealing backend name (`"local-file"` for the built-in default sealer).
     pub fn backend_name(&self) -> &'static str {
         self.sealer.backend_name()
     }
@@ -168,6 +163,8 @@ impl ClientChallengeVault {
         challenges: Vec<StoredClientChallenge>,
         max_per_host: usize,
     ) -> Result<()> {
+        let _lock = ClientVaultFileLock::acquire(&self.vault_path)?;
+        self.reload_from_disk_locked()?;
         let cap = max_per_host.max(1);
         let bucket = self
             .hosts
@@ -192,6 +189,8 @@ impl ClientChallengeVault {
 
     /// Remove all cached challenges for `host_key_fingerprint` and persist immediately.
     pub fn clear_host(&mut self, host_key_fingerprint: &str) -> Result<()> {
+        let _lock = ClientVaultFileLock::acquire(&self.vault_path)?;
+        self.reload_from_disk_locked()?;
         self.hosts.remove(host_key_fingerprint);
         self.persist()
     }

@@ -60,7 +60,7 @@ impl ClientScreenDecoder {
         bytes
     }
 
-    pub(super) fn restore_primary(
+    pub(in crate::motion) fn restore_primary(
         &mut self,
         before: &ScreenSnapshot,
         effects: FrameEffects,

@@ -10,7 +10,7 @@ const IDLE: Duration = Duration::from_secs(3600);
 // already deduplicated the network packet. Record only verified logins.
 #[derive(Clone, Copy)]
 enum Proof {
-    Early(HandshakeId, u8, u64),
+    EarlyTls(HandshakeId, u8, u64, [u8; 32]),
     Tls([u8; 32]),
     Interactive,
 }
@@ -53,16 +53,28 @@ mod tests {
         let mut early = oxssh_proto::ReplayDedupTable::with_defaults();
         let mut tls = std::collections::HashSet::new();
         let id = HandshakeId([1; 16]);
+        let window = oxssh_core::ZERO_RTT_REPLAY_WINDOW_MS;
         let now = 100_000;
-        for invalid in [now - 11, now - 10, now + 1] {
-            assert!(!Proof::Early(id, 0, invalid).claim(&mut early, &mut tls, now - 10, now));
+        let k1 = [0x11; 32];
+        let k2 = [0x22; 32];
+        let k3 = [0x33; 32];
+        let k4 = [0x44; 32];
+        for invalid in [0, now - window - 1, now + window + 1] {
+            assert!(!Proof::EarlyTls(id, 0, invalid, k1).claim(&mut early, &mut tls, now));
         }
-        assert!(!Proof::Early(id, 0, 0).claim(&mut early, &mut tls, now - 10, now));
-        assert!(Proof::Early(id, 0, now).claim(&mut early, &mut tls, now - 10, now));
-        assert!(!Proof::Early(id, 1, now).claim(&mut early, &mut tls, now - 10, now));
-        assert!(!Proof::Early(id, 0, now).claim(&mut early, &mut tls, now - 10, now));
-        assert!(Proof::Tls([2; 32]).claim(&mut early, &mut tls, now - 10, now));
-        assert!(!Proof::Tls([2; 32]).claim(&mut early, &mut tls, now - 10, now + 100_000));
+        // Positive and negative client clock skew inside +/-ZERO_RTT_REPLAY_WINDOW_MS are accepted.
+        assert!(Proof::EarlyTls(HandshakeId([2; 16]), 0, now + 5_000, k3).claim(
+            &mut early, &mut tls, now
+        ));
+        assert!(Proof::EarlyTls(HandshakeId([3; 16]), 0, now - 5_000, k4).claim(
+            &mut early, &mut tls, now
+        ));
+        assert!(Proof::EarlyTls(id, 0, now, k1).claim(&mut early, &mut tls, now));
+        assert!(!Proof::EarlyTls(id, 1, now, k2).claim(&mut early, &mut tls, now));
+        assert!(!Proof::EarlyTls(id, 0, now, k2).claim(&mut early, &mut tls, now));
+        assert!(!Proof::EarlyTls(HandshakeId([9; 16]), 0, now, k1).claim(&mut early, &mut tls, now));
+        assert!(Proof::Tls([2; 32]).claim(&mut early, &mut tls, now));
+        assert!(!Proof::Tls([2; 32]).claim(&mut early, &mut tls, now + 100_000));
     }
 
     #[test]
@@ -123,6 +135,7 @@ mod tests {
             attempt_idx: 0,
             timestamp_ms: 1000,
             client_nonce: [2; 16],
+            auth_secret: [7u8; 32],
         };
         assert_eq!(signature_name(&bare_0rtt).as_deref(), Some("ssh-ed25519"));
 
@@ -133,6 +146,7 @@ mod tests {
             attempt_idx: 0,
             timestamp_ms: 1000,
             client_nonce: [2; 16],
+            auth_secret: [7u8; 32],
         };
         assert_eq!(
             signature_name(&cert_0rtt).as_deref(),

@@ -40,7 +40,13 @@ pub(super) async fn hop_through_ssh3(
             attach_guard_to_raced(&conn, guard).await;
             Ok(conn)
         }
-        Err(udp_err) if target.transport_mode == TransportMode::Auto => {
+        Err(udp_err)
+            if target.transport_mode == TransportMode::Auto
+                && !matches!(
+                    udp_err,
+                    OxError::HostKeyMismatch(_) | OxError::ReplayRejected(_)
+                ) =>
+        {
             drop(relay);
             let stream = bastion
                 .open_direct_tcp(&target_host, target_tcp_port)
@@ -53,7 +59,7 @@ pub(super) async fn hop_through_ssh3(
                 &target.auth.to_ssh2_auth_config(),
             )
             .await
-            .map_err(|_| udp_err)?;
+            .map_err(|ssh2_err| merge_race_error(Some(udp_err), ssh2_err).unwrap())?;
             Ok(RacedConnection::Ssh2(ssh2))
         }
         Err(e) => Err(e),
@@ -70,7 +76,7 @@ pub(super) async fn hop_through_ssh2(
     bastion: Ssh2Client,
     bastion_spec: &JumpConnectSpec,
     bastion_is_direct_hop0: bool,
-    target: ConnectParams,
+    mut target: ConnectParams,
 ) -> Result<RacedConnection> {
     let target_host = target.effective_dial_host().to_owned();
     let target_port = target.port;
@@ -159,7 +165,7 @@ pub(super) async fn hop_through_ssh2(
             pool.clone(),
             inbound_rx,
             logical_peer,
-            &target,
+            &mut target,
             num_links,
         ));
         tokio::select! {
@@ -203,7 +209,12 @@ pub(super) async fn hop_through_ssh2(
         Err(quic_err) => {
             supervisors.shutdown().await;
             let _ = pool.shutdown().await;
-            if target.transport_mode == TransportMode::Auto {
+            if target.transport_mode == TransportMode::Auto
+                && !matches!(
+                    quic_err,
+                    OxError::HostKeyMismatch(_) | OxError::ReplayRejected(_)
+                )
+            {
                 debug!(
                     error = %quic_err,
                     "target behind plain SSH2 bastion does not speak QMUX/QUIC; falling back to standard SSH2 ProxyJump"

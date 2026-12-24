@@ -83,6 +83,10 @@ pub const EXT_SFTP_PIPELINE_V3: &str = "sftp-pipeline/3";
 /// sidecars. The group identifier is scoped to the primary connection.
 pub const BULK_SESSION_PREFIX: &str = "oxssh-bulk-v1/";
 
+/// Environment variable carrying the per-session `0600` local IPC socket path
+/// exposed by an outer `SessionHolder` for nested inner `oxssh` coordination.
+pub const OXSSH_NESTED_SOCK_ENV: &str = "OXSSH_NESTED_SOCK";
+
 pub fn bulk_session_name(rich: bool, group: &[u8]) -> String {
     let kind = if rich { "app" } else { "sftp" };
     format!("{BULK_SESSION_PREFIX}{kind}/{}", hex::encode(group))

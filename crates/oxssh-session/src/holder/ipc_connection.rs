@@ -246,6 +246,9 @@ pub(super) async fn handle_ipc_connection(
                     )
                     .await?;
                 }
+                other => {
+                    let _ = handle_ipc_nested_cmd(other, &attachment, &mut stream).await?;
+                }
             }
         }
 

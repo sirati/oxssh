@@ -84,7 +84,7 @@ pub(super) async fn handle_remote_cli(
         };
         let sessions = ox.list_sessions().await?;
         print!("{}", format_session_table(&sessions));
-        transport.close();
+        transport.close_graceful().await;
         return Ok(true);
     }
 
@@ -99,7 +99,7 @@ pub(super) async fn handle_remote_cli(
         ox.end_session(sid).await?;
         remove_saved_session(&resolved.hostname, resolved.effective_quic_port(), sid);
         eprintln!("Ended session {sid}.");
-        transport.close();
+        transport.close_graceful().await;
         return Ok(true);
     }
 
@@ -113,7 +113,7 @@ pub(super) async fn handle_remote_cli(
         let established_guard = diag::SessionEstablishedGuard::enter();
         run_stdio_forward(transport, target_host, *target_port).await?;
         drop(established_guard);
-        transport.close();
+        transport.close_graceful().await;
         return Ok(true);
     }
 

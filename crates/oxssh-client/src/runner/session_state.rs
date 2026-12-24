@@ -68,6 +68,7 @@ pub(super) enum SessionWriteCmd {
 pub(super) enum OxSessionEvent {
     RemoteMessage(Result<Option<OxMessage>>),
     WriteFailed(OxError),
+    WriterStoppedByPeer,
     SignalDetach,
     SessionHandoff(SessionHandoffInfo),
     UdpStalled,
@@ -79,6 +80,10 @@ pub(super) enum OxSessionEvent {
     AckTick,
     PendingTabTimeout(u64),
     OverlayCprTimeout(u64),
+    AlertIdleTimeout(u64),
+    AlertEscTimeout(u64),
+    AlertFlashTimeout(u64),
+    ClientAlert(crate::forwards::ClientNotice),
 }
 
 /// Bounded single-owner ring of recently sent `SessionInput` frames so keystrokes queued into a
@@ -130,8 +135,8 @@ pub(super) struct ActiveOxSession {
     pub(super) escape_ctrl: Option<Arc<StdinEscapeControl>>,
     pub(super) resize_rx: Option<mpsc::Receiver<WindowSize>>,
     pub(super) is_resumed: bool,
-    pub(super) initial_size: WindowSize,
     pub(super) initial_last_input_seq: u64,
+    pub(super) enhance: InteractiveEnhanceState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,4 +175,98 @@ pub(super) struct LiveSessionIo<'a> {
     pub(super) last_logged_redundancy: u8,
     pub(super) last_logged_high_loss: bool,
     pub(super) watch_auto_screen_diff: bool,
+    pub(super) allow_tcp_qmux_failover: bool,
+    pub(super) writer_stopped: &'a AtomicBool,
+    pub(super) writer_stopped_by_peer: bool,
+    pub(super) peer_stopped_forced_eof: bool,
+}
+
+impl LiveSessionIo<'_> {
+    pub(super) fn sync_writer_stopped(&mut self) {
+        if !self.writer_stopped_by_peer && self.writer_stopped.load(Ordering::Acquire) {
+            self.mark_writer_stopped_by_peer();
+        }
+    }
+
+    pub(super) fn mark_writer_stopped_by_peer(&mut self) {
+        self.writer_stopped_by_peer = true;
+        if !*self.stdin_eof_sent {
+            self.peer_stopped_forced_eof = true;
+            *self.stdin_eof_sent = true;
+        }
+        self.pending_writes.clear();
+        self.pending_keyboard.clear();
+    }
+}
+
+impl InteractiveEnhanceState {
+    pub(super) fn has_pending_tab(&self) -> bool {
+        self.local_readline
+            .as_ref()
+            .is_some_and(LocalReadline::has_pending_tab)
+    }
+
+    pub(super) fn fallback_pending_tab_to_remote(&mut self) -> Result<Vec<u8>> {
+        let Some(ref mut rl) = self.local_readline else {
+            return Ok(Vec::new());
+        };
+        let action = rl.fallback_pending_tab_to_remote(!self.screen_diff_active);
+        if !action.local_render.is_empty() {
+            self.write_local_readline_render(&action.local_render)?;
+        }
+        Ok(action.wire_bytes)
+    }
+}
+
+pub(super) fn sanitize_stderr_chunk(
+    data: &[u8],
+    sanitizer: &mut Option<AnsiExtStreamParser>,
+) -> Vec<u8> {
+    if let Some(san) = sanitizer.as_mut() {
+        san.feed(data).0
+    } else {
+        data.to_vec()
+    }
+}
+
+pub(super) async fn run_rich_session_with_sanitized_stderr(
+    ipc: oxssh_platform::LocalIpcStream,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    driver: quinn_bulk::BulkSidecarDriver,
+) -> Result<i32> {
+    let mut stderr_sanitizer = io::stderr()
+        .is_terminal()
+        .then(|| AnsiExtStreamParser::new(true));
+    let exit = crate::rich::run(ipc, send, recv, driver, |stderr, bytes| {
+        let chunk = if stderr {
+            sanitize_stderr_chunk(&bytes, &mut stderr_sanitizer)
+        } else {
+            bytes.to_vec()
+        };
+        async move {
+            use tokio::io::AsyncWriteExt;
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            if stderr {
+                let mut out = tokio::io::stderr();
+                out.write_all(&chunk).await?;
+                out.flush().await?;
+            } else {
+                let mut out = tokio::io::stdout();
+                out.write_all(&chunk).await?;
+                out.flush().await?;
+            }
+            Ok(())
+        }
+    })
+    .await;
+    if let Some(ref mut san) = stderr_sanitizer {
+        let tail = san.flush_pending_if_unconfirmed();
+        if !tail.is_empty() {
+            let _ = write_local_stderr(&tail);
+        }
+    }
+    exit
 }

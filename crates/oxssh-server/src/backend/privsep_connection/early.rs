@@ -40,8 +40,9 @@ impl AuthContext<'_> {
         OxError::AuthFailed(GENERIC_ZERO_RTT_REJECTED_MSG.into())
     }
 
-    /// The privileged parent unseals early data. A rejected fresh proof
-    /// leaves the control stream open for interactive authentication.
+    /// The privileged parent unseals early data and verifies TLS-exporter-bound `FreshConnect`
+    /// proofs. A rejected or unbound proof leaves the control stream open for 1-RTT interactive
+    /// authentication.
     pub(super) async fn early_login(
         &self,
         hello: Hello<'_>,
@@ -100,7 +101,8 @@ impl AuthContext<'_> {
             }
         }
         if let Some((public_key_openssh, signature_blob)) = pt.fresh_proof {
-            let out = privsep
+            let auth_secret = export_oxssh_auth_secret(conn)?;
+            match privsep
                 .verify_auth(
                     username,
                     peer_addr,
@@ -111,41 +113,50 @@ impl AuthContext<'_> {
                         attempt_idx: pt.attempt_idx,
                         timestamp_ms: pt.timestamp_ms,
                         client_nonce: pt.client_nonce,
+                        auth_secret,
                     },
                 )
-                .await?;
-            if out.accepted {
-                guard.token.clone_from(&out.exec_grant);
-                write_message(
-                    ctrl_send,
-                    &OxMessage::ServerHello {
-                        version: OXSSH_PROTO_VERSION,
-                        accepted: true,
-                        duplicate_winner: false,
-                        capabilities: negotiated_caps,
-                        server_time_ms: now_ms,
-                        banner: banner.clone(),
-                        resumed_session: None,
-                    },
-                )
-                .await?;
-                write_message(
-                    ctrl_send,
-                    &OxMessage::AuthResult {
-                        ok: true,
-                        key_accepted_probe: false,
-                        message: out.message,
-                        server_x25519_pub: Some(host_info.x25519_public_bytes),
-                    },
-                )
-                .await?;
-                let perms: AuthorizedPermissions = out
-                    .permissions
-                    .map(Into::into)
-                    .unwrap_or_else(default_authorized_permissions);
-                return Ok(Some((perms, out.exec_grant)));
+                .await
+            {
+                Ok(out) if out.accepted => {
+                    guard.token.clone_from(&out.exec_grant);
+                    write_message(
+                        ctrl_send,
+                        &OxMessage::ServerHello {
+                            version: OXSSH_PROTO_VERSION,
+                            accepted: true,
+                            duplicate_winner: false,
+                            capabilities: negotiated_caps,
+                            server_time_ms: now_ms,
+                            banner: banner.clone(),
+                            resumed_session: None,
+                        },
+                    )
+                    .await?;
+                    write_message(
+                        ctrl_send,
+                        &OxMessage::AuthResult {
+                            ok: true,
+                            key_accepted_probe: false,
+                            message: out.message,
+                            server_x25519_pub: Some(host_info.x25519_public_bytes),
+                        },
+                    )
+                    .await?;
+                    let perms: AuthorizedPermissions = out
+                        .permissions
+                        .map(Into::into)
+                        .unwrap_or_else(default_authorized_permissions);
+                    return Ok(Some((perms, out.exec_grant)));
+                }
+                Ok(out) => {
+                    debug!(%peer_addr, user = %username, reason = %out.message, "privsep 0-RTT fresh connect rejected");
+                }
+                Err(err @ (OxError::PermissionDenied(_) | OxError::AuthFailed(_))) => {
+                    debug!(%peer_addr, user = %username, error = %err, "privsep 0-RTT fresh grant rejected; falling back to 1-RTT");
+                }
+                Err(err) => return Err(err),
             }
-            debug!(%peer_addr, user = %username, reason = %out.message, "privsep 0-RTT fresh connect rejected");
         } else {
             debug!(%peer_addr, user = %username, "privsep 0-RTT intent unsupported; falling back to 1-RTT");
         }

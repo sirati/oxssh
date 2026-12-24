@@ -38,6 +38,7 @@ async fn read_until_contains(
         .expect("timed out waiting for expected session output");
 }
 
+mod nested_ipc_security_tests;
 mod probe_suppressed_output_is_isolated_tests;
 mod pty_opt_in_screen_diff_tests;
 mod screen_diff_flush_timer_emits_tests;

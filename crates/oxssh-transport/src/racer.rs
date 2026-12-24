@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use oxssh_config::{
     AddressFamily, DEFAULT_SSH3_URL_PATH, MultipathMode, RedundancyMode, ResolvedHostConfig,
-    ScreenDiffMode, TcpCompanionMode,
+    TcpCompanionMode,
 };
 use oxssh_core::{
     ALPN_HTTP3, ALPN_OXSSH_V1, DEFAULT_UDPMUX_LINKS, HandshakeId, OxError, Result, ResumeSecret,
@@ -61,7 +61,6 @@ use oxssh_udpmux::{
 };
 use quinn_flaky::{
     AdaptiveRedundancySocket, RedundancyConfig, build_client_config, flaky_endpoint_config,
-    flaky_transport_config,
 };
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -71,25 +70,24 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::oxssh_quic::{
-    OxAuthConfig, OxHandshakeOptions, OxQuicClient, SessionHandoffInfo, ZeroRttClientSpec,
-    negotiated_alpn,
+    ForwardSecretZeroRttBuilder, OxAuthConfig, OxHandshakeOptions, OxQuicClient,
+    SessionHandoffInfo, ZeroRttClientIntent, ZeroRttClientSpec, negotiated_alpn,
 };
 
 /// Default short preference grace period given to in-flight UDP QUIC handshakes when TCP
 /// finishes slightly earlier on a dual-stack server (cut short immediately if UDP errors).
 pub const DEFAULT_UDP_PREFERENCE_GRACE: Duration = Duration::from_millis(60);
 
-/// Default number of lightweight parallel TCP links maintained for the warm TCP `QMUX` companion
-/// path and automatic UDP-blocked TCP `QMUX` failover.
+/// Default number of lightweight parallel TCP links used once TCP `QMUX` failover activates
+/// (warm standby opens only 1 TCP link until failover triggers).
 pub const DEFAULT_TCP_COMPANION_LINKS: usize = 4;
 
-/// Head-start given to UDP QUIC + TCP `QMUX` before dialing plain TCP SSHv2 in `Auto` mode when
-/// TCP companion is active (prevents spurious SSHv2 pre-auth connects against fast `oxsshd` peers).
-const AUTO_SSH2_HEADSTART: Duration = Duration::from_millis(15);
+/// Sustained UDP path stall duration (~2s) before TCP `QMUX` failover activates or scales up.
+pub const FAILOVER_STALL: Duration = Duration::from_secs(2);
 
-/// Preference grace given to an in-flight TCP `QMUX` handshake over plain TCP SSHv2 so UDP-blocked
-/// `oxsshd` servers upgrade to native `oxssh/1` over TCP `QMUX` instead of falling back to SSHv2.
-const QMUX_PREFERENCE_GRACE_OVER_SSH2: Duration = Duration::from_millis(300);
+/// Head-start given to UDP QUIC before opening a raw TCP socket for SSHv2 fallback in `Auto`
+/// mode when TCP companion is disabled (prevents spurious TCP connects against fast `oxsshd` peers).
+const AUTO_SSH2_HEADSTART: Duration = Duration::from_millis(15);
 
 /// Upper bound for RTT-scaled grace waiting on in-flight UDP QUIC auth after TCP `QMUX` TLS
 /// finishes first on high-RTT links (prevents premature TCP `QMUX` promotion / duplicate auth
@@ -179,15 +177,18 @@ struct OxQuicDirectTcpMuxConnector {
 struct RawMuxQuicHandshake {
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
+    pool: MuxPoolHandle,
+    expand_links_tx: Arc<watch::Sender<bool>>,
     guard: Arc<UdpMuxGuard>,
     host_key_status: Option<String>,
     qmux_links: usize,
 }
 
 enum InFlightQmux {
-    Ready(RawMuxQuicHandshake),
+    Ready(Box<RawMuxQuicHandshake>),
     Pending(tokio::task::JoinHandle<Result<RawMuxQuicHandshake>>),
     DialFresh,
+    OnDemandOnly,
 }
 
 /// Probe-gated `AsyncRead` wrapper for direct TCP `"QMUX"` links: detects EITHER an `"SSH-"`
@@ -263,8 +264,16 @@ mod resolve_all_connect_addrs;
 pub use resolve_all_connect_addrs::*;
 mod tcp_companion_bonding_task;
 use tcp_companion_bonding_task::*;
+mod tcp_companion_failover;
+use tcp_companion_failover::*;
+mod udp_stall_detector;
+use udp_stall_detector::*;
 mod holder;
 mod probe_gated_tcp_mux_connector;
 use holder::*;
 mod dial_pinned_tcp_qmux_holder;
 use dial_pinned_tcp_qmux_holder::*;
+#[cfg(test)]
+mod redundancy_mode_tests;
+#[cfg(test)]
+mod tcp_companion_failover_tests;

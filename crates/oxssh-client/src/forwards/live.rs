@@ -105,7 +105,7 @@ impl ForwardRegistryActor {
                 && let std::collections::hash_map::Entry::Vacant(slot) = self.retry.entry(f.id)
             {
                 slot.insert(now);
-                eprintln!("\r\noxssh: reverse listener #{} was lost, retrying", f.id);
+                debug!(id = f.id, "reverse listener detached; scheduling automatic retry");
             }
         }
         let ids: Vec<_> = self
@@ -148,11 +148,14 @@ impl ForwardRegistryActor {
             }
         }
         let _ = old.stop_tx.send(true);
-        let first = self
-            .retry
-            .insert(id, Instant::now() + Duration::from_secs(3))
-            .is_none();
+        let spec_label = format_forward_spec(&original);
+        self.retry.insert(id, Instant::now() + Duration::from_secs(3));
         self.publish();
+        let link_alive = matches!(
+            &*self.connector_tx.borrow(),
+            ForwardConnector::Transport(t)
+                if t.as_ox_quic().is_none_or(|c| c.connection().close_reason().is_none())
+        );
         match tokio::time::timeout(Duration::from_secs(12), self.start_forward(id, spec)).await {
             Ok(Ok(mut f)) => {
                 f.spec = original;
@@ -161,11 +164,35 @@ impl ForwardRegistryActor {
                     reg.set_detached(false);
                 }
                 self.retry.remove(&id);
+                self.bind_failures.remove(&id);
+                self.notified_failures.remove(&id);
                 info!(id, "restored reverse forward");
                 self.publish();
             }
-            _ if first => eprintln!("\r\noxssh: reverse forward #{id} unavailable, retrying"),
-            _ => {}
+            Ok(Err(OxError::PermissionDenied(msg))) if link_alive => {
+                if msg == "forward unavailable" {
+                    let count = self.bind_failures.entry(id).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count >= 5 && self.notified_failures.insert(id) {
+                        let _ = self.notice_tx.send(ClientNotice::warning(
+                            "Reverse forward bind unavailable",
+                            format!("Reverse forward #{id} ({spec_label}) could not rebind remote port"),
+                        ));
+                    }
+                } else if self.notified_failures.insert(id) {
+                    let _ = self.notice_tx.send(ClientNotice::error(
+                        "Reverse forward denied",
+                        format!("Reverse forward #{id} ({spec_label}) denied: {msg}"),
+                    ));
+                }
+                debug!(id, error = %msg, "reverse forward retry rejected");
+            }
+            Ok(Err(err)) => {
+                debug!(id, error = %err, "reverse forward retry failed; will retry");
+            }
+            Err(_) => {
+                debug!(id, "reverse forward retry timed out; will retry");
+            }
         }
     }
 }

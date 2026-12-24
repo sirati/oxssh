@@ -24,7 +24,7 @@ impl FloatingOverlay {
         show_close: bool,
     ) -> Option<OverlayRect> {
         let avail_h = max_row_excl.saturating_sub(min_row);
-        if cols < 12 || avail_h == 0 {
+        if cols < MIN_OVERLAY_COLS || avail_h == 0 {
             return None;
         }
 
@@ -34,7 +34,10 @@ impl FloatingOverlay {
             let pad = if show_close { 6 } else { 2 }; // " " + text + (" [x] " | " ")
             let desired_w = display_len(compact).saturating_add(pad);
             let width = desired_w.clamp(8, usize::from(cols)) as u16;
-            let default_col = cols.saturating_sub(width);
+            let default_col = match self.kind {
+                OverlayKind::HelpModal | OverlayKind::AlertModal => cols.saturating_sub(width) / 2,
+                OverlayKind::StatsHud => cols.saturating_sub(width),
+            };
             let default_row = min_row;
             let (col, row) = match self.anchor {
                 Some((ac, ar)) => (
@@ -85,11 +88,19 @@ impl FloatingOverlay {
             .max(footer_w)
             .clamp(usize::from(min_w), usize::from(max_w)) as u16;
 
-        let desired_h = 2usize.saturating_add(self.lines.len().max(1));
+        let desired_h = if self.kind == OverlayKind::AlertModal {
+            let layout = compute_alert_layout(self, width, usize::from(avail_h.saturating_sub(2)));
+            2usize
+                .saturating_add(layout.body_lines.len())
+                .saturating_add(usize::from(layout.show_divider))
+                .saturating_add(layout.footer_lines.len())
+        } else {
+            2usize.saturating_add(self.lines.len().max(1))
+        };
         let height = desired_h.clamp(3, usize::from(avail_h)) as u16;
 
         let (default_col, default_row) = match self.kind {
-            OverlayKind::HelpModal => (
+            OverlayKind::HelpModal | OverlayKind::AlertModal => (
                 cols.saturating_sub(width) / 2,
                 min_row.saturating_add(avail_h.saturating_sub(height) / 2),
             ),
@@ -179,6 +190,7 @@ pub(super) const fn style_border(kind: OverlayKind) -> CellStyle {
         match kind {
             OverlayKind::HelpModal => TermColor::Rgb(110, 195, 240),
             OverlayKind::StatsHud => TermColor::Rgb(105, 215, 175),
+            OverlayKind::AlertModal => TermColor::Rgb(245, 175, 65),
         },
         false,
     )
@@ -189,6 +201,7 @@ pub(super) const fn style_title(kind: OverlayKind) -> CellStyle {
         match kind {
             OverlayKind::HelpModal => TermColor::Rgb(145, 220, 255),
             OverlayKind::StatsHud => TermColor::Rgb(140, 240, 200),
+            OverlayKind::AlertModal => TermColor::Rgb(255, 210, 105),
         },
         true,
     )

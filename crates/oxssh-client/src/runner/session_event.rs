@@ -2,17 +2,14 @@ use super::*;
 
 pub(super) fn handle_session_event(
     state: &mut LiveSessionIo<'_>,
+    event_rx: &mut mpsc::Receiver<OxSessionEvent>,
     maybe_ev: Option<OxSessionEvent>,
 ) -> Result<Option<OxIoOutcome>> {
     let Some(ev) = maybe_ev else {
-        if state.client.connection().close_reason().is_some() && state.opts.persist_session {
-            return Ok(Some(OxIoOutcome::ReconnectNeeded {
-                retry_after: None,
-                reason: describe_disconnect(state.client, None),
-                prefer_tcp_qmux: false,
-            }));
-        }
-        return Ok(Some(OxIoOutcome::Exited(0)));
+        return handle_event_channel_closed(
+            state.client.connection().close_reason(),
+            state.opts.persist_session,
+        );
     };
 
     match ev {
@@ -23,15 +20,15 @@ pub(super) fn handle_session_event(
             return Ok(Some(OxIoOutcome::UserDisconnect));
         }
         OxSessionEvent::WriteFailed(err) => {
-            debug!(error = %err, "OxQuic session writer failed");
-            if state.opts.persist_session {
-                return Ok(Some(OxIoOutcome::ReconnectNeeded {
-                    retry_after: None,
-                    reason: describe_disconnect(state.client, Some(&err)),
-                    prefer_tcp_qmux: false,
-                }));
+            let close_reason = state.client.connection().close_reason();
+            if let Some(ref reason) = close_reason {
+                diag_debug1!("OxQuic session writer failed (QUIC close_reason={reason}): {err}");
             }
-            return Err(err);
+            debug!(error = %err, ?close_reason, "OxQuic session writer failed");
+            return handle_writer_closed_with_fallback(state, event_rx, err);
+        }
+        OxSessionEvent::WriterStoppedByPeer => {
+            state.mark_writer_stopped_by_peer();
         }
         OxSessionEvent::SessionHandoff(h) => {
             if *state.current_handoff != Some(h) {
@@ -40,10 +37,16 @@ pub(super) fn handle_session_event(
             }
         }
         OxSessionEvent::UdpStalled => {
+            let prefer_tcp = state.allow_tcp_qmux_failover;
+            let reason = if prefer_tcp {
+                "UDP path stalled; failing over to TCP QMUX"
+            } else {
+                "UDP path stalled; reconnecting direct UDP QUIC"
+            };
             return Ok(Some(OxIoOutcome::ReconnectNeeded {
                 retry_after: Some(Duration::ZERO),
-                reason: Some("UDP path stalled; failing over to TCP QMUX".into()),
-                prefer_tcp_qmux: true,
+                reason: Some(reason.into()),
+                prefer_tcp_qmux: prefer_tcp,
             }));
         }
         OxSessionEvent::UdpUpgrade(new_udp) => {
@@ -57,10 +60,28 @@ pub(super) fn handle_session_event(
             }));
         }
         OxSessionEvent::SystemNotice(notice) => {
-            let formatted = format_system_notice(&state.opts.host, &notice);
-            let _ = state
-                .enhance
-                .write_system_notice_stderr(formatted.as_bytes());
+            let title = format!("System Notice from {} ({})", state.opts.host, notice.kind);
+            let body = sanitize_alert_text(&notice.message);
+            let relayed = state.enhance.nested_client.is_hosted()
+                && state
+                    .enhance
+                    .nested_client
+                    .send_nested_alert(title.clone(), body.clone());
+            let shown_overlay = if !relayed && state.opts.allocate_pty && io::stdout().is_terminal()
+            {
+                state
+                    .enhance
+                    .open_alert_overlay(title, body, state.event_tx)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !relayed && !shown_overlay {
+                let formatted = format_system_notice(&state.opts.host, &notice);
+                let _ = state
+                    .enhance
+                    .write_system_notice_stderr(formatted.as_bytes());
+            }
             if notice.kind == SystemNoticeKind::Resume {
                 info!(
                     host = %state.opts.host,
@@ -110,12 +131,30 @@ pub(super) fn handle_session_event(
                     m.redundancy_factor
                 );
             }
+            let (eff_srtt, eff_loss) = state
+                .enhance
+                .effective_predict_metrics(m.srtt_ms, m.raw_loss_rate);
+            if state.enhance.nested_client.is_hosted() {
+                // Report ONLY this hop's own QUIC metrics tagged with this hop's nonce;
+                // downstream hop metrics are relayed separately under their own nonces.
+                let rtt_u32 = m.srtt_ms.round().clamp(0.0, 10_000.0) as u32;
+                let loss_u32 = (m.raw_loss_rate * 1_000_000.0)
+                    .round()
+                    .clamp(0.0, 1_000_000.0) as u32;
+                let frame = state
+                    .enhance
+                    .nested_client
+                    .on_transport_metrics(rtt_u32, loss_u32);
+                if !frame.is_empty() {
+                    let _ = write_local_stdout(&frame);
+                }
+            }
             if state.watch_auto_screen_diff
+                && !state.enhance.nested_client.is_hosted()
                 && state.enhance.screen_diff_mode == ScreenDiffMode::Auto
                 && !state.enhance.screen_diff_active
                 && !*state.stdin_eof_sent
-                && (m.srtt_ms >= SCREEN_DIFF_AUTO_RTT_MS
-                    || m.raw_loss_rate >= SCREEN_DIFF_AUTO_LOSS_RATE)
+                && (eff_srtt >= SCREEN_DIFF_AUTO_RTT_MS || eff_loss >= SCREEN_DIFF_AUTO_LOSS_RATE)
             {
                 if state.enhance.screen_decoder.is_none() {
                     state.enhance.screen_decoder = Some(ClientScreenDecoder::new(
@@ -145,18 +184,23 @@ pub(super) fn handle_session_event(
         OxSessionEvent::PendingTabTimeout(gen_id) => {
             if gen_id == state.pending_tab_gen && state.enhance.has_pending_tab() {
                 let fallback_wire = state.enhance.fallback_pending_tab_to_remote()?;
-                return queue_keyboard(state, fallback_wire);
+                return queue_keyboard(state, event_rx, fallback_wire);
             }
         }
         OxSessionEvent::OverlayCprTimeout(gen_id) => {
             if gen_id == state.enhance.overlay_cpr_gen
                 && let Some(ov) = state.enhance.pending_cpr_overlay.take()
             {
-                let _ = state.enhance.open_floating_overlay(ov, None);
+                let _ = finish_pending_cpr_overlay(state.enhance, ov, None);
             }
         }
+        OxSessionEvent::AlertIdleTimeout(gen_id) => handle_alert_idle_timeout(state, gen_id),
+        OxSessionEvent::AlertEscTimeout(gen_id) => handle_alert_esc_timeout(state, gen_id),
+        OxSessionEvent::AlertFlashTimeout(gen_id) => handle_alert_flash_timeout(state, gen_id),
+        OxSessionEvent::ClientAlert(notice) => handle_client_alert_event(state, &notice),
         OxSessionEvent::AckTick => {
-            if !*state.stdin_eof_sent
+            if state.opts.persist_session
+                && !*state.stdin_eof_sent
                 && *state.last_acked_offset > state.last_sent_ack
                 && state
                     .writer_tx
@@ -172,7 +216,7 @@ pub(super) fn handle_session_event(
                     state.enhance.overlay_refresh_ticks.wrapping_add(1);
                 if state.enhance.overlay_refresh_ticks.is_multiple_of(3) {
                     let updated = match kind {
-                        OverlayKind::HelpModal => build_help_modal_overlay(
+                        OverlayKind::HelpModal => Some(build_help_modal_overlay(
                             state.client,
                             state.session_id,
                             state.opts,
@@ -180,22 +224,37 @@ pub(super) fn handle_session_event(
                             *state.current_handoff,
                             state.enhance,
                             state.forward_registry,
-                        ),
-                        OverlayKind::StatsHud => build_stats_hud_overlay(
+                        )),
+                        OverlayKind::StatsHud => Some(build_stats_hud_overlay(
                             state.client,
                             state.session_id,
                             state.opts,
                             state.jump_specs,
                             *state.current_handoff,
                             state.enhance,
-                        ),
+                        )),
+                        OverlayKind::AlertModal => {
+                            let modes = state.enhance.current_remote_modes();
+                            let now_mouse = modes.any_mouse();
+                            if now_mouse != state.enhance.alert_last_remote_mouse
+                                && state.enhance.alert_overlay.is_active()
+                            {
+                                state.enhance.alert_last_remote_mouse = now_mouse;
+                                Some(state.enhance.alert_overlay.build_overlay(modes))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     };
-                    let _ = state.enhance.update_floating_overlay(updated);
+                    if let Some(updated) = updated {
+                        let _ = state.enhance.update_floating_overlay(updated);
+                    }
                 }
             }
         }
         OxSessionEvent::ChaffFrame(frame) => match frame {
-            ChaffFrame::Data { payload, .. } => return write_keyboard(state, payload),
+            ChaffFrame::Data { payload, .. } => return write_keyboard(state, event_rx, payload),
             ChaffFrame::Chaff { padding } => {
                 let c = state.client.clone();
                 tokio::spawn(async move {
@@ -204,7 +263,7 @@ pub(super) fn handle_session_event(
             }
         },
 
-        OxSessionEvent::RemoteMessage(msg) => return handle_session_message(state, msg),
+        OxSessionEvent::RemoteMessage(msg) => return handle_session_message(state, event_rx, msg),
     }
     Ok(None)
 }

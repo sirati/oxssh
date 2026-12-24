@@ -40,11 +40,11 @@ use oxssh_crypto::{
     AuthorizedKeysVerifier, AuthorizedPermissions, ChallengeVerifyOutcome, EmbeddedHostKeyBinding,
     HostKeyPair, OXSSH_TLS_EXPORTER_LABEL, ServerChallengePoolHandle,
     build_pinned_client_tls_config_with_pq, build_tls_binding_sshsig, ct_eq_sha256,
-    dummy_ed25519_public_key, dummy_tls_binding_signature, dummy_zero_rtt_fresh_signature,
-    extract_and_verify_host_key_binding, format_openssh_pubkey,
-    parse_openssh_pubkey, sign_tls_binding, sign_zero_rtt_fresh,
-    ssh_fingerprint_sha256, tls_binding_signed_data, validate_certificate_keys,
-    validate_private_key, validate_public_key, verify_tls_binding, verify_zero_rtt_fresh,
+    dummy_ed25519_public_key, dummy_tls_binding_signature, dummy_zero_rtt_fresh_bound_signature,
+    extract_and_verify_host_key_binding, format_openssh_pubkey, parse_openssh_pubkey,
+    sign_tls_binding, sign_zero_rtt_fresh, sign_zero_rtt_fresh_bound, ssh_fingerprint_sha256,
+    tls_binding_signed_data, validate_certificate_keys, validate_private_key, validate_public_key,
+    verified_challenge_algorithm_bound, verify_tls_binding, verify_zero_rtt_fresh_bound,
 };
 use oxssh_multipath::{
     DeliveredFrame, JoinOutcome, MissingSeqRequest, MultipathBond, MultipathBondConfig,
@@ -54,11 +54,12 @@ use oxssh_multipath::{
 };
 use oxssh_proto::{
     AuthFrame, AuthMethodPayload, AuthMethodsQuery, AuthMethodsReply, BulkSidecarGrantWire,
-    Capabilities, DedupOutcome, IssuedChallengeWire, OXSSH_PROTO_VERSION, OxMessage,
-    SessionSummary, SystemNoticeEvent, SystemNoticeKind, ZeroRttEnvelope, ZeroRttIntent,
-    ZeroRttPlaintext, decode_payload, encode_payload, open_zero_rtt, read_auth_frame,
-    read_message, seal_zero_rtt, write_auth_methods_query, write_auth_methods_reply,
-    write_message,
+    Capabilities, DedupOutcome, ForwardGrantBind, ForwardGrantCtrl, ForwardGrantReply,
+    IssuedChallengeWire, OXSSH_PROTO_VERSION, OxMessage, SessionSummary, SystemNoticeEvent,
+    SystemNoticeKind, ZeroRttEnvelope, ZeroRttIntent, ZeroRttPlaintext, decode_payload,
+    encode_payload, open_zero_rtt, read_auth_frame, read_forward_grant_reply, read_message,
+    seal_zero_rtt, write_auth_methods_query, write_auth_methods_reply, write_forward_grant_bind,
+    write_forward_grant_ctrl, write_forward_grant_reply, write_forward_resume_auth, write_message,
 };
 use oxssh_ssh2::{
     AgentConnectSpec, InMemoryIdentity, KbdInteractiveCallback, KbdInteractiveChallenge,
@@ -201,6 +202,7 @@ impl fmt::Debug for OxQuicClient {
 
 mod ox_quic_client_attach_sibling_path_with_meta;
 mod ox_quic_client_connection;
+mod ox_quic_client_forward_grant;
 mod ox_quic_client_handshake_and_auth;
 mod ox_quic_client_open_bulk_path;
 mod ox_quic_client_open_direct_udp;
@@ -261,6 +263,12 @@ impl OxControlReply {
 mod ox_server_connection_handle;
 mod ox_server_event;
 pub use ox_server_event::*;
+mod forward_grant;
+pub use forward_grant::*;
+mod forward_grant_auth;
+use forward_grant_auth::*;
+mod forward_grant_post_auth;
+use forward_grant_post_auth::GrantFailureBudget;
 mod dispatch_stream_open;
 mod ox_quic_server_connection_with_socket;
 mod ox_quic_server_dispatch_control_msg;

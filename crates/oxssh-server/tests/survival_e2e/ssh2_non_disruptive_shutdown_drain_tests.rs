@@ -130,7 +130,7 @@ async fn test4_bulk_half_duplex_stdin_without_eof_with_warm_tcp_companion() {
         user_key,
         TransportMode::Auto,
     );
-    params.tcp_companion = TcpCompanionMode::Auto;
+    params.tcp_companion = TcpCompanionMode::Yes;
 
     let client = HandshakeRacer::connect(params)
         .await

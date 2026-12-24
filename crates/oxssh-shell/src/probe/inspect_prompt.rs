@@ -116,25 +116,7 @@ pub(super) fn row_text_after_col(snap: &ScreenSnapshot, row: u16, start_col: u16
     out.trim_end().to_owned()
 }
 
-/// Check if a prompt line text resembles a password, passphrase, PIN, or secret prompt.
-#[must_use]
-pub fn is_password_prompt_text(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "password",
-        "passphrase",
-        "[sudo]",
-        "enter pin",
-        "pin:",
-        "secret:",
-        "token:",
-        "verification code",
-        "two-factor",
-        "otp:",
-        "keyphrase",
-    ];
-    PATTERNS.iter().any(|p| lower.contains(p))
-}
+pub use oxssh_term::{is_password_prompt_snapshot, is_password_prompt_text};
 
 /// Check if a prompt line resembles a non-shell interactive REPL (Python, gdb, sqlite, etc.).
 #[must_use]

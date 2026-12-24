@@ -33,8 +33,10 @@ use crate::diff::{
     render_primary_scroll_preserving_diff, render_primary_viewport_repaint,
 };
 use crate::overlay::{
-    FloatingOverlay, OverlayHit, OverlayKind, OverlayRect, compose_snapshot_with_overlay,
+    FloatingOverlay, MIN_OVERLAY_COLS, OverlayHit, OverlayKind, OverlayRect,
+    compose_snapshot_with_overlay,
 };
+use crate::passthrough::OxsshExtStripper;
 use crate::snapshot::{
     CellStyle, CursorShape, MAX_SCREEN_AXIS, MAX_SCREEN_CELLS, ScreenSnapshot, SnapshotCell,
     TermColor, clamp_window_size, unicode_char_width,
@@ -188,9 +190,16 @@ pub struct ClientScreenDecoder {
     /// Set on primary-screen `resize()` so the immediately following post-resize `full_resync`
     /// updates `self.shadow` without re-dumping duplicate lines or emitting `\x1b[2J`.
     pending_primary_resize_resync: bool,
+    /// Set when an `InPlace` overlay is dismissed while `!initialized` (after `resize()` before
+    /// the resized frame arrives), forcing the next primary frame to repaint without `\x1b[2J`.
+    pending_overlay_resize_repaint: bool,
+    /// Set when `resize()` or an uninitialized `dismiss_overlay()` leaves the local terminal
+    /// on alt-screen so the next primary-screen paint emits `\x1b[?1049l`.
+    pending_exit_alt_screen: bool,
     synchronized_output: bool,
     initialized: bool,
     active_overlay: Option<ActiveOverlayState>,
+    passthrough_sanitizer: OxsshExtStripper,
 }
 
 /// Pure-Rust `vte::ansi::Handler` that mutates a [`ScreenSnapshot`] directly while recording
@@ -235,8 +244,11 @@ use mark_rect_if_unclaimed::*;
 mod client_screen_decoder_decode_with_active_overlay;
 mod client_screen_decoder_decode_without_overlay;
 mod client_screen_decoder_dismiss_overlay;
+mod client_screen_decoder_local_overlay;
 mod client_screen_decoder_new;
 mod client_screen_decoder_show_overlay;
+mod local_viewport_mirror;
+pub use local_viewport_mirror::LocalViewportMirror;
 
 /// Detect whether `curr` is a scroll-up shift of `prev` by `k` rows (`1 <= k < rows`)
 /// on a live primary-screen `full_resync`, allowing newly scrolled lines to append via

@@ -53,6 +53,8 @@ mod auth_frame;
 pub use auth_frame::*;
 mod decode_payload;
 pub use decode_payload::*;
+mod forward_grant;
+pub use forward_grant::*;
 
 impl<'a> BinarySerializer<'a> {
     fn write_varint(&mut self, mut v: u64) {

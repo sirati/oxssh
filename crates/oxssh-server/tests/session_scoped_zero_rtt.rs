@@ -169,6 +169,10 @@ async fn replenish_batches(
         .collect()
 }
 
+#[path = "session_scoped_zero_rtt/audit8a_detach_revocation_tests.rs"]
+mod audit8a_detach_revocation_tests;
+#[path = "session_scoped_zero_rtt/clean_detach_revocation_tests.rs"]
+mod clean_detach_revocation_tests;
 #[path = "session_scoped_zero_rtt/pubkey_free_zero_rtt_and_tests.rs"]
 mod pubkey_free_zero_rtt_and_tests;
 #[path = "session_scoped_zero_rtt/temp_dir_guard.rs"]

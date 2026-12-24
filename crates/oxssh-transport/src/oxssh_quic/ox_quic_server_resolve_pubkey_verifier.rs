@@ -41,12 +41,13 @@ impl OxQuicServer {
         attempt_idx: u8,
         timestamp_ms: u64,
         client_nonce: &[u8; 16],
+        tls_auth_secret: &[u8; 32],
         public_key_openssh: &str,
         signature_blob: &[u8],
     ) -> Result<(PublicKey, AuthorizedPermissions)> {
         // Always resolve verifier, parse presented key, check authorization, AND execute
-        // `verify_zero_rtt_fresh` (using a fixed dummy Ed25519 key + dummy transcript if parsing
-        // fails) regardless of whether user/policy/authorized_keys lookup succeeded.
+        // `verify_zero_rtt_fresh_bound` (using a fixed dummy Ed25519 key + dummy transcript if
+        // parsing fails) regardless of whether user/policy/authorized_keys lookup succeeded.
         let verifier_res = self.resolve_pubkey_verifier(username, peer_ip).await;
         let parsed_res = parse_openssh_pubkey(public_key_openssh);
         let authz_res = match (&verifier_res, &parsed_res) {
@@ -55,7 +56,7 @@ impl OxQuicServer {
             (_, Err(e)) => Err(OxError::AuthFailed(e.to_string())),
         };
         let sig_res = match &parsed_res {
-            Ok(pk) => verify_zero_rtt_fresh(
+            Ok(pk) => verify_zero_rtt_fresh_bound(
                 pk,
                 handshake_id,
                 attempt_idx,
@@ -63,12 +64,13 @@ impl OxQuicServer {
                 client_nonce,
                 &self.config.host_key.x25519_public_bytes(),
                 username,
+                tls_auth_secret,
                 signature_blob,
             ),
             Err(_) => {
                 let dummy_pk = dummy_ed25519_public_key();
-                let dummy_sig = dummy_zero_rtt_fresh_signature();
-                let _ = std::hint::black_box(verify_zero_rtt_fresh(
+                let dummy_sig = dummy_zero_rtt_fresh_bound_signature();
+                let _ = std::hint::black_box(verify_zero_rtt_fresh_bound(
                     &dummy_pk,
                     HandshakeId([0u8; 16]),
                     0,
@@ -76,6 +78,7 @@ impl OxQuicServer {
                     &[0u8; 16],
                     &[0u8; 32],
                     "dummy",
+                    &[0u8; 32],
                     &dummy_sig,
                 ));
                 Err(OxError::AuthFailed("invalid public key".into()))

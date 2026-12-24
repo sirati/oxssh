@@ -100,6 +100,7 @@ impl ScreenDiffChunk {
 }
 
 /// Asynchronous events streamed from a [`SessionHolder`] to each attached client.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionEvent {
     /// Live or replayed output bytes at an exact monotonic byte offset.
@@ -109,6 +110,11 @@ pub enum SessionEvent {
     /// Raw PTY bytes tapped for server-side `ShellAssist` while probe output suppression is active.
     /// Never forwarded directly to the remote user's terminal.
     ProbePtyBytes(Vec<u8>),
+    /// Inbound JSON-encoded `AnsiExtMessage` delivered from a local nested inner `oxssh`
+    /// over this session's `0600` `OXSSH_NESTED_SOCK` Unix socket.
+    NestedSocketMsg { conn_id: u64, payload: Vec<u8> },
+    /// Local nested inner `oxssh` closed or dropped its `OXSSH_NESTED_SOCK` connection.
+    NestedSocketClosed { conn_id: u64 },
     /// Child process exited cleanly with `code` (delivered strictly after output drains).
     ExitStatus(i32),
     /// Client fell behind the live event buffer and was detached so it can resync via ring replay.

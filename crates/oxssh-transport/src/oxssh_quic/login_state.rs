@@ -5,6 +5,8 @@ pub(super) enum PreAuthOutcome {
     MultipathSibling {
         group_id: MultipathGroupId,
         path_id: PathId,
+        standby: bool,
+        failover_active: bool,
         ctrl_send: quinn::SendStream,
         ctrl_recv: quinn::RecvStream,
     },
@@ -53,6 +55,7 @@ pub(super) struct PreAuthSuccess {
     pub(super) zero_rtt_fresh: Option<ZeroRttFreshInfo>,
     pub(super) resumed_session: Option<SessionId>,
     pub(super) scoped_session_id: Option<SessionId>,
+    pub(super) forward_grant_id: Option<SessionId>,
     pub(super) authed_pubkey_openssh: Option<String>,
     pub(super) authed_pubkey_fingerprint: Option<String>,
 }

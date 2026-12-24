@@ -47,6 +47,10 @@ pub(super) enum ClientControlCmd {
     SiblingClosed {
         path_id: PathId,
     },
+    UpdateSiblingQmuxLinks {
+        path_id: PathId,
+        links: usize,
+    },
     SetMultipathPolicy {
         policy: SplitPolicy,
         reply: oneshot::Sender<Result<()>>,

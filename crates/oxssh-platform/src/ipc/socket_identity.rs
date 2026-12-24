@@ -3,8 +3,8 @@ use super::*;
 #[cfg(unix)]
 pub(crate) fn check_socket_directory(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_dir()
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir()
         || (meta.uid() != privsep::current_euid() && meta.uid() != 0)
         || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
     {

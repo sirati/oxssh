@@ -120,6 +120,7 @@ impl SessionHolder {
             // delivering raw bytes solely to probing `ShellAssistController` attachments.
             if let Some(ref mut engine) = self.screen_engine {
                 engine.feed_pty_output(&data);
+                let _ = engine.take_oxssh_ext_bytes();
             }
             self.pending_frame_deadline = None;
             self.push_event_matching(SessionEvent::ProbePtyBytes(data), |c| c.probe_suppressed);
@@ -211,6 +212,15 @@ impl SessionHolder {
                     } else {
                         None
                     };
+                }
+            }
+
+            if let Some(ref mut engine) = self.screen_engine {
+                let oxssh_ext = engine.take_oxssh_ext_bytes();
+                if !oxssh_ext.is_empty() && any_screen_diff {
+                    self.push_event_matching(SessionEvent::ProbePtyBytes(oxssh_ext), |c| {
+                        c.screen_diff && !c.probe_suppressed
+                    });
                 }
             }
         }

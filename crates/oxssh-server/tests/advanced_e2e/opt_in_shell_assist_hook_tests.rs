@@ -3,6 +3,9 @@ use super::*;
 #[cfg(unix)]
 #[path = "nested_relay.rs"]
 mod nested_relay;
+#[cfg(unix)]
+#[path = "audit2a_regressions.rs"]
+mod audit2a_regressions;
 
 // ============================================================================
 // Test 3: Opt-In ShellAssist + Untrusted Binary Rejection +
@@ -43,8 +46,12 @@ async fn test3_opt_in_shell_assist_hook_trust_gate_and_nested_dual_opt_in() {
     // 3a. ShellAssistConfig(enabled=true, nested_passthrough=false):
     //     - ShellHookHello delivers recent history via ShellAssistPayload,
     //     - Untrusted fake `bash` path is rejected and NEVER executed,
-    //     - Nested ClientBeacon + NestedScreenDiff is BLOCKED because outer opted OUT of nested relay!
-    let client = HandshakeRacer::connect(make_connect_params(port, "alice", user_key.clone()))
+    //     - Nested ClientBeacon + NestedScreenDiff is BLOCKED because outer opted OUT of nested relay
+    //       AND raw PTY ClientBeacon is rejected whenever OXSSH_NESTED_SOCK is bound!
+    let mut sa_params = make_connect_params(port, "alice", user_key.clone());
+    sa_params.capabilities.shell_assist = true;
+    sa_params.capabilities.nested_passthrough = true;
+    let client = HandshakeRacer::connect(sa_params)
         .await
         .expect("connect")
         .into_ox_quic()
@@ -65,8 +72,8 @@ async fn test3_opt_in_shell_assist_hook_trust_gate_and_nested_dual_opt_in() {
     let blocked_beacon = encode_apc_frame(&AnsiExtMessage::ClientBeacon {
         protocol_version: ANSI_EXT_PROTOCOL_VERSION,
         session_nonce: 777,
-        advertised_cols: 40,
-        advertised_rows: 10,
+        advertised_cols: 80,
+        advertised_rows: 24,
         shell_assist_opt_in: true,
         nested_passthrough_opt_in: true,
         hop_depth: 0,
@@ -184,54 +191,17 @@ async fn test3_opt_in_shell_assist_hook_trust_gate_and_nested_dual_opt_in() {
             .any(|m| matches!(m, AnsiExtMessage::NestedScreenDiff { .. })),
         "NestedScreenDiff must NOT relay when outer nested_passthrough=false"
     );
-    // 5. Inner PTY received `ServerAck { outer_opt_in: false, request_grid_probe: false }`.
+    // 5. Raw PTY ClientBeacon MUST be rejected when OXSSH_NESTED_SOCK is bound without
+    //    `--nested-passthrough` (zero ServerAck injected into PTY stdin — Audit 2A Finding #2).
     let ack_bytes = std::fs::read(&ack_capture_3a).unwrap_or_default();
     let mut ack_parser = AnsiExtStreamParser::new(true);
     let (_, ack_msgs) = ack_parser.feed(&ack_bytes);
     assert!(
-        ack_msgs.iter().any(|m| matches!(
-            m,
-            AnsiExtMessage::ServerAck {
-                session_nonce: 777,
-                outer_opt_in: false,
-                request_grid_probe: false,
-                ..
-            }
-        )),
-        "expected ServerAck(outer_opt_in=false) in inner PTY, got: {ack_msgs:?}"
+        ack_msgs.is_empty(),
+        "raw PTY ClientBeacon must NEVER inject ServerAck when OXSSH_NESTED_SOCK is bound without --nested-passthrough; got: {ack_msgs:?}"
     );
 
-    let (cmd_3b, ack_capture_3b) = nested_relay::command(&tmp);
-    let (_sid, _sec, mut sess_b) = client.open_session(None, false).await.unwrap();
-    sess_b
-        .request_pty("xterm-256color", win, Vec::new())
-        .await
-        .unwrap();
-    sess_b
-        .send_shell_assist_config(true, true, 500)
-        .await
-        .unwrap();
-    sess_b.request_exec(&cmd_3b).await.unwrap();
-
-    let mut assist_msgs_3b = Vec::new();
-    timeout(Duration::from_secs(10), async {
-        while let Some(msg) = sess_b.recv_message().await.expect("recv") {
-            match msg {
-                OxMessage::ShellAssistPayload { .. } => {
-                    let decoded = decode_shell_assist_payload(&msg)
-                        .expect("decode payload")
-                        .expect("is payload");
-                    assist_msgs_3b.push(decoded);
-                }
-                OxMessage::ExitStatus { .. } => break,
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("3b timed out");
-
-    nested_relay::verify(&assist_msgs_3b, &ack_capture_3b);
+    nested_relay::run_dual_opt_in_socket_relay(&client, &tmp, win).await;
 
     client.close();
     server.shutdown().await;

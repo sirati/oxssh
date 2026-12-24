@@ -206,10 +206,11 @@ pub struct LeaseOpen {
 }
 
 impl OxServerConnectionHandle {
-    /// Enable delivery only after the backend has accepted this account.
+    /// Enable delivery only after the backend has accepted this account (or forward grant).
     pub fn enable_forward_leases(&self, tx: mpsc::Sender<LeaseOpen>) {
         if self.scoped_session_id.is_none() {
-            self.lease_handler.send_replace(Some(tx));
+            self.lease_handler
+                .send_replace(LeaseHandlerState::Enabled(tx));
         }
     }
 
@@ -218,23 +219,27 @@ impl OxServerConnectionHandle {
         request: oxssh_proto::ForwardLease,
         mut stream: OxByteStream,
     ) {
-        if self.scoped_session_id.is_none() {
-            // Authentication is delivered asynchronously and can race the first open.
-            let mut rx = self.lease_handler.subscribe();
-            let ready =
-                tokio::time::timeout(Duration::from_secs(5), rx.wait_for(Option::is_some)).await;
-            let tx = ready.ok().and_then(|r| r.ok()).and_then(|v| v.clone());
-            if let Some(tx) = tx {
-                let _ = tx
-                    .send(LeaseOpen {
-                        connection: self.conn_id,
-                        transport_id: self.connection().stable_id(),
-                        request,
-                        stream,
-                    })
-                    .await;
-                return;
-            }
+        // Authentication is delivered asynchronously and can race the first open.
+        let mut rx = self.lease_handler.subscribe();
+        let ready = tokio::time::timeout(
+            Duration::from_secs(5),
+            rx.wait_for(|state| !matches!(state, LeaseHandlerState::Pending)),
+        )
+        .await;
+        let tx = match ready.ok().and_then(|r| r.ok()).map(|v| v.clone()) {
+            Some(LeaseHandlerState::Enabled(tx)) => Some(tx),
+            _ => None,
+        };
+        if let Some(tx) = tx {
+            let _ = tx
+                .send(LeaseOpen {
+                    connection: self.conn_id,
+                    transport_id: self.connection().stable_id(),
+                    request,
+                    stream,
+                })
+                .await;
+            return;
         }
         let _ = write_message(
             &mut stream,

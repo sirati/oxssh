@@ -2,6 +2,10 @@
 use super::*;
 use oxssh_transport::OxLoginMethod;
 
+#[path = "login_policy_helpers.rs"]
+mod helpers;
+use helpers::{deny_bound_challenge, deny_challenge};
+
 #[tokio::test]
 async fn account_denial_precedes_success_for_signed_logins_and_resumption() {
     let host = Arc::new(HostKeyPair::generate_ed25519("login-policy").unwrap());
@@ -102,7 +106,8 @@ async fn account_denial_precedes_success_for_signed_logins_and_resumption() {
         initial_command: None,
         pty: None,
     };
-    let proof = oxssh_crypto::sign_zero_rtt_challenge_proof(
+    // 1. Pre-signed unbound challenge MUST fail signature verification before login policy.
+    let unbound_proof = oxssh_crypto::sign_zero_rtt_challenge_proof(
         &key,
         &challenge.challenge_id,
         &id,
@@ -111,18 +116,25 @@ async fn account_denial_precedes_success_for_signed_logins_and_resumption() {
         &intent,
     )
     .unwrap();
-    let envelope = oxssh_crypto::seal_forward_secret_zero_rtt(
+    let unbound_env = oxssh_crypto::seal_forward_secret_zero_rtt(
         &challenge,
         &host.x25519_public_bytes(),
         &binding,
         id,
         0,
         "alice",
-        proof,
-        intent,
+        unbound_proof,
+        intent.clone(),
     )
     .unwrap();
-    deny_challenge(server.local_addr(), envelope).await;
+    deny_challenge(server.local_addr(), unbound_env).await;
+    assert!(
+        checks.try_recv().is_err(),
+        "unbound GeneralLogin challenge must fail verification before login policy"
+    );
+
+    // 2. Live TLS-bound GeneralLogin challenge MUST reach login policy and be denied there!
+    deny_bound_challenge(server.local_addr(), &challenge, &host, &binding, &key, id, intent).await;
     assert_eq!(checks.try_recv().unwrap(), signed);
 
     let secret = ResumeSecret([11; 32]);
@@ -251,40 +263,4 @@ async fn legacy_oxssh1_server_without_auth_methods_query_fails_closed_without_pr
         "client must fail closed without prompting on legacy oxssh/1 servers"
     );
     srv.await.unwrap();
-}
-
-async fn deny_challenge(addr: SocketAddr, envelope: Vec<u8>) {
-    let (conn, _endpoint, _socket) = dial_raw_quic_for_test(addr).await;
-    let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    write_message(
-        &mut send,
-        &OxMessage::ZeroRttChallengeHello {
-            version: oxssh_proto::OXSSH_PROTO_VERSION,
-            capabilities: Capabilities::all(),
-            envelope,
-        },
-    )
-    .await
-    .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(3), read_message(&mut recv))
-        .await
-        .unwrap()
-        .unwrap();
-    match reply {
-        OxMessage::ServerHello {
-            accepted: false, ..
-        } => (),
-        OxMessage::ServerHello {
-            accepted: true,
-            resumed_session: None,
-            ..
-        } => {
-            let auth = tokio::time::timeout(Duration::from_secs(3), read_message(&mut recv))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(auth, OxMessage::AuthResult { ok: false, .. }));
-        }
-        other => panic!("expected generic rejection, got {other:?}"),
-    }
 }

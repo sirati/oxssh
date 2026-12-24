@@ -1,15 +1,17 @@
 use super::*;
 
 pub(super) async fn filter_overlay_input(state: &mut LiveSessionIo<'_>, bytes: Vec<u8>) -> Vec<u8> {
-    let clean_bytes = if let Some(ref mut parser) = state.enhance.apc_stdin_parser {
-        let (clean, ext_msgs) = parser.feed(&bytes);
-        for ext_msg in ext_msgs {
-            state.enhance.handle_nested_server_ack(ext_msg).await;
+    let filtered = state.enhance.nested_client.filter_stdin(&bytes);
+    apply_nested_control_result(state, &filtered).await;
+    if filtered.consumed_control_frame && filtered.clean_bytes.is_empty() {
+        if state.escape_proc.at_line_start()
+            && let Some(ctrl) = state.escape_ctrl
+        {
+            ctrl.reset_line_start.store(true, Ordering::Release);
         }
-        clean
-    } else {
-        bytes
-    };
+        return Vec::new();
+    }
+    let clean_bytes = filtered.clean_bytes;
 
     // Route mouse / CPR / dismissal input through active floating overlays
     // (`~?` modal popup and `~S` draggable live stats HUD).
@@ -22,7 +24,7 @@ pub(super) async fn filter_overlay_input(state: &mut LiveSessionIo<'_>, bytes: V
             match tok {
                 InputToken::CprReply { row, .. } if state.enhance.pending_cpr_overlay.is_some() => {
                     if let Some(ov) = state.enhance.pending_cpr_overlay.take() {
-                        let _ = state.enhance.open_floating_overlay(ov, Some(row));
+                        let _ = finish_pending_cpr_overlay(state.enhance, ov, Some(row));
                     }
                 }
                 other => non_cpr_tokens.push(other),
@@ -100,7 +102,10 @@ pub(super) async fn filter_overlay_input(state: &mut LiveSessionIo<'_>, bytes: V
                     }
                 }
             }
-            None => {
+            Some(OverlayKind::AlertModal) => {
+                route_alert_modal_tokens(state, &non_cpr_tokens, &mut remaining);
+            }
+            None | Some(_) => {
                 for tok in non_cpr_tokens {
                     match tok {
                         InputToken::Keys(k)
@@ -124,6 +129,7 @@ pub(super) async fn filter_overlay_input(state: &mut LiveSessionIo<'_>, bytes: V
 pub(super) async fn handle_session_input(
     state: &mut LiveSessionIo<'_>,
     stdin_rx: &mut Option<mpsc::Receiver<StdinChunk>>,
+    event_rx: &mut mpsc::Receiver<OxSessionEvent>,
     maybe_in: Option<StdinChunk>,
 ) -> Result<Option<OxIoOutcome>> {
     match maybe_in {
@@ -132,7 +138,7 @@ pub(super) async fn handle_session_input(
                 let clean_bytes = filter_overlay_input(state, bytes).await;
                 let mut pending_events = VecDeque::from(state.escape_proc.feed(&clean_bytes));
                 while let Some(ev) = pending_events.pop_front() {
-                    if let Some(outcome) = handle_session_escape(state, stdin_rx, ev).await? {
+                    if let Some(outcome) = handle_session_escape(state, stdin_rx, event_rx, ev).await? {
                         return Ok(Some(outcome));
                     }
                 }
@@ -141,19 +147,17 @@ pub(super) async fn handle_session_input(
                 *state.next_input_seq = state.next_input_seq.saturating_add(1);
                 *state.bytes_sent = state.bytes_sent.saturating_add(bytes.len() as u64);
                 state.recent_inputs.push(seq, bytes.clone());
-                if let Err(err) = enqueue_write(
+                if enqueue_write(
                     state.writer_tx,
                     &mut state.pending_writes,
                     SessionWriteCmd::Input {
                         seq,
                         payload: bytes,
                     },
-                ) {
-                    return Ok(Some(OxIoOutcome::ReconnectNeeded {
-                        retry_after: None,
-                        reason: describe_disconnect(state.client, Some(&err)),
-                        prefer_tcp_qmux: false,
-                    }));
+                )
+                .is_err()
+                {
+                    return handle_writer_closed(state, event_rx);
                 }
             }
         }
@@ -182,16 +186,18 @@ pub(super) async fn handle_session_input(
 
 pub(super) fn forward_interactive_input(
     state: &mut LiveSessionIo<'_>,
+    event_rx: &mut mpsc::Receiver<OxSessionEvent>,
     data: Vec<u8>,
 ) -> Result<Option<OxIoOutcome>> {
     let mut wire_data = data;
     let mut handled_by_readline = false;
 
-    let rl_active = state
-        .enhance
-        .local_readline
-        .as_ref()
-        .is_some_and(LocalReadline::is_active);
+    let rl_active = !state.enhance.nested_client.should_defer_local_predict()
+        && state
+            .enhance
+            .local_readline
+            .as_ref()
+            .is_some_and(LocalReadline::is_active);
     if rl_active {
         if let Some(ref mut rl) = state.enhance.local_readline {
             let action = rl.handle_input(&wire_data);
@@ -248,19 +254,20 @@ pub(super) fn forward_interactive_input(
 
     if !handled_by_readline
         && !wire_data.is_empty()
-        && let Some(ref mut pred) = state.enhance.predictor
+        && !state.enhance.nested_client.should_defer_local_predict()
     {
         let m = *state.flaky_rx.borrow();
-        let overlay = pred.on_user_input(
-            *state.next_input_seq,
-            &wire_data,
-            m.srtt_ms,
-            m.raw_loss_rate,
-        );
-        if !overlay.is_empty() {
-            write_local_stdout(&overlay)?;
+        let (eff_srtt, eff_loss) = state
+            .enhance
+            .effective_predict_metrics(m.srtt_ms, m.raw_loss_rate);
+        if let Some(ref mut pred) = state.enhance.predictor {
+            let overlay =
+                pred.on_user_input(*state.next_input_seq, &wire_data, eff_srtt, eff_loss);
+            if !overlay.is_empty() {
+                write_local_stdout(&overlay)?;
+            }
         }
     }
 
-    queue_keyboard(state, wire_data)
+    queue_keyboard(state, event_rx, wire_data)
 }

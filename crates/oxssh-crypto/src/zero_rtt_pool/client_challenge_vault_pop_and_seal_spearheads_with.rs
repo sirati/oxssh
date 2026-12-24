@@ -1,6 +1,97 @@
 use super::*;
 
+#[cfg(unix)]
+pub(super) struct ClientVaultFileLock(fs::File);
+
+#[cfg(unix)]
+impl ClientVaultFileLock {
+    pub(super) fn acquire(vault_path: &Path) -> Result<Self> {
+        use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+        let dir = vault_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let lock_path = vault_path.with_extension("lock");
+        let fd = open(
+            &lock_path,
+            OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?;
+        loop {
+            match flock(&fd, FlockOperation::LockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(std::io::Error::from(err).into()),
+            }
+        }
+        Ok(Self(fd.into()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ClientVaultFileLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct ClientVaultFileLock;
+
+#[cfg(not(unix))]
+impl ClientVaultFileLock {
+    pub(super) fn acquire(_vault_path: &Path) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
 impl ClientChallengeVault {
+    pub(super) fn reload_from_disk_locked(&mut self) -> Result<()> {
+        if !self.vault_path.try_exists()? {
+            return Ok(());
+        }
+        let ct = fs::read(&self.vault_path)?;
+        let pt = Zeroizing::new(self.sealer.unseal(&ct)?);
+        let data: ClientVaultPlaintext = decode_payload(&pt)?;
+        if data.version != FORWARD_SECRET_ZERO_RTT_VERSION {
+            return Err(OxError::Crypto(format!(
+                "unsupported client 0-RTT vault version {}",
+                data.version
+            )));
+        }
+        self.client_device_secret = Zeroizing::new(data.client_device_secret);
+        self.hosts = data.hosts.clone();
+        Ok(())
+    }
+
+    pub(super) fn restore_popped_challenge(
+        &mut self,
+        host_key_fingerprint: &str,
+        server_host_x25519_pub: [u8; 32],
+        popped: StoredClientChallenge,
+    ) -> Result<()> {
+        let _lock = ClientVaultFileLock::acquire(&self.vault_path)?;
+        self.reload_from_disk_locked()?;
+        let bucket = self
+            .hosts
+            .entry(host_key_fingerprint.to_owned())
+            .or_insert_with(|| HostChallengeBucket {
+                server_host_x25519_pub,
+                challenges: VecDeque::new(),
+            });
+        if bucket.server_host_x25519_pub == server_host_x25519_pub
+            && !bucket
+                .challenges
+                .iter()
+                .any(|c| c.challenge_id == popped.challenge_id)
+        {
+            bucket.challenges.push_front(popped);
+        }
+        self.persist()
+    }
+
     /// Pop ONE single-use challenge for `host_key_fingerprint`, **immediately delete it from disk
     /// BEFORE returning**, invoke `sign_proof` ONCE (e.g. via `ssh-agent` / 1Password / YubiKey),
     /// and seal `route_count` distinct unlinkable [`ForwardSecretZeroRttEnvelope`] payloads.
@@ -24,39 +115,10 @@ impl ClientChallengeVault {
             return Err(OxError::Protocol("route_count 0 must be in 1..=255".into()));
         }
 
-        let Some(bucket) = self.hosts.get_mut(host_key_fingerprint) else {
+        let Some(entry) =
+            self.pop_and_persist_for_bound(host_key_fingerprint, ed25519_decrypt_priv)?
+        else {
             return Ok(None);
-        };
-        let Some(popped) = bucket.challenges.pop_front() else {
-            return Ok(None);
-        };
-        let server_host_x25519_pub = bucket.server_host_x25519_pub;
-        let remaining_challenges = bucket.challenges.len();
-
-        // First unseal `challenge_secret` in memory — if the user's Ed25519 key is wrong/locked,
-        // restore the untouched challenge and return an auth error without sending anything.
-        let unsealed_secret = match &popped.secret {
-            ClientChallengeSecret::Plain(raw) => Zeroizing::new(*raw),
-            ClientChallengeSecret::EncryptedEd25519(enc) => match ed25519_decrypt_priv {
-                Some(sk) => match unseal_challenge_with_client_ed25519(enc, sk) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if let Some(b) = self.hosts.get_mut(host_key_fingerprint) {
-                            b.challenges.push_front(popped);
-                        }
-                        return Err(e);
-                    }
-                },
-                None => {
-                    if let Some(b) = self.hosts.get_mut(host_key_fingerprint) {
-                        b.challenges.push_front(popped);
-                    }
-                    return Err(OxError::AuthFailed(
-                        "Ed25519-sealed 0-RTT challenge requires unlocked client Ed25519 private key"
-                            .into(),
-                    ));
-                }
-            },
         };
 
         // Generate fresh random `handshake_id` shared across all `K` parallel routes.
@@ -65,10 +127,9 @@ impl ClientChallengeVault {
         let handshake_id = HandshakeId(hid_bytes);
 
         // Obtain mandatory live SSH private key proof ONCE (single agent/YubiKey/1Password call).
-        // If signing fails (e.g. YubiKey unplugged or 1Password locked), restore the unused challenge
-        // and fail closed so 0-RTT is never attempted!
+        // If signing fails before any network send, re-lock and restore the unused challenge.
         let ssh_signature = match sign_proof(
-            &popped.challenge_id,
+            &entry.popped.challenge_id,
             &handshake_id,
             host_key_fingerprint,
             username,
@@ -76,28 +137,29 @@ impl ClientChallengeVault {
         ) {
             Ok(sig) if !sig.is_empty() => sig,
             Ok(_) => {
-                if let Some(b) = self.hosts.get_mut(host_key_fingerprint) {
-                    b.challenges.push_front(popped);
-                }
+                let _ = self.restore_popped_challenge(
+                    host_key_fingerprint,
+                    entry.server_host_x25519_pub,
+                    entry.popped,
+                );
                 return Err(OxError::AuthFailed(
                     "empty SSH signature returned for 0-RTT proof".into(),
                 ));
             }
             Err(e) => {
-                if let Some(b) = self.hosts.get_mut(host_key_fingerprint) {
-                    b.challenges.push_front(popped);
-                }
+                let _ = self.restore_popped_challenge(
+                    host_key_fingerprint,
+                    entry.server_host_x25519_pub,
+                    entry.popped,
+                );
                 return Err(e);
             }
         };
 
-        // Immediately persist vault WITHOUT the popped challenge BEFORE returning envelopes to transmit!
-        self.persist()?;
-
         let issued = IssuedChallenge {
-            challenge_id: popped.challenge_id,
-            challenge_secret: *unsealed_secret,
-            server_eph_x25519_pub: popped.server_eph_x25519_pub,
+            challenge_id: entry.popped.challenge_id,
+            challenge_secret: *entry.unsealed_secret,
+            server_eph_x25519_pub: entry.popped.server_eph_x25519_pub,
         };
         let device_binding = self.device_binding_for_host(host_key_fingerprint);
 
@@ -105,7 +167,7 @@ impl ClientChallengeVault {
         for attempt_idx in 0..route_count {
             let env = seal_forward_secret_zero_rtt(
                 &issued,
-                &server_host_x25519_pub,
+                &entry.server_host_x25519_pub,
                 &device_binding,
                 handshake_id,
                 attempt_idx,
@@ -121,7 +183,7 @@ impl ClientChallengeVault {
             handshake_id,
             challenge_id: issued.challenge_id,
             envelopes,
-            remaining_challenges,
+            remaining_challenges: entry.remaining_challenges,
         }))
     }
 

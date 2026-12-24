@@ -61,6 +61,9 @@ pub struct AnsiPassthroughExtractor {
     seq_buf: Vec<u8>,
     seq_overflow: bool,
     pending: Vec<u8>,
+    /// Extracted raw OxSSH private APC (`\x1b_OXSSH1;...\x1b\\`) and tmux-wrapped
+    /// extension frames stripped from visible passthrough for server-side interception.
+    oxssh_ext_frames: Vec<u8>,
     /// Active custom DEC private modes (`CSI ? Ps h`) not already modeled in `ScreenSnapshot`.
     active_private_modes: BTreeMap<u16, bool>,
     /// Active custom standard ANSI modes (`CSI Ps h`) not already modeled in `ScreenSnapshot`.
@@ -87,3 +90,6 @@ mod ansi_passthrough_extractor_emit_csi_verbatim;
 mod ansi_passthrough_extractor_new;
 mod modeled_private_mode;
 use modeled_private_mode::*;
+mod strip_oxssh_ext;
+mod strip_oxssh_ext_dcs;
+pub(crate) use strip_oxssh_ext::OxsshExtStripper;

@@ -46,6 +46,9 @@ pub struct ConnectParams {
     /// Optional pre-sealed forward-secret challenge-pool 0-RTT envelopes (`attempt_idx = 0..K`,
     /// each <= 768 B, all sharing one `handshake_id` from [`oxssh_crypto::ClientChallengeVault`]).
     pub forward_secret_zero_rtt_envelopes: Option<Vec<Vec<u8>>>,
+    /// Optional deferred post-TLS builder for live TLS-exporter-bound `ChallengeScope::GeneralLogin`
+    /// forward-secret 0-RTT envelopes (invoked ONCE after QUIC TLS completes).
+    pub forward_secret_zero_rtt_builder: Option<ForwardSecretZeroRttBuilder>,
     /// Adaptive UDP redundancy mode (`Auto` or `Fixed(1..=3)`).
     pub redundancy_mode: RedundancyMode,
     /// Number of parallel TCP links for `QuicOverUdpMux` and SSH2-bastion ProxyJump (default 20).
@@ -97,6 +100,10 @@ impl fmt::Debug for ConnectParams {
                     .forward_secret_zero_rtt_envelopes
                     .as_ref()
                     .map_or(0, Vec::len),
+            )
+            .field(
+                "has_forward_secret_zero_rtt_builder",
+                &self.forward_secret_zero_rtt_builder.is_some(),
             )
             .finish()
     }
