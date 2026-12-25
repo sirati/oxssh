@@ -31,6 +31,14 @@ pub(in crate::racer) fn silent_udp_qmux_delay(connect_timeout: Duration) -> Dura
     FAILOVER_STALL.min(connect_timeout / 2).max(Duration::from_millis(100))
 }
 
+pub(in crate::racer) fn initial_auto_tcp_fallback_delay(connect_timeout: Duration) -> Duration {
+    connect_timeout.min(
+        INITIAL_AUTO_TCP_FALLBACK_DELAY
+            .min(connect_timeout / 3)
+            .max(Duration::from_millis(50)),
+    )
+}
+
 pub(in crate::racer) async fn await_opt_sleep(
     sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
 ) {

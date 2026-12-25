@@ -75,13 +75,11 @@ pub(super) async fn resolve_all_connect_addrs(
         }
         match parse_target_spec(trimmed, default_port) {
             Ok(spec) => specs.push(spec),
-            Err(e) => {
-                warn!(
-                    target = trimmed,
-                    error = %e,
-                    "ignoring invalid alternate target specification"
-                );
-            }
+            Err(e) => warn!(
+                target = trimmed,
+                error = %e,
+                "ignoring invalid alternate target specification"
+            ),
         }
     }
 
@@ -151,9 +149,7 @@ pub(super) fn persist_verified_host_if_needed(
                 &verified.presented_key,
                 params.hash_known_hosts,
             ) {
-                Ok(()) => {
-                    persisted_note = format!(" and added to {}", path.display());
-                }
+                Ok(()) => persisted_note = format!(" and added to {}", path.display()),
                 Err(e) => {
                     warn!(path = %path.display(), error = %e, "failed to persist known_hosts entry");
                 }
@@ -172,10 +168,7 @@ pub(super) fn persist_verified_host_if_needed(
         };
         debug!(
             target: "oxssh_diag::d2",
-            "QUIC server host key verified: {} {} ({})",
-            alg,
-            verified.fingerprint_sha256,
-            status
+            "QUIC server host key verified: {} {} ({})", alg, verified.fingerprint_sha256, status
         );
         last_status = Some(status);
     }
@@ -194,17 +187,21 @@ pub(super) fn map_quinn_connect_err(e: quinn::ConnectionError) -> OxError {
         || lower.contains("revoked")
         || lower.contains("identification has changed")
     {
-        debug!(
-            target: "oxssh_diag::d1",
-            "QUIC host key verification failed: {}",
-            text
-        );
+        debug!(target: "oxssh_diag::d1", "QUIC host key verification failed: {}", text);
         return OxError::HostKeyMismatch(text);
     }
     if matches!(e, quinn::ConnectionError::TimedOut) {
         return OxError::Timeout(text);
     }
     OxError::Transport(format!("QUIC handshake failed: {e}"))
+}
+
+pub(super) fn is_qmux_probe_error(msg: &str) -> bool {
+    msg.contains("did not accept QMUX")
+        || msg.contains("rejected QMUX")
+        || msg.contains("QMUX rejected")
+        || msg.contains("QMUX probe cancelled")
+        || msg.contains("QMUX connect gate closed")
 }
 
 pub(super) fn error_priority(err: &OxError) -> u8 {
@@ -215,6 +212,7 @@ pub(super) fn error_priority(err: &OxError) -> u8 {
         OxError::AuthFailed(_) => 3,
         OxError::RateLimited(_) => 2,
         OxError::DuplicateHandshake => 0,
+        OxError::Protocol(msg) if is_qmux_probe_error(msg) => 0,
         _ => 1,
     }
 }
@@ -222,13 +220,8 @@ pub(super) fn error_priority(err: &OxError) -> u8 {
 pub(super) fn merge_race_error(existing: Option<OxError>, candidate: OxError) -> Option<OxError> {
     match existing {
         None => Some(candidate),
-        Some(prev) => {
-            if error_priority(&candidate) > error_priority(&prev) {
-                Some(candidate)
-            } else {
-                Some(prev)
-            }
-        }
+        Some(prev) if error_priority(&candidate) > error_priority(&prev) => Some(candidate),
+        Some(prev) => Some(prev),
     }
 }
 

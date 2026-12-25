@@ -7319,7 +7319,7 @@ rec {
       };
       "oxssh" = rec {
         crateName = "oxssh";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2024";
         crateBin = [
           {
@@ -8775,7 +8775,7 @@ rec {
       };
       "oxssh-transport" = rec {
         crateName = "oxssh-transport";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/oxssh-transport; };
         libName = "oxssh_transport";
@@ -8953,7 +8953,7 @@ rec {
       };
       "oxsshd" = rec {
         crateName = "oxsshd";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2024";
         crateBin = [
           {

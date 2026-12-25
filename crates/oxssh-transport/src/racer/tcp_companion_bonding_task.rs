@@ -179,14 +179,14 @@ pub(super) async fn complete_mux_quic_primary(
 }
 
 impl QmuxProbeRead {
-    pub(super) fn new(inner: BoxRead, qmux_rejected_tx: watch::Sender<bool>) -> Self {
+    pub(super) fn new(inner: BoxRead, probe_state: Arc<QmuxProbeState>) -> Self {
         Self {
             inner,
             checked: false,
             buf: [0u8; 4],
             filled: 0,
             replay_pos: 0,
-            qmux_rejected_tx,
+            probe_state,
         }
     }
 }
@@ -206,14 +206,14 @@ impl AsyncRead for QmuxProbeRead {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => {
                         this.checked = true;
-                        this.qmux_rejected_tx.send_replace(true);
+                        this.probe_state.try_reject();
                         return Poll::Ready(Err(e));
                     }
                     Poll::Ready(Ok(())) => {
                         let n = tmp.filled().len();
                         if n == 0 {
                             this.checked = true;
-                            this.qmux_rejected_tx.send_replace(true);
+                            this.probe_state.try_reject();
                             return Poll::Ready(Ok(()));
                         }
                         this.filled += n;
@@ -222,7 +222,7 @@ impl AsyncRead for QmuxProbeRead {
             }
             this.checked = true;
             if &this.buf == TCP_MAGIC_SSH2 {
-                this.qmux_rejected_tx.send_replace(true);
+                this.probe_state.try_reject();
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "peer responded with SSH2 banner instead of QMUX",

@@ -13,39 +13,34 @@ pub(super) async fn dial_quic_over_mux_tls_only(
         ..MuxPoolConfig::default()
     })?;
 
-    let (probe_confirmed_tx, probe_confirmed_rx) = watch::channel(false);
-    let (qmux_rejected_tx, mut qmux_rejected_rx) = watch::channel(false);
+    let (expand_links_tx, expand_links_rx) = watch::channel(false);
+    let (probe_state, mut qmux_rejected_rx) = QmuxProbeState::new();
 
     let connector = Arc::new(ProbeGatedTcpMuxConnector {
         addr: tcp_addr,
         session_token: token,
         total_slots: num_links as u16,
         connect_timeout: params.connect_timeout,
-        probe_confirmed_rx,
-        qmux_rejected_tx,
+        connect_sem: Arc::new(Semaphore::new(8)),
+        probe_state: Arc::clone(&probe_state),
+        expand_links_rx,
     });
     let supervisors = spawn_link_supervisors_with_config(
         pool.clone(),
         connector,
         num_links,
         SupervisorConfig {
-            max_concurrent_connects: Some(8),
+            max_concurrent_connects: None,
             ..SupervisorConfig::default()
         },
     );
 
     let link_ready = tokio::select! {
         biased;
-        res = qmux_rejected_rx.changed() => {
-            if res.is_ok() && *qmux_rejected_rx.borrow() {
-                false
-            } else {
-                pool.wait_for_links(1, params.connect_timeout).await >= 1
-            }
-        }
+        () = probe_state.wait_rejected(&mut qmux_rejected_rx) => false,
         up = pool.wait_for_links(1, params.connect_timeout) => up >= 1,
     };
-    if !link_ready || *qmux_rejected_rx.borrow() {
+    if !link_ready || probe_state.is_rejected() {
         supervisors.shutdown().await;
         let _ = pool.shutdown().await;
         return Err(OxError::Protocol(format!(
@@ -89,16 +84,7 @@ pub(super) async fn dial_quic_over_mux_tls_only(
 
         let conn = tokio::select! {
             biased;
-            () = async {
-                loop {
-                    if *qmux_rejected_rx.borrow() {
-                        return;
-                    }
-                    if qmux_rejected_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            } => {
+            () = probe_state.wait_rejected(&mut qmux_rejected_rx) => {
                 return Err(OxError::Protocol(format!(
                     "peer at {tcp_addr} rejected QMUX during QUIC handshake"
                 )));
@@ -109,6 +95,7 @@ pub(super) async fn dial_quic_over_mux_tls_only(
             }
         };
 
+        probe_state.confirm();
         let host_key_status = persist_verified_host_if_needed(&mut verified_rx, &params);
         Ok((conn, endpoint, host_key_status))
     }
@@ -118,7 +105,7 @@ pub(super) async fn dial_quic_over_mux_tls_only(
         Ok((conn, endpoint, host_key_status)) => {
             // Keep extra slots 1..N gated (only 1 TCP link open on slot 0) until promoted to
             // primary (`complete_mux_quic_primary`) or ~2s UDP failover activates!
-            let expand_links_tx = Arc::new(probe_confirmed_tx);
+            let expand_links_tx = Arc::new(expand_links_tx);
             let guard = Arc::new(UdpMuxGuard {
                 pool: pool.clone(),
                 supervisors,

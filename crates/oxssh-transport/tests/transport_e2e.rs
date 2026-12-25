@@ -265,3 +265,7 @@ mod audit11_racer_helpers;
 mod audit11_racer_tests;
 #[path = "transport_e2e/audit11_zero_rtt_and_hop_tests.rs"]
 mod audit11_zero_rtt_and_hop_tests;
+#[path = "transport_e2e/racer_fallback_and_qmux_proxy.rs"]
+mod racer_fallback_and_qmux_proxy;
+#[path = "transport_e2e/racer_fallback_and_qmux_tests.rs"]
+mod racer_fallback_and_qmux_tests;

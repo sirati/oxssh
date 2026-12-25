@@ -3,7 +3,7 @@ use super::*;
 mod attempts;
 pub(super) use attempts::{
     await_opt_qmux, await_opt_sleep, await_opt_tcp, cancel_pending_tcp, complete_ssh2_primary,
-    silent_udp_qmux_delay, start_auto_qmux,
+    initial_auto_tcp_fallback_delay, silent_udp_qmux_delay, start_auto_qmux,
 };
 
 impl HandshakeRacer {
@@ -32,8 +32,11 @@ impl HandshakeRacer {
         let mut qmux_task = eager_qmux.then(|| start_auto_qmux(tcp_addr, &params));
         let mut qmux_started = eager_qmux;
         let mut qmux_started_at = eager_qmux.then_some(race_started);
-        let mut silent_udp_fallback = (allow_qmux && !qmux_started)
-            .then(|| Box::pin(tokio::time::sleep(silent_udp_qmux_delay(params.connect_timeout))));
+        let mut silent_udp_fallback = (allow_qmux && !qmux_started).then(|| {
+            Box::pin(tokio::time::sleep(initial_auto_tcp_fallback_delay(
+                params.connect_timeout,
+            )))
+        });
 
         // TCP SSHv2 connects raw sockets only after QMUX is ruled out (or after a short head-start
         // when QMUX is disabled), and NEVER invokes SSHv2 userauth / ssh-agent concurrently with
@@ -271,7 +274,7 @@ impl HandshakeRacer {
                                 qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(params.udp_preference_grace)));
                             } else if allow_qmux && !qmux_started {
                                 silent_udp_fallback = Some(Box::pin(tokio::time::sleep(
-                                    silent_udp_qmux_delay(params.connect_timeout),
+                                    initial_auto_tcp_fallback_delay(params.connect_timeout),
                                 )));
                             } else if !allow_qmux && !tcp_started && !tcp_done {
                                 tcp_headstart_sleep = Some(Box::pin(tokio::time::sleep(AUTO_SSH2_HEADSTART)));

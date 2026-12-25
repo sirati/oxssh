@@ -28,6 +28,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,7 @@ use quinn_flaky::{
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
@@ -84,6 +85,10 @@ pub const DEFAULT_TCP_COMPANION_LINKS: usize = 4;
 
 /// Sustained UDP path stall duration (~2s) before TCP `QMUX` failover activates or scales up.
 pub const FAILOVER_STALL: Duration = Duration::from_secs(2);
+
+/// Short initial head-start given to UDP QUIC before starting on-demand TCP `QMUX` / SSHv2
+/// fallback during `TransportMode::Auto` + `TcpCompanionMode::Auto` connection setup.
+const INITIAL_AUTO_TCP_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 
 /// Head-start given to UDP QUIC before opening a raw TCP socket for SSHv2 fallback in `Auto`
 /// mode when TCP companion is disabled (prevents spurious TCP connects against fast `oxsshd` peers).
@@ -193,27 +198,28 @@ enum InFlightQmux {
 
 /// Probe-gated `AsyncRead` wrapper for direct TCP `"QMUX"` links: detects EITHER an `"SSH-"`
 /// banner (plain OpenSSH) OR an immediate clean EOF (e.g. `oxsshd --tcp-only`) before any valid
-/// `QMUX` frame arrives, signaling `qmux_rejected_tx` in 1 RTT.
+/// `QMUX` frame arrives, signaling `probe_state` in 1 RTT.
 struct QmuxProbeRead {
     inner: BoxRead,
     checked: bool,
     buf: [u8; 4],
     filled: usize,
     replay_pos: usize,
-    qmux_rejected_tx: watch::Sender<bool>,
+    probe_state: Arc<QmuxProbeState>,
 }
 
-/// Slot-0-first TCP `"QMUX"` connector: only opens slot 0 until `probe_confirmed_rx` flips to
-/// `true` (after QUIC TLS succeeds), preventing connection storms against plain OpenSSH or
-/// `--tcp-only` servers while ramping up to `num_links` parallel TCP links as soon as `QMUX` is
-/// verified.
+/// Slot-0-first TCP `"QMUX"` connector: only opens slot 0 until `expand_links_rx` flips to
+/// `true` (on promotion or failover), preventing connection storms against plain OpenSSH or
+/// `--tcp-only` servers while keeping `probe_state` separate so mid-session slot-0 reconnects
+/// never re-arm `QmuxProbeRead` or reject a confirmed pool.
 struct ProbeGatedTcpMuxConnector {
     addr: SocketAddr,
     session_token: [u8; SESSION_TOKEN_LEN],
     total_slots: u16,
     connect_timeout: Duration,
-    probe_confirmed_rx: watch::Receiver<bool>,
-    qmux_rejected_tx: watch::Sender<bool>,
+    connect_sem: Arc<Semaphore>,
+    probe_state: Arc<QmuxProbeState>,
+    expand_links_rx: watch::Receiver<bool>,
 }
 
 mod raced_connection;
@@ -271,8 +277,11 @@ use udp_stall_detector::*;
 mod holder;
 mod probe_gated_tcp_mux_connector;
 use holder::*;
+use probe_gated_tcp_mux_connector::*;
 mod dial_pinned_tcp_qmux_holder;
 use dial_pinned_tcp_qmux_holder::*;
+#[cfg(test)]
+mod probe_and_priority_tests;
 #[cfg(test)]
 mod redundancy_mode_tests;
 #[cfg(test)]

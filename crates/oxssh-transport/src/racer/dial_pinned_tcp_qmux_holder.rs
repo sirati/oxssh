@@ -12,38 +12,33 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
         num_links,
         ..MuxPoolConfig::default()
     })?;
-    let (probe_confirmed_tx, probe_confirmed_rx) = watch::channel(false);
-    let (qmux_rejected_tx, mut qmux_rejected_rx) = watch::channel(false);
+    let (expand_links_tx, expand_links_rx) = watch::channel(false);
+    let (probe_state, mut qmux_rejected_rx) = QmuxProbeState::new();
     let connector = Arc::new(ProbeGatedTcpMuxConnector {
         addr: tcp_addr,
         session_token: token,
         total_slots: num_links as u16,
         connect_timeout: params.connect_timeout,
-        probe_confirmed_rx,
-        qmux_rejected_tx,
+        connect_sem: Arc::new(Semaphore::new(8)),
+        probe_state: Arc::clone(&probe_state),
+        expand_links_rx,
     });
     let supervisors = spawn_link_supervisors_with_config(
         pool.clone(),
         connector,
         num_links,
         SupervisorConfig {
-            max_concurrent_connects: Some(8),
+            max_concurrent_connects: None,
             ..SupervisorConfig::default()
         },
     );
 
     let link_ready = tokio::select! {
         biased;
-        res = qmux_rejected_rx.changed() => {
-            if res.is_ok() && *qmux_rejected_rx.borrow() {
-                false
-            } else {
-                pool.wait_for_links(1, params.connect_timeout).await >= 1
-            }
-        }
+        () = probe_state.wait_rejected(&mut qmux_rejected_rx) => false,
         up = pool.wait_for_links(1, params.connect_timeout) => up >= 1,
     };
-    if !link_ready || *qmux_rejected_rx.borrow() {
+    if !link_ready || probe_state.is_rejected() {
         supervisors.shutdown().await;
         let _ = pool.shutdown().await;
         return Err(OxError::Transport(format!(
@@ -78,16 +73,7 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
         })?;
         let conn = tokio::select! {
             biased;
-            () = async {
-                loop {
-                    if *qmux_rejected_rx.borrow() {
-                        return;
-                    }
-                    if qmux_rejected_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-            } => {
+            () = probe_state.wait_rejected(&mut qmux_rejected_rx) => {
                 return Err(OxError::Protocol(format!(
                     "direct holder at {tcp_addr} rejected QMUX during QUIC handshake"
                 )));
@@ -102,6 +88,7 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
             }
         };
 
+        probe_state.confirm();
         let opts = OxHandshakeOptions {
             handshake_id,
             attempt_idx,
@@ -120,7 +107,7 @@ pub(super) async fn dial_pinned_tcp_qmux_holder(
 
     match connect_res {
         Ok(client) => {
-            let expand_links_tx = Arc::new(probe_confirmed_tx);
+            let expand_links_tx = Arc::new(expand_links_tx);
             let guard: Arc<dyn Any + Send + Sync> = Arc::new(UdpMuxGuard {
                 pool,
                 supervisors,

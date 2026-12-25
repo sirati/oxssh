@@ -1,7 +1,7 @@
 use super::*;
 use handshake_racer_race_auto::{
     await_opt_qmux, await_opt_sleep, await_opt_tcp, cancel_pending_tcp, complete_ssh2_primary,
-    silent_udp_qmux_delay,
+    initial_auto_tcp_fallback_delay,
 };
 
 mod candidates;
@@ -44,8 +44,11 @@ impl HandshakeRacer {
             .map(|addrs| candidates::start_auto_qmux_multi(addrs.clone(), &params));
         let mut qmux_started = eager_qmux;
         let mut qmux_started_at = eager_qmux.then_some(race_started);
-        let mut silent_udp_fallback = (allow_qmux && !qmux_started)
-            .then(|| Box::pin(tokio::time::sleep(silent_udp_qmux_delay(params.connect_timeout))));
+        let mut silent_udp_fallback = (allow_qmux && !qmux_started).then(|| {
+            Box::pin(tokio::time::sleep(initial_auto_tcp_fallback_delay(
+                params.connect_timeout,
+            )))
+        });
 
         let mut tcp_headstart_sleep = (!allow_qmux && !remaining_tcp_addrs.is_empty())
             .then(|| Box::pin(tokio::time::sleep(AUTO_SSH2_HEADSTART)));
@@ -186,7 +189,9 @@ impl HandshakeRacer {
                                             qmux_grace_sleep = Some(Box::pin(tokio::time::sleep(params.udp_preference_grace)));
                                         } else if allow_qmux && !qmux_started {
                                             silent_udp_fallback = Some(Box::pin(tokio::time::sleep(
-                                                silent_udp_qmux_delay(params.connect_timeout),
+                                                initial_auto_tcp_fallback_delay(
+                                                    params.connect_timeout,
+                                                ),
                                             )));
                                         } else if !allow_qmux && !tcp_started && !tcp_done {
                                             tcp_headstart_sleep = Some(Box::pin(tokio::time::sleep(AUTO_SSH2_HEADSTART)));
